@@ -614,6 +614,7 @@ private:
                             AscendC::Reg::Mul(da, dh, b, mask);  // da = dH * B
                         }
                         AscendC::Reg::Mul(prodFp, dFp, hpFp, mask);  // product = dHp * H, no route weight
+                        AscendC::Reg::Mul(hpFp, hpFp, pFp, mask);  // Hp = R(H * p) rounds once
                         SituGateGradFp32(dGateFp, da, t1, gFp, oneReg, neg, ex, den, sig, inner, term, mask,
                                          situ.betaGate);
                         AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(rb, dGateFp, mask);

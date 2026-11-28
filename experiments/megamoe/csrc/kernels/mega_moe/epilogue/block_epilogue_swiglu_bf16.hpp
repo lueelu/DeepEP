@@ -260,23 +260,60 @@ private:
                     AscendC::Reg::Cast<float, bfloat16_t, kCastBF16ToFP32>(gateFp1, gate1, mask);
                     AscendC::Reg::Cast<float, bfloat16_t, kCastBF16ToFP32>(upFp0, up0, mask);
                     AscendC::Reg::Cast<float, bfloat16_t, kCastBF16ToFP32>(upFp1, up1, mask);
-                    SituStageTanhLeg(situTanhIn_, situTanhGateOut_, situTanhTmp_, tanhIn, tanhGateOut, gateFp0,
-                                     gateFp1, situ.recipBetaGate, mask);
-                    if (!situ.linearUp) {
-                        SituStageTanhLeg(situTanhIn_, situTanhUpOut_, situTanhTmp_, tanhIn, tanhUpOut, upFp0, upFp1,
-                                         situ.recipBetaUp, mask);
+                    if constexpr (!MegaMoeImpl::Activation::kSituForwardFormulaTanh) {
+                        // SituStageTanhLeg inlined: bisheng has a history of
+                        // miscompiling helper calls that contain high-level
+                        // APIs from inside __VEC_SCOPE__ (old-branch notes),
+                        // so the gate/up legs are spelled out in place.
+                        for (uint16_t stagePart = 0; stagePart < kParts; ++stagePart) {
+                            auto v = stagePart == 0 ? gateFp0 : gateFp1;
+                            AscendC::Reg::RegTensor<float> d;
+                            AscendC::Reg::Muls(d, v, situ.recipBetaGate, mask);
+                            AscendC::Reg::DataCopy(tanhIn + stagePart * kPartSize, d, mask);
+                        }
+                        AscendC::Reg::LocalMemBar<AscendC::Reg::MemType::VEC_STORE, AscendC::Reg::MemType::VEC_LOAD>();
+                        AscendC::Tanh(situTanhGateOut_, situTanhIn_, situTanhTmp_, kRepeat);
+                        AscendC::Reg::LocalMemBar<AscendC::Reg::MemType::VEC_STORE, AscendC::Reg::MemType::VEC_LOAD>();
+                        if (!situ.linearUp) {
+                            for (uint16_t stagePart = 0; stagePart < kParts; ++stagePart) {
+                                auto v = stagePart == 0 ? upFp0 : upFp1;
+                                AscendC::Reg::RegTensor<float> d;
+                                AscendC::Reg::Muls(d, v, situ.recipBetaUp, mask);
+                                AscendC::Reg::DataCopy(tanhIn + stagePart * kPartSize, d, mask);
+                            }
+                            AscendC::Reg::LocalMemBar<AscendC::Reg::MemType::VEC_STORE, AscendC::Reg::MemType::VEC_LOAD>();
+                            AscendC::Tanh(situTanhUpOut_, situTanhIn_, situTanhTmp_, kRepeat);
+                            AscendC::Reg::LocalMemBar<AscendC::Reg::MemType::VEC_STORE, AscendC::Reg::MemType::VEC_LOAD>();
+                        }
                     }
                     for (uint16_t part = 0; part < kParts; ++part) {
                         auto g = part == 0 ? gateFp0 : gateFp1;
                         auto u = part == 0 ? upFp0 : upFp1;
-                        AscendC::Reg::RegTensor<float> t, a, b, value, neg, ex, den, sig;
+                        AscendC::Reg::RegTensor<float> t, a, b, value, neg, ex, den, sig, twoReg, inv;
                         AscendC::Reg::RegTensor<bfloat16_t> rb;
-                        AscendC::Reg::DataCopy(t, tanhGateOut + part * kPartSize);
+                        if constexpr (MegaMoeImpl::Activation::kSituForwardFormulaTanh) {
+                            // Divide before the exp identity: the packaged leg
+                            // scales inside SituStageTanhLeg, so the formula
+                            // path must apply the same recipBeta here.
+                            AscendC::Reg::Duplicate(twoReg, 2.0F, mask);
+                            AscendC::Reg::Muls(t, g, situ.recipBetaGate, mask);
+                            MegaMoeImpl::Activation::SituTanhFormulaFp32(t, t, oneReg, twoReg, neg, ex, den, inv,
+                                                                         mask);
+                        } else {
+                            AscendC::Reg::DataCopy(t, tanhGateOut + part * kPartSize);
+                        }
                         SituGateActFp32(a, t, g, oneReg, neg, ex, den, sig, mask, situ.betaGate);
                         if (situ.linearUp) {
                             AscendC::Reg::Mul(value, a, u, mask);
                         } else {
-                            AscendC::Reg::DataCopy(t, tanhUpOut + part * kPartSize);
+                            if constexpr (MegaMoeImpl::Activation::kSituForwardFormulaTanh) {
+                                AscendC::Reg::Duplicate(twoReg, 2.0F, mask);
+                                AscendC::Reg::Muls(t, u, situ.recipBetaUp, mask);
+                                MegaMoeImpl::Activation::SituTanhFormulaFp32(t, t, oneReg, twoReg, neg, ex, den, inv,
+                                                                             mask);
+                            } else {
+                                AscendC::Reg::DataCopy(t, tanhUpOut + part * kPartSize);
+                            }
                             SituUpActFp32(b, t, mask, situ.betaUp);
                             AscendC::Reg::Mul(value, a, b, mask);
                         }
@@ -290,7 +327,8 @@ private:
         }
     }
 
-    __aicore__ inline void ComputeSwigluDirect(uint16_t mSize, uint16_t nSize, uint32_t tileRow)    {
+    __aicore__ inline void ComputeSwigluDirect(uint16_t mSize, uint16_t nSize, uint32_t tileRow)
+    {
         constexpr uint16_t lanes = 256 / sizeof(float);
         const uint32_t stride = Ops::Base::CeilAlign(uint32_t(nSize), uint32_t(16));
         const bool clip = params_.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU &&
@@ -362,11 +400,14 @@ private:
     AscendC::LocalTensor<bfloat16_t> l0cOutUbFirst_{AscendC::TPosition::VECIN, 0, kTileElements};
     AscendC::LocalTensor<bfloat16_t> l0cOutUbSecond_{AscendC::TPosition::VECIN, kTileElements * sizeof(bfloat16_t),
                                                      kTileElements};
-    // SiTU-GLU packaged-tanh staging (ComputeSituDirect), between the
-    // Gate/Up tiles and the top-of-UB weights. QuantizedSave instantiations
-    // claim this region for MXFP8 encoding, but actMode==SITU is host-gated
-    // to save modes that never run those instantiations' situ branch.
-    static constexpr uint32_t kSituTanhOffset = 2U * kTileElements * sizeof(bfloat16_t);
+    // SiTU-GLU packaged-tanh staging (ComputeSituDirect). The old-branch
+    // layout put this at 128 KiB (right after the Gate/Up tiles) and the
+    // packaged path then failed deterministically on ~2 Hp rows per rank
+    // while the identical mechanism at [192 KiB, 201.5 KiB) runs clean in
+    // the backward -- so the slot mirrors the backward's proven offset,
+    // clear of the MXFP8 encode layout and the dispatch TPipe buffers.
+    // kSituForwardFormulaTanh (situglu_math.hpp) is the diagnostic fallback.
+    static constexpr uint32_t kSituTanhOffset = 224U * 1024U;  // wrap-probe: residue 32KB mod 64KB (192KB/128KB both wrap to 0)
     static constexpr uint32_t kSituTanhOperandBytes = MegaMoeImpl::Activation::kSituTanhOperandBytes;
     AscendC::LocalTensor<float> situTanhIn_{AscendC::TPosition::VECCALC, kSituTanhOffset,
                                             MegaMoeImpl::Activation::kSituTanhRepeatElements};
