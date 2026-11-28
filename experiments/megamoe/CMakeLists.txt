@@ -102,6 +102,7 @@ install(FILES "${urma_kernel_library}" DESTINATION ../deep_ep_experimental/megam
 # and device targets select the RoCE transport and its symmetric window layout.
 set(ep32_include "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/csrc_ep32" "${CMAKE_CURRENT_SOURCE_DIR}/csrc_ep32/kernels/mega_moe")
 set(ep32_flags ${kernel_flags})
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Ep32Sgid.cmake")
 list(REMOVE_ITEM ep32_flags -Wl,-soname,libmegamoe_kernel.so)
 list(PREPEND ep32_flags "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${CMAKE_CURRENT_SOURCE_DIR}/csrc_ep32" "-I${CMAKE_CURRENT_SOURCE_DIR}/csrc_ep32/kernels/mega_moe")
 list(APPEND ep32_flags -Wl,-Bsymbolic-functions -Wl,-soname,libmegamoe_ep32_kernel.so -DDEEPEP_MEGAMOE_ROCE=1
@@ -113,7 +114,7 @@ add_custom_command(OUTPUT "${ep32_library}"
         "-L${ASCEND_HOME_PATH}/lib64" "-L${SHMEM_ROOT}/lib"
         -lruntime -lascendcl -lshmem -lgraph_base -ltiling_api -lplatform -lregister -ldl -lstdc++ -lm
         -o "${ep32_library}"
-    DEPENDS csrc_ep32/kernels/mega_moe/mega_moe.cpp csrc_ep32/kernel_launch.hpp ${ep32_headers} ${kernel_headers}
+    DEPENDS csrc_ep32/kernels/mega_moe/mega_moe.cpp csrc_ep32/kernel_launch.hpp ${ep32_headers} ${kernel_headers} ${ep32_sgid_header}
         "${PROJECT_SOURCE_DIR}/csrc/common/megamoe_combine_config.hpp"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
 add_custom_target(megamoe_ep32_device DEPENDS "${ep32_library}")

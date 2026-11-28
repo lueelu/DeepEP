@@ -67,8 +67,6 @@ __aicore__ inline uint32_t RoceProgressReady(uint32_t peer, uint32_t qpIndex, __
         if (opcode == CQE_INVALID || !aclshmemi_roce_hns_1825_check_cqe_owner(cqe, tail, cq->depth)) {
             break;
         }
-        const auto previous = static_cast<uint16_t>(completedSqTail - 1U);
-        completedSqTail += static_cast<uint16_t>(cqe->wqe_counter - previous);
         ++tail;
         ++reclaimed;
         if (opcode == CQE_ERROR) {
@@ -77,14 +75,16 @@ __aicore__ inline uint32_t RoceProgressReady(uint32_t peer, uint32_t qpIndex, __
             failed = true;
             break;
         }
+        const auto previous = static_cast<uint16_t>(completedSqTail - 1U);
+        completedSqTail += static_cast<uint16_t>(cqe->wqe_counter - previous);
     }
     if (reclaimed != 0U) {
         aclshmemi_roce_ring_cq_doorbell<aclshmemi_rdma_backend_t::HNS_1825>(peer, qpIndex, tail, ub64, ub32, syncId);
     }
+    if (failed) trap();  // Acknowledge the error CQE, leave the batch's SQ tail untouched.
     if (completedSqTail != initialSqTail) {
         aclshmemi_hns_1825_write_u32_gm(sq->tail_addr, completedSqTail);
     }
-    if (failed) trap();
     return reclaimed;
 #else
     (void)peer;

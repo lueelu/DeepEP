@@ -38,7 +38,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._ep32_C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 17:
+    if getattr(extension, "api_protocol", None) != 18:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -94,6 +94,7 @@ class _PlanDomains:
         self.next_view = 1
         self.frozen = False
         self.failed = False
+        self.scratch = None
 
 
 class SymmBuffer:
@@ -338,11 +339,12 @@ class SymmBuffer:
                 raise ValueError("plan configuration is frozen or num_max_configs exhausted")
             domain = shared.next_domain
             shared.next_domain += 1
-        # Single-domain plans replace the previous workspace. Multi-domain plans retain their addresses.
         self._plan = self._plan_bs = None
         runtime = self._runtime
         address = require_native("MegaMoE").megamoe_workspace_address(runtime.native)
         ext = _extension()
+        if shared.configs > 1 and shared.scratch is None:
+            shared.scratch = ext._LocalScratch()
         self._plan = ext.Plan(
             self.x[:bs] if self._hierarchical_roce else self.x,
             self.intermediate_hidden,
@@ -359,6 +361,7 @@ class SymmBuffer:
             shared.envelope,
             domain,
             shared.configs,
+            shared.scratch,
         )
         if shared.configs > 1:
             self._plans[bs] = self._plan
@@ -380,7 +383,7 @@ class SymmBuffer:
                     self.group, "prepare", error, (self._view_id, bs, self._domains.next_domain, self._domains.frozen)
                 )
             except Exception:
-                if self._domains.configs > 1:
+                if self._domains.configs > 1 and not self._domains.frozen:
                     self._domains.failed = True
                 raise
             try:
@@ -393,7 +396,7 @@ class SymmBuffer:
             try:
                 collective_check(self.group, f"prepare BS={bs}", error)
             except Exception:
-                if self._domains.configs > 1:
+                if self._domains.configs > 1 and not self._domains.frozen:
                     self._domains.failed = True
                 raise
         return self
@@ -507,6 +510,8 @@ class SymmBuffer:
             self._plans.clear()
             self._owners.clear()
             self._plan = self._plan_bs = None
+            if self._domains.views == 0:
+                self._domains.scratch = None
             self.x = self.x_sf = self.topk_idx = self.topk_weights = None
 
     def __del__(self):

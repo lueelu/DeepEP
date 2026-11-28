@@ -82,6 +82,8 @@ H=1024～8192 且为64的倍数，I=256～4096 且为128的倍数，1≤K≤min(
 
 两机 EP32、每机 16 rank 且最大 BS≤256 时，默认容量为 16 个 (view, BS) 计划。显式 `num_max_configs=1` 沿用单计划工作区。用 `SymmBuffer(group, ..., base=root)` 创建同设备、同组的 view。root 的 E、最大 BS、K、H 需要逐维覆盖每个 view。各 rank 在首次 forward 前按相同顺序调用各 view 的 `prepare(bs)`。不同 view 或图串行使用共享 payload，最后一个 view 的 `destroy()` 关闭通信资源。
 
+同一 root 的多配置 Plan 共用一块本地 scratch。准备阶段按各 view 的最大需求扩容，首次启动后地址固定。`workspace_bytes` 表示当前 Plan 所需字节数，对同一 root 下的 Plan 求和会重复计数。直接提交 ACL Graph replay 时，与其他共享该 scratch 的 replay/eager 使用同一 stream，或用 completion event 排定先后。销毁最后一个 view 前先等待设备工作完成并释放相关图。
+
 `owner = prepare_weights_for_mega_moe(l1, l2, shared=False, input_layout="nd")` 接受连续权重对或两组逐专家的 (weight, scale) 列表。两个投影传 `owner.l1, owner.l2`。routed FP4 也可从 `planar_nz` 生成 fused 布局，或用 `prepared` 和 `planar_l1` 导入两份已有布局。路由 ID 使用 EPLB 映射后的物理专家号。
 
 框架在 capture 外按设备事件先排空旧读者，再更新权重和映射。连续 owner 用 `update`，列表用 `update_experts(indices=slots, l1=l1, l2=l2, replace=True)` 更换存储并保留表地址。索引也可用位置参数或 `experts=` 传入。同一次调用只传一种索引。每个投影可给逐专家的 `[(weight, scale), …]`，或给 `(weights, scales)`，其中两个序列各自可为 list 或 tuple。列表内的权重和 scale 各自可省略 expert 维或保留长度为 1 的首维；按单专家导入的 NZ 权重须占有完整独立分配。连续的线性 FP8 权重与 E8M0 scale 接受格式码 0、2、30；已准备的 packed FP4 权重仍须为 NZ。通过 `expert_views(layout="planar")` / `expert_views(layout="fused")` 可取得整组 W1、W2 及各自 scale，`expert_views(i)` 仍可取单专家视图。列表可用 `refresh_gmm1(indices, source_layout="planar")` 局部刷新，连续 owner 整批刷新。写入一份 GMM1 后调用 `refresh_gmm1(source="planar")` 或 `source="fused"` 同步另一份，全部权重与 scale 已写完时调用 `commit_prepared_update()`。最后一次旧图读取和异步复制完成后可调用 `release_retired()`。
@@ -163,6 +165,8 @@ dist.destroy_process_group()
 CATLASS_ROOT="$PWD/third-party/catlass" DEEPEP_MEGAMOE_TIMER=OFF bash experiments/megamoe/scripts/build.sh --rdma-backend HNS_1825
 ```
 
+若现场 HNS 网络使用 SGID 3，两机在构建前设置 `export DEEPEP_HNS_1825_SGID_INDEX=3`。构建在独立目录复制已校验 SDK 的头文件，只覆盖 EP32 设备门铃的 SGID。默认使用 SDK 的 SGID 1，PI 模式沿用 SDK manifest。
+
 调度对照使用 `d7a9f42` 的 wheel。两版使用同一份验收脚本和输入，均应报告协议 5、8 个 Dispatch QP、24 个 Combine QP、wave 5。每次切换 wheel 后重新启动作业。生成用例使用固定种子，在共享目录准备一次 CPU golden。复测历史数据时，两版均使用 `--bank "$CASE/bank"` 加载同一份 map136 输入。
 以下命令中的 `NODE_RANK` 在两机分别为 0 和 1，`MASTER_ADDR` 指向第 0 节点。两机设置相同的 `DEEPEP_SHMEM_ENDPOINT=tcp://<第 0 节点数据网 IPv4>:<空闲端口>`，端口与 torchrun 的主端口分开。
 
@@ -177,6 +181,7 @@ launch=(torchrun --nnodes=2 --nproc-per-node=16 --node-rank="$NODE_RANK" --maste
 ```
 
 `fixed` 按实际物理路由独立核对专家计数，每个 rank 的 `fixed_metrics.json` 记录逐位不一致数、最大绝对误差和相对 RMSE。另测 graph replay 时，对照版用 `eager`，当前版用 `replay`，使用新的输出目录。脚本比对全 32 rank 的 160 轮输出摘要及 8 轮交替调用。
+同一双机 `torchrun` 命令可运行 `experiments/megamoe/scripts/check_ep32_workspace.py small --out DIR`，检查小视图先准备时的扩容与销毁。模式 `stress` 准备 Top-6/Top-3 共 55 个 Plan，逐 rank 记录实占、缓存和峰值。模式 `graph` 交替运行 BS17 eager 与 BS96 replay，候选版加 `--reference BASE_DIR` 比对基线版同模式输出。
 用 `--input fp8` 重复 golden、eager 和 replay 可复查调用方提供 scale 的路径。
 性能作业在 timer-off 的两套 wheel 上按 A/B/B/A 顺序运行 `perf --out 新目录`；
 历史输入对照需在四批作业中传入同一 `--bank`。每批预热 20 次、采集 30 次，`fixed_perf.json` 保存每次的 32 个 rank 耗时和后 15 轮汇总。

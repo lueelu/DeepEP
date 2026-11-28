@@ -327,15 +327,50 @@ void CheckTensor(const torch::Tensor& t, int64_t dims, const char* name)
     TORCH_CHECK(t.dim() == dims, name, " must be ", dims, "D");
 }
 
+int64_t WorkspaceBytes(MegaMoeTilingData t, uint32_t system_bytes)
+{
+    // Both input modes can launch this Plan. Reserve their larger effective layout.
+    int64_t bytes = MegaMoeImpl::WorkspaceInfo(nullptr, &t).workspaceSize;
+    t.sharedFp8 = true;
+    if (MegaMoeImpl::UseBf16Bs96(&t, false)) {
+        t.bf16Bs96 = true;
+        bytes = std::max(bytes, MegaMoeImpl::WorkspaceInfo(nullptr, &t).workspaceSize);
+    }
+    const int64_t extra = kReservedWorkspaceBytes + system_bytes;
+    TORCH_CHECK(bytes >= 0 && bytes <= std::numeric_limits<int64_t>::max() - extra, "MegaMoE workspace size overflow");
+    return bytes + extra;
+}
+
 }  // namespace
+
+void LocalScratch::reserve(const torch::Tensor& example, int64_t bytes)
+{
+    TORCH_CHECK(!frozen_, "Cannot prepare a new Plan after first launch on shared scratch");
+    if (storage_.defined()) {
+        TORCH_CHECK(storage_.device() == example.device(), "Plans sharing scratch must use the same device");
+        if (storage_.numel() >= bytes) return;
+        storage_.reset();  // No launch has used this storage. Release it before allocating the larger tensor.
+    }
+    storage_ = torch::empty({bytes}, example.options().dtype(torch::kUInt8));
+}
+
+torch::Tensor& LocalScratch::acquire(const torch::Tensor& input, int64_t bytes)
+{
+    TORCH_CHECK(storage_.defined() && storage_.device() == input.device() && storage_.numel() >= bytes,
+                "Prepared MegaMoE scratch has insufficient capacity or a different device");
+    frozen_ = true;
+    return storage_;
+}
 
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, std::array<int64_t, 4> envelope, uint32_t domain,
-           uint32_t configs)
-    : ffts_(ffts)
+           uint32_t configs, std::shared_ptr<LocalScratch> scratch)
+    : scratch_(scratch ? scratch : std::make_shared<LocalScratch>()), ffts_(ffts)
 {
     CheckTensor(example, 2, "plan input");
+    TORCH_CHECK(c10_npu::getCurrentNPUStream().device_index() == example.get_device(),
+                "Prepare the Plan on its input device");
     TORCH_CHECK(example.size(0) > 0 && example.size(0) <= max_tokens && max_tokens <= 65536,
                 "Plan BS must be in [1, max_tokens], max_tokens <= 65536");
     TORCH_CHECK(intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
@@ -363,12 +398,24 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         symmetric_address += first.route - tiling_.arena.route;
     }
     static_assert(sizeof(MegaMoeTilingData) == 368, "MegaMoE tiling ABI changed");
-    const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling_);
-    const int64_t bytes =
-        info.workspaceSize + static_cast<int64_t>(platform_.system_workspace) + kReservedWorkspaceBytes;
-    TORCH_CHECK(bytes > info.workspaceSize, "MegaMoE workspace size overflow");
-    workspace_ = torch::empty({bytes}, example.options().dtype(torch::kUInt8));
-    context_ = torch::empty({static_cast<int64_t>(sizeof(Mc2Aclnn::Mc2MoeContext))}, workspace_.options());
+    workspace_bytes_ = WorkspaceBytes(tiling_, platform_.system_workspace);
+    int64_t capacity = workspace_bytes_;
+    if (scratch) {
+        TORCH_CHECK(configs > 1 && MegaMoeImpl::UseHierarchicalRoce(&tiling_), "Shared scratch requires multi-config EP32");
+        // maxOutputSize is based on view capacity. Of the workspace dimensions only bs varies within a view.
+        auto candidate = tiling_;
+        const auto limit = std::min<uint32_t>(candidate.numMaxTokensPerRank, MegaMoeImpl::HIERARCHICAL_MAX_TOKENS);
+        for (candidate.bs = 1; candidate.bs <= limit; ++candidate.bs) {
+            capacity = std::max(capacity, WorkspaceBytes(candidate, platform_.system_workspace));
+        }
+    } else if (!MegaMoeImpl::UseHierarchicalRoce(&tiling_) && example.size(0) < max_tokens) {
+        // The legacy MTE Plan also accepts BS changes up to its advertised capacity.
+        auto largest = tiling_;
+        largest.bs = max_tokens;
+        capacity = WorkspaceBytes(largest, platform_.system_workspace);
+    }
+    scratch_->reserve(example, capacity);
+    context_ = torch::empty({static_cast<int64_t>(sizeof(Mc2Aclnn::Mc2MoeContext))}, example.options().dtype(torch::kUInt8));
 
     // peer 地址和 context 只在准备阶段解析，不在每次 forward 中重新分配、同步拷贝。
     Mc2Aclnn::Mc2MoeContext context{};
@@ -464,7 +511,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                 "weight_scales1 shape must be [local_experts, hiddenDim, ceil(h/64), 2]");
     TORCH_CHECK(weight_scales2.sizes() == torch::IntArrayRef({stored, h, CeilDiv(hidden / 2, int64_t{64}), 2}),
                 "weight_scales2 shape must be [local_experts, h, ceil(hiddenDim/2/64), 2]");
-    TORCH_CHECK(x.device() == workspace_.device() && (MegaMoeImpl::UseHierarchicalRoce(&tiling_)
+    TORCH_CHECK(x.device() == context_.device() && (MegaMoeImpl::UseHierarchicalRoce(&tiling_)
                     ? bs == tiling_.bs : bs > 0 && bs <= tiling_.numMaxTokensPerRank) && h == tiling_.h &&
                     hidden == tiling_.hiddenDim && topk == tiling_.topK && experts == tiling_.moeExpertPerRank &&
                     is_a8w4 == (tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4),
@@ -511,7 +558,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         "Shared experts differ from the prepared plan");
     torch::Tensor y = out.has_value() ? *out : torch::empty(x.sizes(), x.options().dtype(torch::kBFloat16));
     CheckTensor(y, 2, "out");
-    TORCH_CHECK(y.scalar_type() == torch::kBFloat16 && y.sizes() == x.sizes(), "out must be BF16 [BS, H]");
+    TORCH_CHECK(y.device() == x.device() && y.scalar_type() == torch::kBFloat16 && y.sizes() == x.sizes(),
+                "out must be BF16 [BS, H] on the input device");
     torch::Tensor expert_tokens = torch::empty({experts}, x.options().dtype(torch::kInt32));
 
     TORCH_CHECK(!MegaMoeImpl::UseHierarchicalRoce(&tiling_) ||
@@ -523,6 +571,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         tiling_ = MakeTiling(bs, h, hidden, topk, experts, tiling_.epWorldSize, tiling_.numMaxTokensPerRank, 0,
                              is_a8w4, tiling_.sharedExpertNum, tiling_.dispatchRanksPerNode, platform_);
         default_wave_ = tiling_.mGroupsPerWave;
+        workspace_bytes_ = WorkspaceBytes(tiling_, platform_.system_workspace);
     }
     tiling_.sharedFp8 = has_shared && shared_weight1->scalar_type() == c10::ScalarType::Float8_e4m3fn;
     const bool bf16Bs96 = MegaMoeImpl::UseBf16Bs96(&tiling_, prequantized);
@@ -541,6 +590,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     tiling_.clampLimit = activation_clamp;
     tiling_.hierarchicalSequence = static_cast<uint32_t>(sequence);
     const auto stream = c10_npu::getCurrentNPUStream();
+    TORCH_CHECK(stream.device_index() == x.get_device(), "Current NPU stream and prepared Plan must use the same device");
     auto ptr = [](const torch::Tensor& tensor) { return static_cast<uint8_t*>(tensor.data_ptr()); };
     auto opt = [&](const c10::optional<torch::Tensor>& tensor) { return tensor ? ptr(*tensor) : nullptr; };
     tiling_.isPerExpertWeightTensor = routed_table.has_value();
@@ -558,17 +608,18 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     auto row = [&](const c10::optional<torch::Tensor>& table, unsigned i, uint8_t* contiguous) {
         return table ? ptr(*table) + i * table->size(1) * sizeof(int64_t) : contiguous;
     };
+    auto& workspace = scratch_->acquire(x, workspace_bytes_);
     ep32_mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
                        opt(x_scales), ptr(topk_ids), ptr(topk_weights), row(routed_table, 0, ptr(weight1)),
                        row(routed_table, 1, ptr(weight2)), row(routed_table, 2, ptr(weight_scales1)),
                        row(routed_table, 3, ptr(weight_scales2)), row(shared_table, 0, opt(shared_weight1)),
                        row(shared_table, 1, opt(shared_weight2)), row(shared_table, 2, opt(shared_weight_scales1)),
-                       row(shared_table, 3, opt(shared_weight_scales2)), ptr(y), ptr(expert_tokens), ptr(workspace_),
+                       row(shared_table, 3, opt(shared_weight_scales2)), ptr(y), ptr(expert_tokens), ptr(workspace),
                        opt(timer), reinterpret_cast<const uint8_t*>(&tiling_), ffts_);
     // The direct kernel launch bypasses the PyTorch dispatcher; record that
     // every argument remains live until the current NPU stream reaches it.
     for (const auto* tensor : {&x, &topk_ids, &topk_weights, &weight1, &weight2, &weight_scales1, &weight_scales2,
-                               &workspace_, &context_, &y, &expert_tokens}) {
+                               &workspace, &context_, &y, &expert_tokens}) {
         c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
     }
     if (timer.has_value()) {

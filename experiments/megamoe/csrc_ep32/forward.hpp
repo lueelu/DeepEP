@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <tuple>
 #include <torch/extension.h>
 #include "kernels/mega_moe_common/mega_moe_tiling.hpp"
@@ -19,12 +20,23 @@ struct PlatformInfo {
     uint32_t system_workspace;
 };
 
+class LocalScratch {
+public:
+    void reserve(const torch::Tensor& example, int64_t bytes);
+    torch::Tensor& acquire(const torch::Tensor& input, int64_t bytes);
+
+private:
+    torch::Tensor storage_;
+    bool frozen_ = false;
+};
+
 // 一个 BS 对应一个准备好的计划；Python owner 保证同流串行复用及销毁顺序。
 class Plan {
 public:
     Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world, int64_t max_tokens,
          bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts, uint64_t symmetric_address,
-         int64_t symmetric_bytes, std::array<int64_t, 4> envelope, uint32_t domain, uint32_t configs);
+         int64_t symmetric_bytes, std::array<int64_t, 4> envelope, uint32_t domain, uint32_t configs,
+         std::shared_ptr<LocalScratch> scratch = nullptr);
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
         torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_ids, torch::Tensor topk_weights,
@@ -53,7 +65,7 @@ public:
 
     int64_t workspace_bytes() const
     {
-        return workspace_.numel();
+        return workspace_bytes_;
     }
 
 private:
@@ -61,7 +73,8 @@ private:
     uint32_t default_wave_ = 0U;
     PlatformInfo platform_;
     MegaMoeTilingData tiling_;
-    torch::Tensor workspace_;
+    std::shared_ptr<LocalScratch> scratch_;
+    int64_t workspace_bytes_;
     torch::Tensor context_;
     uint64_t ffts_;
 };

@@ -221,6 +221,7 @@ def backend(monkeypatch):
 
     ext = SimpleNamespace(
         buffer_size=lambda *args: 2 << 20,
+        _LocalScratch=object,
         Plan=Plan,
         ffts_config=lambda: 123,
         timer_enabled=True,
@@ -329,6 +330,52 @@ def backend(monkeypatch):
     buffer.topk_weights.data[:] = [0.4, 0.6]
     yield SimpleNamespace(buffer=buffer, events=events, ext=ext, platform_ext=platform_ext, dist=dist, group_type=Group)
     buffer.destroy()
+
+
+def test_ep32_views_share_scratch_until_last_destroy(backend):
+    group = backend.group_type(32)
+    root = api.SymmBuffer(group, 64, 256, 6, 1024, 256, ranks_per_node=16, num_max_configs=64)
+    draft = api.SymmBuffer(group, 64, 256, 3, 1024, 256, ranks_per_node=16, base=root)
+    draft.prepare(17)
+    for bs in range(1, 37):
+        draft.prepare(bs)
+    for bs in [*range(6, 109, 6), 256]:
+        root.prepare(bs)
+    plans = [*root._plans.values(), *draft._plans.values()]
+    shared = root._domains
+    assert shared.next_domain == 55
+    assert {p.options[-3] for p in plans} == set(range(55))
+    assert all(p.options[-1] is shared.scratch for p in plans)
+    y = Tensor(np.zeros((17, 1024)), "bfloat16")
+    api.fp8_fp4_mega_moe(y, *weights(), draft)
+    assert shared.frozen
+    with pytest.raises(ValueError, match="frozen"):
+        root.prepare(17)
+    with pytest.raises(ValueError, match="BS"):
+        root.prepare(257)
+    root.destroy()
+    draft.prepare(17)
+    assert draft._plan is draft._plans[17] and shared.scratch is not None
+    api.fp8_fp4_mega_moe(y, *weights(), draft)
+    draft.destroy()
+    assert shared.scratch is None
+
+
+def test_ep32_shared_prepare_allocation_failure(backend, monkeypatch):
+    group = backend.group_type(32)
+    root = api.SymmBuffer(group, 64, 96, 6, 1024, 256, ranks_per_node=16)
+    draft = api.SymmBuffer(group, 64, 36, 3, 1024, 256, ranks_per_node=16, base=root)
+    draft.prepare(17)
+
+    def oom(*args):
+        raise RuntimeError("scratch allocation failed")
+
+    monkeypatch.setattr(backend.ext, "Plan", oom)
+    with pytest.raises(ValueError, match="scratch allocation failed"):
+        root.prepare(96)
+    assert draft._domains.failed and not root._plans
+    root.destroy()
+    draft.destroy()
 
 
 def weights():

@@ -365,6 +365,14 @@ def build_configuration(environment=None):
     result["compiler_path"] = compiler
     result["megamoe"] = {"enabled": beta == "ON", "timer": timer == "ON"}
     if beta == "ON":
+        sgid = env.get("DEEPEP_HNS_1825_SGID_INDEX", "1")
+        if not re.fullmatch(r"0|[1-9][0-9]{0,2}", sgid) or int(sgid) > 127:
+            raise RuntimeError("DEEPEP_HNS_1825_SGID_INDEX must be a 7-bit HNS doorbell index")
+        if sgid != "1":
+            header = "src/device/gm2gm/engine/rdma_backends/rdma_device_backend_hns_1825.hpp"
+            if result["shmem"]["rdma_backend"] != "HNS_1825" or header not in sdk["sha256"]:
+                raise RuntimeError("EP32 SGID override requires a manifest-verified HNS_1825 device header")
+            result["megamoe"]["hns_sgid_index"] = int(sgid)
         catlass = Path(env.get("CATLASS_ROOT", str(ROOT / "third-party/catlass")))
         if not (catlass / "include/catlass/gemm/tile/copy_l1_to_l0a.hpp").is_file():
             raise RuntimeError(
@@ -548,6 +556,7 @@ class CMakeBuild(build_ext):
             f"-DSHMEM_ROOT={configuration['SHMEM_ROOT']}",
             f"-DDEEPEP_BUILD_MEGAMOE={'ON' if megamoe.get('enabled', False) else 'OFF'}",
             f"-DDEEPEP_MEGAMOE_TIMER={'ON' if megamoe.get('timer', False) else 'OFF'}",
+            f"-DDEEPEP_HNS_1825_SGID_INDEX={megamoe.get('hns_sgid_index', 1)}",
             f"-DDEEPEP_LL_REFERENCE_PROFILE={'ON' if configuration.get('ll_reference_profile', False) else 'OFF'}",
             f"-DDEEPEP_LL_STAGE_TIMER={'ON' if configuration.get('ll_stage_timer', False) else 'OFF'}",
             f"-DCATLASS_ROOT={configuration.get('CATLASS_ROOT', '')}",
