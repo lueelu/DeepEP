@@ -10,9 +10,22 @@ constexpr uint64_t kAlignment = 2ULL * 1024U * 1024U;
 constexpr uint64_t kOriginalBytes = 8ULL << 30U;
 constexpr uint64_t kWindowBytes = 4ULL << 30U;
 constexpr uint64_t kEpochOffset = 32U;
+// Session-owned persistent RDMA state follows the existing registered staging.
+constexpr uint64_t kQueueControlBytes = kAlignment;
+constexpr uint32_t kQueueStateStride = 1024U;
 __aicore__ constexpr uint64_t Align(uint64_t n, uint64_t alignment = 32U) {
     return (n + alignment - 1U) / alignment * alignment;
 }
+__aicore__ constexpr uint64_t QueueControlOffset(uint32_t cores) {
+    return Align(uint64_t(cores) * rdma::kCoreBytes, kAlignment);
+}
+// Source bands are independent of packet length; SGL gathers only valid bytes.
+struct SglPacketLayout {
+    static constexpr uint32_t scales = 2U * ubx_native::kHiddenBytes;
+    static constexpr uint32_t weights = scales + 2U * ubx_native::kPaddedScaleBytes;
+    static constexpr uint32_t flag = weights + 2U * ubx_native::kWeightBytes;
+    static constexpr uint32_t stride = flag + 32U;
+};
 __aicore__ constexpr uint32_t NextEpoch(uint32_t previous) {
     return previous == UINT32_MAX ? 1U : previous + 1U;
 }
@@ -55,6 +68,6 @@ struct Workspace {
     uint64_t bytes;
     __aicore__ constexpr Workspace(uint32_t ranks, uint32_t cores)
         : bytes(kOriginalBytes + kAlignment +
-                (ranks > 16U ? Align(uint64_t(cores) * rdma::kCoreBytes, kAlignment) : 0U)) {}
+                (ranks > 16U ? QueueControlOffset(cores) + kQueueControlBytes : 0U)) {}
 };
 } // namespace deep_ep::ubx

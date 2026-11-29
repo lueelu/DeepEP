@@ -143,3 +143,39 @@ int main() {
     }
 }
 """)
+
+
+def test_sgl_registered_bands_preserve_native_packet(tmp_path):
+    _run_cpp(tmp_path, r"""
+int main() {
+    const unsigned offsets[] = {0U, SglPacketLayout::scales,
+        SglPacketLayout::weights, SglPacketLayout::flag};
+    for (unsigned n : {1U, 2U}) {
+        const unsigned lengths[] = {n*3584U, n*128U, n*32U, 32U};
+        std::vector<unsigned char> stage(SglPacketLayout::stride, 0xcd), gathered;
+        for (unsigned band=0; band<4; ++band) {
+            assert(offsets[band]+lengths[band] <= SglPacketLayout::stride);
+            if (band<3) assert(offsets[band]+lengths[band] <= offsets[band+1]);
+            for (unsigned i=0; i<lengths[band]; ++i)
+                stage[offsets[band]+i] = (band*71U+i*13U)%251U;
+            gathered.insert(gathered.end(), stage.begin()+offsets[band],
+                            stage.begin()+offsets[band]+lengths[band]);
+        }
+        assert(gathered.size()==n*native::kPayloadBytes+32U);
+        unsigned cursor=0;
+        for (unsigned band=0; band<4; ++band)
+            for (unsigned i=0; i<lengths[band]; ++i)
+                assert(gathered[cursor++]==(band*71U+i*13U)%251U);
+    }
+    assert(native::kMaxOwnedTasks*SglPacketLayout::stride<=deep_ep::rdma::kCoreBytes);
+    const uint64_t control=QueueControlOffset(56U);
+    assert(control>=56ULL*deep_ep::rdma::kCoreBytes);
+    for(unsigned core=0; core<56; ++core) {
+        const uint64_t state=512U+core*kQueueStateStride;
+        assert(state%64U==0U);
+        assert(state+64U+64U*8U<=512U+(core+1U)*kQueueStateStride);
+        assert(state+64U+64U*8U<=kQueueControlBytes);
+    }
+    assert(Workspace(32U,56U).bytes==kOriginalBytes+kAlignment+control+kQueueControlBytes);
+}
+""")

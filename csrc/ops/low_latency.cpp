@@ -419,6 +419,7 @@ void bind_low_latency(py::module_& module)
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {
+        if (session.ll_rdma()) throw std::invalid_argument("Native UBX RDMA Session is Dispatch-only; Combine cannot share its QP state");
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
         CombineDedup::Layout plan{};
         if (!stream_address || session.capacity() != deep_ep::kEpServerDedupPeerBytes ||

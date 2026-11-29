@@ -4,6 +4,7 @@
 #pragma once
 #include <deep_ep/layout/ep/ubx_dispatch.hpp>
 #include <deep_ep/impls/ep/ubx_dispatch_io.hpp>
+#include <deep_ep/comm/rdma.hpp>
 namespace deep_ep::ubx_dispatch {
 constexpr uint32_t kMaskOffset=u::kFullRouteBytes;
 constexpr uint32_t kTaskOffset=kMaskOffset+u::kVectorPlanBytes;
@@ -11,7 +12,30 @@ constexpr uint32_t kPackOffset=ubx::Align(kTaskOffset+u::kMaxTasks*sizeof(u::Sen
 constexpr uint32_t kSendScratch=kPackOffset+u::kDoubleRelayBytes;
 constexpr uint32_t kLocalBegin=16U, kRelayBegin=24U, kReceiverBegin=40U;
 constexpr uint32_t kRelayWorkers=24U;
-static_assert(kSendScratch+256U < u::ReceiverUbLayout(32U,1U).bytes,"sender scratch fits receiver UB");
+static_assert(kSendScratch+rdma::kScratchBytes < u::ReceiverUbLayout(32U,1U).bytes,"sender scratch fits receiver UB");
+
+// P6-validated queue machinery; all application QPs remain exclusively owned
+// by this layer for the Session lifetime. QP0 belongs to SHMEM controls.
+__aicore__ inline void CheckRdma(rdma::Status status) {
+    EP_DEVICE_ASSERT(status==rdma::Status::success);
+}
+__aicore__ inline void BindRdma(const DispatchContext& ctx,uint32_t peer,uint32_t qp,
+                               rdma::QueueContext& queue) {
+    auto* stage=comm::Stage(ctx.view,rdma::kCoreBytes);
+    const uint64_t control=uint64_t(ctx.view.rdma_stage_base)+ubx::QueueControlOffset(ctx.core.count);
+    const uint32_t gid=rdma::detail::read_u32(control);
+    const uint64_t state=control+512U+uint64_t(ctx.core.index)*ubx::kQueueStateStride;
+    CheckRdma(rdma::bind_queue(queue,peer,qp,stage,rdma::kCoreBytes,
+        comm::RemoteAddress(ctx.view,peer,0),ctx.view.peer_mem_bytes,state,state+64U,gid));
+}
+static_assert(512U+ubx::kCores*ubx::kQueueStateStride<=ubx::kQueueControlBytes);
+// Fixed independent staging bands. A short packet leaves unused gaps; the NIC
+// gathers only the valid H / padded scales / weights / epoch segments.
+constexpr uint32_t kStageScales=ubx::SglPacketLayout::scales;
+constexpr uint32_t kStageWeights=ubx::SglPacketLayout::weights;
+constexpr uint32_t kStageFlag=ubx::SglPacketLayout::flag;
+constexpr uint32_t kStageStride=ubx::SglPacketLayout::stride;
+static_assert(u::kMaxOwnedTasks*kStageStride<=rdma::kCoreBytes);
 
 __aicore__ inline uint64_t IncomingRoute(const DispatchContext& ctx,const ubx::BankLayout& mem,uint32_t lane) {
     const uint32_t peer=ctx.view.rank/16U*16U+(ctx.view.rank%16U/4U)*4U+lane%4U;
@@ -39,18 +63,20 @@ __aicore__ inline void PackRoute(uint32_t bs,const AscendC::LocalTensor<uint8_t>
     AscendC::PipeBarrier<PIPE_V>();
 }
 __aicore__ inline uint32_t SendRoute(const DispatchContext& ctx,const ubx::BankLayout& mem,
-    uint32_t worker,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch) {
+    uint32_t worker,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,
+    rdma::QueueContext& queue) {
     ReadGmVector(uint64_t(ctx.expert_ids),w,u::LocalRouteBytes(mem.bs));
     PackRoute(mem.bs,w);
     const auto packet=w[u::kFullRouteBytes];
     epoch.Copy(packet[u::RouteFlagOffset(mem.bs)].ReinterpretCast<uint32_t>(),8U);
     u::Sync<AscendC::HardEvent::V_MTE3>();
-    auto* source=ctx.view.local_ptr()+mem.RouteTx(worker);
+    auto* source=comm::Stage(ctx.view,u::RouteSlotBytes(mem.bs));
     CopyOutGm(uint64_t(source),packet,u::RouteSlotBytes(mem.bs));
     u::Sync<AscendC::HardEvent::MTE3_S>();
     const uint32_t peer=(1U-ctx.view.rank/16U)*16U+worker*4U+ctx.view.rank%4U;
-    comm::Put(ctx.view,peer,comm::RemoteAddress(ctx.view,peer,mem.RouteRx(ctx.view.rank%16U)),
-        source,u::RouteSlotBytes(mem.bs),reinterpret_cast<__ubuf__ uint8_t*>(w.GetPhyAddr()));
+    BindRdma(ctx,peer,9U,queue);
+    CheckRdma(rdma::post_send(queue,mem.RouteRx(ctx.view.rank%16U),0,
+                              u::RouteSlotBytes(mem.bs),w));
     return peer;
 }
 __aicore__ inline void ReadPeerRoute(const DispatchContext& ctx,const ubx::BankLayout& mem,uint32_t lane,
@@ -71,9 +97,10 @@ __aicore__ inline void ReadRelayRoutes(const DispatchContext& ctx,const ubx::Ban
 }
 
 // Preserve UBX vector plan and contiguous OwnedTasks assignment. Only source
-// gathering changes: the original four SGEs become one registered GM packet.
+// gathering changes: registered source bands form one four-SGE remote packet.
 __aicore__ inline bool SendPayload(const DispatchContext& ctx,const ubx::BankLayout& mem,
-    const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,uint32_t peer) {
+    const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,uint32_t peer,
+    rdma::QueueContext& queue) {
     ReadGmVector(uint64_t(ctx.expert_ids),w,mem.bs*8U*4U);
     u::Sync<AscendC::HardEvent::S_V>();
     const uint32_t group=ctx.core.index/8U;
@@ -83,7 +110,10 @@ __aicore__ inline bool SendPayload(const DispatchContext& ctx,const ubx::BankLay
     uint32_t count=0U;
     u::PackFullMasks(mem.bs,w[kMaskOffset],records,count);
     const auto owned=u::OwnedTasks(count,ctx.core.index%8U);
-    uint32_t used=0U;
+    BindRdma(ctx,peer,ctx.core.index%8U+1U,queue);
+    const auto scratch=w[kSendScratch];
+    rdma::detail::DeviceIo io(scratch);
+    uint32_t batch=0U;
     for(uint32_t task=owned.first;task<owned.first+owned.count;++task) {
         const uint32_t token=records.GetValue(task*2U),n=records.GetValue(task*2U+1U);
         const uint32_t body=n*u::kPayloadBytes,bytes=body+32U;
@@ -98,12 +128,27 @@ __aicore__ inline bool SendPayload(const DispatchContext& ctx,const ubx::BankLay
         epoch.Copy(packet[body].ReinterpretCast<uint32_t>(),8U);
         u::Sync<AscendC::HardEvent::MTE2_MTE3>();
         u::Sync<AscendC::HardEvent::V_MTE3>();
-        auto* source=comm::Stage(ctx.view,used+bytes)+used;
-        CopyOutGm(uint64_t(source),packet,bytes);
+        const uint32_t offset=(task-owned.first)*kStageStride;
+        auto* source=comm::Stage(ctx.view,offset+kStageStride)+offset;
+        CopyOutGm(uint64_t(source),packet,n*u::kHiddenBytes);
+        CopyOutGm(uint64_t(source)+kStageScales,packet[n*u::kHiddenBytes],n*u::kPaddedScaleBytes);
+        CopyOutGm(uint64_t(source)+kStageWeights,packet[n*(u::kHiddenBytes+u::kPaddedScaleBytes)],n*u::kWeightBytes);
+        CopyOutGm(uint64_t(source)+kStageFlag,packet[body],32U);
+        // Reusing the packet UB requires completion; registered staging remains
+        // untouched until Quiet after local receive, even across batch publishes.
         u::Sync<AscendC::HardEvent::MTE3_S>();
-        comm::Put(ctx.view,peer,comm::RemoteAddress(ctx.view,peer,mem.Landing(ctx.view.rank,token)),
-            source,bytes,reinterpret_cast<__ubuf__ uint8_t*>(w[kSendScratch].GetPhyAddr()));
-        used+=bytes;
+        const rdma::Sge sges[4]={{offset,n*u::kHiddenBytes,0},
+            {offset+kStageScales,n*u::kPaddedScaleBytes,0},
+            {offset+kStageWeights,n*u::kWeightBytes,0},{offset+kStageFlag,32U,0}};
+        const bool commit=batch==1U || task+1U==owned.first+owned.count;
+        rdma::encode_write(queue.queue,io,batch*128U,queue.state.sq_head+batch*2U,
+            queue.state.wr_head+batch,mem.Landing(ctx.view.rank,token),sges,4U,bytes,commit);
+        ++batch;
+        if(commit) {
+            CheckRdma(rdma::post_send_batch(queue.queue,queue.state,io,0,batch,batch*2U));
+            rdma::detail::save_state(queue.state_address,queue.state);
+            batch=0U;
+        }
     }
     return owned.count!=0U;
 }
@@ -135,14 +180,15 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
     const uint64_t peerTable=uint64_t(ctx.view.peer_words+rank/16U*16U);
     if(core<kLocalBegin) {
         const uint32_t peer=(1U-rank/16U)*16U+(core/8U)*8U+rank%8U;
-        const bool pending=SendPayload(ctx,mem,w,epoch,peer);
+        rdma::QueueContext queue{};
+        const bool pending=SendPayload(ctx,mem,w,epoch,peer,queue);
         // Original overlap: receive this source from the local host before CQ drain.
         ReadLocalRoute(uint64_t(ctx.expert_ids),uint64_t(ctx.view.local_ptr())+mem.localRoutes,
             mem.bs,rank%16U,core,w,epoch,trace);
         ReceiverDeviceIo io{w,&pipe,&ctx,&mem};io.Init();
         const auto status=u::ReceiveDenseSource<false>(io,receiver,rank/16U*16U+core,w,trace,epoch);
         EP_DEVICE_ASSERT(status==0U);
-        if(pending) comm::Quiet(peer,reinterpret_cast<__ubuf__ uint8_t*>(w.GetPhyAddr()));
+        if(pending) CheckRdma(rdma::quiet(queue,w));
         epoch.Join();
     } else if(core<kReceiverBegin) {
         const bool localSender=core<kRelayBegin;
@@ -155,7 +201,8 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
             localIo.FinishTokenLoads();
         }
         uint32_t routePeer=UINT32_MAX;
-        if(worker<4U) routePeer=SendRoute(ctx,mem,worker,w,epoch);
+        rdma::QueueContext routeQueue{};
+        if(worker<4U) routePeer=SendRoute(ctx,mem,worker,w,epoch,routeQueue);
         ReadRelayRoutes(ctx,mem,w,epoch);
         const uint32_t source=(1U-rank/16U)*16U+rank%8U;
         u::RelayLaunchArgs args{};
@@ -168,7 +215,7 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
         io.Init();
         const auto status=u::RunPreparedRelay(io,args,worker,w,profile,trace,UINT32_MAX,&epoch);
         EP_DEVICE_ASSERT(status==0U);
-        if(routePeer!=UINT32_MAX) comm::Quiet(routePeer,reinterpret_cast<__ubuf__ uint8_t*>(w.GetPhyAddr()));
+        if(routePeer!=UINT32_MAX) CheckRdma(rdma::quiet(routeQueue,w));
     } else {
         const uint32_t lane=core-kReceiverBegin;
         ReceiverDeviceIo io{w,&pipe,&ctx,&mem};io.Init();

@@ -170,8 +170,15 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     const uint64_t workspace_bytes = bytes + ((bytes == (8ULL << 30)) ? (2ULL << 20) : 0ULL);
     uint64_t staging_bytes = 0;
 #ifdef DEEPEP_LL_RDMA
+    uint32_t ubx_gid_index = 0;
     if (ll_rdma_) {
         if (bytes != (8ULL << 30)) throw std::invalid_argument("RDMA LL requires the 8 GiB workspace");
+        const char* gid = std::getenv("DEEPEP_UBX_RDMA_GID_INDEX");
+        char* gid_end = nullptr;
+        const unsigned long parsed_gid = gid ? std::strtoul(gid, &gid_end, 10) : 128UL;
+        if (!gid || !*gid || *gid_end || parsed_gid > 127UL)
+            throw std::invalid_argument("Native UBX RDMA requires DEEPEP_UBX_RDMA_GID_INDEX in [0,127] matching the local QP");
+        ubx_gid_index = uint32_t(parsed_gid);
         ll_rdma_qps_ = query_ll_core_config().active;
         validate_ll_rdma_qps(ll_rdma_qps_, size > int(deep_ep::kNumRanksPerHost));
         low_latency_cores_ = ll_rdma_qps_;
@@ -278,7 +285,14 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         init_trace(rank, "workspace memset enter");
         check(aclrtMemset(workspace_, allocation_bytes, 0, allocation_bytes), "aclrtMemset");
         init_trace(rank, "workspace memset return");
-        if (staging_bytes) ll_rdma_stage_ = static_cast<uint8_t*>(workspace_) + workspace_bytes;
+        if (staging_bytes) {
+            ll_rdma_stage_ = static_cast<uint8_t*>(workspace_) + workspace_bytes;
+#ifdef DEEPEP_LL_RDMA
+            auto* control = static_cast<uint8_t*>(ll_rdma_stage_) + deep_ep::ubx::QueueControlOffset(ll_rdma_qps_);
+            check(aclrtMemcpy(control, sizeof(ubx_gid_index), &ubx_gid_index,
+                              sizeof(ubx_gid_index), ACL_MEMCPY_HOST_TO_DEVICE), "initialize UBX runtime GID");
+#endif
+        }
         if (options.required_peer_transports) {
             peer_access_error_ = check_peer_access(rank, size, options.required_peer_transports);
         }
