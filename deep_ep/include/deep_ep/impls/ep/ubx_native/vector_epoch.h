@@ -25,7 +25,7 @@ public:
         auto* input=reinterpret_cast<__ubuf__ uint32_t*>(w_.GetPhyAddr());
         auto* output=reinterpret_cast<__ubuf__ uint32_t*>(Values().GetPhyAddr());
         __VEC_SCOPE__ {
-            namespace R=AscendC::MicroAPI;
+            namespace R=AscendC::Reg;
             R::RegTensor<uint32_t> zero,value,one;
             R::MaskReg wrapped;
             R::RegTensor<int32_t> indices;

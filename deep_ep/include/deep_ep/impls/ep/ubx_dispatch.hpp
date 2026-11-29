@@ -22,7 +22,7 @@ __aicore__ inline void PackRoute(uint32_t bs,const AscendC::LocalTensor<uint8_t>
     auto* input=reinterpret_cast<__ubuf__ uint32_t*>(w.GetPhyAddr());
     auto* output=reinterpret_cast<__ubuf__ uint32_t*>(w[u::kFullRouteBytes].GetPhyAddr());
     __VEC_SCOPE__ {
-        namespace R=AscendC::MicroAPI;
+        namespace R=AscendC::Reg;
         R::RegTensor<int32_t> lanes;
         R::RegTensor<uint32_t> even,odd,lower,upper,mask,packed;
         auto all=R::CreateMask<uint32_t>();

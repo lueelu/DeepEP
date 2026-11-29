@@ -7,10 +7,10 @@
 namespace deep_ep { namespace ubx_native {
 template <uint16_t Lanes, bool SaveCarry>
 __simd_callee__ inline void BuildPacketShape(uint32_t blockStart,
-    AscendC::MicroAPI::RegTensor<uint32_t>& lane, AscendC::MicroAPI::RegTensor<uint32_t>& hit,
-    AscendC::MicroAPI::RegTensor<uint32_t>& nextBlockHead, AscendC::MicroAPI::RegTensor<uint32_t>& carry,
-    AscendC::MicroAPI::RegTensor<uint32_t>& packetHead, AscendC::MicroAPI::RegTensor<uint32_t>& extra) {
-    namespace R = AscendC::MicroAPI;
+    AscendC::Reg::RegTensor<uint32_t>& lane, AscendC::Reg::RegTensor<uint32_t>& hit,
+    AscendC::Reg::RegTensor<uint32_t>& nextBlockHead, AscendC::Reg::RegTensor<uint32_t>& carry,
+    AscendC::Reg::RegTensor<uint32_t>& packetHead, AscendC::Reg::RegTensor<uint32_t>& extra) {
+    namespace R = AscendC::Reg;
     R::RegTensor<uint32_t> wrap, zero, one, token, prefix, nextIndex, nextHit;
     R::MaskReg miss, hasNextLane, nextMiss;
     auto all = R::CreateMask<uint32_t>();

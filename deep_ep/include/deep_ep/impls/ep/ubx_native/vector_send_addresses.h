@@ -7,12 +7,12 @@
 namespace deep_ep { namespace ubx_native {
 // recv偏移小于4 GiB；低字相加后显式进位，保留peer基址的全部64位。
 __simd_callee__ inline void StoreSendAddress(__ubuf__ uint32_t* output,
-    __ubuf__ uint32_t* peers, AscendC::MicroAPI::RegTensor<uint32_t>& expert,
-    AscendC::MicroAPI::RegTensor<uint32_t>& source,
-    AscendC::MicroAPI::RegTensor<uint32_t>& token,
-    AscendC::MicroAPI::RegTensor<uint32_t>& index,
-    AscendC::MicroAPI::MaskReg& valid,uint32_t bs) {
-    namespace R=AscendC::MicroAPI;
+    __ubuf__ uint32_t* peers, AscendC::Reg::RegTensor<uint32_t>& expert,
+    AscendC::Reg::RegTensor<uint32_t>& source,
+    AscendC::Reg::RegTensor<uint32_t>& token,
+    AscendC::Reg::RegTensor<uint32_t>& index,
+    AscendC::Reg::MaskReg& valid,uint32_t bs) {
+    namespace R=AscendC::Reg;
     R::RegTensor<uint32_t> rank,local,offset,peer,low,high,sum,carry,zero,one,dst;
     R::MaskReg overflow;
     // 对0..383，(expert*683)>>13精确等于除以12；无浮点近似。
@@ -34,10 +34,10 @@ __simd_callee__ inline void StoreSendAddress(__ubuf__ uint32_t* output,
 }
 // payload及包尾地址共用已经按来源选定的64位基址。
 __simd_callee__ inline void StoreRelayAddress(__ubuf__ uint32_t* output,
-    AscendC::MicroAPI::RegTensor<uint32_t>& low, AscendC::MicroAPI::RegTensor<uint32_t>& high,
-    AscendC::MicroAPI::RegTensor<uint32_t>& offset,
-    AscendC::MicroAPI::RegTensor<uint32_t>& index,AscendC::MicroAPI::MaskReg& valid) {
-    namespace R=AscendC::MicroAPI;
+    AscendC::Reg::RegTensor<uint32_t>& low, AscendC::Reg::RegTensor<uint32_t>& high,
+    AscendC::Reg::RegTensor<uint32_t>& offset,
+    AscendC::Reg::RegTensor<uint32_t>& index,AscendC::Reg::MaskReg& valid) {
+    namespace R=AscendC::Reg;
     R::RegTensor<uint32_t> sum,carry,zero,one,dst;R::MaskReg overflow;
     R::Add(sum,low,offset,valid);R::Compare<uint32_t,AscendC::CMPMODE::LT>(overflow,sum,low,valid);
     R::Duplicate(zero,0U);R::Duplicate(one,1U);R::Select(carry,one,zero,overflow);
@@ -56,7 +56,7 @@ __aicore__ inline void BuildLocalSendAddresses(const AscendC::LocalTensor<uint8_
     auto* buffers=reinterpret_cast<__ubuf__ uint32_t*>(w[kLocalSendBuffers].GetPhyAddr());
     for(uint32_t base=0U;base<count;base+=64U) {
         __VEC_SCOPE__ {
-            namespace R=AscendC::MicroAPI;
+            namespace R=AscendC::Reg;
             R::RegTensor<int32_t> lanes;R::RegTensor<uint32_t> index,slot,expert,source,token,buffer,mask;
             auto all=R::CreateMask<uint32_t>();R::MaskReg valid;
             R::Arange(lanes,0);R::Adds(index,reinterpret_cast<R::RegTensor<uint32_t>&>(lanes),base,all);

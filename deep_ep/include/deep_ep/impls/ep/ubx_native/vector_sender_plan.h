@@ -34,9 +34,9 @@ __aicore__ inline void CompareRouteMasks(uint32_t paddedTokens, uint32_t firstRa
 // 每个有效包头写两个相邻候选字段，非包头写 sentinel，随后稳定压紧。
 template <uint16_t Lanes, bool SaveCarry = false>
 __simd_callee__ inline void StoreSenderPacketCandidates(__ubuf__ uint32_t* output, uint32_t blockStart,
-    AscendC::MicroAPI::RegTensor<uint32_t>& hit, AscendC::MicroAPI::RegTensor<uint32_t>& nextBlockHead,
-    AscendC::MicroAPI::RegTensor<uint32_t>& carry) {
-    namespace R = AscendC::MicroAPI;
+    AscendC::Reg::RegTensor<uint32_t>& hit, AscendC::Reg::RegTensor<uint32_t>& nextBlockHead,
+    AscendC::Reg::RegTensor<uint32_t>& carry) {
+    namespace R = AscendC::Reg;
     R::RegTensor<int32_t> lanes;
     R::RegTensor<uint32_t> head, extra, token, length, index, sentinel;
     R::MaskReg valid, keep;
@@ -66,7 +66,7 @@ __aicore__ inline void PackFullMasks(uint32_t bs,
     auto* input = reinterpret_cast<__ubuf__ uint32_t*>(expanded.GetPhyAddr());
     auto* output = reinterpret_cast<__ubuf__ uint32_t*>(candidates.GetPhyAddr());
     __VEC_SCOPE__ {
-        namespace R = AscendC::MicroAPI;
+        namespace R = AscendC::Reg;
         constexpr uint16_t lanes = register_scan::kLanes;
         R::RegTensor<uint32_t> hit, zero, carry, upper, upperHead;
         R::Duplicate(zero, 0U);

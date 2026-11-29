@@ -179,7 +179,7 @@ __aicore__ inline void ReadRdmaRoute(uint64_t address, uint32_t bs,
     auto* input=reinterpret_cast<__ubuf__ uint32_t*>(compact.GetPhyAddr());
     auto* output=reinterpret_cast<__ubuf__ uint32_t*>(expanded.GetPhyAddr());
     __VEC_SCOPE__ {
-        namespace R=AscendC::MicroAPI;
+        namespace R=AscendC::Reg;
         R::RegTensor<int32_t> lanes;
         R::RegTensor<uint32_t> even,odd,packed,lower,upper,mask,invalid;
         auto all=R::CreateMask<uint32_t>();

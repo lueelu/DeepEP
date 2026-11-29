@@ -7,10 +7,10 @@
 namespace deep_ep { namespace ubx_native {
 __simd_callee__ inline void StoreRelaySlotAddress(__ubuf__ uint32_t* output,
     uint64_t lowerBase,uint64_t upperBase,uint32_t bs,
-    AscendC::MicroAPI::RegTensor<uint32_t>& slot,AscendC::MicroAPI::RegTensor<uint32_t>& slotOffset,
-    AscendC::MicroAPI::RegTensor<uint32_t>& index,
-    AscendC::MicroAPI::MaskReg& valid) {
-    namespace R=AscendC::MicroAPI;
+    AscendC::Reg::RegTensor<uint32_t>& slot,AscendC::Reg::RegTensor<uint32_t>& slotOffset,
+    AscendC::Reg::RegTensor<uint32_t>& index,
+    AscendC::Reg::MaskReg& valid) {
+    namespace R=AscendC::Reg;
     R::RegTensor<uint32_t> mask,token,offset,low,high,other;
     R::MaskReg upper;
     R::Compares<uint32_t,AscendC::CMPMODE::GE>(upper,slot,bs,valid);
@@ -40,7 +40,7 @@ __aicore__ inline void BuildRelaySendAddresses(const AscendC::LocalTensor<uint8_
     uint32_t shift=0U;for(uint32_t b=args.bs;b>1U;b/=2U) ++shift;
     for(uint32_t base=0U;base<owned;base+=64U) {
         __VEC_SCOPE__ {
-            namespace R=AscendC::MicroAPI;
+            namespace R=AscendC::Reg;
             R::RegTensor<int32_t> lanes;R::RegTensor<uint32_t> index,slot,expert,source,token,mask;
             auto all=R::CreateMask<uint32_t>();R::MaskReg valid;
             R::Arange(lanes,0);R::Adds(index,reinterpret_cast<R::RegTensor<uint32_t>&>(lanes),base,all);
@@ -55,7 +55,7 @@ __aicore__ inline void BuildRelaySendAddresses(const AscendC::LocalTensor<uint8_
     }
     for(uint32_t base=0U;base<directories;base+=64U) {
         __VEC_SCOPE__ {
-            namespace R=AscendC::MicroAPI;
+            namespace R=AscendC::Reg;
             R::RegTensor<int32_t> lanes;R::RegTensor<uint32_t> index,record,slot,packed,kind,offset,constant;
             auto all=R::CreateMask<uint32_t>();R::MaskReg valid;
             R::Arange(lanes,0);R::Adds(index,reinterpret_cast<R::RegTensor<uint32_t>&>(lanes),base,all);

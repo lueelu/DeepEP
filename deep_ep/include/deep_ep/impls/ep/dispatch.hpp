@@ -2239,11 +2239,7 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
 }
 }  // namespace DispatchDedup
 
-// The Ascend driver also parses Host/Cube stages, even for an AIV entry.
-// UBX helper signatures contain MicroAPI register types available to AIV only.
-#if defined(__DAV_VEC__)
 #include <deep_ep/impls/ep/ubx_dispatch.hpp>
-#endif
 
 namespace deep_ep {
 
@@ -2371,9 +2367,7 @@ __aicore__ inline void dispatch_body(
     context.core = core;
 
     if constexpr (kRdma) {
-#if defined(__DAV_VEC__)
         ubx_dispatch::Run<ub_layout_t>(context, ub);
-#endif
         profile_state.Finish(uint32_t(rank_idx), kNumRanks, uint32_t(num_tokens));
         return;
     }

@@ -63,10 +63,10 @@ __aicore__ inline void PublishDenseCount(IO& io,const ReceiverLaunchArgs& a,
 }
 // 对16个源rank做四级Gather/Add。
 template<uint16_t Step> struct RegisterScan {
-__simd_callee__ inline static void Run(AscendC::MicroAPI::RegTensor<uint32_t>& value,
-    AscendC::MicroAPI::RegTensor<int32_t>& lane,AscendC::MicroAPI::RegTensor<uint32_t>& wrap,
-    AscendC::MicroAPI::RegTensor<uint32_t>& zero,AscendC::MicroAPI::MaskReg& all) {
-    namespace R=AscendC::MicroAPI;
+__simd_callee__ inline static void Run(AscendC::Reg::RegTensor<uint32_t>& value,
+    AscendC::Reg::RegTensor<int32_t>& lane,AscendC::Reg::RegTensor<uint32_t>& wrap,
+    AscendC::Reg::RegTensor<uint32_t>& zero,AscendC::Reg::MaskReg& all) {
+    namespace R=AscendC::Reg;
     R::RegTensor<uint32_t> index,shifted;R::MaskReg active;
     R::Adds(index,reinterpret_cast<R::RegTensor<uint32_t>&>(lane),64U-Step,all);
     R::And(index,index,wrap,all);R::Gather(shifted,value,index);
@@ -76,9 +76,9 @@ __simd_callee__ inline static void Run(AscendC::MicroAPI::RegTensor<uint32_t>& v
 }
 };
 template<> struct RegisterScan<kRanksPerServer> {
-__simd_callee__ inline static void Run(AscendC::MicroAPI::RegTensor<uint32_t>&,
-    AscendC::MicroAPI::RegTensor<int32_t>&,AscendC::MicroAPI::RegTensor<uint32_t>&,
-    AscendC::MicroAPI::RegTensor<uint32_t>&,AscendC::MicroAPI::MaskReg&) {}
+__simd_callee__ inline static void Run(AscendC::Reg::RegTensor<uint32_t>&,
+    AscendC::Reg::RegTensor<int32_t>&,AscendC::Reg::RegTensor<uint32_t>&,
+    AscendC::Reg::RegTensor<uint32_t>&,AscendC::Reg::MaskReg&) {}
 };
 // AIV40按专家Gather计数，按源rank写回前缀，每个接收核只读自己的64 B记录。
 __aicore__ inline void BuildDensePrefixes(const AscendC::LocalTensor<uint8_t>& w,uint32_t group) {
@@ -86,7 +86,7 @@ __aicore__ inline void BuildDensePrefixes(const AscendC::LocalTensor<uint8_t>& w
     auto* prefix=reinterpret_cast<__ubuf__ uint32_t*>(w[kDenseUbPrefixes].GetPhyAddr());
     auto* groupTotals=reinterpret_cast<__ubuf__ uint32_t*>(w[kDenseUbTotals+group*kDenseGroupBasesBytes].GetPhyAddr());
     __VEC_SCOPE__ {
-        namespace R=AscendC::MicroAPI;
+        namespace R=AscendC::Reg;
         R::RegTensor<int32_t> lane;
         R::RegTensor<uint32_t> index,offset,count,scan,exclusive,sum,broadcast,totals,zero,wrap;
         auto all=R::CreateMask<uint32_t>();R::MaskReg sources,column,basesMask;

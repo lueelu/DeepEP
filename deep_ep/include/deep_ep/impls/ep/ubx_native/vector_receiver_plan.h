@@ -35,7 +35,7 @@ __aicore__ inline void CountSource(const AscendC::LocalTensor<uint8_t>& w,uint32
     auto* matches=reinterpret_cast<__ubuf__ uint32_t*>(w[matchesOffset].GetPhyAddr());
     const uint32_t lo=rank*kChannels;
     __VEC_SCOPE__ {
-        namespace R=AscendC::MicroAPI;
+        namespace R=AscendC::Reg;
         R::RegTensor<uint32_t> expert,local,invalid,counts;
         R::UnalignRegForStore append;
         R::RegTensor<uint16_t> histogram,packed16;
@@ -76,7 +76,7 @@ __aicore__ inline void CompactSource(const AscendC::LocalTensor<uint8_t>& w,uint
     auto* input=reinterpret_cast<__ubuf__ uint32_t*>(w[kRoutes+sourceOffset].GetPhyAddr());
     auto* output=reinterpret_cast<__ubuf__ uint32_t*>(w[layout.slots].GetPhyAddr());
     __VEC_SCOPE__ {
-        namespace R=AscendC::MicroAPI;
+        namespace R=AscendC::Reg;
         auto all=R::CreateMask<uint32_t>();R::RegTensor<int32_t> lane;
         R::RegTensor<uint32_t> value,position,compact;R::UnalignRegForStore append;
         R::ClearSpr<AscendC::SpecialPurposeReg::AR>();R::Arange(lane,0);
@@ -98,7 +98,7 @@ __aicore__ inline void CompactDenseExpert(const AscendC::LocalTensor<uint8_t>& w
     auto* output=reinterpret_cast<__ubuf__ uint32_t*>(w[layout.slots].GetPhyAddr());
     const uint16_t batches=uint16_t((hits+63U)/64U);
     __VEC_SCOPE__ {
-        namespace R=AscendC::MicroAPI;
+        namespace R=AscendC::Reg;
         auto all=R::CreateMask<uint32_t>();
         R::RegTensor<int32_t> lane;
         R::RegTensor<uint32_t> value,localExpert,slot,compact,slotMask;
@@ -129,7 +129,7 @@ __aicore__ inline void StoreDirectory(const AscendC::LocalTensor<uint8_t>& w,uin
     for(uint32_t base=0U;base<count;base+=64U) {
         uint32_t remaining=count-base;
         __VEC_SCOPE__ {
-            namespace R=AscendC::MicroAPI;
+            namespace R=AscendC::Reg;
             R::RegTensor<int32_t> lane;R::RegTensor<uint32_t> index,p,token,value,offset,mask;
             auto all=R::CreateMask<uint32_t>();auto active=R::UpdateMask<uint32_t>(remaining);
             R::Arange(lane,0);R::Adds(index,reinterpret_cast<R::RegTensor<uint32_t>&>(lane),base,all);

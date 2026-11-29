@@ -8,10 +8,10 @@ namespace deep_ep { namespace ubx_native {
 namespace relay_plan {
 template <uint16_t Lanes, bool SaveCarry = false>
 __simd_callee__ inline void StorePacketTails(__ubuf__ uint32_t* output, uint32_t blockStart,
-    uint32_t sourceSlot, AscendC::MicroAPI::RegTensor<uint32_t>& hit,
-    AscendC::MicroAPI::RegTensor<uint32_t>& nextBlockHead,
-    AscendC::MicroAPI::RegTensor<uint32_t>& carry) {
-    namespace R = AscendC::MicroAPI;
+    uint32_t sourceSlot, AscendC::Reg::RegTensor<uint32_t>& hit,
+    AscendC::Reg::RegTensor<uint32_t>& nextBlockHead,
+    AscendC::Reg::RegTensor<uint32_t>& carry) {
+    namespace R = AscendC::Reg;
     R::RegTensor<int32_t> lanes;
     R::RegTensor<uint32_t> head, extra, tail, kind, second;
     R::MaskReg valid, isSecond, hitMask;
@@ -42,7 +42,7 @@ __aicore__ inline void BuildRelayPacketTails(uint32_t bs, uint32_t sourceSlot,
     auto* input = reinterpret_cast<__ubuf__ uint32_t*>(expanded.GetPhyAddr());
     auto* tails = reinterpret_cast<__ubuf__ uint32_t*>(output.GetPhyAddr());
     __VEC_SCOPE__ {
-        namespace R = AscendC::MicroAPI;
+        namespace R = AscendC::Reg;
         using namespace relay_plan;
         R::RegTensor<uint32_t> hit, zero, carry, upper, upperHead;
         R::Duplicate(zero, 0U);
