@@ -215,3 +215,13 @@ python3 tests/elastic/test_ep_low_latency.py --backend rdma \
 同一Buffer至少连续3轮覆盖两bank复用，并验证graph replay、进度不齐和长时间QP循环。epoch边界用一致的设备状态注入检查，不靠长期运行触发；本版只将无历史同值Flag条件下的数值序列作为通过条件，不将旧1反例或任意进度差的回绕安全列为已解决。
 
 性能沿用原profiler/时钟同步及入口名 `dispatch_jit`，所有密排、route交换、两个rendezvous和中转成本均在kernel内部，不能移出计时。不预先承诺加速。先报告Dispatch精度和实际扩容字节数，再在相同shape/路由/dtype/硬件条件下测性能。旧包级reference日志缺失按第6节披露，不能拿默认字段作新协议性能证据。
+
+## 9. 首次 EP32 测试：TCPStore 与 CPU同步修复
+
+用户报告32个rank均在 `dispatch.check` 报默认进程组未初始化。按前述命令，控制组默认为 `StoreGroup`，没有调用 `torch.distributed.init_process_group`；而 `--do-cpu-sync 1` 在 native启动前进入 `_notify_low_latency`，旧实现直接调用 `dist.get_rank(runtime.group)`，触发默认进程组检查。该路径在迁移前基线也存在，不是设备端的 `CountSendCnt`、`send_counts` 或 payload收发失败。
+
+修复位于 `deep_ep/backends/mesh_clos/elastic.py`：对StoreGroup使用自身的rank/size，复用原路由直方图，再通过同一StoreGroup的 `all_gather` 交换每rank计数，计算本rank精确接收行数；不建立新进程组或通信域。原HCCL/Gloo分支继续使用原all_reduce。设备kernel没有改动。
+
+使用PyTorch 2.6.0 CPU和真实HashStore，在未初始化默认进程组的条件下，用32个StoreGroup实例及并发线程复现旧代码的原始异常。修复后，32rank平衡/不平衡路由、无效索引、空接收rank、连续计数交换和原Gloo路径通过；相关Host/ST/布局测试共53通过。该验证不等同于多机TCP网络或NPU算子验证。
+
+另一环境更新并重新安装包含修复的包后，可继续原 `--do-cpu-sync 1` 命令。暂不更新包时，可改用 `--do-cpu-sync 0` 跳过该Host精确行数预处理；这会返回容量行，原ST仍校验有效区，RDMA后端及输入保持不变。两种方式均保留 `--dispatch-only`。

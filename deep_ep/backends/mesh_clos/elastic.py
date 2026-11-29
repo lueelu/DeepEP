@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 from ..._native import _unavailable, npu_api, require_native
 from ..._runtime import Runtime, rank_and_world, runtime_of, warn_unclosed
+from ..._store import StoreGroup
 from ..._machine import HandleSelector
 from ..._compat import public_keywords
 from ._elastic_layout import (
@@ -385,16 +386,25 @@ class ElasticBuffer:
         import torch
         import torch.distributed as dist
 
-        if dist.get_rank(runtime.group) != runtime.rank or dist.get_world_size(runtime.group) != runtime.world_size:
+        store_group = isinstance(runtime.group, StoreGroup)
+        if store_group:
+            rank, world = runtime.group.rank(), runtime.group.size()
+        else:
+            rank, world = dist.get_rank(runtime.group), dist.get_world_size(runtime.group)
+        if rank != runtime.rank or world != runtime.world_size:
             raise ValueError("LL count group must match the buffer EP rank order")
-        backend = str(dist.get_backend(runtime.group))
-        if backend not in ("hccl", "gloo"):
-            raise NotImplementedError("LL counts require the existing HCCL or Gloo EP group")
+        backend = "tcpstore" if store_group else str(dist.get_backend(runtime.group))
+        if backend not in ("tcpstore", "hccl", "gloo"):
+            raise NotImplementedError("LL counts require StoreGroup or the existing HCCL/Gloo EP group")
         ids = indices.reshape(-1)
         valid = (ids >= 0) & (ids < num_experts)
         destinations = torch.where(valid, ids // (num_experts // runtime.world_size), 0)
         counts = torch.zeros(runtime.world_size, dtype=torch.int32, device=indices.device)
         counts.scatter_add_(0, destinations.to(torch.int64), valid.to(torch.int32))
+        if store_group:
+            # Exchange only the small rank histogram, using the existing Store.
+            peers = runtime.group.all_gather(counts.cpu().tolist(), "ll dispatch counts")
+            return sum(peer[runtime.rank] for peer in peers)
         if backend == "gloo":
             counts = counts.cpu()
         dist.all_reduce(counts, op=dist.ReduceOp.SUM, group=runtime.group)
