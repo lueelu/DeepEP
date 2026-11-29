@@ -503,7 +503,9 @@ def bundle_kernel_sources(destination, configuration):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
     include_out = destination / "include"
-    for path in (ROOT / "deep_ep" / "include").rglob("*.hpp"):
+    for path in (ROOT / "deep_ep" / "include").rglob("*"):
+        if not path.is_file() or path.suffix not in {".h", ".hpp"}:
+            continue
         target = include_out / path.relative_to(ROOT / "deep_ep" / "include")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)

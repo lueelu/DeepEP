@@ -183,7 +183,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     uint64_t allocation_bytes = workspace_bytes + staging_bytes;
 #ifdef DEEPEP_LL_RDMA
     // Keep the original two LL windows and Combine staging at their old offsets.
-    // UBX packs into the existing per-core stage; only landing/route banks grow.
+    // UBX receive/route/plan banks fit within the original windows; sends pack into the existing stage.
     if (ll_rdma_) allocation_bytes = deep_ep::ubx::Workspace(uint32_t(size), ll_rdma_qps_).bytes;
 #endif
     attr.local_mem_size = allocation_bytes;

@@ -31,6 +31,20 @@ def test_install_rejects_renamed_backend_staging(build, tmp_path, monkeypatch, o
         command.install()
 
 
+def test_bundle_ubx_device_headers(build, tmp_path):
+    destination = tmp_path / "deep_ep"
+    build.bundle_kernel_sources(destination, {"SHMEM_ROOT": str(tmp_path / "sdk")})
+    for relative in (
+        "deep_ep/impls/ep/ubx_dispatch.hpp",
+        "deep_ep/impls/ep/ubx_native/receiver_engine.h",
+        "deep_ep/impls/ep/ubx_native/vector_sender_plan.h",
+        "deep_ep/impls/ep/ubx_native/sync.hpp",
+    ):
+        assert (destination / "include" / relative).read_bytes() == (
+            ROOT / "deep_ep/include" / relative
+        ).read_bytes()
+
+
 def test_native_topology_manifest_and_direct_source_paths():
     import re
 

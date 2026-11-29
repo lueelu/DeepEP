@@ -1,138 +1,60 @@
 // Copyright (c) 2026, Lu Lu
-// UBX dual-landing dispatch: shared Host/device allocation and routing arithmetic.
-// Algorithm source: TileXR dispatch-release (443c0696), sender_plan/vector_packet_shape.
+// UBX EP32 layout from TileXR 443c0696, with LL double-bank selection.
 #pragma once
-
-#include <cstdint>
-
 #include <deep_ep/common/compiled.hpp>
-
+#include <deep_ep/impls/ep/ubx_native/receiver_plan.h>
+#include <deep_ep/impls/ep/ubx_native/route_sync.h>
 namespace deep_ep::ubx {
-constexpr uint32_t kRanksPerHost = 16U;
-constexpr uint32_t kPayloadGroupRanks = 8U;
-constexpr uint32_t kMaxTokens = 256U;
-constexpr uint32_t kMaxTopk = 32U;
-constexpr uint32_t kMaxCores = 64U;
-constexpr uint64_t kTokenReserve = 256ULL * 1024U;
+constexpr uint32_t kCores = 56U;
 constexpr uint64_t kAlignment = 2ULL * 1024U * 1024U;
 constexpr uint64_t kOriginalBytes = 8ULL << 30U;
-constexpr uint64_t kRouteStride = 33ULL * 1024U;
-constexpr uint64_t kFlagBytes = 32U;
-constexpr uint64_t kRouteFlag = kRouteStride - kFlagBytes;
-constexpr uint64_t kRouteData = 32U;
+constexpr uint64_t kWindowBytes = 4ULL << 30U;
 constexpr uint64_t kEpochOffset = 32U;
-__aicore__ constexpr uint64_t Align(uint64_t n, uint64_t alignment = kAlignment) {
+__aicore__ constexpr uint64_t Align(uint64_t n, uint64_t alignment = 32U) {
     return (n + alignment - 1U) / alignment * alignment;
 }
 __aicore__ constexpr uint32_t NextEpoch(uint32_t previous) {
     return previous == UINT32_MAX ? 1U : previous + 1U;
 }
-__aicore__ constexpr uint32_t LandingPeer(uint32_t source, uint32_t host, uint32_t group) {
-    return host * kRanksPerHost + group * kPayloadGroupRanks + source % kPayloadGroupRanks;
+__aicore__ constexpr bool Supported(uint32_t ranks, uint32_t cores, uint32_t tokens,
+                                    uint32_t hidden, uint32_t topk, uint32_t experts, bool fp8) {
+    return ranks == 32U && cores == kCores && (tokens == 32U || tokens == 64U || tokens == 128U) &&
+           hidden == 3584U && topk == 8U && experts == 384U && fp8;
 }
-__aicore__ constexpr uint32_t RoutePeer(uint32_t source, uint32_t host, uint32_t replica) {
-    return host * kRanksPerHost + replica * 4U + source % 4U;
-}
-__aicore__ constexpr uint32_t OtherHost(uint32_t host, uint32_t own) {
-    return host < own ? host : host - 1U;
-}
-
-// Extra space belongs to the original SHMEM allocation. Senders append compact
-// packets to the existing per-core RDMA staging; only receive/route banks grow.
-struct Workspace {
-    uint32_t ranks, cores;
-    uint64_t landing, routes;
-    uint64_t packetBankBytes, routeBankBytes, bytes;
-
-    __aicore__ constexpr Workspace(uint32_t p, uint32_t c) : ranks(p), cores(c), landing(0), routes(0),
-        packetBankBytes(0), routeBankBytes(0), bytes(0) {
-        const uint32_t remoteHosts = p > kRanksPerHost ? p / kRanksPerHost - 1U : 0U;
-        const uint64_t oldStage = remoteHosts ? Align(uint64_t(c) * rdma::kCoreBytes) : 0U;
-        landing = kOriginalBytes + kAlignment + oldStage;
-        packetBankBytes = Align(uint64_t(remoteHosts) * 2U * kMaxTokens * kTokenReserve);
-        routes = landing + 2U * packetBankBytes;
-        routeBankBytes = Align(uint64_t(p + c) * kRouteStride);
-        // LL peer pointers include peer * 1024 bytes. Keep allocation padding
-        // for that bias even after removing the separate Join control region.
-        bytes = Align(routes + 2U * routeBankBytes + uint64_t(p - 1U) * 1024U);
+// Preserve UBX slot/index rules within each bank. The LL control prefix is
+// excluded. Two original payload MRs become two regions of the SHMEM heap;
+// each still has both host slices and a bs*3776-byte stride per host.
+struct BankLayout {
+    uint32_t bs;
+    uint64_t landing, recv, localRoutes, routes, plan, descriptor, end;
+    __aicore__ constexpr explicit BankLayout(uint32_t tokens, uint32_t bank = 0U)
+        : bs(tokens), landing(uint64_t(bank) * kWindowBytes + 32U * 1024U),
+          recv(Align(landing + uint64_t(4U) * tokens * ubx_native::kRelaySlotBytes)),
+          localRoutes(Align(recv + uint64_t(12U) * 32U * tokens * ubx_native::kLocalSlotBytes)),
+          routes(Align(localRoutes + uint64_t(16U) * ((tokens * 32U + 479U) / 480U) * 512U)),
+          plan(Align(routes + uint64_t(4U) * 2U * (tokens * 16U + 32U))),
+          descriptor(Align(plan + ubx_native::kDispatchPlanBytes)),
+          end(Align(descriptor + sizeof(ubx_native::DispatchOutputSegment))) {}
+    __aicore__ constexpr uint64_t RouteTx(uint32_t group) const {
+        return routes + uint64_t(group) * 2U * (bs * 16U + 32U);
     }
-    __aicore__ constexpr uint64_t Landing(uint32_t bank, uint32_t source, uint32_t destinationHost,
-                               uint32_t firstToken) const {
-        const uint32_t lane = source % 16U / 8U;
-        return landing + bank * packetBankBytes +
-            (uint64_t(OtherHost(source / 16U, destinationHost)) * 2U + lane) * kMaxTokens * kTokenReserve +
-            uint64_t(firstToken) * kTokenReserve;
+    __aicore__ constexpr uint64_t RouteRx(uint32_t sourceLane) const {
+        return RouteTx(sourceLane / 4U) + bs * 16U + 32U;
     }
-    __aicore__ constexpr uint64_t Route(uint32_t bank, uint32_t source) const {
-        return routes + bank * routeBankBytes + uint64_t(source) * kRouteStride;
+    __aicore__ constexpr uint64_t LocalRoute(uint32_t sourceLane) const {
+        return localRoutes + uint64_t(sourceLane) * ((bs * 32U + 479U) / 480U) * 512U;
     }
-    __aicore__ constexpr uint64_t RouteTx(uint32_t bank, uint32_t core) const {
-        return Route(bank, ranks + core);
-    }
-    // Only sender cores publish routes. Receiver RouteTx slots hold the local
-    // source-count matrix and epoch flags; they never carry RDMA Count frames.
-    __aicore__ constexpr uint64_t PlanCount(uint32_t bank, uint32_t source, uint32_t localExperts) const {
-        return RouteTx(bank, cores / 2U) + kRouteData + uint64_t(source) * Align(localExperts * 4U, 32U);
-    }
-    __aicore__ constexpr uint64_t PlanCountsReady(uint32_t bank, uint32_t receiver) const {
-        return RouteTx(bank, cores / 2U + receiver) + kRouteFlag;
-    }
-    __aicore__ constexpr uint64_t PlanPrefixReady(uint32_t bank) const {
-        return RouteTx(bank, cores / 2U);
+    __aicore__ constexpr uint64_t Landing(uint32_t source, uint32_t token = 0U) const {
+        return landing + ((uint64_t(source % 16U / 8U) * 2U + source / 16U) * bs + token) *
+            ubx_native::kRelaySlotBytes;
     }
 };
-
-// UBX receiver planning: derive this destination's histogram from one source's
-// replicated route table, including all top-k entries rather than packed pairs.
-template <class Routes, class Counts>
-__aicore__ inline void CountSource(const Routes& routes, uint32_t tokens, uint32_t topk,
-                                  uint32_t rank, uint32_t localExperts, Counts counts) {
-    for (uint32_t e = 0U; e < localExperts; ++e) counts[e] = 0U;
-    const uint32_t first = rank * localExperts;
-    for (uint32_t i = 0U; i < tokens * topk; ++i) {
-        const uint32_t expert = uint32_t(routes[i]);
-        if (expert >= first && expert - first < localExperts) ++counts[expert - first];
-    }
-}
-
-// Convert the expert-major/source-minor histogram to the original LL output
-// contract: inclusive global prefix plus non-cumulative int64 expert totals.
-template <class Counts, class Totals>
-__aicore__ inline void BuildPrefix(Counts counts, Totals totals, uint32_t ranks, uint32_t localExperts) {
-    uint32_t rows = 0U;
-    for (uint32_t expert = 0U; expert < localExperts; ++expert) {
-        const uint32_t begin = rows;
-        for (uint32_t source = 0U; source < ranks; ++source) {
-            const uint32_t index = expert * ranks + source;
-            rows += counts[index];
-            counts[index] = rows;
-        }
-        totals[expert] = int64_t(rows - begin);
-    }
-}
-
-// Pair adjacent source tokens in each contiguous hit run, as in TileXR. A miss
-// ends a run; packets never join tokens across a hole in the hit mask.
-struct Pair { uint32_t first, second, count; };
-template <class Routes>
-__aicore__ inline bool Hits(const Routes& routes, uint32_t token, uint32_t topk,
-                 uint32_t localExperts, uint32_t host, uint32_t group) {
-    for (uint32_t k = 0; k < topk; ++k) {
-        const uint32_t rank = uint32_t(routes[token * topk + k]) / localExperts;
-        if (rank / 16U == host && rank % 16U / 8U == group) return true;
-    }
-    return false;
-}
-template <class Routes>
-__aicore__ inline Pair NextPair(const Routes& routes, uint32_t& cursor, uint32_t tokens,
-                     uint32_t topk, uint32_t localExperts, uint32_t host, uint32_t group) {
-    while (cursor < tokens && !Hits(routes, cursor, topk, localExperts, host, group)) ++cursor;
-    if (cursor == tokens) return {0U, 0U, 0U};
-    Pair pair{cursor++, 0U, 1U};
-    if (cursor < tokens && Hits(routes, cursor, topk, localExperts, host, group)) {
-        pair.second = cursor++;
-        pair.count = 2U;
-    }
-    return pair;
-}
-}  // namespace deep_ep::ubx
+static_assert(BankLayout(128U).end < kWindowBytes, "UBX bank fits the existing LL window");
+// The original two windows and staging suffice; no extra sparse receive banks.
+struct Workspace {
+    uint64_t bytes;
+    __aicore__ constexpr Workspace(uint32_t ranks, uint32_t cores)
+        : bytes(kOriginalBytes + kAlignment +
+                (ranks > 16U ? Align(uint64_t(cores) * rdma::kCoreBytes, kAlignment) : 0U)) {}
+};
+} // namespace deep_ep::ubx

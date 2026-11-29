@@ -10,6 +10,7 @@
 #include <deep_ep/layout/ep/token.hpp>
 #include <deep_ep/layout/ep/workspace.hpp>
 #include <deep_ep/layout/ep/diagnostics.hpp>
+#include <deep_ep/layout/ep/ubx_dispatch.hpp>
 
 #include <vector>
 #include "runtime/session.hpp"
@@ -350,6 +351,13 @@ void bind_low_latency(py::module_& module)
         // everything else is plain BF16 on the same kernel.
         const bool fp8 = dtype == "float8_e4m3fn";
         const uint32_t cores = pin_session_cores(session);
+        if (session.ll_rdma() && !deep_ep::ubx::Supported(
+                uint32_t(session.world()), cores, uint32_t(b), uint32_t(h),
+                uint32_t(k), uint32_t(e), fp8)) {
+            throw std::invalid_argument(
+                "UBX RDMA Dispatch requires EP32, 56 AIV, uniform BS32/64/128, "
+                "hidden=3584, topk=8, experts=384 and FP8 input; other configurations are not yet ported");
+        }
         const auto mode = fp8 ? deep_ep::EpServerDedupInputMode::PrequantizedFp8Packs
                               : deep_ep::EpServerDedupInputMode::Plain16;
         const auto plan = deep_ep::get_dispatch_buffer_size(
