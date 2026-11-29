@@ -20,6 +20,7 @@
 #include "catccos/dgemm/moe_route_metadata.hpp"
 #include "platform/platform_ascendc.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -367,13 +368,16 @@ at::Tensor AllToAllVGroupedMatMulUdmaImpl(
     const uint32_t ranksPerNode =
         worldSize > 8 && !allToAllVOutputOptional.has_value() ? runtime.RanksPerNode() : 0;
     const uint64_t dataBytes = runtime.SymmetricDataBytes();
-    const TilingProfile tiling =
-        ResolveTiling(SelectTiling(m, k, n, static_cast<uint32_t>(worldSize), static_cast<uint32_t>(expertNum),
-                                   allToAllVOutputOptional.has_value(), ranksPerNode, dataBytes),
-                      tilingValues, allToAllVOutputOptional.has_value());
+    const auto hardware = TilingHardware(x);
+    const uint32_t blockDim = static_cast<uint32_t>(hardware[0]);
+    auto defaultTiling = SelectTiling(m, k, n, static_cast<uint32_t>(worldSize), static_cast<uint32_t>(expertNum),
+                                      allToAllVOutputOptional.has_value(), ranksPerNode, dataBytes);
+    const uint32_t selfWorkers = TilingValidation::MaxSelfCopyCores(static_cast<uint32_t>(worldSize), blockDim);
+    defaultTiling.selfCopyCores = std::min(defaultTiling.selfCopyCores, selfWorkers);
+    defaultTiling.exportCoreCount = std::min(defaultTiling.exportCoreCount, blockDim);
+    const TilingProfile tiling = ResolveTiling(defaultTiling, tilingValues, allToAllVOutputOptional.has_value());
     TORCH_CHECK(tiling.stageRows > 0, "symmetric workspace cannot hold one M0 tile per EP rank");
     {
-        const auto hardware = TilingHardware(x);
         const TilingValidation::AllToAllV requested{tiling.m0,
                                                     tiling.n0,
                                                     tiling.k0,
@@ -443,8 +447,6 @@ at::Tensor AllToAllVGroupedMatMulUdmaImpl(
     runtime.RecordStream(stream);
 
     Catlass::GemmCoord shape{m, n, k};
-    const uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
-    TORCH_CHECK(blockDim > 0, "failed to query Ascend AI-core count");
     const uint32_t exportCoreCount = tiling.exportCoreCount == 0 ? blockDim : tiling.exportCoreCount;
     TORCH_CHECK(exportCoreCount > 0 && exportCoreCount <= blockDim, "export_core_count must be in [1, AI-core count]");
     TORCH_CHECK(TilingValidation::ValidSelfCopyCores(static_cast<uint32_t>(worldSize), blockDim, tiling.selfCopyCores),
@@ -467,8 +469,8 @@ at::Tensor AllToAllVGroupedMatMulUdmaImpl(
                                                   : nullptr,
                 blockDim, stream, fftsAddress, x, ranksPerNode, dataBytes);
         };
-        if (worldSize <= 8) {
-            // A distinct R8/E64 kernel preserves the original stack and peer schedule.
+        if (worldSize <= 8 && blockDim >= worldSize) {
+            // The legacy path assigns peer i exclusively to physical AIC i.
             using LegacyConfig = typename Config::template WithScheduler<false>;
             launchSelected(TypeTag<LegacyConfig>{});
         } else {

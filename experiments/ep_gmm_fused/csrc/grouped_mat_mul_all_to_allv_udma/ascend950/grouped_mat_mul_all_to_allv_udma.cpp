@@ -239,6 +239,8 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
         defaultTiling = {fitsM256 ? KernelVariant::kM0_256N0_256 : KernelVariant::kM0_128,
                          fitsM256 ? 256U : 128U, 256, 256, 1, 8, 64, 1, 16, fitsM256 ? 256U : 128U, 2, 4, 1};
     }
+    const uint32_t selfWorkers = TilingValidation::MaxSelfCopyCores(static_cast<uint32_t>(worldSize), blockDim);
+    defaultTiling.selfCopyCores = std::min(defaultTiling.selfCopyCores, selfWorkers);
     const TilingProfile tiling = ResolveTiling(defaultTiling, tilingValues);
     const bool highEpPipeline = highEp && pipelineChunks != 0 && tiling.workspaceStages == 2;
     const bool useLargeEpPipeline = highEpPipeline || (worldSize == 16 && pipelineChunks != 0);
@@ -253,7 +255,7 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
         tilingValues.empty() ? std::min(tiling.localCopyTileRows, TilingValidation::LocalCopyRowCapacity(n, ubBytes))
                              : tiling.localCopyTileRows;
     TORCH_CHECK(localCopyRows > 0 && localCopyColumns > 0, "N is too large for target-order local MTE copy staging");
-    const TilingValidation::GroupedMatMul requested{tiling.m0,
+    TilingValidation::GroupedMatMul requested{tiling.m0,
                                                     tiling.n0,
                                                     tiling.k0,
                                                     tiling.commInterval,
@@ -261,27 +263,21 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
                                                     tiling.stageRows,
                                                     tiling.workspaceStages,
                                                     tiling.selfCopyCores};
-    const char* error =
-        TilingValidation::ValidateGroupedMatMul(requested, n, static_cast<uint32_t>(worldSize), blockDim, ubBytes, dataBytes);
+    uint64_t stageRows = 0;
+    const char* stageError = TilingValidation::ResolveGroupedStageRows(requested, n, static_cast<uint32_t>(worldSize),
+                                                                      blockDim, stageRows);
+    if (tilingValues.empty() && requested.stageRows == 0 &&
+        (stageError || stageRows > dataBytes / sizeof(uint16_t) / tiling.workspaceStages / worldSize / n)) {
+        requested.stageRows = tiling.m0;
+        stageRows = tiling.m0;
+        stageError = nullptr;
+    }
+    TORCH_CHECK(stageError == nullptr, "invalid GroupedMatMul staging: ", stageError);
+    const char* error = TilingValidation::ValidateGroupedMatMul(requested, n, static_cast<uint32_t>(worldSize),
+                                                               blockDim, ubBytes, dataBytes);
     TORCH_CHECK(error == nullptr, "invalid GroupedMatMul tiling: ", error);
     TORCH_CHECK(inputRows64 <= std::numeric_limits<uint32_t>::max() - tiling.m0 + 1,
                 "input rows overflow the target-order tiling scheduler");
-    // Target-order staging packs all N tiles of each selected M group into a
-    // contiguous [rows, N] buffer, allowing one UDMA request per source rank
-    // and communication round.
-    uint64_t stageRows = tiling.stageRows;
-    if (stageRows == 0) {
-        TORCH_CHECK((static_cast<uint64_t>(blockDim) * tiling.commInterval) % worldSize == 0,
-                    "AI-core count * comm_interval must be divisible by world_size");
-        const uint64_t blockPerComm = static_cast<uint64_t>(blockDim) * tiling.commInterval;
-        const uint64_t tilePerCommInRank = blockPerComm / static_cast<uint64_t>(worldSize);
-        const uint64_t nLoops = (static_cast<uint64_t>(n64) + tiling.n0 - 1) / tiling.n0;
-        TORCH_CHECK(tilePerCommInRank >= nLoops,
-                    "target-order UDMA staging requires AI-core count * comm_interval / "
-                    "world_size >= ceil(n / N0)");
-        const uint64_t groupsPerCommInRank = std::max<uint64_t>(1, tilePerCommInRank / nLoops);
-        stageRows = groupsPerCommInRank * tiling.m0;
-    }
     const uint64_t requiredWorkspaceBytes = static_cast<uint64_t>(tiling.workspaceStages) * stageRows *
                                             static_cast<uint64_t>(worldSize) * static_cast<uint64_t>(n64) *
                                             sizeof(uint16_t);
@@ -320,19 +316,18 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
     Catlass::MatrixCoord commBlockShape{tiling.commBlockM, static_cast<uint32_t>(n64)};
     Catlass::MatrixCoord commTileShape{localCopyRows, localCopyColumns};
     const uint64_t fftsAddress = runtime.FftsAddress();
-    TORCH_CHECK(!highEpPipeline || blockDim == 32,
-                "the high-EP pipeline requires 32 AICs");
     TORCH_CHECK(worldSize != 16 || !useLargeEpPipeline ||
-                    (blockDim == 32 && localExpertNum == 32 && m == 9216 && k == 1024 && n == 384 && tiling.m0 == 256 &&
+                    (localExpertNum == 32 && m == 9216 && k == 1024 && n == 384 && tiling.m0 == 256 &&
                      tiling.n0 == 128 && tiling.k0 == 256 && tiling.workspaceStages == 2 &&
                      tiling.selfCopyCores <= 16 && (stageRows == 8192 || stageRows == 2816)),
                 "EP16 pipeline requires the measured S1/M3 shape and M256/N128/K256, WS2 tiling");
-    if (highEpPipeline) {
+    if (useLargeEpPipeline) {
         // The rank sends and receives at most one acknowledgement per peer and round.
         const uint64_t groups = static_cast<uint64_t>(std::max(inputRows64, outputRows64)) / tiling.m0 + localExpertNum;
         const uint64_t groupsPerRound = stageRows / tiling.m0;
         const uint64_t rounds = (groups + groupsPerRound - 1) / groupsPerRound;
-        TORCH_CHECK(rounds * std::max<uint64_t>(pipelineChunks, worldSize) <= std::numeric_limits<int32_t>::max(),
+        const uint64_t maxSignals = std::max<uint64_t>({pipelineChunks, static_cast<uint64_t>(worldSize), blockDim});
+        TORCH_CHECK(rounds * maxSignals <= std::numeric_limits<int32_t>::max(),
                     "high-EP pipeline signal sequence exceeds int32 range");
     }
     const bool wholeRound = worldSize == 16 && useLargeEpPipeline && stageRows == 2816 && pipelineChunks == 1;
@@ -412,9 +407,9 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
     };
     auto launchWithScheduler = [&](auto configTag) {
         using GmConfig = typename decltype(configTag)::type;
-        // Preserve the complete pre-expansion path for its original EP/expert
-        // range. New small-EP configurations with more experts retain GM.
-        if (worldSize <= 8 && localExpertNum <= 32) {
+        // The legacy schedule has one core per peer. GM also supports cores
+        // visiting multiple peers, using the same target-order staging layout.
+        if (worldSize <= 8 && localExpertNum <= 32 && blockDim >= worldSize) {
             launchWithConfig(TypeTag<typename GmConfig::template WithScheduler<false>>{});
         } else {
             launchWithConfig(configTag);

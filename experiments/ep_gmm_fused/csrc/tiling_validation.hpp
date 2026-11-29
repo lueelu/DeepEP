@@ -51,12 +51,16 @@ inline uint32_t DefaultStageRows(uint32_t columns, uint32_t worldSize, uint32_t 
     return static_cast<uint32_t>(std::min<uint64_t>(preferredRows, capacity) / tileRows * tileRows);
 }
 
-inline bool ValidSelfCopyCores(uint32_t worldSize, uint32_t coreCount, uint32_t selfCopyCores)
+inline uint32_t MaxSelfCopyCores(uint32_t worldSize, uint32_t coreCount)
 {
     // When ranks outnumber workers, each worker owns several peers, including
     // the local peer on rank % coreCount. Extra self-copy workers need spare cores.
-    return selfCopyCores > 0 && coreCount > 0 &&
-           selfCopyCores <= (coreCount > worldSize ? coreCount - worldSize + 1 : 1);
+    return coreCount > worldSize ? coreCount - worldSize + 1 : 1;
+}
+
+inline bool ValidSelfCopyCores(uint32_t worldSize, uint32_t coreCount, uint32_t selfCopyCores)
+{
+    return selfCopyCores > 0 && coreCount > 0 && selfCopyCores <= MaxSelfCopyCores(worldSize, coreCount);
 }
 
 inline uint32_t LocalCopyRowCapacity(uint32_t columns, uint64_t ubBytes)
@@ -150,9 +154,6 @@ inline const char* CheckHardware(uint32_t worldSize, uint32_t coreCount, uint64_
     if (worldSize == 0 || worldSize > kMaxRanks || coreCount == 0) {
         return "tiling requires world_size in [1, 128] and a positive AI-core count";
     }
-    if (worldSize <= 8 && coreCount < worldSize) {
-        return "EP up to 8 requires at least one AI core per rank";
-    }
     if (ubBytes <= kWqeScratchBytes) {
         return "failed to query a usable device UB capacity";
     }
@@ -189,6 +190,25 @@ inline const char* ValidateAllToAllV(const AllToAllV& tiling, uint32_t m, uint32
     return nullptr;
 }
 
+inline const char* ResolveGroupedStageRows(const GroupedMatMul& tiling, uint32_t n, uint32_t worldSize,
+                                           uint32_t coreCount, uint64_t& stageRows)
+{
+    stageRows = tiling.stageRows;
+    if (stageRows != 0) {
+        return nullptr;
+    }
+    const uint64_t blocks = static_cast<uint64_t>(coreCount) * tiling.commInterval;
+    if (worldSize == 0 || blocks > kUintMax || blocks % worldSize != 0) {
+        return "AI-core count * comm_interval must fit uint32 and be divisible by world_size";
+    }
+    const uint64_t nLoops = tiling.n0 == 0 ? 0 : CeilDiv(n, tiling.n0);
+    if (nLoops == 0 || blocks / worldSize < nLoops) {
+        return "tiling requires AI-core count * comm_interval / world_size >= ceil(N / N0)";
+    }
+    stageRows = (blocks / worldSize / nLoops) * tiling.m0;
+    return nullptr;
+}
+
 inline const char* ValidateGroupedMatMul(const GroupedMatMul& tiling, uint32_t n, uint32_t worldSize,
                                          uint32_t coreCount, uint64_t ubBytes, uint64_t dataBytes = kSymmetricDataBytes)
 {
@@ -205,16 +225,9 @@ inline const char* ValidateGroupedMatMul(const GroupedMatMul& tiling, uint32_t n
     if (tiling.stageRows % tiling.m0 != 0 || (tiling.workspaceStages != 2 && tiling.workspaceStages != 3)) {
         return "invalid GroupedMatMul physical staging profile";
     }
-    uint64_t stageRows = tiling.stageRows;
-    if (stageRows == 0) {
-        const uint64_t blocks = static_cast<uint64_t>(coreCount) * tiling.commInterval;
-        if (blocks > kUintMax || blocks % worldSize != 0) {
-            return "AI-core count * comm_interval must fit uint32 and be divisible by world_size";
-        }
-        if (blocks / worldSize < nLoops) {
-            return "tiling requires AI-core count * comm_interval / world_size >= ceil(N / N0)";
-        }
-        stageRows = (blocks / worldSize / nLoops) * tiling.m0;
+    uint64_t stageRows = 0;
+    if (const char* error = ResolveGroupedStageRows(tiling, n, worldSize, coreCount, stageRows)) {
+        return error;
     }
     if (stageRows > kUintMax / worldSize ||
         stageRows > dataBytes / 2 / tiling.workspaceStages / worldSize / n) {

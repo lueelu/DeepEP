@@ -277,7 +277,8 @@ python -m experiments.ep_gmm_fused.tests.run profile --ep-size 2 --operator allt
 ## EP64 / EP128 的 8 个匹配 shape
 
 在每台参测节点的仓库根目录运行。各节点使用不同的 `NODE_RANK`，共用 master、输出根目录和本轮唯一的 `RUN_ID`。
-`NNODES * LOCAL_NPUS` 须等于 64 或 128，`PEAK` 为实际单卡 BF16 稠密峰值，单位 TFLOPS。
+`NNODES * LOCAL_NPUS` 须等于 64 或 128。同一组使用同型号卡，`PEAK` 填该型号单卡 BF16 稠密峰值，单位为 TFLOPS。
+例如，本轮使用的 32 核型号填 432，对应的 36 核型号填 486。
 
 ```bash
 export DEEPEP_UDMA_RANKS_PER_NODE="$LOCAL_NPUS"

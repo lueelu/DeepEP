@@ -7,7 +7,7 @@
 #include "peer_aggregate_kernel.hpp"
 #include "catccos/comm/tile/udma_striped_peer.hpp"
 namespace deepep::ep_gmm_fused::LargeEpPipeline {
-template <bool WholeRound, class Config = LargeEpN128Config, uint32_t PeerCapacity = 16U>
+template <bool WholeRound, class Config = LargeEpN128Config, uint32_t PeerCapacity = 16U, uint32_t CursorSlots = 1U>
 class Kernel {
 public:
     using Params = LargeEpParams<Config>;
@@ -146,44 +146,32 @@ private:
         const uint32_t rank = params.problemShape.rankIdx();
         const uint32_t ranks = params.problemShape.rankSize();
         const uint32_t columns = params.problemShape.n();
-        const uint32_t selfCores = Max(1U, Min(params.selfCopyCores, 16U));
-        const bool notifier = subcore == 0;
-        constexpr uint32_t remoteLanes = SyncState::kCoreCount - 1;
-        constexpr uint32_t cursorsPerLane = (PeerCapacity - 1 + remoteLanes - 1) / remoteLanes;
-        const bool coordinator = subcore == 1 && core == remoteLanes;
-        // At high EP, subblock 1 has 31 independent remote queue owners. Subblock 0
-        // performs self copies after publishing its AIC's chunks. Publishing readiness
-        // never waits on a peer, even when peers progress at different rates.
-        const uint32_t selfWorker = PeerCapacity > 16 ? core : core - (ranks - 1);
-        const bool selfOwner = PeerCapacity > 16 ? notifier && selfWorker < selfCores
-                                                 : subcore == 1 && core >= ranks - 1 && selfWorker < selfCores;
-        uint32_t peers[cursorsPerLane];
-        uint32_t peerCount = 0;
-        if (selfOwner) {
-            peers[peerCount++] = rank;
-        } else if (subcore == 1 && !coordinator) {
-            for (uint32_t ordinal = core; ordinal < ranks - 1; ordinal += remoteLanes) {
-                peers[peerCount++] = ordinal < rank ? ordinal : ordinal + 1;
-            }
-        }
+        const uint32_t cores = AscendC::GetBlockNum();
+        const uint32_t selfCores = PeerCapacity > 16 ? params.selfCopyCores : Max(1U, Min(params.selfCopyCores, 16U));
+        const LanePlan lane(ranks, rank, cores, core, subcore, selfCores, PeerCapacity > 16);
         ChunkCommSchedule<PeerCapacity> schedule(params.problemShape, params.stageRows / Config::kM0, chunks,
                                                  Config::kM0);
-        PeerChunkCursor cursors[cursorsPerLane];
-        for (uint32_t i = 0; i < peerCount; ++i) {
-            cursors[i] = schedule.MakePeerCursor(peers[i]);
+        // Only routing progress is per peer. The immutable problem shape is shared by every cursor.
+        static_assert(CursorSlots * (sizeof(PeerChunkCursor) + sizeof(__gm__ int32_t*)) <= 12U * 1024U,
+                      "peer state must leave space for the copy engine on the configured 32 KiB AIV stack");
+        PeerChunkCursor cursors[CursorSlots];
+        for (uint32_t i = 0; i < lane.peers; ++i) {
+            cursors[i] = schedule.MakePeerCursor(lane.Peer(i));
         }
         const uint32_t loops = schedule.GetControlLoops();
         SyncState sync(params.syncMmadFinish);
-        // The same initialization barrier as the original kernel also orders
-        // all control resets before any remote reader can inspect a ready word.
-        if (notifier && !WholeRound) {
+        if (lane.notifier && !WholeRound && core < SignalLayout::kInlineCores) {
             for (uint32_t stage = 0; stage < 2; ++stage)
                 aclshmemx_signal_op(sync.Core(core, stage), 0, ACLSHMEM_SIGNAL_SET, rank);
         }
-        if (coordinator) {
+        if (lane.coordinator) {
             for (uint32_t stage = 0; stage < 2; ++stage) {
                 aclshmemx_signal_op(sync.Ready(stage), 0, ACLSHMEM_SIGNAL_SET, rank);
                 aclshmemx_signal_op(sync.Complete(stage), 0, ACLSHMEM_SIGNAL_SET, rank);
+                if (cores > SignalLayout::kInlineCores) {
+                    for (uint32_t chunk = 0; chunk < chunks; ++chunk)
+                        aclshmemx_signal_op(sync.Overflow(stage, chunk), 0, ACLSHMEM_SIGNAL_SET, rank);
+                }
             }
         }
         aclshmemx_barrier_all_vec();
@@ -201,44 +189,49 @@ private:
                 Catlass::Arch::CrossCoreFlag stored(stage);
                 Catlass::Arch::CrossCoreWaitFlag(stored);
                 AscendC::SyncAll<true>();
-                if (coordinator) {
+                if (lane.coordinator) {
                     aclshmemx_signal_op(sync.Ready(stage), sequenceBase + 1, ACLSHMEM_SIGNAL_SET, rank);
                 }
-            } else if (notifier) {
+            } else if (lane.notifier) {
                 for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
                     SyncState::WaitChunk(stage);
-                    aclshmemx_signal_op(sync.Core(core, stage), sequenceBase + chunk + 1, ACLSHMEM_SIGNAL_SET, rank);
+                    if (core < SignalLayout::kInlineCores) {
+                        aclshmemx_signal_op(sync.Core(core, stage), sequenceBase + chunk + 1, ACLSHMEM_SIGNAL_SET, rank);
+                    } else {
+                        // Separate counters prevent a fast producer's later chunk from satisfying an earlier prefix.
+                        aclshmemx_signal_op(sync.Overflow(stage, chunk), 1, ACLSHMEM_SIGNAL_ADD, rank);
+                    }
                 }
-            } else if (coordinator) {
+            } else if (lane.coordinator) {
                 for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
                     const int32_t sequence = sequenceBase + chunk + 1;
-                    for (uint32_t producer = 0; producer < 32; ++producer)
+                    for (uint32_t producer = 0; producer < Min(cores, SignalLayout::kInlineCores); ++producer)
                         aclshmem_signal_wait_until(sync.Core(producer, stage), ACLSHMEM_CMP_GE, sequence);
+                    if (cores > SignalLayout::kInlineCores)
+                        aclshmem_signal_wait_until(sync.Overflow(stage, chunk), ACLSHMEM_CMP_GE,
+                                                   SignalLayout::OverflowTarget(round, cores));
                     aclshmemx_signal_op(sync.Ready(stage), sequence, ACLSHMEM_SIGNAL_SET, rank);
                 }
             }
-            if (coordinator) {
-                expected[stage] += schedule.GetExpectedReaders(round);
-                aclshmem_signal_wait_until(sync.Complete(stage), ACLSHMEM_CMP_GE, expected[stage]);
-            } else if (peerCount != 0) {
+            if (lane.peers != 0) {
                 AscendC::GlobalTensor<bfloat16_t> source;
                 source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.ptrSymmetric) +
                     (static_cast<uint64_t>(stage) * ranks + rank) * params.stageRows * columns);
                 uint32_t active = 0;
-                __gm__ int32_t* readyWords[cursorsPerLane];
-                for (uint32_t i = 0; i < peerCount; ++i) {
+                __gm__ int32_t* readyWords[CursorSlots];
+                for (uint32_t i = 0; i < lane.peers; ++i) {
                     cursors[i].BeginRound(round);
                     if (cursors[i].HasInput()) {
-                        readyWords[i] = static_cast<__gm__ int32_t*>(aclshmem_ptr(sync.Ready(stage), peers[i]));
+                        readyWords[i] = static_cast<__gm__ int32_t*>(aclshmem_ptr(sync.Ready(stage), lane.Peer(i)));
                         ++active;
                     }
                 }
                 while (active != 0) {
-                    for (uint32_t i = 0; i < peerCount; ++i) {
+                    for (uint32_t i = 0; i < lane.peers; ++i) {
                         auto& cursor = cursors[i];
                         if (!cursor.HasInput()) continue;
-                        const uint32_t peer = peers[i];
-                        const uint32_t next = cursor.NextNonEmptyChunk();
+                        const uint32_t peer = lane.Peer(i);
+                        const uint32_t next = cursor.NextNonEmptyChunk(params.problemShape);
                         const int32_t wanted = sequenceBase + next + 1;
                         // Readiness is nonnegative and monotonically increasing per stage.
                         // If several peers share this lane, take a snapshot and service
@@ -246,13 +239,13 @@ private:
                         const int32_t ready = aclshmem_signal_wait_until(readyWords[i], ACLSHMEM_CMP_GE,
                                                                          active == 1 ? wanted : 0);
                         if (ready < wanted) continue;
-                        const uint32_t prefix = selfOwner ? next + 1 : Min(chunks, static_cast<uint32_t>(ready) - sequenceBase);
-                        const auto transfer = cursor.AdvanceThroughChunk(prefix);
+                        const uint32_t prefix = lane.selfOwner ? next + 1 : Min(chunks, static_cast<uint32_t>(ready) - sequenceBase);
+                        const auto transfer = cursor.AdvanceThroughChunk(prefix, params.problemShape);
                         uint32_t offset = 0;
                         uint32_t rows = transfer.rows;
-                        if (selfOwner) {
+                        if (lane.selfOwner) {
                             const uint32_t perWorker = CeilDiv(rows, selfCores);
-                            offset = selfWorker * perWorker;
+                            offset = lane.selfWorker * perWorker;
                             rows = Min(perWorker, offset < rows ? rows - offset : 0U);
                         }
                         if (rows != 0) {
@@ -276,13 +269,17 @@ private:
                         }
                         if (!cursor.HasInput()) {
                             --active;
-                            if (!selfOwner || selfWorker == 0) {
+                            if (!lane.selfOwner || lane.selfWorker == 0) {
                                 aclshmemx_mte_quiet();
                                 aclshmemx_signal_op(sync.Complete(stage), 1, ACLSHMEM_SIGNAL_ADD, peer);
                             }
                         }
                     }
                 }
+            }
+            if (lane.coordinator) {
+                expected[stage] += schedule.GetExpectedReaders(round);
+                aclshmem_signal_wait_until(sync.Complete(stage), ACLSHMEM_CMP_GE, expected[stage]);
             }
             // Joins every local self worker as well as coordinator's remote
             // completion wait. Both subblocks must release each paired AIC.

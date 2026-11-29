@@ -31,8 +31,7 @@ public:
     CATLASS_DEVICE PeerChunkCursor(const ProblemShape& shape, uint32_t sourcePeer, uint32_t outputBase,
                                    uint32_t groupsPerRound, uint32_t chunkCount, uint32_t incomingGroups,
                                    uint32_t blockM = 256U)
-        : problemShape_(shape),
-          sourcePeer_(sourcePeer),
+        : sourcePeer_(sourcePeer),
           outputBase_(outputBase),
           groupsPerRound_(groupsPerRound),
           chunkCount_(chunkCount),
@@ -74,17 +73,17 @@ public:
 
     // Empty expert bands need no ready wait. Reading the immutable routing
     // counts is independent of the output-data ready protocol.
-    CATLASS_DEVICE uint32_t NextNonEmptyChunk()
+    CATLASS_DEVICE uint32_t NextNonEmptyChunk(const ProblemShape& shape)
     {
         if (!HasInput()) return chunkCount_;
-        LoadNonEmptyExpert();
+        LoadNonEmptyExpert(shape);
         if (expert_ >= expertCount_) return chunkCount_;
         return expert_ / expertsPerChunk_;
     }
 
     // endChunk is an exclusive, monotonically increasing ready-prefix length.
     // A single call may consume several adjacent ready chunks into one copy.
-    CATLASS_DEVICE ChunkTransfer AdvanceThroughChunk(uint32_t endChunk)
+    CATLASS_DEVICE ChunkTransfer AdvanceThroughChunk(uint32_t endChunk, const ProblemShape& shape)
     {
         const uint32_t stageBegin = stageRow_;
         const uint32_t outputBegin = outputBase_ + consumedRows_;
@@ -93,7 +92,7 @@ public:
         const uint32_t expertEnd = Min(expertCount_, endChunk * expertsPerChunk_);
 
         while (expert_ < expertEnd && remainingRoundGroups_ != 0U) {
-            LoadNonEmptyExpert();
+            LoadNonEmptyExpert(shape);
             if (expert_ >= expertEnd) break;
             const uint32_t availableGroups = expertGroups_ - consumedExpertGroups_;
             const uint32_t takeGroups = Min(remainingRoundGroups_, availableGroups);
@@ -118,10 +117,10 @@ public:
     }
 
 private:
-    CATLASS_DEVICE void LoadNonEmptyExpert()
+    CATLASS_DEVICE void LoadNonEmptyExpert(const ProblemShape& shape)
     {
         while (!expertLoaded_ && expert_ < expertCount_) {
-            expertTokens_ = problemShape_.localTokensPerExpert(sourcePeer_ * expertCount_ + expert_);
+            expertTokens_ = shape.localTokensPerExpert(sourcePeer_ * expertCount_ + expert_);
             expertGroups_ = CeilDiv(expertTokens_, blockM_);
             if (expertGroups_ != 0U) {
                 expertLoaded_ = true;
@@ -131,7 +130,6 @@ private:
         }
     }
 
-    ProblemShape problemShape_;
     uint32_t sourcePeer_{0U};
     uint32_t outputBase_{0U};
     uint32_t groupsPerRound_{0U};

@@ -68,6 +68,21 @@ def _aligned(value, alignment):
     return (value + alignment - 1) // alignment * alignment
 
 
+def _grouped_stage_rows(profile, n, world_size, aic_cores):
+    if profile["stage_rows"] or aic_cores is None or world_size is None:
+        return profile["stage_rows"]
+    blocks = aic_cores * profile["comm_interval"]
+    if blocks > UINT32_MAX or blocks % world_size:
+        raise ValueError("AI-core count * comm_interval must fit uint32 and be divisible by world_size")
+    if n is None:
+        return 0
+    n_tiles = (n + profile["n0"] - 1) // profile["n0"]
+    groups = blocks // world_size // n_tiles
+    if not groups:
+        raise ValueError("comm_interval is too small to cover one full N row of tiles")
+    return groups * profile["m0"]
+
+
 def validate_tiling(
     operator,
     tiling,
@@ -179,19 +194,7 @@ def validate_tiling(
             raise ValueError("workspace_stages must be 2 or 3")
         if m is not None and m > UINT32_MAX - result["m0"] + 1:
             raise ValueError("input rows overflow the target-order tiling scheduler")
-        if aic_cores is not None and world_size is not None:
-            if stage_rows == 0:
-                blocks = aic_cores * result["comm_interval"]
-                if blocks > UINT32_MAX:
-                    raise ValueError("AI-core count * comm_interval exceeds uint32")
-                if blocks % world_size:
-                    raise ValueError("AI-core count * comm_interval must be divisible by world_size")
-                if n is not None:
-                    n_loops = (n + result["n0"] - 1) // result["n0"]
-                    rank_tiles = blocks // world_size
-                    if rank_tiles < n_loops:
-                        raise ValueError("comm_interval is too small to cover one full N row of tiles")
-                    stage_rows = (rank_tiles // n_loops) * result["m0"]
+        stage_rows = _grouped_stage_rows(result, n, world_size, aic_cores)
         if world_size is not None and stage_rows:
             if stage_rows * world_size > UINT32_MAX:
                 raise ValueError("stage_rows * world_size exceeds uint32")
@@ -223,10 +226,12 @@ def _matched_large_ep(case):
     )
 
 
-def default_tiling(case):
+def default_tiling(case, *, aic_cores=None):
     """Express the existing native shape-specific fallback in searchable fields."""
     operator = case["operator"]
     m, n, k = (case["shape"][axis] for axis in ("m", "n", "k"))
+    if aic_cores is not None:
+        _integer("aic_cores", aic_cores)
     business = case["world_size"] == 8 and case["expert_num"] == 256
     export = case.get("output_all_to_allv", False)
     if _matched_large_ep(case):
@@ -290,7 +295,23 @@ def default_tiling(case):
         values[4] = min(values[4], capacity)
     else:
         raise ValueError("unsupported operator: {}".format(operator))
-    return dict(zip(TILING_FIELDS[operator], values))
+    profile = dict(zip(TILING_FIELDS[operator], values))
+    if aic_cores is not None:
+        world = case["world_size"]
+        profile["self_copy_cores"] = min(profile["self_copy_cores"], max(1, aic_cores - world + 1))
+        if operator == ALL_TO_ALLV:
+            profile["export_core_count"] = min(profile["export_core_count"], aic_cores)
+    if operator == GROUPED_MATMUL and aic_cores is not None and profile["stage_rows"] == 0:
+        try:
+            rows = _grouped_stage_rows(profile, n, case["world_size"], aic_cores)
+        except ValueError:
+            rows = 0
+        budget = case.get("workspace_bytes", WORKSPACE_BYTES)
+        if profile["workspace_stages"] == 3:
+            budget = min(budget, WORKSPACE_BYTES)
+        if not rows or rows * n * case["world_size"] * profile["workspace_stages"] * 2 > budget:
+            profile["stage_rows"] = profile["m0"]
+    return profile
 
 
 def candidate_id(tiling):
@@ -298,7 +319,7 @@ def candidate_id(tiling):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
-def default_search_space(case):
+def default_search_space(case, *, aic_cores=None):
     operator = case["operator"]
     if operator not in TILING_FIELDS:
         raise ValueError("unsupported operator: {}".format(operator))
@@ -326,7 +347,7 @@ def default_search_space(case):
         )
     else:
         # Only explicit search spaces expand the added physical dimensions.
-        baseline = default_tiling(case)
+        baseline = default_tiling(case, aic_cores=aic_cores)
         result.update(
             comm_interval=[1, 2, 4, 6, 8, 10, 12, 14, 16],
             local_copy_tile_rows=[1, 2, 4, 8, 16, 32, 64],
@@ -335,8 +356,8 @@ def default_search_space(case):
     return result
 
 
-def _space_for_case(case, space):
-    defaults = default_search_space(case)
+def _space_for_case(case, space, aic_cores):
+    defaults = default_search_space(case, aic_cores=aic_cores)
     if space is None:
         return defaults
     if not isinstance(space, Mapping):
@@ -399,9 +420,9 @@ def candidates_for_case(
     if max_candidates is not None:
         _integer("max_candidates", max_candidates)
     _integer("seed", seed, 0, (1 << 63) - 1)
-    dimensions = _space_for_case(case, space)
+    dimensions = _space_for_case(case, space, aic_cores)
     keys = list(dimensions)
-    baseline = default_tiling(case)
+    baseline = default_tiling(case, aic_cores=aic_cores)
     seen = set()
     candidates = []
 
@@ -426,12 +447,7 @@ def candidates_for_case(
             if aic_cores is not None:
                 effective["export_core_count"] = effective["export_core_count"] or aic_cores
         else:
-            if effective["stage_rows"] == 0 and aic_cores is not None:
-                # Only complete M groups reach the target-order schedulers.
-                n_loops = (case["shape"]["n"] + effective["n0"] - 1) // effective["n0"]
-                effective["stage_rows"] = effective["m0"] * (
-                    aic_cores * effective["comm_interval"] // case["world_size"] // n_loops
-                )
+            effective["stage_rows"] = _grouped_stage_rows(effective, case["shape"]["n"], case["world_size"], aic_cores)
             if effective["stage_rows"]:
                 effective.pop("comm_interval")  # Inactive when physical staging is known.
         identity = candidate_id(effective)

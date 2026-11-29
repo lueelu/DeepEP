@@ -43,7 +43,7 @@ def measure(call, profile, iterations, repeats, align, torch, npu, dist):
     return {"tiling": profile, "p50_us": median(samples), "max_rank_us_per_repeat": samples}
 
 
-def run_case(case, args, package, tiles, config, torch, npu, dist):
+def run_case(case, args, package, tiles, config, torch, npu, dist, aic_cores):
     from .framework.worker import prepare
 
     local, rank = int(os.environ["LOCAL_RANK"]), dist.get_rank()
@@ -51,12 +51,13 @@ def run_case(case, args, package, tiles, config, torch, npu, dist):
     op = tiles.ALL_TO_ALLV if case.operator == "alltoallv_gmm" else tiles.GROUPED_MATMUL
     spec = dict(operator=op, shape=shape, expert_num=case.local_experts * case.ep_size, world_size=case.ep_size,
                 output_all_to_allv=False, workspace_bytes=config.workspace_data_bytes)
-    cores = npu.get_device_properties(local).cube_core_num
-    universe = tiles.candidates_for_case(spec, strategy="exhaustive", max_candidates=None, aic_cores=cores)
-    candidates = universe if len(universe) <= args.candidates else tiles.candidates_for_case(
-        spec, max_candidates=args.candidates, seed=case.seed, aic_cores=cores)
-    if not candidates or candidates[0] != tiles.default_tiling(spec):
+    universe = tiles.candidates_for_case(spec, strategy="exhaustive", max_candidates=None, aic_cores=aic_cores)
+    if not universe or universe[0] != tiles.default_tiling(spec, aic_cores=aic_cores):
         raise RuntimeError(f"invalid default tiling for {spec}")
+    candidates = universe
+    if len(universe) > args.candidates:
+        candidates = tiles.candidates_for_case(spec, strategy="random", max_candidates=args.candidates,
+                                               seed=case.seed, aic_cores=aic_cores)
     call, _ = prepare(case, rank, package, torch, f"npu:{local}", cache_dir=args.reference_cache)
     try:
         if rank == 0:
@@ -107,7 +108,8 @@ def run_case(case, args, package, tiles, config, torch, npu, dist):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="fresh shared output directory")
-    parser.add_argument("--peak-tflops", type=float, required=True, help="per-card dense BF16 peak, e.g. 432")
+    parser.add_argument("--peak-tflops", type=float, required=True,
+                        help="per-card dense BF16 peak in TFLOPS (432 for the 32-core card, 486 for the 36-core card)")
     parser.add_argument("--candidates", type=int, default=512, help="quick-screen budget, including the fallback")
     parser.add_argument("--top", type=int, default=16, help="non-default finalists, in addition to fallback")
     parser.add_argument("--iterations", type=int, default=10)
@@ -131,6 +133,9 @@ def main():
     try:
         package = load_installed_ep_gmm_fused()
         tiles = importlib.import_module(package.__name__ + "._tiling")
+        aic_cores = npu.get_device_properties(local).cube_core_num
+        if type(aic_cores) is not int or aic_cores <= 0:
+            raise RuntimeError(f"invalid physical Cube core count: {aic_cores}")
         if dist.get_rank() == 0:
             args.output.mkdir(parents=True, exist_ok=True)
             with (args.output / "tune.claim").open("x") as claim:
@@ -143,7 +148,7 @@ def main():
             if os.environ.get("DEEPEP_LARGE_EP_PIPELINE_CHUNKS") == "0":
                 raise RuntimeError("DEEPEP_LARGE_EP_PIPELINE_CHUNKS=0 disables the reverse pipeline for this tune")
             for case in matched_cases(world):
-                row, picked = run_case(case, args, package, tiles, config, torch, npu, dist)
+                row, picked = run_case(case, args, package, tiles, config, torch, npu, dist, aic_cores)
                 measured.append(row)
                 selected.append(picked)
                 if dist.get_rank() == 0:
@@ -151,9 +156,9 @@ def main():
         if dist.get_rank() == 0:
             save_cases(args.output / "selected-cases.json", selected)
             (args.output / "tuning-summary.json").write_text(json.dumps(dict(
-                ep_size=world, metric="median_of_max_rank_npu_event_us_per_call",
+                ep_size=world, aic_cores_per_rank=aic_cores, metric="median_of_max_rank_npu_event_us_per_call",
                 accuracy_checked=False, cases=measured), indent=2) + "\n")
-            lines = [f"EP{world} NPU Event, {args.peak_tflops:g} peak TFLOPS/card, accuracy not checked.",
+            lines = [f"EP{world} NPU Event, {aic_cores} AIC/card, {args.peak_tflops:g} peak TFLOPS/card, accuracy not checked.",
                      "Operator           K     N   G    grid    final  default MFU   tuned MFU   delta pp   global TFLOPS   p50 ms"]
             for row in measured:
                 c = row["case"]

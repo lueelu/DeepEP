@@ -100,6 +100,9 @@ CPU 构建回归位于 `tests/runtime/test_ep_gmm_fused_build.py`，由根目录
 
 ## 初始化和调用
 
+同一 EP 组使用同型号 NPU。两个算子按本卡实际的 AIC 数分配 GEMM 和通信任务。
+例如，EP128 的 32 核卡按 32 核启动，36 核卡按 36 核启动。
+
 在 EP64/EP128 上，`torchrun` 的完整 WORLD 组会按每台机器连续分配的 rank 启用双 QP。
 其他启动器可用 `DEEPEP_UDMA_RANKS_PER_NODE` 显式指定每个节点的连续 rank 数，设为 0 可恢复原路径。
 所有 rank 应使用同一设置。启用后每个 rank 的对称工作区包含 512 MiB 数据和 4 KiB 控制区。

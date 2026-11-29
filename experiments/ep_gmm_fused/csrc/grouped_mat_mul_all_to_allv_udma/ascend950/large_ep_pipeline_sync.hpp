@@ -2,14 +2,10 @@
 #ifndef DEEPEP_LARGE_EP_PIPELINE_SYNC_HPP
 #define DEEPEP_LARGE_EP_PIPELINE_SYNC_HPP
 #include "large_ep_pipeline_launch.hpp"
+#include "large_ep_lane_plan.hpp"
 namespace deepep::ep_gmm_fused::LargeEpPipeline {
-// 400 MiB of data followed by the runtime's 4096-byte control reservation.
-// Single writer per core line; stages occupy separate words in that line.
+// Ready and Complete retain their fixed symmetric addresses on every rank.
 struct SyncState {
-    static constexpr uint32_t kCoreCount = 32;
-    static constexpr uint32_t kLineWords = 16;
-    static constexpr uint32_t kControlBytes = (kCoreCount + 4) * 64;
-    static_assert(kControlBytes <= 4096, "pipeline control reservation");
     __gm__ int32_t* control;
     CATLASS_DEVICE explicit SyncState(GM_ADDR syncMmadFinish)
         : control(reinterpret_cast<__gm__ int32_t*>(syncMmadFinish))
@@ -17,15 +13,19 @@ struct SyncState {
     }
     CATLASS_DEVICE __gm__ int32_t* Core(uint32_t core, uint32_t stage) const
     {
-        return control + core * kLineWords + stage;
+        return control + SignalLayout::CoreWord(core, stage);
     }
     CATLASS_DEVICE __gm__ int32_t* Ready(uint32_t stage) const
     {
-        return control + (kCoreCount + stage) * kLineWords;
+        return control + SignalLayout::ReadyWord(stage);
     }
     CATLASS_DEVICE __gm__ int32_t* Complete(uint32_t stage) const
     {
-        return control + (kCoreCount + 2 + stage) * kLineWords;
+        return control + SignalLayout::CompleteWord(stage);
+    }
+    CATLASS_DEVICE __gm__ int32_t* Overflow(uint32_t stage, uint32_t chunk) const
+    {
+        return control + SignalLayout::OverflowWord(stage, chunk);
     }
     // Mode4 4/5 target paired AIV0; stage releases use mode2 0/1.
     // CATLASS barriers8/9/10 and SyncAll<true> flag14 remain reserved.
