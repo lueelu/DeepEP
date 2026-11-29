@@ -49,7 +49,7 @@ __aicore__ inline void Send(const DispatchContext& ctx, const ubx::Workspace& me
     }
 }
 
-// Two ordinary-round rendezvous: all route publications/counts are complete
+// Two ordinary-round rendezvous: all route publications are complete
 // before payloads, and all consumers are finished before the next launch can
 // reuse a bank. Each peer/core owns a separate 512 B record. Control generation
 // parity is independent of the bank magic, which Combine also advances.
@@ -78,7 +78,7 @@ __aicore__ inline void Join(DispatchContext& ctx, const ubx::Workspace& mem,
 
 template <class Layout>
 __aicore__ inline __ubuf__ uint8_t* Scratch(__ubuf__ Layout* ub) {
-    // Count has retired before these phase-overlaid 256+ bytes are borrowed.
+    // The RDMA path uses this existing 256+ byte UB region only as scratch.
     return ub->workspace.phases.count.work;
 }
 
@@ -117,6 +117,75 @@ __aicore__ inline void PublishRoutes(DispatchContext& ctx, __ubuf__ Layout* ub,
             Write(ctx.view.peer_ptr(peer) + dst + ubx::kRouteFlag, scratch, 32U);
         }
     }
+}
+
+template <class Layout>
+__aicore__ inline uint32_t LoadRoutes(DispatchContext& ctx, __ubuf__ Layout* ub,
+                                     const ubx::Workspace& mem, uint32_t source) {
+    const uint32_t bank = uint32_t(ctx.window_offset / kEpServerDedupWindowBytes);
+    const uint32_t peer = ubx::RoutePeer(source, ctx.view.rank / 16U, ctx.view.rank % 16U / 4U);
+    auto* route = ctx.view.peer_ptr(peer) + mem.Route(bank, source);
+    auto* scratch = Scratch(ub);
+    Wait(route + ubx::kRouteFlag, scratch, ctx.ubx_epoch);
+    Read(scratch, route, 32U);
+    const uint32_t tokens = reinterpret_cast<__ubuf__ uint32_t*>(scratch)[0U];
+    EP_DEVICE_ASSERT(tokens > 0U && tokens <= Layout::kNumMaxTokensPerRank);
+    Read(reinterpret_cast<__ubuf__ uint8_t*>(ub->workspace.routes), route + ubx::kRouteData,
+         tokens * Layout::kNumTopk * 4U);
+    return tokens;
+}
+
+// Adapt UBX CountSource / dense receiver planning to the LL output ABI. Each
+// receiver owns disjoint source rows; only receiver0 assembles the prefix.
+// All planning exchanges are local GM writes after replicate4 route delivery.
+template <class Layout>
+__aicore__ inline void PlanCounts(DispatchContext& ctx, __ubuf__ Layout* ub,
+                                 const ubx::Workspace& mem) {
+    constexpr uint32_t ranks = Layout::kNumRanks;
+    constexpr uint32_t receivers = Layout::kNumVecCores / 2U;
+    constexpr uint32_t localExperts = Layout::kNumExperts / ranks;
+    static_assert(ubx::kRouteData + ranks * ubx::Align(localExperts * 4U, 32U) <= ubx::kRouteFlag,
+                  "local source counts fit the receiver-owned route slot");
+    static_assert(localExperts * 4U <= sizeof(ub->workspace.phases.count.histogram),
+                  "source histogram fits existing UB scratch");
+    const uint32_t receiver = ctx.core.index - receivers;
+    const uint32_t bank = uint32_t(ctx.window_offset / kEpServerDedupWindowBytes);
+    auto* local = ctx.view.local_ptr();
+    auto* scratch = Scratch(ub);
+    auto* counts = reinterpret_cast<__ubuf__ uint32_t*>(ub->workspace.phases.count.histogram);
+    for (uint32_t source = receiver; source < ranks; source += receivers) {
+        const uint32_t tokens = LoadRoutes(ctx, ub, mem, source);
+        ubx::CountSource(ub->workspace.routes, tokens, Layout::kNumTopk, ctx.view.rank, localExperts, counts);
+        count_ub::Sync<PIPE_S, PIPE_MTE3>();
+        Write(local + mem.PlanCount(bank, source, localExperts),
+              reinterpret_cast<__ubuf__ uint8_t*>(counts), localExperts * 4U);
+    }
+    // Empty source assignments also participate in the local planning barrier.
+    Flag(scratch, ctx.ubx_epoch);
+    Write(local + mem.PlanCountsReady(bank, receiver), scratch, 32U);
+    ctx.profile->Mark<11>();
+    if (receiver == 0U) {
+        for (uint32_t r = 0U; r < receivers; ++r)
+            Wait(local + mem.PlanCountsReady(bank, r), scratch, ctx.ubx_epoch);
+        ctx.profile->Mark<12>();
+        auto* prefix = ub->workspace.phases.count.dense;
+        auto* totals = ub->workspace.phases.count.expert_counts;
+        for (uint32_t source = 0U; source < ranks; ++source) {
+            Read(reinterpret_cast<__ubuf__ uint8_t*>(counts),
+                 local + mem.PlanCount(bank, source, localExperts), localExperts * 4U);
+            for (uint32_t e = 0U; e < localExperts; ++e) prefix[e * ranks + source] = counts[e];
+        }
+        ubx::BuildPrefix(prefix, totals, ranks, localExperts);
+        ctx.profile->Mark<13>();
+        count_ub::Sync<PIPE_S, PIPE_MTE3>();
+        Write(ctx.send_counts, reinterpret_cast<__ubuf__ uint8_t*>(prefix), Layout::kNumExperts * 4U);
+        Write(ctx.expert_token_nums, reinterpret_cast<__ubuf__ uint8_t*>(totals), localExperts * 8U);
+        Flag(scratch, ctx.ubx_epoch);
+        Write(local + mem.PlanPrefixReady(bank), scratch, 32U);
+    }
+    ctx.profile->Mark<14>();
+    Wait(local + mem.PlanPrefixReady(bank), scratch, ctx.ubx_epoch);
+    ctx.profile->Mark<15>();
 }
 
 template <class Layout>
@@ -238,14 +307,7 @@ __aicore__ inline void Relay(DispatchContext& ctx, __ubuf__ Layout* ub, const ub
     for (uint32_t source = 0U; source < mem.ranks; ++source) {
         if (source / 16U == host || source % 8U != ctx.view.rank % 8U) continue;
         if (owner++ % receivers != receiver) continue;
-        const uint32_t routePeer = ubx::RoutePeer(source, host, ctx.view.rank % 16U / 4U);
-        auto* route = ctx.view.peer_ptr(routePeer) + mem.Route(bank, source);
-        Wait(route + ubx::kRouteFlag, scratch, ctx.ubx_epoch);
-        Read(scratch, route, 32U);
-        const uint32_t tokens = reinterpret_cast<__ubuf__ uint32_t*>(scratch)[0U];
-        EP_DEVICE_ASSERT(tokens > 0U && tokens <= Layout::kNumMaxTokensPerRank);
-        Read(reinterpret_cast<__ubuf__ uint8_t*>(routes), route + ubx::kRouteData,
-             tokens * Layout::kNumTopk * 4U);
+        const uint32_t tokens = LoadRoutes(ctx, ub, mem, source);
         uint32_t cursor = 0U;
         while (cursor < tokens) {
             const auto pair = ubx::NextPair(routes, cursor, tokens, Layout::kNumTopk, localExperts, host, group);
@@ -271,25 +333,8 @@ __aicore__ inline void Run(DispatchContext& ctx, __ubuf__ Layout* ub) {
     Read(scratch, ctx.view.local_ptr() + uint64_t(ctx.core.index) * 512U + ubx::kEpochOffset, 32U);
     ctx.ubx_epoch = ubx::NextEpoch(reinterpret_cast<__ubuf__ uint32_t*>(scratch)[0U]);
 
-    CountPhaseState counts;
-    CountStageBegin<Layout>(ctx, counts);
     ctx.profile->Mark<4>(); ctx.profile->Mark<5>(); ctx.profile->Mark<6>();
-    CountSendCnt<Layout>(ctx, ub, counts);
     ctx.profile->Mark<7>();
-    if (ctx.core.index >= senders) {
-        ctx.profile->Mark<10>();
-        CountRecvCnt<Layout>(ctx, ub, counts);
-        ctx.profile->Mark<11>(); ctx.profile->Mark<12>();
-        CountCalcCumsum<Layout>(ctx, ub, counts);
-        ctx.profile->Mark<13>(); ctx.profile->Mark<14>();
-        CountCompleteCumsum<Layout>(ctx, ub, counts);
-        ctx.profile->Mark<15>();
-    }
-    // Count TX owns UB until its local writes and remote requests retire.
-    if (ctx.core.index >= senders) ctx.profile->Mark<16>();
-    asc_sync_pipe(PIPE_ALL);
-    if (ctx.retirement.Pending()) ctx.retirement.Finish(scratch);
-    if (ctx.core.index >= senders) ctx.profile->Mark<17>();
     if (ctx.core.index < senders) {
         ctx.profile->Mark<8>();
         PublishRoutes(ctx, ub, mem);
@@ -300,6 +345,9 @@ __aicore__ inline void Run(DispatchContext& ctx, __ubuf__ Layout* ub) {
         SendPayloads(ctx, ub, mem);
         ctx.profile->Mark<9>();
     } else {
+        ctx.profile->Mark<10>();
+        PlanCounts(ctx, ub, mem);
+        ctx.profile->Mark<16>(); ctx.profile->Mark<17>();
         ctx.profile->Mark<18>();
         Relay(ctx, ub, mem);
         ReceiverPhaseState receiver;
@@ -307,7 +355,7 @@ __aicore__ inline void Run(DispatchContext& ctx, __ubuf__ Layout* ub) {
         ctx.profile->Mark<19>();
     }
     ctx.profile->Mark<20>();
-    CountFinish<Layout>(ctx, counts);
+    asc_sync_pipe(PIPE_ALL);
     Join(ctx, mem, 1U, scratch);
     // Initial version deliberately skips zero without a wrap-time buffer clear.
     Flag(scratch, ctx.ubx_epoch);

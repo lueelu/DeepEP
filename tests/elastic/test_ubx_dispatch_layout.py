@@ -56,6 +56,20 @@ int main() {
                 }
                 assert(m.RouteTx(bank, 0) >= m.Route(bank, p - 1) + kRouteStride);
                 assert(m.RouteTx(bank, cores - 1) + kRouteStride <= m.controls);
+                // Receiver planning uses only receiver-owned route TX slots.
+                for (unsigned local : {1U, 3U, 1024U / p}) {
+                    assert(m.PlanPrefixReady(bank) >= m.RouteTx(bank, cores / 2 - 1) + kRouteStride);
+                    assert(m.PlanCount(bank, 0, local) >= m.PlanPrefixReady(bank) + 32);
+                    for (unsigned s = 0; s < p; ++s) {
+                        const auto address = m.PlanCount(bank, s, local);
+                        assert(address % 32 == 0);
+                        assert(address + local * 4 <= m.PlanCount(bank, s + 1, local));
+                    }
+                    assert(m.PlanCount(bank, p, local) <= m.PlanCountsReady(bank, 0));
+                    for (unsigned receiver = 0; receiver < cores / 2; ++receiver)
+                        assert(m.PlanCountsReady(bank, receiver) + 32 <=
+                               m.RouteTx(bank, cores / 2 + receiver) + kRouteStride);
+                }
                 // Reserve disjoint whole-token intervals at each physical rank.
                 std::map<unsigned, std::vector<std::pair<uint64_t, uint64_t>>> received;
                 for (unsigned s = 0; s < p; ++s) {
@@ -149,6 +163,92 @@ int main() {
 }
 """)
     binary = tmp_path / "ubx"
+    include = Path(__file__).resolve().parents[2] / "deep_ep" / "include"
+    subprocess.run([compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-I", str(include), str(source), "-o", str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+
+
+def test_ubx_route_counts_match_ll_output_order(tmp_path):
+    """Compare native planning helpers with independently sorted received rows."""
+    compiler = shutil.which("c++")
+    if not compiler:
+        pytest.skip("Requires a C++17 compiler")
+    source = tmp_path / "counts.cpp"
+    source.write_text(r"""
+#include <deep_ep/layout/ep/ubx_dispatch.hpp>
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <random>
+#include <tuple>
+#include <vector>
+using namespace deep_ep::ubx;
+int main() {
+    std::mt19937 rng(20261129);
+    for (unsigned ranks : {16U, 32U, 64U, 128U, 256U})
+    for (unsigned local : {1U, 3U, 1024U / ranks})
+    for (unsigned cores : {16U, 56U, 64U})
+    for (unsigned topk : {1U, 8U, 32U}) {
+        const Workspace mem(ranks, cores);
+        // Reuse the storage across changed routes/lengths and both banks.
+        std::vector<uint32_t> gm(mem.routeBankBytes / 4U, 0xdeadbeefU);
+        std::vector<uint32_t> counts(local + 2U, 0xabcdef01U);
+        std::vector<uint32_t> prefix(ranks * local + 2U, 0xabcdef01U);
+        std::vector<int64_t> totals(local + 2U, -7);
+        for (unsigned round = 0; round < 3; ++round) {
+            const unsigned rank = round == 0 ? 0U : (round == 1 ? ranks / 2U : ranks - 1U);
+            const unsigned bank = round % 2;
+            std::vector<std::vector<int32_t>> routes(ranks);
+            std::vector<std::tuple<unsigned, unsigned, unsigned>> rows;
+            for (unsigned s = 0; s < ranks; ++s) {
+                // B<M, odd tails, maximum B and unequal B across source ranks.
+                const unsigned n = s % 4 == 0 ? 256U : (s % 4 == 1 ? 32U : (s % 4 == 2 ? 7U : 1U));
+                routes[s].resize(n * topk);
+                for (unsigned i = 0; i < n * topk; ++i) {
+                    // General routes, hotspot, then a destination with no rows.
+                    const int32_t expert = round == 0 ? int32_t(rng() % (ranks * local)) :
+                        (round == 1 ? int32_t(rank * local + (i % local)) : int32_t(i % local));
+                    routes[s][i] = i % 19 == 0 ? -1 : expert;
+                    if (routes[s][i] >= 0 && unsigned(routes[s][i]) / local == rank)
+                        rows.emplace_back(unsigned(routes[s][i]) % local, s, i);
+                }
+            }
+            // Execute source ownership out of order; receivers without sources
+            // still have distinct ready slots (checked in the layout test).
+            std::vector<unsigned> owners(ranks, 0);
+            for (unsigned r = cores / 2; r-- > 0;)
+                for (unsigned s = r; s < ranks; s += cores / 2) {
+                    ++owners[s];
+                    CountSource(routes[s], unsigned(routes[s].size()) / topk, topk, rank, local, counts.data() + 1);
+                    const auto offset = (mem.PlanCount(bank, s, local) - mem.RouteTx(bank, cores / 2)) / 4;
+                    std::copy_n(counts.data() + 1, local, gm.data() + offset);
+                }
+            for (auto ownersForSource : owners) assert(ownersForSource == 1);
+            for (unsigned s = 0; s < ranks; ++s) {
+                const auto offset = (mem.PlanCount(bank, s, local) - mem.RouteTx(bank, cores / 2)) / 4;
+                for (unsigned e = 0; e < local; ++e) prefix[1 + e * ranks + s] = gm[offset + e];
+            }
+            BuildPrefix(prefix.data() + 1, totals.data() + 1, ranks, local);
+            std::sort(rows.begin(), rows.end());
+            size_t next = 0;
+            for (unsigned e = 0; e < local; ++e) {
+                const auto begin = next;
+                for (unsigned s = 0; s < ranks; ++s) {
+                    while (next < rows.size() && std::get<0>(rows[next]) == e && std::get<1>(rows[next]) == s) ++next;
+                    assert(prefix[1 + e * ranks + s] == next);
+                }
+                assert(totals[1 + e] == int64_t(next - begin));
+            }
+            assert(next == rows.size());
+            assert(counts.front() == 0xabcdef01U && counts.back() == 0xabcdef01U);
+            assert(prefix.front() == 0xabcdef01U && prefix.back() == 0xabcdef01U);
+            assert(totals.front() == -7 && totals.back() == -7);
+        }
+    }
+}
+""")
+    binary = tmp_path / "counts"
     include = Path(__file__).resolve().parents[2] / "deep_ep" / "include"
     subprocess.run([compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
                     "-I", str(include), str(source), "-o", str(binary)], check=True)

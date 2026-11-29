@@ -77,10 +77,50 @@ struct Workspace {
     __aicore__ constexpr uint64_t RouteTx(uint32_t bank, uint32_t core) const {
         return Route(bank, ranks + core);
     }
+    // Only sender cores publish routes. Receiver RouteTx slots hold the local
+    // source-count matrix and epoch flags; they never carry RDMA Count frames.
+    __aicore__ constexpr uint64_t PlanCount(uint32_t bank, uint32_t source, uint32_t localExperts) const {
+        return RouteTx(bank, cores / 2U) + kRouteData + uint64_t(source) * Align(localExperts * 4U, 32U);
+    }
+    __aicore__ constexpr uint64_t PlanCountsReady(uint32_t bank, uint32_t receiver) const {
+        return RouteTx(bank, cores / 2U + receiver) + kRouteFlag;
+    }
+    __aicore__ constexpr uint64_t PlanPrefixReady(uint32_t bank) const {
+        return RouteTx(bank, cores / 2U);
+    }
     __aicore__ constexpr uint64_t Control(uint32_t epoch, uint32_t phase, uint32_t record) const {
         return controls + ((epoch % 2U) * 2U + phase) * controlPhaseBytes + uint64_t(record) * 512U;
     }
 };
+
+// UBX receiver planning: derive this destination's histogram from one source's
+// replicated route table, including all top-k entries rather than packed pairs.
+template <class Routes, class Counts>
+__aicore__ inline void CountSource(const Routes& routes, uint32_t tokens, uint32_t topk,
+                                  uint32_t rank, uint32_t localExperts, Counts counts) {
+    for (uint32_t e = 0U; e < localExperts; ++e) counts[e] = 0U;
+    const uint32_t first = rank * localExperts;
+    for (uint32_t i = 0U; i < tokens * topk; ++i) {
+        const uint32_t expert = uint32_t(routes[i]);
+        if (expert >= first && expert - first < localExperts) ++counts[expert - first];
+    }
+}
+
+// Convert the expert-major/source-minor histogram to the original LL output
+// contract: inclusive global prefix plus non-cumulative int64 expert totals.
+template <class Counts, class Totals>
+__aicore__ inline void BuildPrefix(Counts counts, Totals totals, uint32_t ranks, uint32_t localExperts) {
+    uint32_t rows = 0U;
+    for (uint32_t expert = 0U; expert < localExperts; ++expert) {
+        const uint32_t begin = rows;
+        for (uint32_t source = 0U; source < ranks; ++source) {
+            const uint32_t index = expert * ranks + source;
+            rows += counts[index];
+            counts[index] = rows;
+        }
+        totals[expert] = int64_t(rows - begin);
+    }
+}
 
 // Pair adjacent source tokens in each contiguous hit run, as in TileXR. A miss
 // ends a run; packets never join tokens across a hole in the hit mask.

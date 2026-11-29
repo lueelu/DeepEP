@@ -2142,12 +2142,16 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
     __ubuf__ int32_t* const prefix_ = ub->workspace.phases.receiver.prefix;
     __ubuf__ float* const flags_ = ub->buffers.receiver.probe.flags;
 
-    // Count UB users are drained; the receiver section reuses that space.
+    // Planning UB users are drained; the receiver section reuses that space.
     st.receiver = ctx.core.index - recvCoreNum_;
     const uint32_t prefixBytes = math::align(experts_ * 4U, 32U);
     const auto& counts = layout_t::kCountLayout;
-    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(prefix_), reinterpret_cast<__gm__ uint8_t*>(ctx.view.local_ptr() + ctx.window_offset +
-        counts.cntOffset + counts.prefixOffset), 1U, prefixBytes, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, prefixBytes + 0U, math::align(prefixBytes, 32U) + 0U);
+    auto* prefixGM = ctx.ubx_epoch ? ctx.send_counts : ctx.view.local_ptr() + ctx.window_offset +
+        counts.cntOffset + counts.prefixOffset;
+    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(prefix_), prefixGM,
+        1U, prefixBytes, 0U, 0U, false,
+        ctx.ubx_epoch ? asc_load_l2_cache_mode::NOTALLOC_CLEAN : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+        prefixBytes, math::align(prefixBytes, 32U));
     asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
     if (profile) profile->Mark<30>();  // w30: receive_prefix_loaded_after_MTE2_S
