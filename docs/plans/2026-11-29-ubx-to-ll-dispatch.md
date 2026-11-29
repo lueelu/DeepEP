@@ -121,3 +121,11 @@ Relay保留批量Flag采样、就绪任务筛选、8槽预取及转发流水。R
 临时CPU检查复用来源API stub，检查规划模块及实际适配器：字段排列与112→128 B scale补齐、路由压缩、staging源保持、LL计数转换、分散输出行和relay单双包读取。临时驱动放在`/tmp`，不随仓库交付。独立review已检查地址、UB和事件生命周期，并记录第7节问题。
 
 设备侧仍使用原 `tests/elastic/test_ep_low_latency.py`，选择RDMA、两机各16rank、56AIV、FP8、H3584、TopK8、384专家及BS32/64/128；保留`--dispatch-only`。先确认编译和单轮精度，再做固定形状/固定路由的多轮及性能采样。不得将来源TileXR实测、旧LL基线或CPU检查当作本候选设备通过的证据。
+
+### CANN 编译阶段边界
+
+`3ab09f5` 的绿区 wheel 构建在 `deepep_kernel_ll_plain` 的 Combine 编译单元报错：它为复用 `RotateDispatchServerDedupMagic` 包含了完整 Dispatch，进而解析 UBX helper 签名中的 `AscendC::MicroAPI` 类型。修复将原函数原样移入 `impls/ep/magic.hpp`，Combine 仅包含此共享头；函数的 bank 翻转和事件顺序不变。
+
+Ascend950 的 `-xasc --npu-arch=dav-3510` 驱动存在 Host、Cube、Vector 编译阶段；绿区空输入宏探测表明，加入 `--cce-aicore-only` 仍保留 Cube/Vector，两者均有 `__CCE_AICORE__=310`。因此 Dispatch 的 UBX include 和调用使用 `__DAV_VEC__` 限定 Vector 阶段，不以 `__CCE_AICORE__==310` 区分核类型。普通 Dispatch 入口仍为 `core_ratio(0, 1)`，不改变启动方式。
+
+Host 回归检查实际预处理依赖图，确保 Combine 不再依赖 UBX 实现、Dispatch 的 Vector 阶段保留寄存器头而 Host/Cube 阶段排除它，并检查新共享头被打包。这些检查不替代目标 CANN wheel/JIT 编译；修复提交交由绿区重新构建，再执行同参数 32P 正确性和性能测试。本次不加入诊断插桩，不改 GID 或通信配置。

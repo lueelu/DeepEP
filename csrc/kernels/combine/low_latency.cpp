@@ -12,7 +12,7 @@
 #include "low_latency/combine_server_dedup_kernel.h"
 #include "low_latency/ep_memory_server_dedup_combine_tiling.h"
 #include "low_latency/ll_transport_tensor_compat.h"
-#include <deep_ep/impls/ep/dispatch.hpp>
+#include <deep_ep/impls/ep/magic.hpp>
 #include "low_latency/launch.hpp"
 
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_server_dedup_kernel(

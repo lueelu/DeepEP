@@ -5,6 +5,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from types import ModuleType
@@ -36,6 +37,7 @@ def test_bundle_ubx_device_headers(build, tmp_path):
     build.bundle_kernel_sources(destination, {"SHMEM_ROOT": str(tmp_path / "sdk")})
     for relative in (
         "deep_ep/impls/ep/ubx_dispatch.hpp",
+        "deep_ep/impls/ep/magic.hpp",
         "deep_ep/impls/ep/ubx_native/receiver_engine.h",
         "deep_ep/impls/ep/ubx_native/vector_sender_plan.h",
         "deep_ep/impls/ep/ubx_native/sync.hpp",
@@ -43,6 +45,41 @@ def test_bundle_ubx_device_headers(build, tmp_path):
         assert (destination / "include" / relative).read_bytes() == (
             ROOT / "deep_ep/include" / relative
         ).read_bytes()
+
+
+def test_combine_aot_does_not_import_dispatch_vector_implementation():
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++ preprocessor is unavailable")
+    # Inspect the compiler's include graph without requiring the CANN SDK.
+    # Combine's fat-object build needs shared bank control, not the JIT-only
+    # Dispatch implementation with AIV register types in function signatures.
+    result = subprocess.run(
+        [compiler, "-MM", "-MG", "-DCATLASS_ARCH=3510", "-DDEEPEP_LL_RDMA=1",
+         "-I", str(ROOT / "deep_ep/include"), "-I", str(ROOT / "csrc"),
+         str(ROOT / "csrc/kernels/combine/low_latency.cpp")],
+        check=True, capture_output=True, text=True,
+    )
+    dependencies = result.stdout.replace("\\\n", " ").split()
+    assert str(ROOT / "deep_ep/include/deep_ep/impls/ep/magic.hpp") in dependencies
+    assert str(ROOT / "deep_ep/include/deep_ep/impls/ep/dispatch.hpp") not in dependencies
+    assert not any("/ubx_native/" in path for path in dependencies)
+
+
+@pytest.mark.parametrize("stage", ["__NPU_HOST__", "__DAV_CUBE__", "__DAV_VEC__"])
+def test_dispatch_register_headers_are_vector_only(tmp_path, stage):
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++ preprocessor is unavailable")
+    source = tmp_path / "dispatch.cpp"
+    source.write_text("#include <deep_ep/impls/ep/dispatch.hpp>\n")
+    result = subprocess.run(
+        [compiler, "-MM", "-MG", "-DCATLASS_ARCH=3510", "-DDEEPEP_LL_RDMA=1",
+         f"-D{stage}=1", "-I", str(ROOT / "deep_ep/include"),
+         "-I", str(ROOT / "csrc"), str(source)],
+        check=True, capture_output=True, text=True,
+    )
+    assert ("/ubx_native/register_scan.h" in result.stdout) == (stage == "__DAV_VEC__")
 
 
 def test_native_topology_manifest_and_direct_source_paths():

@@ -16,6 +16,7 @@
 #include <deep_ep/comm/transport.hpp>
 #include <deep_ep/layout/ep/token.hpp>
 #include <deep_ep/layout/ep/workspace.hpp>
+#include <deep_ep/impls/ep/magic.hpp>
 #include <deep_ep/layout/ep/diagnostics.hpp>
 #include <deep_ep/comm/device_profile.hpp>
 #include <kernels/common/ep_packet_receive_layout.h>
@@ -35,26 +36,6 @@ namespace PacketReceiveLayout = DispatchDedup::PacketReceiveLayout;
 
 namespace deep_ep {
 using comm::TransportView;
-// Each core owns one local 512B magic slot. Retire its 32B scratch before Counts uses UB0.
-__aicore__ inline uint32_t RotateDispatchServerDedupMagic(const TransportView& view, uint32_t core)
-{
-    auto* state = reinterpret_cast<__ubuf__ uint32_t*>(uint64_t(0U));
-    auto* slot = view.local_ptr() + uint64_t(core) * kEpServerDedupMagicStride;
-    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(state), reinterpret_cast<__gm__ uint8_t*>(slot), 1U, 32U, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 32U + 0U, math::align(32U, 32U) + 0U);
-    asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
-    asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
-    const uint32_t magic = state[0] ? 0U : 1U;
-    state[0] = magic;
-    asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID0);
-    asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
-    asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(slot), reinterpret_cast<__ubuf__ uint8_t*>(state), 1U, 32U, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 32U + 0U, math::align(32U, 32U) + 0U);
-    asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
-    asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
-    return magic;
-}
-}  // namespace DispatchDedup
-
-namespace deep_ep {
 __aicore__ inline uint32_t ServerDedupWireOffset(uint32_t logical)
 {
     return logical + logical / 480U * 32U;
@@ -2258,7 +2239,11 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
 }
 }  // namespace DispatchDedup
 
+// The Ascend driver also parses Host/Cube stages, even for an AIV entry.
+// UBX helper signatures contain MicroAPI register types available to AIV only.
+#if defined(__DAV_VEC__)
 #include <deep_ep/impls/ep/ubx_dispatch.hpp>
+#endif
 
 namespace deep_ep {
 
@@ -2386,7 +2371,9 @@ __aicore__ inline void dispatch_body(
     context.core = core;
 
     if constexpr (kRdma) {
+#if defined(__DAV_VEC__)
         ubx_dispatch::Run<ub_layout_t>(context, ub);
+#endif
         profile_state.Finish(uint32_t(rank_idx), kNumRanks, uint32_t(num_tokens));
         return;
     }
