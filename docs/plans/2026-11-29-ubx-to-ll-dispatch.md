@@ -116,6 +116,8 @@ Relay保留批量Flag采样、就绪任务筛选、8槽预取及转发流水。R
 
 ## 8. 验证和设备交付
 
+绿区已验证精确提交 `dcd2752567d0b6611ce43ba4802f639b2f3b4b82`：普通 wheel 构建、两机安装、JIT 编译及 BS32/EP32 Dispatch 正确性和性能均通过。完整配置、产物和范围见本节末尾；此结果不覆盖 Combine 或其他 shape/route。
+
 已有Host布局检查覆盖UBX源组/host slice、原expert/source/token索引、路由副本、双bank及控制区/staging不重叠、单双包区间和OwnedTasks归属、epoch边界和形状准入。现有LL Host/ST契约回归继续执行；打包回归检查迁入`.h`和已有`.hpp`均被包含。
 
 临时CPU检查复用来源API stub，检查规划模块及实际适配器：字段排列与112→128 B scale补齐、路由压缩、staging源保持、LL计数转换、分散输出行和relay单双包读取。临时驱动放在`/tmp`，不随仓库交付。独立review已检查地址、UB和事件生命周期，并记录第7节问题。
@@ -132,9 +134,9 @@ Relay保留批量Flag采样、就绪任务筛选、8槽预取及转发流水。R
 
 Host 回归检查实际预处理依赖图，确保 Combine 不再依赖 UBX 实现，并检查新共享头被打包。这些检查不替代目标 CANN wheel/JIT 编译。本次不加入诊断插桩，不改 GID 或通信配置。
 
-2026-11-29 绿区回传：`.83` 对精确提交 `31a9644a669858c2dfbe83d9b72964fb732f76d6` 的普通 wheel 构建成功，`build_exit_code=0`，`DEEPEP_LL_REFERENCE_PROFILE=OFF`，仍使用 T101 SDK 和原 SHMEM。产物为 `wheels-31a9644a6698/ascend_deepep-0.1.0.dev5-cp311-cp311-linux_x86_64.whl`，SHA256 为 `ed63badc1c86531a0320ce3b3a2aa0ac18922655334aa701d4123c36c6334ba9`。这证明本次 AOT/wheel 构建修复通过；该 wheel 尚未安装，未启动 Dispatch JIT 或 32P/NPU 测试。
+2026-11-29 绿区回传：`.83` 对精确提交 `31a9644a669858c2dfbe83d9b72964fb732f76d6` 的普通 wheel 构建成功，`build_exit_code=0`，`DEEPEP_LL_REFERENCE_PROFILE=OFF`，仍使用 T101 SDK 和原 SHMEM。产物为 `wheels-31a9644a6698/ascend_deepep-0.1.0.dev5-cp311-cp311-linux_x86_64.whl`，SHA256 为 `ed63badc1c86531a0320ce3b3a2aa0ac18922655334aa701d4123c36c6334ba9`。该次回执仅证明 AOT/wheel 构建修复通过，当时尚未安装或启动 Dispatch JIT、32P/NPU 测试。
 
-未提交的 `DataCopy`、`DataCopyGather`、`DataCopyScatter` 改名已撤回，保留上述实测提交的原调用。旧名兼容包装的只读取证尚无结果，不据此宣称接口缺失，也不以 wheel 构建成功推断 JIT 模板实例化通过。下一步安装、JIT 和设备测试需由验证会话按用户后续授权执行。
+未提交的 `DataCopy`、`DataCopyGather`、`DataCopyScatter` 改名已撤回，保留原调用。此前旧名兼容包装的只读取证没有返回结果，不能据此宣称接口缺失，也不能以 wheel 构建成功推断 JIT 模板实例化通过。最终 `dcd2752` 保留这些原调用并完成了下述真实 JIT 和设备验证。
 
 ### DeepJIT 依赖解析修复
 
@@ -142,10 +144,39 @@ Host 回归检查实际预处理依赖图，确保 Combine 不再依赖 UBX 实�
 
 已核对锁定版本 `65f513952b8771408a19202f65e36398522db6db` 的 `utils/parser.hpp`：解析器先拒绝双引号 include，再按配置的 `deep_ep/` 前缀递归读取和计算依赖指纹。UBX 内部头统一改为 `<deep_ep/impls/ep/ubx_native/...>`，外部 CANN 头使用 `<kernel_operator.h>`，共修改 35 处 include。不能只将内部 basename 改为角括号，否则它既不能从现有 include 根目录定位，也不会被 `deep_ep/` 前缀纳入依赖追踪。
 
-Host 回归使用锁定版本的原始 Parser，检查打包后的完整 Dispatch 依赖链、其余迁入头的解析，以及修改深层 `register_scan.h` 后入口依赖指纹的变化。测试仅替换诊断和摘要输出组件，以便不依赖 CANN、libdwfl 或 `std::format`；未改动 Parser，未模拟设备编译。本地先复现原错误，再验证 include 修复；目标 CANN JIT、32P 正确性和性能仍由绿区复测。
+Host 回归使用锁定版本的原始 Parser，检查打包后的完整 Dispatch 依赖链、其余迁入头的解析，以及修改深层 `register_scan.h` 后入口依赖指纹的变化。测试仅替换诊断和摘要输出组件，以便不依赖 CANN、libdwfl 或 `std::format`；未改动 Parser，未模拟设备编译。本地先复现原错误，再验证 include 修复；后续目标 CANN JIT、32P 正确性和性能由绿区执行。
 
 ### UBX 入口的 UB 地址空间
 
 绿区对 `398d06a` 的普通 wheel 构建和两机安装成功，quoted-include 错误消失。首次 Dispatch 进入真实设备 C++ 编译后，`Run<ub_layout_t>(context, ub)` 报地址空间不匹配：调用方传入 `__ubuf__ ub_layout_t*`，UBX 入口却声明普通 `Layout*`。入口形参补为 `__ubuf__ Layout*`，与现有 LL 阶段函数的 UB 参数约定一致；不添加地址空间强转，不修改函数体或 API 调用。
 
-该次编译未进入算子执行或性能采样。地址空间修复的设备编译、32P 正确性和性能结果仍待绿区验证，Host 检查不能代替 CANN 地址空间类型检查。
+`398d06a` 该次编译未进入算子执行或性能采样；地址空间修复后的 `dcd2752` 已通过下述绿区验证。Host 检查本身不能代替 CANN 地址空间类型检查。
+
+### BS32/EP32 最终绿区实测记录
+
+以下结果来自验证会话回传的 CrossZone 任务 `dcd2752-ep32-perf`、iteration 1，状态 **PASS**。实测源码为 `dcd2752567d0b6611ce43ba4802f639b2f3b4b82`。普通 wheel 构建、两机安装、JIT 编译、32P Dispatch 正确性及性能采样均成功；两机 launcher 均 exit 0，各有 16 份 loaded-rank audit。未启用 profile 诊断，保留原寄存器 API 调用。
+
+两节点各 16 rank，BS32、M32、H3584、TopK8、384 专家，FP8 输入、int32 scale，`route=normal`、`seed=20261128`。测试参数为 `--do-cpu-sync 0 --dispatch-only --correctness-repeats 1 --warmup 10 --num-iters 100 --perf-tail 50`；统计 32 rank × 50 个尾部样本，共 1600 个 `kernel_duration_us` 样本。
+
+| 指标 | 耗时（μs） |
+| --- | ---: |
+| Mean | 42.705241875 |
+| P50 | 42.573 |
+| P90 | 52.1772 |
+| P99 | 53.60633 |
+| 最大 rank mean（rank 18） | 42.8292 |
+| 最小 rank mean（rank 16） | 42.31986 |
+
+相对 `83e4ce0` 的 394.2711925 μs，当前整体迁移版本约加速 **9.23 倍**、耗时降低 **89.2%**；相对此前 `lueelu@433ecd2` 的 39.717256875 μs，耗时高约 **7.5%**。这些对比来自绿区回传的历史基线，不是本次重新运行基线的结果。整体收益不能归因于最后一行地址空间修复，该修复解决的是编译阻塞。
+
+可追溯信息：
+
+- route SHA256：`06c289d08a9baa2c92ede587578a66862c25ab2fdddb836c5837d3bca95fda25`。
+- wheel SHA256：`b917c2523df4017f16480d4df9a236b5d23ad4c5e82780a46fddcd3e744130a2`。
+- dispatch 缓存键：`fbfe7d50f054658bc4265ffb6d96f988`。
+- `.83`：已授权本地 GID 常量为 2，新缓存 `jit-cache-dcd2752567d0-gid2`；binary SHA256 为 `65567633de4d141ff06540d4654e08c2dadf2b1a8ebbe320ab71adcd4a6722bb`。
+- `.86`：已授权本地 GID 常量为 1，新缓存 `jit-cache-dcd2752567d0-gid1`；binary SHA256 为 `db64711f08e06532b32ac5e8cc9ddbbc48e8c420e8bcf4ab49c3ded2dda1fea2`。
+- 绿区 BASE：`/root/cross-zone/f64d4494-df67-4390-94f1-cee9a1436f69/latest-a83011cb7e8a`；run 相对路径：`results/ubx_bs32_ep32_dcd2752_perf_16`。
+- CrossZone script SHA：`5a0e33c9a5c3b75afa0b53aea7a8a5ddb428d606`。
+
+通过范围仅限上述 Dispatch 配置。Combine、其他 shape/route、逐轮变化路由及第 7 节已列明的 epoch/Flag 复用边界均未因此得到验证。
