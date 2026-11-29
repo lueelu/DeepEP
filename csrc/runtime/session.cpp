@@ -4,6 +4,7 @@
 #ifdef DEEPEP_LL_RDMA
 #include "runtime/ll_core_config.hpp"
 #include <deep_ep/common/compiled.hpp>
+#include <deep_ep/layout/ep/ubx_dispatch.hpp>
 #include "runtime/ll_rdma_qp_config.hpp"
 #endif
 #include <cstring>
@@ -179,7 +180,12 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             staging_bytes = (used_staging + alignment - 1U) / alignment * alignment;
     }
 #endif
-    const uint64_t allocation_bytes = workspace_bytes + staging_bytes;
+    uint64_t allocation_bytes = workspace_bytes + staging_bytes;
+#ifdef DEEPEP_LL_RDMA
+    // Keep the original two LL windows and Combine staging at their old offsets.
+    // UBX dispatch owns full-round packing, landing and route banks in this heap.
+    if (ll_rdma_) allocation_bytes = deep_ep::ubx::Workspace(uint32_t(size), ll_rdma_qps_).bytes;
+#endif
     attr.local_mem_size = allocation_bytes;
     if (!mpi) {
         std::memcpy(attr.ip_port, endpoint.c_str(), endpoint.size() + 1);

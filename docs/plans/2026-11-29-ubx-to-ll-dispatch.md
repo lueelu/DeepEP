@@ -1,0 +1,217 @@
+# TileXR UBX Dispatch 迁移至 DeepEP LL Dispatch
+
+日期：2026-11-29。状态：已接入首版代码，进行代码 review 和 Host 检查。按用户安排，本机不执行 CANN 编译或 NPU 测试，由用户在另一环境拉取候选代码验证。本文同时记录已确认方案、实际实现和后续工作。
+
+## 1. 本轮范围
+
+目标仓库为 `/users/hzy/workspace/DeepEP`。在原 LL **RDMA/RoCE Dispatch** 调用链中采用 UBX 通信方案，包括 RDMA 模式下 EP16 的纯机内情况。公开 `ElasticBuffer.dispatch()`、现有 LL 测试入口和 SHMEM 通信域保持不变，不新增后端选项或独立初始化。
+
+已确认的实现选择：
+
+- 覆盖公开 LL 原准入范围：EP16/32/64/128/256、`0<B<=M<=256`、native top-k 上限32，以及原 shape、UB、工作区检查允许的 BF16/FP8 配置。ST 的 K 上限16不等同于公开接口上限。FP8 scales 保持 FP32/INT32 位模式。
+- 复用原 EP group/显式 rank-world、bootstrap endpoint、rank 顺序、SHMEM Session、机内映射、ROCE QP/MR。直接扩大同一 Session 的分配和注册范围，不建立 TileXR communicator、第二套 SHMEM 或自管 QP。
+- 底层 RDMA API/SGE 由另一位同事适配。本版先把 token 经 GM → UB → GM 整理成连续包，再调用原 `comm::Put/Quiet`，即 `aclshmemx_roce_qp_put_nbi/quiet`。
+- 为整轮密排数据、落点和路由预留空间，不做容量不足回退、有界槽池或逐包信用流控。后续 SGE 优化不作为本版交付前置条件。
+- 沿用 LL 双 buffer；新增区域同样有两份 bank。bank 来自原0/1 magic，包 Flag 使用独立32位 Dispatch epoch。
+- epoch 采用 `1→…→FFFFFFFF→1`，跳过0。首版不做回绕清理，接受稀疏旧 Flag 与新周期同值的已知风险，后续补齐。
+- **Combine metadata 本轮完全延期。** 保留原五个 Tensor 的分配、形状及 handle 字段，kernel 不写入、不清零、不放置0值占位；Combine 不添加拒绝逻辑。五个字段为 `token_type`、`destination_index`、`relay_read_index`、`source_mask`、`source_weights`。本分支只验证 Dispatch，不执行 Combine 或 round-trip；最终版本须结合 Combine 方案补全。
+- `send_counts`、专家计数、Dispatch payload/scales 和原有效行布局仍需生成。原 Python 返回 `(recv_x, None, None, handle, event)` 不变。
+- 不再划分多模块验收检查点。本轮做集成代码开发和 review，设备编译、精度及性能由用户另一环境执行。
+
+现有 `mte` 后端、HT、Direct 和 Combine 实现不因本次迁移改变。新 RDMA Dispatch handle 中的五个回传表内容未定义，不能将“未修改 Combine”表述为“新 Dispatch 已兼容 Combine”。
+
+## 2. 基线与证据
+
+| 用途 | 仓库/分支 | 基线提交 |
+| --- | --- | --- |
+| 目标 | `lueelu/DeepEP:feat/roce-support` | `433ecd2a25a34c82fd4f77668c4f722dace03cfe` |
+| 算法来源 | `LingquLab/TileXR:UBX-dispatch-rdma-dual-landing` | `443c0696a4b27c97e09994a89e50227ac08d6ee2` |
+| 参考 | `Choasp/DeepEP:feat/ubx-ep32-native-dispatch` | `8b56c85ab0ec85f254f8f3f490bf4a7098825ed7` |
+
+主要文件：
+
+- [公开入口及 handle](../../deep_ep/backends/mesh_clos/elastic.py)、[RDMA 适配](../../deep_ep/backends/ubx/elastic.py)、[Session](../../csrc/runtime/session.cpp)。
+- [native 绑定](../../csrc/ops/low_latency.cpp)、[Host/JIT](../../csrc/kernels/ep/dispatch.hpp)、[原 LL 设备入口](../../deep_ep/include/deep_ep/impls/ep/dispatch.hpp)。
+- [新增共享布局](../../deep_ep/include/deep_ep/layout/ep/ubx_dispatch.hpp)、[新增 UBX 调度](../../deep_ep/include/deep_ep/impls/ep/ubx_dispatch.hpp)、[原传输](../../deep_ep/include/deep_ep/comm/transport.hpp)。
+- [原 LL ST](../../tests/elastic/test_ep_low_latency.py)、[新增 Host 布局测试](../../tests/elastic/test_ubx_dispatch_layout.py)。
+- [来源入口](../../../TileXR-UBX/dispatch/dispatch-release/kernel/dispatch.cpp)、[来源 VectorEpoch](../../../TileXR-UBX/dispatch/dispatch-release/include/ubx/vector_epoch.h)。
+
+目标硬件为现有构建支持的 Ascend950。来源 CANN 版本不能替代目标环境的版本确认。本机没有 CANN 编译器或 NPU，因此以下设备同步、缓存和性能结论仍需要硬件证据。
+
+## 3. 调用链与职责
+
+```text
+原 LL ST / 模型调用
+  → ElasticBuffer.dispatch / _dispatch_low_latency
+  → 原 native dispatch_low_latency
+  → 原 dispatch_jit / dispatch_body
+      kRdma=true  → ubx_dispatch::Run
+      kRdma=false → 原 MTE 实现
+  → 原输出 Tensor、handle、事件
+```
+
+无需修改 Python/native 参数、`CommArgs`、176 B `DispatchArgs` 或 SuperKernel 参数布局。Host 和 device 都从共享 `ubx::Workspace(P, cores)` 计算新增区域。P 和活跃核数已由 Session 固定，原参数中的 SHMEM 基址足以定位新区域；不再按早期计划增加 `reservedAddresses[2]` 或布局描述 Tensor。
+
+`Session` 扩大实际分配、SHMEM 注册和初始化清零的长度。公开容量仍为8 GiB，原两个4 GiB window、额外2 MiB尾部和旧 `ll_rdma_stage` 的偏移不变。新增地址由独立区域边界检查覆盖，原 LL 最终接收仍使用原 `comm::Check`。
+
+## 4. 通信与数据格式
+
+### 4.1 UBX 路由
+
+物理主机按当前 Session 的每机16 rank 约定解释，不能另行推断物理连通性。
+
+- 每个远端主机分两个8-rank payload组。源 `s` 发往 `(host, group)` 的落点为 `host*16 + group*8 + s%8`。
+- 一个 token 命中同一 payload组内多个专家只传输一份跨机 payload；命中两组则各一份。多主机逐一遍历。
+- **只合并连续命中段内相邻的两个源 token。** 不跨未命中的 token 配对。奇数尾包单独发送。
+- 原 int32 `[B,K]` 路由采用 replicate4：每台主机四个4-rank组中的副本落点为 `host*16 + replica*4 + s%4`。中转核通过现有机内映射读取所在4-rank组的副本。
+- 同机来源直接经 MTE 投递到最终专家暂存行；远端来源在8-rank落点读取紧凑包，再经 MTE 投递给该组内所有命中专家。
+- 最终暂存行继续调用 `DispatchServerDedupDispatchOffset`。同一专家在路由中的先前出现次数给出 q，原计数前缀和 `RecvStage` 决定公开输出行。
+
+### 4.2 密排与到达标记
+
+令 `F = data.headerPayloadOffset`，它包含 hidden、FP8 scales 及原对齐范围，不包含 Combine header。
+
+| 区域 | 本轮格式 |
+| --- | --- |
+| 第一跳密排包 | 连续1或2个 F 字节 token，紧随32 B epoch Flag |
+| 第一跳固定完成标记 | 每个256 KiB预留槽最后32 B；与正文及动态包尾分离 |
+| 路由记录 | 32 B头保存 B；原 int32路由从+32开始；33 KiB记录末尾固定32 B Flag |
+| LL 最终暂存 | 沿用原512 B分片，每片480 B数据+32 B Flag |
+| Flag | 8个相同 uint32 epoch，逐字全等才就绪 |
+
+发送核逐 token 将原 GM 的 hidden/scales 读入现有 UB hidden槽，再写入注册过的密排 GM。无需两个完整 token 同驻 UB，也不将普通输入 Tensor 直接交给 NIC。原 LL UB 容量检查和最大单包限制继续生效；两 token 加标记能放入256 KiB预留槽。
+
+第一跳发送顺序：
+
+1. GM → UB → GM 构造完整紧凑正文、包尾和固定完成标记，等待 MTE3完成。
+2. 连续 `Put` 正文及包尾，执行 `Quiet`。
+3. 再用连续 `Put/Quiet` 发布固定完成标记。
+4. 中转核先等固定完成标记，再核对本轮动态包尾，随后读取正文。
+
+固定完成标记解决正常轮次中 H/dtype/单双包变化导致包尾位置落在旧 payload 内的问题；不是回绕清理的替代方案。路由同样先发正文并 quiet，再发布固定 Flag。最终 MTE 投递分两次写：先写所有480 B数据片并等待完成，再发布所有32 B Flag。接收端采用现有不分配缓存的读方式并等待相应 MTE事件。
+
+SDK scratch 复用已经退役的 count工作区，每次 put之后 quiet，再允许下一次使用。没有多 SGE、自管 SQ/CQ、WQE 编码或独立 QP。初版调度强调完成顺序，不承诺达到来源的流水重叠或性能。
+
+### 4.3 核角色与完整轮次
+
+沿用 Session 固定的16至64合法偶数活跃核，前半发送，后半先中转再最终接收：
+
+1. 每核读取独立 epoch，执行原 CountSendCnt；接收半核计算并发布原计数前缀与专家计数。
+2. 排空本核 Count写入和未完成请求，发送半核发布路由。
+3. 全核及全rank执行准备 rendezvous，确认所有计数和路由可用。
+4. 发送半核执行同机发送、密排和远端发送；接收半核按源rank分摊中转，完成后进入原接收任务循环。
+5. 所有最终 payload/scales 写入输出，原接收 Flag按原规则清理，执行完成 rendezvous。
+6. 各核写回自己的 epoch，然后返回原启动入口。
+
+两个 rendezvous 均在同一 Dispatch kernel 内，使用原 MTE/连续 RDMA接口。每核有独立512 B到达记录；core0等本地各核到齐，向各rank发送一个本rank记录，再等待所有rank并释放本地各核。发送和中转都只写整轮独占槽，不等待逐包消费确认，因此中转完成后才最终接收不会阻塞发送者。
+
+准备阶段包含空任务，完成阶段保证远端落点已被消费且最终输出写回完成。`Quiet`只证明发送完成，不能单独替代后者。QP仍按原物理 AIV编号使用；core0发布 rendezvous 时本核之前的发送均已 quiet。
+
+## 5. 双 buffer 与空间预算
+
+原 bank magic 保留在 **window0 内的固定32 KiB前缀**，不是与两块 window 并列的第三块分配：
+
+```text
+SHMEM base + core_id * 512，固定地址，不加 window_offset
+  +0  ... +31  原0/1 magic，Dispatch/Combine按原规则更新
+  +32 ... +63  新32位 Dispatch epoch，重复8份，仅 Dispatch更新
+  +64 ... +511 保留
+```
+
+原 magic恰好每个参与核每轮翻转一次。`bank = window_offset / 4 GiB` 同时选择原计数/最终接收window和新增 pack/landing/route bank；不由 Host在graph捕获时固定。两组payload落点与两轮ping-pong bank是不同维度。
+
+同一 Session 的空间顺序：
+
+```text
+原8 GiB双window + 原2 MiB尾部 + 原LL RDMA staging
+pack[0], pack[1]
+landing[0], landing[1]
+route[0], route[1]
+控制记录：epoch奇偶 × 准备/完成 两个阶段
+```
+
+每个 pack bank按 `(P/16-1)*2*256*256 KiB` 预留；landing bank同大小，用于本rank负责的每个远端主机的两个源rank。单个包按第一 token编号定位，完整轮次内不回收。EP16不分配跨机pack/landing空间。
+
+每个 route bank按 `(P+cores)*33 KiB` 预留，包含每个源rank记录及每发送核的注册发送源。控制阶段按 `(cores+P+2)*512 B` 预留，共4份。区域按2 MiB对齐（控制记录保持512 B隔离）。所有偏移使用64位。
+
+64活跃核时，每rank实际对称申请如下；若使用1 GiB大页，物理申请还会向上取整到整GiB：
+
+| EP | 总申请/MiB | 相对原workspace及staging新增/MiB |
+| --- | ---: | ---: |
+| 16 | 8204 | 10 |
+| 32 | 8724 | 522 |
+| 64 | 9752 | 1550 |
+| 128 | 11804 | 3602 |
+| 256 | 15908 | 7706 |
+
+这些是当前共享公式的结果，不是性能或设备可用内存测量。用户已选择直接扩容；本版不处理申请空间不足的调度回退。
+
+Combine也会推进原magic，因此未来D→C→D可能让两次Dispatch使用同一bank。新增完成依赖独立于bank，控制记录以Dispatch epoch奇偶隔离正常相邻轮次，避免快rank覆盖慢核仍在读取的释放记录。**本轮不运行D/C序列，也不宣称Combine覆盖原接收区后的复用已经验证**；后续metadata/Combine设计必须复查这一交互。
+
+## 6. Epoch 回绕与延期工作
+
+`NextEpoch` 使用无符号逻辑：初始0→1，正常加1，最大值后直接变1。每个参与核每轮都更新，包括没有payload任务的核；Combine仅操作其原magic首32 B。
+
+全零初始化的Flag不能被当成有效 epoch，因此跳过0。跳0仍不能解决跨周期旧值：某稀疏槽长期保留旧1，下一个周期期待1时可能在新数据到达前误就绪。双bank和本版固定完成标记不能消除这一反例。用户已确认首版保留风险，不加绕回排空、buffer清理或额外拦截。
+
+后续版本必须在最大值回1的那一轮协调排空所有RDMA/MTE及消费者，清理两bank所有相关Flag、route、landing和控制记录，再发布新周期；不能只清上一轮活跃槽。重置握手本身也要避免旧值同等，保持graph执行可用。
+
+回绕控制区还有一个相关限制：FFFFFFFF与1奇偶相同，旧释放记录可能在慢核读到前被新轮覆盖。它同属已延期的回绕同步问题，首版不承诺最大值跨轮的任意进度差都安全；后续排空/清理设计须一起处理。
+
+其他后续工作：
+
+- 与Combine方案共同设计并补齐五个回传metadata；补齐round-trip、重复Combine及D/C实际bank复用验证。
+- SGE接口适配完成后取消临时密排搬运，重新核算相关区域；当前不依赖该工作。
+- 原reference-profile中的包级日志依赖旧Combine header，本版不生成该日志，也不把未知源token/角色填为伪值。保留原入口和已有计数/收发阶段计时；原metadata发送和旧逐包诊断字段没有新含义。后续需要新协议专属包级诊断时另行设计。
+
+## 7. 修改文件
+
+| 文件 | 修改 |
+| --- | --- |
+| `csrc/runtime/session.cpp` | 同一SHMEM分配扩容，沿用原初始化/注册/销毁 |
+| `deep_ep/include/deep_ep/layout/ep/ubx_dispatch.hpp` | Host/device共用布局、路由映射、相邻配对、epoch递增 |
+| `deep_ep/include/deep_ep/impls/ep/ubx_dispatch.hpp` | Count接线、route复制、密排put、MTE中转、轮次完成依赖 |
+| `deep_ep/include/deep_ep/impls/ep/dispatch.hpp` | RDMA转入新调度；整数Flag接收；仅写payload/scales；保留原MTE路径 |
+| `tests/elastic/test_ubx_dispatch_layout.py` | 编译实际共享头，验证布局、路由和epoch核心性质 |
+
+没有修改公开测试调用、Golden、native/kernel参数顺序、原Combine实现或Python handle分配。
+
+## 8. 验证与交接
+
+### 8.1 本机证据
+
+- 本轮相关Host检查（新增布局测试、LL Host、ST接口约定）合计51通过。
+- 新Host测试用C++17编译实际共享头，开启 `-Wall -Wextra -Werror`；覆盖全部EP、16至64合法偶数核、pack/landing/route及控制记录边界与互不重叠；穷举9 token以内全部hit pattern验证不跨miss合包；覆盖M=256/K=32多主机命中和epoch边界。已通过。
+- 现有API、LL Host/ST接口约定和v2布局测试：271通过、232跳过、2失败。缺少Torch/torch_npu等导致部分测试跳过。
+- 两处失败均在 `git archive HEAD` 导出的未修改基线上复现：`ElasticBuffer.__init__` 的 `use_1g_huge_pages` 默认值 None与接口约定True不一致；v2测试 `dispatch() == combine()` 断言失败。本轮未修改这些接口约定/布局。
+- 独立代码review覆盖计数至最终接收调用链、UB复用、地址与QP职责、正常epoch及rank进度、metadata绕过。设备编译、NIC可见性、事件实际行为和性能未验证。
+
+本机运行命令：
+
+```bash
+python3 -m pytest tests/elastic/test_ubx_dispatch_layout.py -q
+python3 -m pytest tests/api tests/elastic/test_low_latency_host.py \
+  tests/elastic/test_ll_st_contract.py tests/ubx/test_v2_layout.py -q
+```
+
+### 8.2 另一环境的设备验证
+
+从相同源码构建并安装匹配的wheel/JIT头文件及锁定SHMEM依赖，记录CANN、驱动、源码/wheel身份。先编译BF16、FP8、EP16与多机实例，再扩展原准入边界。本机Host通过不能替代这些编译和设备结果。
+
+沿用原ST，必须保留 `--dispatch-only`。两台分别设置 `NODE_RANK=0/1`，共同设置连接参数：
+
+```bash
+python3 tests/elastic/test_ep_low_latency.py --backend rdma \
+  --num-nodes 2 --num-processes 16 --node-rank "$NODE_RANK" \
+  --master-addr "$MASTER_ADDR" --master-port "$MASTER_PORT" \
+  --shmem-ip-port "$SHMEM_ENDPOINT" \
+  --num-tokens 32 --hidden 7168 --num-topk 8 --num-experts 384 \
+  --dtype bf16 --do-cpu-sync 1 --correctness-repeats 3 \
+  --dispatch-only --skip-perf-test --run-name "$RUN_NAME"
+```
+
+继续覆盖FP8两种scales dtype、CPU同步0/1、有/无Buffer group、handle copy、B<M、奇数尾包、连续不同B/H/dtype、hotspot、空接收rank、双组同时命中、多主机和合法偶数核。原公开接口允许而ST未提供的K>16，用原接口的补充用例验证，不修改ST上限充当已有覆盖。
+
+同一Buffer至少连续3轮覆盖两bank复用，并验证graph replay、进度不齐和长时间QP循环。epoch边界用一致的设备状态注入检查，不靠长期运行触发；本版只将无历史同值Flag条件下的数值序列作为通过条件，不将旧1反例或任意进度差的回绕安全列为已解决。
+
+性能沿用原profiler/时钟同步及入口名 `dispatch_jit`，所有密排、route交换、两个rendezvous和中转成本均在kernel内部，不能移出计时。不预先承诺加速。先报告Dispatch精度和实际扩容字节数，再在相同shape/路由/dtype/硬件条件下测性能。旧包级reference日志缺失按第6节披露，不能拿默认字段作新协议性能证据。

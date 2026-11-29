@@ -678,7 +678,8 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayoutWithBuffer {
 
     alignas(kNumUbAlignmentBytes) uint8_t count_tx[kCountTxBytes];
     alignas(kNumUbAlignmentBytes) layout_t workspace;
-    // Both roles never run on the same core, so their wire and scratch overlay.
+    // Wire/scratch roles overlay. UBX relay finishes using sender buffers before
+    // entering the final receiver stage on the same core.
     alignas(kNumUbAlignmentBytes) union {
         struct {
             uint8_t wire[kSenderLanes * kTokenStride];
@@ -716,6 +717,7 @@ struct DispatchContext {
     profile::DeviceProfile* profile = nullptr;
     comm::CountRetirement retirement;
     uint32_t rank_idx = 0U, num_tokens = 0U;
+    uint32_t ubx_epoch = 0U;  // RDMA dispatch-only path; zero selects the original MTE protocol.
     uint64_t window_offset = 0U;
     CoreContext core{};
 };
@@ -1916,6 +1918,19 @@ __aicore__ inline ReceiverProbeResult ReceiverProbe(DispatchContext& ctx, __ubuf
         snapshot_[i] = j;
         ReadServerDedupFlags(ReceiverSlot(ctx, ub, st, j), blocks, flags_ + i * blocks * 8U, ctx.view.is_rdma());
     }
+    if (ctx.ubx_epoch) {
+        asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
+        asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
+        ReceiverProbeResult result;
+        auto* words = reinterpret_cast<__ubuf__ uint32_t*>(flags_);
+        for (uint32_t i = 0U; i < count; ++i) {
+            bool ready = true;
+            for (uint32_t j = 0U; j < blocks * 8U; ++j)
+                ready = ready && words[i * blocks * 8U + j] == ctx.ubx_epoch;
+            if (ready) result.readyMask |= 1U << i;
+        }
+        return result;  // UBX receives compact data; all 32B flags are integers.
+    }
     asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
     asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
     ub::SumPacketFlags(sums_, flags_, count, blocks * 8U);
@@ -2000,6 +2015,18 @@ __aicore__ inline void ReceiverConsumeLoaded(DispatchContext& ctx, __ubuf__ Layo
     asc_sync_wait(PIPE_MTE2, PIPE_S, event_t(lane));
     auto* wire = laneBytes_ + lane * laneStride_;
     const uint32_t row = st.tasks.Begin() + j * st.tasks.Stride();
+    if (ctx.ubx_epoch) {
+        // Combine tables are intentionally not produced by the initial UBX migration.
+        asc_sync_wait(PIPE_MTE2, PIPE_MTE3, event_t(lane));
+        asc_copy_ub2gm_align(expandX_ + uint64_t(row) * hiddenBytes_, wire, 1U, hiddenBytes_,
+            asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, hiddenBytes_, math::align(hiddenBytes_, 32U));
+        if constexpr (wireFp8_)
+            asc_copy_ub2gm_align(dynamicScales_ + uint64_t(row) * data_.scaleBytes, wire + data_.quantCount,
+                1U, uint32_t(data_.scaleBytes), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                uint32_t(data_.scaleBytes), math::align(uint32_t(data_.scaleBytes), 32U));
+        asc_sync_notify(PIPE_MTE3, PIPE_MTE2, event_t(lane));
+        return;
+    }
     const uint32_t headerOffset = uint32_t(keepFlags ? data_.headerWireOffset : data_.headerPayloadOffset);
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     ReceiverRecordProcessed(ctx, ub, st, j, wire, headerOffset, keepFlags);
@@ -2152,7 +2179,8 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
     if (st.lanes > st.tasks.Count()) st.lanes = st.tasks.Count();
     if (!st.lanes) { trap(); return; }
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
-    if (profile && profile->Enabled()) {
+    // The legacy packet trace reads Combine headers, absent in UBX dispatch.
+    if (!ctx.ubx_epoch && profile && profile->Enabled()) {
         st.trace_enabled = true;
         st.trace_capacity = st.tasks.Count();
         if (st.trace_capacity > profile::kPacketTraceCapacity)
@@ -2225,6 +2253,8 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
 #endif
 }
 }  // namespace DispatchDedup
+
+#include <deep_ep/impls/ep/ubx_dispatch.hpp>
 
 namespace deep_ep {
 
@@ -2350,6 +2380,12 @@ __aicore__ inline void dispatch_body(
     context.num_tokens = uint32_t(num_tokens);
     context.window_offset = DispatchServerDedupWindowOffset(int64_t(magic));
     context.core = core;
+
+    if constexpr (kRdma) {
+        ubx_dispatch::Run<ub_layout_t>(context, ub);
+        profile_state.Finish(uint32_t(rank_idx), kNumRanks, uint32_t(num_tokens));
+        return;
+    }
 
     CountPhaseState count_state;
     CountStageBegin<ub_layout_t>(context, count_state);
