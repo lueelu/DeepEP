@@ -143,3 +143,9 @@ Host 回归检查实际预处理依赖图，确保 Combine 不再依赖 UBX 实�
 已核对锁定版本 `65f513952b8771408a19202f65e36398522db6db` 的 `utils/parser.hpp`：解析器先拒绝双引号 include，再按配置的 `deep_ep/` 前缀递归读取和计算依赖指纹。UBX 内部头统一改为 `<deep_ep/impls/ep/ubx_native/...>`，外部 CANN 头使用 `<kernel_operator.h>`，共修改 35 处 include。不能只将内部 basename 改为角括号，否则它既不能从现有 include 根目录定位，也不会被 `deep_ep/` 前缀纳入依赖追踪。
 
 Host 回归使用锁定版本的原始 Parser，检查打包后的完整 Dispatch 依赖链、其余迁入头的解析，以及修改深层 `register_scan.h` 后入口依赖指纹的变化。测试仅替换诊断和摘要输出组件，以便不依赖 CANN、libdwfl 或 `std::format`；未改动 Parser，未模拟设备编译。本地先复现原错误，再验证 include 修复；目标 CANN JIT、32P 正确性和性能仍由绿区复测。
+
+### UBX 入口的 UB 地址空间
+
+绿区对 `398d06a` 的普通 wheel 构建和两机安装成功，quoted-include 错误消失。首次 Dispatch 进入真实设备 C++ 编译后，`Run<ub_layout_t>(context, ub)` 报地址空间不匹配：调用方传入 `__ubuf__ ub_layout_t*`，UBX 入口却声明普通 `Layout*`。入口形参补为 `__ubuf__ Layout*`，与现有 LL 阶段函数的 UB 参数约定一致；不添加地址空间强转，不修改函数体或 API 调用。
+
+该次编译未进入算子执行或性能采样。地址空间修复的设备编译、32P 正确性和性能结果仍待绿区验证，Host 检查不能代替 CANN 地址空间类型检查。

@@ -114,7 +114,7 @@ __aicore__ inline u::ReceiverLaunchArgs ReceiverArgs(const DispatchContext& ctx,
         32U*mem.bs*8U,ctx.view.rank,mem.bs,local+mem.plan};
 }
 template<class Layout>
-__aicore__ inline void Run(DispatchContext& ctx,Layout*) {
+__aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
     EP_DEVICE_ASSERT(ubx::Supported(ctx.view.num_ranks,ctx.core.count,ctx.num_tokens,
         Layout::kNumHiddenElems,Layout::kNumTopk,Layout::kNumExperts,Layout::kPrequantizedMode));
     static_assert(u::ReceiverUbLayout(128U,1U).bytes+u::kVectorEpochBytes <= Layout::kNumUbBytes,
