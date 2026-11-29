@@ -63,6 +63,20 @@ DeepEP/
 
 模块职责见[架构文档](docs/architecture.md)。
 
+## RDMA 接口开发约束
+
+DeepEP 自有 RDMA 传输层位于 `deep_ep/include/deep_ep/comm/rdma/`，提供公共队列 API 和独立 SGL 测试 kernel，使用方法见 [RDMA 测试说明](tests/rdma/README.md)。现有 dispatch 尚未接入，以下约束适用于该公共实现及后续迁移。
+
+- 连续写 `RdmaWrite`、多 SGE 写 `RdmaWriteWithMultiSge`、`PollCompletion` 和 `Quiet` 必须配套使用，共享同一 QP 的队列及完成状态。
+- 禁止在这套传输路径中调用 SHMEM 的 write/put、poll 或 quiet，包括公开接口、内部发送/完成辅助函数，以及间接调用这些函数的包装器。SHMEM 可继续负责初始化、QP/MR 创建与生命周期，以及读取必要的资源描述信息。
+- 单 SGE 和多 SGE 请求使用统一的完成管理，分别记录 WR 序号、SQ WQEBB 边界和 CQ 消费位置；不能沿用“一条 WR 等于一个 WQEBB”的假设。无需另设 `QuietMultiSge`。
+- 队列状态的管理权覆盖 QP 生命周期；所有使用同一 QP 的算子和控制路径都必须遵守该约定。仅在阶段切换时 quiet 一次，不能使不同计数模型安全混用。
+- `RdmaWriteWithMultiSge` 按调用者提供的 SGE 顺序，将多个已注册的本地 GM 段连续写入一个远端区间，不决定业务数据格式。调用者须保持源数据和 MR 有效，直至对应请求完成。`Quiet` 等待调用时该 QP 已提交的请求完成，不替代接收端的消费确认。
+- 可覆盖的 `DEEPEP_RDMA_MAX_SGE` 宏默认值为 16；提交前检查 SGE 数量，按实际 WQEBB 数检查队列空间。调用者需提供目标 QP 已确认的 SGE/WR 能力上限，编译宏不能替代能力确认。
+- 门铃的 `sgidIndex` 必须匹配该 QP 所用网卡和源 IP，不能固定为 1；该字段由资源调用方显式提供。
+
+仓库级开发规则见 [AGENTS.md](AGENTS.md)。现有 SHMEM 发送/完成调用属于待迁移项，不能据此扩展混用方式。
+
 ## 快速开始
 
 ---
