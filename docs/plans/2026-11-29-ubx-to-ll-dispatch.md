@@ -124,8 +124,14 @@ Relay保留批量Flag采样、就绪任务筛选、8槽预取及转发流水。R
 
 ### CANN T101 寄存器 API 适配和编译依赖
 
-`3ab09f5` 的绿区 wheel 构建在 `deepep_kernel_ll_plain` 的 Combine 编译单元报错：它为复用 `RotateDispatchServerDedupMagic` 包含了完整 Dispatch，进而解析 UBX helper 签名中的 `AscendC::MicroAPI` 类型。目标 CANN 9.2.T101 公共头经 `kernel_operator_intf.h`、`kernel_reg_compute_intf.h` 引入的寄存器 API 使用 `AscendC::Reg` 命名空间，`RegTensor`、`MaskReg` 的声明没有 Cube/Vector 排除条件。迁入代码因此统一使用目标 SDK 的 `AscendC::Reg`，不靠隐藏 Host/Cube 代码规避命名空间错误。
+`3ab09f5` 的绿区 wheel 构建在 `deepep_kernel_ll_plain` 的 Combine 编译单元报错：它为复用 `RotateDispatchServerDedupMagic` 包含了完整 Dispatch，进而解析 UBX helper 签名中的 `AscendC::MicroAPI` 类型。目标 CANN 9.2.T101 公共头经 `kernel_operator_intf.h`、`kernel_reg_compute_intf.h` 引入的寄存器 API 使用 `AscendC::Reg` 命名空间，`RegTensor`、`MaskReg` 的声明没有 Cube/Vector 排除条件。`kernel_macros.h` 仅在 `__NPU_ARCH__==3510` 时定义 `MicroAPI=Reg` 别名；该条件在 Cube/Vector 成立，在 Host 不成立。因此最早报错支持 Host 阶段的别名可见性问题，不能称整个 SDK 都没有 MicroAPI。迁入代码统一使用公共命名空间 `AscendC::Reg`，不靠隐藏 Host/Cube 代码规避错误。
+
+核对 API 时必须沿公共入口读取实际包含的实现头，不能将部分声明头中未检出名称解释为接口不存在。例如 T101 的 common 实现头仍提供 `ReduceSum`，与 `Reduce<ReduceType::SUM>` 调用同一 `ReduceSumImpl`，本次保留原调用。`StoreUnAlign` 三参数和 `StoreUnAlignPost` 两参数形式也有独立重载，不添加 stride。
 
 同时将原 bank 翻转函数原样移入 `impls/ep/magic.hpp`，Combine 仅包含此共享头；函数的 bank 翻转和事件顺序不变。保持已有编译选项和 `core_ratio(0, 1)` 启动方式，不将 `--cce-aicore-only` 当作仅编译 Vector 的开关；绿区空输入宏探测显示该选项仍保留 Cube 和 Vector 阶段。
 
-Host 回归检查实际预处理依赖图，确保 Combine 不再依赖 UBX 实现，并检查新共享头被打包。这些检查不替代目标 CANN wheel/JIT 编译；修复提交交由绿区重新构建，再执行同参数 32P 正确性和性能测试。本次不加入诊断插桩，不改 GID 或通信配置。
+Host 回归检查实际预处理依赖图，确保 Combine 不再依赖 UBX 实现，并检查新共享头被打包。这些检查不替代目标 CANN wheel/JIT 编译。本次不加入诊断插桩，不改 GID 或通信配置。
+
+2026-11-29 绿区回传：`.83` 对精确提交 `31a9644a669858c2dfbe83d9b72964fb732f76d6` 的普通 wheel 构建成功，`build_exit_code=0`，`DEEPEP_LL_REFERENCE_PROFILE=OFF`，仍使用 T101 SDK 和原 SHMEM。产物为 `wheels-31a9644a6698/ascend_deepep-0.1.0.dev5-cp311-cp311-linux_x86_64.whl`，SHA256 为 `ed63badc1c86531a0320ce3b3a2aa0ac18922655334aa701d4123c36c6334ba9`。这证明本次 AOT/wheel 构建修复通过；该 wheel 尚未安装，未启动 Dispatch JIT 或 32P/NPU 测试。
+
+未提交的 `DataCopy`、`DataCopyGather`、`DataCopyScatter` 改名已撤回，保留上述实测提交的原调用。旧名兼容包装的只读取证尚无结果，不据此宣称接口缺失，也不以 wheel 构建成功推断 JIT 模板实例化通过。下一步安装、JIT 和设备测试需由验证会话按用户后续授权执行。
