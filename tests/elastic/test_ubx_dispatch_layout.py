@@ -35,11 +35,18 @@ int main() {
     static_assert(NextEpoch(1) == 2);
     static_assert(kEpochOffset >= 32 && kEpochOffset + 32 <= 512);
     static_assert(kRouteData + kMaxTokens * kMaxTopk * 4 <= kRouteFlag);
+    // EP32 releases the old 256 MiB TX banks while keeping receive/route banks.
+    static_assert(Workspace(32, 64).bytes == 8468ULL * 1024 * 1024);
     for (unsigned p : {16, 32, 64, 128, 256}) {
         for (unsigned cores = 16; cores <= 64; cores += 2) {
             const Workspace m(p, cores);
-            assert(m.pack >= (8ULL << 30) + kAlignment);
-            assert(m.landing == m.pack + 2 * m.packetBankBytes);
+            const auto stage = kOriginalBytes + kAlignment;
+            const auto stageBytes = p > 16 ? Align(uint64_t(cores) * deep_ep::rdma::kCoreBytes) : 0;
+            // Landing starts immediately after the old stage: no full-round TX banks.
+            assert(m.landing == stage + stageBytes);
+            if (p > 16)
+                for (unsigned core = 0; core < cores; ++core)
+                    assert(stage + uint64_t(core + 1) * deep_ep::rdma::kCoreBytes <= m.landing);
             assert(m.routes == m.landing + 2 * m.packetBankBytes);
             const auto routeEnd = m.routes + 2 * m.routeBankBytes;
             const auto maxPeerBias = uint64_t(p - 1) * 1024;
@@ -75,26 +82,18 @@ int main() {
                 // Reserve disjoint whole-token intervals at each physical rank.
                 std::map<unsigned, std::vector<std::pair<uint64_t, uint64_t>>> received;
                 for (unsigned s = 0; s < p; ++s) {
-                    std::vector<std::pair<uint64_t, uint64_t>> sent;
                     for (unsigned h = 0; h < p / 16; ++h) {
                         if (h == s / 16) continue;
                         for (unsigned g = 0; g < 2; ++g) {
-                            auto begin = m.Pack(bank, s, h, g, 0);
-                            auto end = m.Pack(bank, s, h, g, 255) + kTokenReserve;
-                            assert(begin >= m.pack + bank * m.packetBankBytes);
-                            assert(end <= m.pack + (bank + 1) * m.packetBankBytes);
-                            sent.emplace_back(begin, end);
                             const auto peer = LandingPeer(s, h, g);
                             assert(peer / 16 == h && peer % 16 / 8 == g && peer % 8 == s % 8);
-                            begin = m.Landing(bank, s, h, 0);
-                            end = m.Landing(bank, s, h, 255) + kTokenReserve;
+                            const auto begin = m.Landing(bank, s, h, 0);
+                            const auto end = m.Landing(bank, s, h, 255) + kTokenReserve;
                             assert(begin >= m.landing + bank * m.packetBankBytes);
                             assert(end <= m.landing + (bank + 1) * m.packetBankBytes);
                             received[peer].emplace_back(begin, end);
                         }
                     }
-                    std::sort(sent.begin(), sent.end());
-                    for (unsigned i = 1; i < sent.size(); ++i) assert(sent[i - 1].second <= sent[i].first);
                 }
                 for (auto& entry : received) {
                     auto& slots = entry.second;

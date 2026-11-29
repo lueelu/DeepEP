@@ -37,31 +37,24 @@ __aicore__ constexpr uint32_t OtherHost(uint32_t host, uint32_t own) {
     return host < own ? host : host - 1U;
 }
 
-// Extra space belongs to the original SHMEM allocation. Original window/staging
-// offsets never change; full-round packets are not recycled within a dispatch.
+// Extra space belongs to the original SHMEM allocation. Senders append compact
+// packets to the existing per-core RDMA staging; only receive/route banks grow.
 struct Workspace {
     uint32_t ranks, cores;
-    uint64_t pack, landing, routes;
+    uint64_t landing, routes;
     uint64_t packetBankBytes, routeBankBytes, bytes;
 
-    __aicore__ constexpr Workspace(uint32_t p, uint32_t c) : ranks(p), cores(c), pack(0), landing(0), routes(0),
+    __aicore__ constexpr Workspace(uint32_t p, uint32_t c) : ranks(p), cores(c), landing(0), routes(0),
         packetBankBytes(0), routeBankBytes(0), bytes(0) {
         const uint32_t remoteHosts = p > kRanksPerHost ? p / kRanksPerHost - 1U : 0U;
-        const uint64_t oldStage = remoteHosts ? Align(uint64_t(c) * 128U * 1024U) : 0U;
-        pack = kOriginalBytes + kAlignment + oldStage;
+        const uint64_t oldStage = remoteHosts ? Align(uint64_t(c) * rdma::kCoreBytes) : 0U;
+        landing = kOriginalBytes + kAlignment + oldStage;
         packetBankBytes = Align(uint64_t(remoteHosts) * 2U * kMaxTokens * kTokenReserve);
-        landing = pack + 2U * packetBankBytes;
         routes = landing + 2U * packetBankBytes;
         routeBankBytes = Align(uint64_t(p + c) * kRouteStride);
         // LL peer pointers include peer * 1024 bytes. Keep allocation padding
         // for that bias even after removing the separate Join control region.
         bytes = Align(routes + 2U * routeBankBytes + uint64_t(p - 1U) * 1024U);
-    }
-    __aicore__ constexpr uint64_t Pack(uint32_t bank, uint32_t source, uint32_t host,
-                            uint32_t group, uint32_t firstToken) const {
-        return pack + bank * packetBankBytes +
-            (uint64_t(OtherHost(host, source / 16U)) * 2U + group) * kMaxTokens * kTokenReserve +
-            uint64_t(firstToken) * kTokenReserve;
     }
     __aicore__ constexpr uint64_t Landing(uint32_t bank, uint32_t source, uint32_t destinationHost,
                                uint32_t firstToken) const {

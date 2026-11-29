@@ -30,15 +30,28 @@ __aicore__ inline void Wait(__gm__ uint8_t* address, __ubuf__ uint8_t* scratch, 
         if (ready) return;
     }
 }
+// One core owns its QP index for every peer. Keep all source bytes immutable
+// until the end-of-send drain, including route records shared by several peers.
+struct PendingSends {
+    uint32_t peers[(DISPATCH_DEDUP_MAX_RANK_SIZE + 31U) / 32U] = {};
+
+    __aicore__ inline void Mark(uint32_t peer) { peers[peer / 32U] |= 1U << (peer % 32U); }
+    __aicore__ inline void Finish(uint32_t ranks, __ubuf__ uint8_t* scratch) {
+        for (uint32_t peer = 0U; peer < ranks; ++peer)
+            if (peers[peer / 32U] & (1U << (peer % 32U))) comm::Quiet(peer, scratch);
+    }
+};
+
 __aicore__ inline void Send(const DispatchContext& ctx, const ubx::Workspace& mem, uint32_t peer,
-                            uint64_t destination, uint64_t source, uint32_t bytes,
-                            __ubuf__ uint8_t* scratch) {
+                            uint64_t destination, __gm__ uint8_t* source, uint32_t bytes,
+                            __ubuf__ uint8_t* scratch, PendingSends& pending) {
     EP_DEVICE_ASSERT(peer < mem.ranks && destination <= mem.bytes && bytes <= mem.bytes - destination);
-    EP_DEVICE_ASSERT(source <= mem.bytes && bytes <= mem.bytes - source);
+    const uint64_t offset = uint64_t(source) - uint64_t(ctx.view.rdma_remote_base);
+    EP_DEVICE_ASSERT(offset <= mem.bytes && bytes <= mem.bytes - offset);
     // Callers use this helper only for remote route/payload transfers.
     comm::Put(ctx.view, peer, comm::RemoteAddress(ctx.view, peer, destination),
-        ctx.view.local_ptr() + source, bytes, scratch);
-    comm::Quiet(peer, scratch);
+        source, bytes, scratch);
+    pending.Mark(peer);
 }
 
 template <class Layout>
@@ -49,7 +62,7 @@ __aicore__ inline __ubuf__ uint8_t* Scratch(__ubuf__ Layout* ub) {
 
 template <class Layout>
 __aicore__ inline void PublishRoutes(DispatchContext& ctx, __ubuf__ Layout* ub,
-                                    const ubx::Workspace& mem) {
+                                    const ubx::Workspace& mem, PendingSends& pending) {
     constexpr uint32_t senders = Layout::kNumVecCores / 2U;
     const uint32_t bank = uint32_t(ctx.window_offset / kEpServerDedupWindowBytes);
     const uint32_t routeBytes = ctx.num_tokens * Layout::kNumTopk * 4U;
@@ -69,8 +82,10 @@ __aicore__ inline void PublishRoutes(DispatchContext& ctx, __ubuf__ Layout* ub,
         const uint32_t peer = ubx::RoutePeer(ctx.view.rank, task / 4U, task % 4U);
         const uint64_t dst = mem.Route(bank, ctx.view.rank);
         if (ctx.view.remote_write(peer)) {
-            Send(ctx, mem, peer, dst, tx, routeBytes + 32U, scratch);
-            Send(ctx, mem, peer, dst + ubx::kRouteFlag, tx + ubx::kRouteFlag, 32U, scratch);
+            // The same RC QP orders the body before its publication flag.
+            Send(ctx, mem, peer, dst, ctx.view.local_ptr() + tx, routeBytes + 32U, scratch, pending);
+            Send(ctx, mem, peer, dst + ubx::kRouteFlag,
+                 ctx.view.local_ptr() + tx + ubx::kRouteFlag, 32U, scratch, pending);
         } else {
             // SDK may have borrowed scratch, so restore the route header/flag.
             for (uint32_t i = 0U; i < 8U; ++i) header[i] = 0U;
@@ -211,17 +226,18 @@ __aicore__ inline void Deliver(DispatchContext& ctx, __ubuf__ Layout* ub, uint32
 
 template <class Layout>
 __aicore__ inline void SendPayloads(DispatchContext& ctx, __ubuf__ Layout* ub,
-                                   const ubx::Workspace& mem) {
+                                   const ubx::Workspace& mem, PendingSends& pending) {
     constexpr auto data = Layout::layout_t::kData;
     constexpr uint32_t compactBytes = uint32_t(data.headerPayloadOffset);
     constexpr uint32_t senders = Layout::kNumVecCores / 2U;
     constexpr uint32_t localExperts = Layout::kNumExperts / Layout::kNumRanks;
     static_assert(2ULL * compactBytes + 32U <= ubx::kTokenReserve - 32U,
-                  "single/double packet and fixed commit fit one reserved token slot");
+                  "single/double packet and fixed commit fit one landing slot");
     const uint32_t bank = uint32_t(ctx.window_offset / kEpServerDedupWindowBytes);
     const uint32_t ownHost = ctx.view.rank / 16U;
     auto* scratch = Scratch(ub);
     auto* routes = ub->workspace.routes;
+    uint32_t stagedBytes = 0U;
     Read(reinterpret_cast<__ubuf__ uint8_t*>(routes), ctx.expert_ids,
          ctx.num_tokens * Layout::kNumTopk * 4U);
     for (uint32_t token = ctx.core.index; token < ctx.num_tokens; token += senders) {
@@ -237,24 +253,29 @@ __aicore__ inline void SendPayloads(DispatchContext& ctx, __ubuf__ Layout* ub,
                                                 localExperts, host, group);
                 if (!pair.count) break;
                 if (ordinal++ % senders != ctx.core.index) continue;
-                const uint64_t tx = mem.Pack(bank, ctx.view.rank, host, group, pair.first);
+                const uint32_t bodyBytes = pair.count * compactBytes;
+                const uint32_t packetBytes = bodyBytes + 32U;
+                // Append across ALL peers; posting is not source completion.
+                // Tests must size the workload to the existing per-core stage.
+                auto* tx = comm::Stage(ctx.view, stagedBytes + packetBytes) + stagedBytes;
+                stagedBytes += packetBytes;
                 for (uint32_t i = 0U; i < pair.count; ++i) {
                     LoadInput(ctx, ub, i ? pair.second : pair.first);
                     count_ub::Sync<PIPE_S, PIPE_MTE3>();
-                    Write(ctx.view.local_ptr() + tx + uint64_t(i) * compactBytes,
+                    Write(tx + uint64_t(i) * compactBytes,
                           ub->buffers.sender.hidden[0], compactBytes);
                 }
-                const uint32_t bodyBytes = pair.count * compactBytes;
                 Flag(scratch, ctx.ubx_epoch);
-                Write(ctx.view.local_ptr() + tx + bodyBytes, scratch, 32U);
-                Write(ctx.view.local_ptr() + tx + ubx::kTokenReserve - 32U, scratch, 32U);
+                Write(tx + bodyBytes, scratch, 32U);
                 const uint32_t peer = ubx::LandingPeer(ctx.view.rank, host, group);
                 const uint64_t dst = mem.Landing(bank, ctx.view.rank, host, pair.first);
-                Send(ctx, mem, peer, dst, tx, bodyBytes + 32U, scratch);
+                Send(ctx, mem, peer, dst, tx, packetBytes, scratch, pending);
                 // A stable commit address cannot alias old payload when a
                 // single packet becomes a double packet or H/dtype changes.
+                // Reuse the immutable packet-tail source, not a 256 KiB TX slot.
+                // Same-QP ordering publishes commit after the complete body.
                 Send(ctx, mem, peer, dst + ubx::kTokenReserve - 32U,
-                     tx + ubx::kTokenReserve - 32U, 32U, scratch);
+                     tx + bodyBytes, 32U, scratch, pending);
             }
         }
     }
@@ -302,13 +323,13 @@ __aicore__ inline void Run(DispatchContext& ctx, __ubuf__ Layout* ub) {
 
     ctx.profile->Mark<4>(); ctx.profile->Mark<5>(); ctx.profile->Mark<6>();
     ctx.profile->Mark<7>();
-    if (ctx.core.index < senders) {
-        ctx.profile->Mark<8>();
-        PublishRoutes(ctx, ub, mem);
-    }
     // Consumers acquire their own route/payload epoch; no global entry barrier.
     if (ctx.core.index < senders) {
-        SendPayloads(ctx, ub, mem);
+        PendingSends pending;
+        ctx.profile->Mark<8>();
+        PublishRoutes(ctx, ub, mem, pending);
+        SendPayloads(ctx, ub, mem, pending);
+        pending.Finish(mem.ranks, scratch);
         ctx.profile->Mark<9>();
     } else {
         ctx.profile->Mark<10>();
