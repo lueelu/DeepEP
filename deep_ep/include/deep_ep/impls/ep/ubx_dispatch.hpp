@@ -35,45 +35,10 @@ __aicore__ inline void Send(const DispatchContext& ctx, const ubx::Workspace& me
                             __ubuf__ uint8_t* scratch) {
     EP_DEVICE_ASSERT(peer < mem.ranks && destination <= mem.bytes && bytes <= mem.bytes - destination);
     EP_DEVICE_ASSERT(source <= mem.bytes && bytes <= mem.bytes - source);
-    if (ctx.view.remote_write(peer)) {
-        comm::Put(ctx.view, peer, comm::RemoteAddress(ctx.view, peer, destination),
-            ctx.view.local_ptr() + source, bytes, scratch);
-        comm::Quiet(peer, scratch);
-    } else {
-        // Only control records take this branch; route/payload local copies use
-        // their already resident UB image rather than bounce through GM again.
-        EP_DEVICE_ASSERT(bytes <= 32U);
-        Read(scratch, ctx.view.local_ptr() + source, bytes);
-        count_ub::Sync<PIPE_S, PIPE_MTE3>();
-        Write(ctx.view.peer_ptr(peer) + destination, scratch, bytes);
-    }
-}
-
-// Two ordinary-round rendezvous: all route publications are complete
-// before payloads, and all consumers are finished before the next launch can
-// reuse a bank. Each peer/core owns a separate 512 B record. Control generation
-// parity is independent of the bank magic, which Combine also advances.
-__aicore__ inline void Join(DispatchContext& ctx, const ubx::Workspace& mem,
-                            uint32_t phase, __ubuf__ uint8_t* scratch) {
-    const uint32_t epoch = ctx.ubx_epoch;
-    auto local = ctx.view.local_ptr();
-    Flag(scratch, epoch);
-    Write(local + mem.Control(epoch, phase, ctx.core.index), scratch, 32U);
-    if (ctx.core.index == 0U) {
-        for (uint32_t core = 0U; core < ctx.core.count; ++core)
-            Wait(local + mem.Control(epoch, phase, core), scratch, epoch);
-        const uint64_t source = mem.Control(epoch, phase, mem.cores + mem.ranks + 1U);
-        Flag(scratch, epoch);
-        Write(local + source, scratch, 32U);
-        for (uint32_t peer = 0U; peer < mem.ranks; ++peer)
-            Send(ctx, mem, peer, mem.Control(epoch, phase, mem.cores + ctx.view.rank), source, 32U, scratch);
-        for (uint32_t peer = 0U; peer < mem.ranks; ++peer)
-            Wait(local + mem.Control(epoch, phase, mem.cores + peer), scratch, epoch);
-        Flag(scratch, epoch);
-        Write(local + mem.Control(epoch, phase, mem.cores + mem.ranks), scratch, 32U);
-    } else {
-        Wait(local + mem.Control(epoch, phase, mem.cores + mem.ranks), scratch, epoch);
-    }
+    // Callers use this helper only for remote route/payload transfers.
+    comm::Put(ctx.view, peer, comm::RemoteAddress(ctx.view, peer, destination),
+        ctx.view.local_ptr() + source, bytes, scratch);
+    comm::Quiet(peer, scratch);
 }
 
 template <class Layout>
@@ -153,6 +118,8 @@ __aicore__ inline void PlanCounts(DispatchContext& ctx, __ubuf__ Layout* ub,
     auto* local = ctx.view.local_ptr();
     auto* scratch = Scratch(ub);
     auto* counts = reinterpret_cast<__ubuf__ uint32_t*>(ub->workspace.phases.count.histogram);
+    // Every source participates even when it sends no payload to this rank.
+    // Observing all next-round routes protects two-bank reuse across ranks.
     for (uint32_t source = receiver; source < ranks; source += receivers) {
         const uint32_t tokens = LoadRoutes(ctx, ub, mem, source);
         ubx::CountSource(ub->workspace.routes, tokens, Layout::kNumTopk, ctx.view.rank, localExperts, counts);
@@ -339,8 +306,7 @@ __aicore__ inline void Run(DispatchContext& ctx, __ubuf__ Layout* ub) {
         ctx.profile->Mark<8>();
         PublishRoutes(ctx, ub, mem);
     }
-    Join(ctx, mem, 0U, scratch);
-
+    // Consumers acquire their own route/payload epoch; no global entry barrier.
     if (ctx.core.index < senders) {
         SendPayloads(ctx, ub, mem);
         ctx.profile->Mark<9>();
@@ -356,7 +322,9 @@ __aicore__ inline void Run(DispatchContext& ctx, __ubuf__ Layout* ub) {
     }
     ctx.profile->Mark<20>();
     asc_sync_pipe(PIPE_ALL);
-    Join(ctx, mem, 1U, scratch);
+    // The next dispatch must start after this whole kernel completes. Together
+    // with all-source route acquisition and alternating banks, this protects
+    // consumers without a separate cross-rank completion broadcast.
     // Initial version deliberately skips zero without a wrap-time buffer clear.
     Flag(scratch, ctx.ubx_epoch);
     Write(ctx.view.local_ptr() + uint64_t(ctx.core.index) * 512U + ubx::kEpochOffset, scratch, 32U);

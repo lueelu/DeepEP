@@ -17,6 +17,7 @@
 - **Combine metadata 本轮完全延期。** 保留原五个 Tensor 的分配、形状及 handle 字段，kernel 不写入、不清零、不放置0值占位；Combine 不添加拒绝逻辑。五个字段为 `token_type`、`destination_index`、`relay_read_index`、`source_mask`、`source_weights`。本分支只验证 Dispatch，不执行 Combine 或 round-trip；最终版本须结合 Combine 方案补全。
 - `send_counts`、专家计数、Dispatch payload/scales 和原有效行布局仍需生成。原 Python 返回 `(recv_x, None, None, handle, event)` 不变。
 - 按后续人工调整，RDMA 分支移除原 LL Count 协议。计数从 UBX replicate4 路由在接收端重新生成，不再单独跨机发送 Count，也不调用 CountRetirement。最终输出的 Tensor 契约保持原样。
+- 删除迁移初版新增的两次全核、全 rank Join，使用已有路由/数据 epoch 和本卡规划就绪依赖。连续 Dispatch 须按相同顺序执行，每卡下一次调用在上一次完整 kernel 完成后启动，bank 严格交替。
 - 不再划分多模块验收检查点。本轮做集成代码开发和 review，设备编译、精度及性能由用户另一环境执行。
 
 现有 `mte` 后端、HT、Direct 和 Combine 实现不因本次迁移改变。新 RDMA Dispatch handle 中的五个回传表内容未定义，不能将“未修改 Combine”表述为“新 Dispatch 已兼容 Combine”。
@@ -98,15 +99,17 @@ SDK scratch 复用静态 UB 布局中原 count.work 区域；RDMA 分支不再�
 沿用 Session 固定的16至64合法偶数活跃核，前半发送，后半先中转再最终接收：
 
 1. 每核读取独立 epoch，发送半核发布 UBX replicate4 路由；没有独立 Count 帧。
-2. 全核及全rank执行准备 rendezvous，确认所有路由可用。
+2. 各发送核完成自己的路由发布后继续发送，不等待其他核或 rank；接收核逐来源等待本轮路由 epoch。
 3. 发送半核执行同机发送、密排和远端发送。接收半核按来源 rank 分担路由直方图，只统计本目的 rank 的专家；在本卡 GM 发布各来源的计数及本轮 epoch。
 4. 接收核0等待本卡计数到齐，按“本地专家、来源rank”顺序生成累计 send_counts，以及 int64 非累计 expert_token_nums。输出写回完成后发布本卡前缀就绪标记。所有接收核等待该标记，再分摊中转，完成后进入原接收任务循环。RecvStage 从 send_counts 读取前缀，不再读取旧 Count 工作区。
-5. 所有最终 payload/scales 写入输出，原接收 Flag按原规则清理，执行完成 rendezvous。
+5. 所有最终 payload/scales 写入输出，原接收 Flag按原规则清理，各核排空自身流水，不广播全 rank 完成标记。
 6. 各核写回自己的 epoch，然后返回原启动入口。
 
-两个 rendezvous 均在同一 Dispatch kernel 内，使用原 MTE/连续 RDMA接口。每核有独立512 B到达记录；core0等本地各核到齐，向各rank发送一个本rank记录，再等待所有rank并释放本地各核。发送和中转都只写整轮独占槽，不等待逐包消费确认，因此中转完成后才最终接收不会阻塞发送者。
+原先迁移新增的 Join0/Join1 及其全 rank 控制消息已删除。路由正文完成后才发布 epoch，读取者通过 LoadRoutes 等待；中转等待固定 commit 和包尾，最终接收等待分片 Flag。因此不要求所有 rank 同时进入 payload 阶段。发送和中转只写整轮独占槽，不等待逐包消费确认，中转完成后才最终接收不会阻塞发送者。
 
-准备阶段包含空任务，完成阶段保证远端落点已被消费且最终输出写回完成。`Quiet`只证明发送完成，不能单独替代后者。QP仍按原物理 AIV编号使用；core0发布 rendezvous 时本核之前的发送均已 quiet。
+正常轮次的复用依赖如下：A 开始 n+2，意味着 A 已完成 n+1；A 完成 n+1 需要读取所有 B 的 n+1 路由；B 发布 n+1 路由说明 B 已开始 n+1，而同 stream 顺序启动保证 B 的完整第 n 轮已结束。因此 A 复用第 n 轮 bank 时，所有消费者已完成第 n 轮。每轮必须无条件获取全部来源路由，空接收 rank 不能省略该步骤。源码分析覆盖普通 Dispatch-only 路径；SuperKernel 融合子入口必须由调用方保证同样的全核调用边界，当前未验证其调度。Combine 混用和 epoch 回绕不在此证明范围内。
+
+SHMEM Put/Quiet、本卡 PlanCountsReady/PlanPrefixReady、MTE/V/S 依赖和末尾 PIPE_ALL 均保留；没有新增外部 barrier 或替代的全 rank 握手。QP 仍按原物理 AIV 编号使用。
 
 ### 4.4 接收规划与实现来源
 
@@ -124,7 +127,7 @@ SDK scratch 复用静态 UB 布局中原 count.work 区域；RDMA 分支不再�
 | 最终通信槽位和输出顺序 | LL 布局 |
 | 最终 payload/scales 接收 | LL RecvStage 搬运框架，使用 UBX epoch 和新前缀 |
 | ping-pong bank | LL magic；新增 UBX 区域同样双 bank |
-| 全核/全rank两次 rendezvous | 迁移新增 |
+| 全核/全rank两次 Join | 已删除；由按需 epoch 等待和双 bank 跨轮依赖替代 |
 | Combine metadata | 延期，不生成 |
 
 ## 5. 双 buffer 与空间预算
@@ -147,12 +150,12 @@ SHMEM base + core_id * 512，固定地址，不加 window_offset
 pack[0], pack[1]
 landing[0], landing[1]
 route[0], route[1]
-控制记录：epoch奇偶 × 准备/完成 两个阶段
+尾部：peer地址偏置所需的对齐余量
 ```
 
 每个 pack bank按 `(P/16-1)*2*256*256 KiB` 预留；landing bank同大小，用于本rank负责的每个远端主机的两个源rank。单个包按第一 token编号定位，完整轮次内不回收。EP16不分配跨机pack/landing空间。
 
-每个 route bank按 `(P+cores)*33 KiB` 预留，包含每个源rank记录及每发送核的注册发送源。控制阶段按 `(cores+P+2)*512 B` 预留，共4份。区域按2 MiB对齐（控制记录保持512 B隔离）。所有偏移使用64位。
+每个 route bank按 `(P+cores)*33 KiB` 预留，包含每个源rank记录、每发送核的注册发送源和接收核规划槽。独立 Join 控制区已删除。LL peer 指针带有 `peer*1024 B` 偏置，因此实际申请在两个 route bank 后仍计入最大 `(P-1)*1024 B` 尾部余量，再按2 MiB对齐；不能直接以 route bank 的名义末尾截断申请。所有偏移使用64位。当前支持范围内，删除控制区不改变最终对齐后的分配大小。
 
 接收规划复用上述预留中未被发送核使用的 RouteTx 槽，不扩大申请：首个接收核槽的前32 B为前缀就绪 epoch，+32 起为本卡各来源的专家计数矩阵；每个接收核槽的最后32 B为本核计数完成 epoch。矩阵最大8192 B，与各标记分离。数据和标记先后发布并等待 MTE3 完成；正常轮次使用相同双 bank/epoch 保护，不额外清零 GM。前缀只保存在公开 send_counts Tensor，各接收核在就绪后读取。
 
@@ -168,7 +171,7 @@ route[0], route[1]
 
 这些是当前共享公式的结果，不是性能或设备可用内存测量。用户已选择直接扩容；本版不处理申请空间不足的调度回退。
 
-Combine也会推进原magic，因此未来D→C→D可能让两次Dispatch使用同一bank。新增完成依赖独立于bank，控制记录以Dispatch epoch奇偶隔离正常相邻轮次，避免快rank覆盖慢核仍在读取的释放记录。**本轮不运行D/C序列，也不宣称Combine覆盖原接收区后的复用已经验证**；后续metadata/Combine设计必须复查这一交互。
+Combine也会推进原magic，因此未来D→C→D可能让两次Dispatch使用同一bank。删除 Join 后的跨轮证明要求连续 Dispatch 的 bank 严格交替，不能直接用于该混用情况。**本轮不运行D/C序列，也不宣称Combine覆盖原接收区后的复用已经验证**；后续metadata/Combine设计必须复查这一交互。
 
 ## 6. Epoch 回绕与延期工作
 
@@ -176,9 +179,7 @@ Combine也会推进原magic，因此未来D→C→D可能让两次Dispatch使用
 
 全零初始化的Flag不能被当成有效 epoch，因此跳过0。跳0仍不能解决跨周期旧值：某稀疏槽长期保留旧1，下一个周期期待1时可能在新数据到达前误就绪。双bank和本版固定完成标记不能消除这一反例。用户已确认首版保留风险，不加绕回排空、buffer清理或额外拦截。
 
-后续版本必须在最大值回1的那一轮协调排空所有RDMA/MTE及消费者，清理两bank所有相关Flag、route、landing和控制记录，再发布新周期；不能只清上一轮活跃槽。重置握手本身也要避免旧值同等，保持graph执行可用。
-
-回绕控制区还有一个相关限制：FFFFFFFF与1奇偶相同，旧释放记录可能在慢核读到前被新轮覆盖。它同属已延期的回绕同步问题，首版不承诺最大值跨轮的任意进度差都安全；后续排空/清理设计须一起处理。
+后续版本必须在最大值回1的那一轮协调排空所有RDMA/MTE及消费者，清理两bank所有相关Flag、route、landing和本卡规划就绪记录，再发布新周期；不能只清上一轮活跃槽。旧同值 epoch 会破坏读取路由所代表的跨轮依赖，因此删除 Join 并未消除已接受的回绕风险。重置握手本身也要避免旧值同等，保持graph执行可用。
 
 其他后续工作：
 
@@ -192,7 +193,7 @@ Combine也会推进原magic，因此未来D→C→D可能让两次Dispatch使用
 | --- | --- |
 | `csrc/runtime/session.cpp` | 同一SHMEM分配扩容，沿用原初始化/注册/销毁 |
 | `deep_ep/include/deep_ep/layout/ep/ubx_dispatch.hpp` | Host/device共用布局、路由映射、接收计数/前缀转换、相邻配对、epoch递增 |
-| `deep_ep/include/deep_ep/impls/ep/ubx_dispatch.hpp` | UBX本卡接收规划、route复制、密排put、MTE中转、轮次完成依赖 |
+| `deep_ep/include/deep_ep/impls/ep/ubx_dispatch.hpp` | UBX本卡接收规划、route复制、密排put、MTE中转、按需epoch等待；无全rank Join |
 | `deep_ep/include/deep_ep/impls/ep/dispatch.hpp` | RDMA转入新调度；整数Flag接收；仅写payload/scales；保留原MTE路径 |
 | `tests/elastic/test_ubx_dispatch_layout.py` | 编译实际共享头，验证布局、路由和epoch核心性质 |
 
@@ -203,7 +204,7 @@ Combine也会推进原magic，因此未来D→C→D可能让两次Dispatch使用
 ### 8.1 本机证据
 
 - 本轮相关Host检查（新增布局测试、LL Host、ST接口约定）合计51通过。
-- 新Host测试用C++17编译实际共享头，开启 `-Wall -Wextra -Werror`；覆盖全部EP、16至64合法偶数核、pack/landing/route及控制记录边界与互不重叠；穷举9 token以内全部hit pattern验证不跨miss合包；覆盖M=256/K=32多主机命中和epoch边界。已通过。
+- 新Host测试用C++17编译实际共享头，开启 `-Wall -Wextra -Werror`；覆盖全部EP、16至64合法偶数核、pack/landing/route及本卡规划标记边界与互不重叠，包括实际peer地址偏置后的申请边界；穷举9 token以内全部hit pattern验证不跨miss合包；覆盖M=256/K=32多主机命中和epoch边界。已通过。
 - 现有API、LL Host/ST接口约定和v2布局测试：271通过、232跳过、2失败。缺少Torch/torch_npu等导致部分测试跳过。
 - 两处失败均在 `git archive HEAD` 导出的未修改基线上复现：`ElasticBuffer.__init__` 的 `use_1g_huge_pages` 默认值 None与接口约定True不一致；v2测试 `dispatch() == combine()` 断言失败。本轮未修改这些接口约定/布局。
 - 独立代码review覆盖计数至最终接收调用链、UB复用、地址与QP职责、正常epoch及rank进度、metadata绕过。设备编译、NIC可见性、事件实际行为和性能未验证。
@@ -236,7 +237,7 @@ python3 tests/elastic/test_ep_low_latency.py --backend rdma \
 
 同一Buffer至少连续3轮覆盖两bank复用，并验证graph replay、进度不齐和长时间QP循环。epoch边界用一致的设备状态注入检查，不靠长期运行触发；本版只将无历史同值Flag条件下的数值序列作为通过条件，不将旧1反例或任意进度差的回绕安全列为已解决。
 
-性能沿用原profiler/时钟同步及入口名 `dispatch_jit`，所有密排、route交换、两个rendezvous和中转成本均在kernel内部，不能移出计时。不预先承诺加速。先报告Dispatch精度和实际扩容字节数，再在相同shape/路由/dtype/硬件条件下测性能。旧包级reference日志缺失按第6节披露，不能拿默认字段作新协议性能证据。
+性能沿用原profiler/时钟同步及入口名 `dispatch_jit`，所有密排、route交换、本卡接收规划和中转成本均在kernel内部，不能移出计时；已删除的全rank Join 不再执行，也不搬到计时区间外。不预先承诺加速。先报告Dispatch精度和实际扩容字节数，再在相同shape/路由/dtype/硬件条件下测性能。旧包级reference日志缺失按第6节披露，不能拿默认字段作新协议性能证据。
 
 ## 9. 首次 EP32 测试：TCPStore 与 CPU同步修复
 

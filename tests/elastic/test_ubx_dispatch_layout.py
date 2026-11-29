@@ -41,8 +41,9 @@ int main() {
             assert(m.pack >= (8ULL << 30) + kAlignment);
             assert(m.landing == m.pack + 2 * m.packetBankBytes);
             assert(m.routes == m.landing + 2 * m.packetBankBytes);
-            assert(m.controls == m.routes + 2 * m.routeBankBytes);
-            assert(m.bytes % kAlignment == 0 && m.bytes >= m.controls + 4 * m.controlPhaseBytes);
+            const auto routeEnd = m.routes + 2 * m.routeBankBytes;
+            const auto maxPeerBias = uint64_t(p - 1) * 1024;
+            assert(m.bytes % kAlignment == 0 && m.bytes >= routeEnd + maxPeerBias);
             if (p == 16) assert(m.packetBankBytes == 0);
             for (unsigned bank = 0; bank != 2; ++bank) {
                 for (unsigned s = 0; s < p; ++s) {
@@ -55,7 +56,8 @@ int main() {
                         }
                 }
                 assert(m.RouteTx(bank, 0) >= m.Route(bank, p - 1) + kRouteStride);
-                assert(m.RouteTx(bank, cores - 1) + kRouteStride <= m.controls);
+                assert(m.RouteTx(bank, cores - 1) + kRouteStride <= m.routes + (bank + 1) * m.routeBankBytes);
+                assert(m.RouteTx(bank, cores - 1) + kRouteStride + maxPeerBias <= m.bytes);
                 // Receiver planning uses only receiver-owned route TX slots.
                 for (unsigned local : {1U, 3U, 1024U / p}) {
                     assert(m.PlanPrefixReady(bank) >= m.RouteTx(bank, cores / 2 - 1) + kRouteStride);
@@ -101,13 +103,14 @@ int main() {
                 }
             }
             std::set<uint64_t> records;
-            for (unsigned epoch : {1, 2})
-                for (unsigned phase = 0; phase < 2; ++phase)
-                    for (unsigned record = 0; record < cores + p + 2; ++record) {
-                        const auto address = m.Control(epoch, phase, record);
-                        assert(address >= m.controls && address + 512 <= m.bytes);
-                        assert(records.insert(address).second);
-                    }
+            for (unsigned bank = 0; bank < 2; ++bank) {
+                assert(records.insert(m.PlanPrefixReady(bank)).second);
+                for (unsigned receiver = 0; receiver < cores / 2; ++receiver) {
+                    const auto address = m.PlanCountsReady(bank, receiver);
+                    assert(address + 32 + maxPeerBias <= m.bytes);
+                    assert(records.insert(address).second);
+                }
+            }
         }
     }
     // Exhaust every hit pattern up to 9 tokens. Pairing may not cross a miss.

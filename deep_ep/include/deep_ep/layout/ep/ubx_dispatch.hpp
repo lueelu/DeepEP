@@ -41,11 +41,11 @@ __aicore__ constexpr uint32_t OtherHost(uint32_t host, uint32_t own) {
 // offsets never change; full-round packets are not recycled within a dispatch.
 struct Workspace {
     uint32_t ranks, cores;
-    uint64_t pack, landing, routes, controls;
-    uint64_t packetBankBytes, routeBankBytes, controlPhaseBytes, bytes;
+    uint64_t pack, landing, routes;
+    uint64_t packetBankBytes, routeBankBytes, bytes;
 
     __aicore__ constexpr Workspace(uint32_t p, uint32_t c) : ranks(p), cores(c), pack(0), landing(0), routes(0),
-        controls(0), packetBankBytes(0), routeBankBytes(0), controlPhaseBytes(0), bytes(0) {
+        packetBankBytes(0), routeBankBytes(0), bytes(0) {
         const uint32_t remoteHosts = p > kRanksPerHost ? p / kRanksPerHost - 1U : 0U;
         const uint64_t oldStage = remoteHosts ? Align(uint64_t(c) * 128U * 1024U) : 0U;
         pack = kOriginalBytes + kAlignment + oldStage;
@@ -53,10 +53,9 @@ struct Workspace {
         landing = pack + 2U * packetBankBytes;
         routes = landing + 2U * packetBankBytes;
         routeBankBytes = Align(uint64_t(p + c) * kRouteStride);
-        controls = routes + 2U * routeBankBytes;
-        // Per core arrival, per peer arrival, local release, registered publish source.
-        controlPhaseBytes = Align(uint64_t(c + p + 2U) * 512U, 512U);
-        bytes = Align(controls + 4U * controlPhaseBytes);
+        // LL peer pointers include peer * 1024 bytes. Keep allocation padding
+        // for that bias even after removing the separate Join control region.
+        bytes = Align(routes + 2U * routeBankBytes + uint64_t(p - 1U) * 1024U);
     }
     __aicore__ constexpr uint64_t Pack(uint32_t bank, uint32_t source, uint32_t host,
                             uint32_t group, uint32_t firstToken) const {
@@ -87,9 +86,6 @@ struct Workspace {
     }
     __aicore__ constexpr uint64_t PlanPrefixReady(uint32_t bank) const {
         return RouteTx(bank, cores / 2U);
-    }
-    __aicore__ constexpr uint64_t Control(uint32_t epoch, uint32_t phase, uint32_t record) const {
-        return controls + ((epoch % 2U) * 2U + phase) * controlPhaseBytes + uint64_t(record) * 512U;
     }
 };
 
