@@ -4,7 +4,7 @@
  * 完整入口不将epoch读回Scalar；历史单次入口仍使用原有固定标量模板。 */
 #ifndef DEEPEP_UBX_NATIVE_VECTOR_EPOCH_H
 #define DEEPEP_UBX_NATIVE_VECTOR_EPOCH_H
-#include "kernel_operator.h"
+#include <kernel_operator.h>
 namespace deep_ep { namespace ubx_native {
 constexpr uint32_t kVectorEpochBytes=32U+256U;
 class VectorEpoch {

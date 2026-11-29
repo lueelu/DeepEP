@@ -2,8 +2,8 @@
 /* 功能：Vector批量生成本地直发及relay的完整64位GM地址；Scalar只消费描述并调度搬运。 */
 #ifndef DEEPEP_UBX_NATIVE_VECTOR_SEND_ADDRESSES_H
 #define DEEPEP_UBX_NATIVE_VECTOR_SEND_ADDRESSES_H
-#include "kernel_operator.h"
-#include "local_sender_plan.h"
+#include <kernel_operator.h>
+#include <deep_ep/impls/ep/ubx_native/local_sender_plan.h>
 namespace deep_ep { namespace ubx_native {
 // recv偏移小于4 GiB；低字相加后显式进位，保留peer基址的全部64位。
 __simd_callee__ inline void StoreSendAddress(__ubuf__ uint32_t* output,

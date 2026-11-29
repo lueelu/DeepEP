@@ -2,7 +2,7 @@
 /* 功能：在本卡GM分组汇总源rank计数及prefix，并发布全局专家边界及各组起点。 */
 #ifndef DEEPEP_UBX_NATIVE_DENSE_RECEIVER_PLAN_H
 #define DEEPEP_UBX_NATIVE_DENSE_RECEIVER_PLAN_H
-#include "vector_receiver_plan.h"
+#include <deep_ep/impls/ep/ubx_native/vector_receiver_plan.h>
 
 namespace deep_ep { namespace ubx_native {
 namespace receiver_plan {

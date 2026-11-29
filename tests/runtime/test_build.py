@@ -66,6 +66,67 @@ def test_combine_aot_does_not_import_dispatch_vector_implementation():
     assert not any("/ubx_native/" in path for path in dependencies)
 
 
+def test_bundled_dispatch_dependencies_with_deepjit_parser(build, tmp_path):
+    compiler = shutil.which("c++")
+    jit_include = ROOT / "third-party/deep_jit/include"
+    if compiler is None or not (jit_include / "deep_jit/utils/parser.hpp").is_file():
+        pytest.skip("Requires a C++20 compiler and the pinned DeepJIT submodule")
+    destination = tmp_path / "deep_ep"
+    build.bundle_kernel_sources(destination, {"SHMEM_ROOT": str(tmp_path / "sdk")})
+
+    # Run the real dependency parser without CANN, libdwfl or std::format.
+    # Only diagnostics and the digest sink are doubles; parser.hpp is unchanged.
+    shim = tmp_path / "shim/deep_jit/utils"
+    shim.mkdir(parents=True)
+    (shim / "exception.hpp").write_text(
+        '#include <stdexcept>\n'
+        '#define DJ_PANIC(message, ...) throw std::runtime_error(message)\n'
+        '#define DJ_HOST_ASSERT(cond, ...) do { if (!(cond)) '
+        'throw std::runtime_error("missing dependency"); } while (0)\n'
+    )
+    (shim / "hash.hpp").write_text(
+        '#include <string>\n#include <string_view>\n'
+        'namespace deep_jit::hash { struct FNV1a { std::string bytes; '
+        'void update(std::string_view s) { bytes += std::to_string(s.size()) + ":"; bytes += s; } '
+        'std::string get_hex_digest() const { return bytes; } }; }\n'
+    )
+    source = tmp_path / "parser_check.cpp"
+    source.write_text(r'''
+#include <deep_jit/utils/parser.hpp>
+#include <iostream>
+int main(int argc, char** argv) try {
+    const std::filesystem::path root = argv[1];
+    const std::string entry = "#include <deep_ep/impls/ep/dispatch.hpp>\n";
+    const std::string prefix = "deep_ep/impls/ep/ubx_native/";
+    deep_jit::Parser parser({root}, {"deep_ep/"});
+    const auto before = parser.parse_into_hash(entry);
+    for (const auto* leaf : {"local_sender_plan.h", "register_scan.h", "vector_epoch.h"})
+        if (!parser.cache.contains(prefix + leaf)) return 1;
+    // Also cover migrated headers that are not reached by the current entry.
+    for (const auto& file : std::filesystem::directory_iterator(root / prefix))
+        if (file.is_regular_file())
+            parser.parse_includes_into_hash(prefix + file.path().filename().string());
+    // A transitive UBX edit must invalidate the entry's dependency fingerprint.
+    { std::ofstream changed(root / prefix / "register_scan.h", std::ios::app);
+      changed << "\n// dependency invalidation probe\n"; }
+    deep_jit::Parser updated({root}, {"deep_ep/"});
+    return before == updated.parse_into_hash(entry) ? 2 : 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what();
+    return 3;
+}
+''')
+    executable = tmp_path / "parser_check"
+    subprocess.run(
+        [compiler, "-std=c++20", "-I", str(tmp_path / "shim"), "-I", str(jit_include),
+         str(source), "-o", str(executable)],
+        check=True, capture_output=True, text=True,
+    )
+    result = subprocess.run([str(executable), str(destination / "include")],
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 def test_native_topology_manifest_and_direct_source_paths():
     import re
 

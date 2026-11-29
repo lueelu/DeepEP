@@ -2,7 +2,7 @@
 /* 功能：从发送端同口径的 token 命中掩码重建包尾槽及包内位置。 */
 #ifndef DEEPEP_UBX_NATIVE_VECTOR_RELAY_TAILS_H
 #define DEEPEP_UBX_NATIVE_VECTOR_RELAY_TAILS_H
-#include "vector_sender_plan.h"
+#include <deep_ep/impls/ep/ubx_native/vector_sender_plan.h>
 
 namespace deep_ep { namespace ubx_native {
 namespace relay_plan {

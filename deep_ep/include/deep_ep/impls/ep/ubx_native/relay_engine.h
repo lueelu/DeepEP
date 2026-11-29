@@ -2,11 +2,11 @@
 /* 功能：按参与核数均分专家转发任务，各核独立监听包尾、搬运并执行轮末同步。 */
 #ifndef DEEPEP_UBX_NATIVE_RELAY_ENGINE_H
 #define DEEPEP_UBX_NATIVE_RELAY_ENGINE_H
-#include "relay_plan.h"
-#include "sender_profile.h"
-#include "vector_epoch.h"
-#include "vector_relay_addresses.h"
-#include "vector_relay_tails.h"
+#include <deep_ep/impls/ep/ubx_native/relay_plan.h>
+#include <deep_ep/impls/ep/ubx_native/sender_profile.h>
+#include <deep_ep/impls/ep/ubx_native/vector_epoch.h>
+#include <deep_ep/impls/ep/ubx_native/vector_relay_addresses.h>
+#include <deep_ep/impls/ep/ubx_native/vector_relay_tails.h>
 namespace deep_ep { namespace ubx_native {
 static_assert(4U * kRouteMaskBytes + kMaxBs * sizeof(uint32_t) <= kRelayScratchBytes,
     "relay planning scratch fits the hit masks and expanded hits");

@@ -7,7 +7,7 @@
  */
 #ifndef DEEPEP_UBX_NATIVE_SENDER_PLAN_H
 #define DEEPEP_UBX_NATIVE_SENDER_PLAN_H
-#include "topology.h"
+#include <deep_ep/impls/ep/ubx_native/topology.h>
 
 #if defined(__CCE_AICORE__) || defined(__CCE__) || defined(__NPU_ARCH__)
 #define DEEPEP_UBX_NATIVE_PLAN_INLINE __aicore__ inline

@@ -2,10 +2,10 @@
 /* 功能：各发送核在本核 UB 生成同一目标组的完整合包表，用寄存器计算包头与长度。 */
 #ifndef DEEPEP_UBX_NATIVE_VECTOR_SENDER_PLAN_H
 #define DEEPEP_UBX_NATIVE_VECTOR_SENDER_PLAN_H
-#include "kernel_operator.h"
-#include "sender_plan.h"
-#include "vector_packet_shape.h"
-#include "sync.hpp"
+#include <kernel_operator.h>
+#include <deep_ep/impls/ep/ubx_native/sender_plan.h>
+#include <deep_ep/impls/ep/ubx_native/vector_packet_shape.h>
+#include <deep_ep/impls/ep/ubx_native/sync.hpp>
 
 namespace deep_ep { namespace ubx_native {
 constexpr uint32_t kRouteMaskBytes = kMaxBs * kTopK / 8U;

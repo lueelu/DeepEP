@@ -2,7 +2,7 @@
 /* 功能：EP32路由复制契约；Host建立每目标组独立QP，每组四卡按来源余数分摊入站路由。 */
 #ifndef DEEPEP_UBX_NATIVE_ROUTE_SYNC_H
 #define DEEPEP_UBX_NATIVE_ROUTE_SYNC_H
-#include "topology.h"
+#include <deep_ep/impls/ep/ubx_native/topology.h>
 #if defined(__CCE_AICORE__) || defined(__CCE__) || defined(__NPU_ARCH__)
 #define DEEPEP_UBX_NATIVE_ROUTE_INLINE __aicore__ inline
 #else

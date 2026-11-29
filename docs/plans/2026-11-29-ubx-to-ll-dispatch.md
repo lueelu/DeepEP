@@ -135,3 +135,11 @@ Host 回归检查实际预处理依赖图，确保 Combine 不再依赖 UBX 实�
 2026-11-29 绿区回传：`.83` 对精确提交 `31a9644a669858c2dfbe83d9b72964fb732f76d6` 的普通 wheel 构建成功，`build_exit_code=0`，`DEEPEP_LL_REFERENCE_PROFILE=OFF`，仍使用 T101 SDK 和原 SHMEM。产物为 `wheels-31a9644a6698/ascend_deepep-0.1.0.dev5-cp311-cp311-linux_x86_64.whl`，SHA256 为 `ed63badc1c86531a0320ce3b3a2aa0ac18922655334aa701d4123c36c6334ba9`。这证明本次 AOT/wheel 构建修复通过；该 wheel 尚未安装，未启动 Dispatch JIT 或 32P/NPU 测试。
 
 未提交的 `DataCopy`、`DataCopyGather`、`DataCopyScatter` 改名已撤回，保留上述实测提交的原调用。旧名兼容包装的只读取证尚无结果，不据此宣称接口缺失，也不以 wheel 构建成功推断 JIT 模板实例化通过。下一步安装、JIT 和设备测试需由验证会话按用户后续授权执行。
+
+### DeepJIT 依赖解析修复
+
+用户随后授权继续测试。两机安装上述 `31a9644` wheel 后，首次 Dispatch 在 DeepJIT 的依赖解析阶段报 `non-standard include: "local_sender_plan.h"`；尚未进入设备 C++ 编译、算子执行或性能采样。
+
+已核对锁定版本 `65f513952b8771408a19202f65e36398522db6db` 的 `utils/parser.hpp`：解析器先拒绝双引号 include，再按配置的 `deep_ep/` 前缀递归读取和计算依赖指纹。UBX 内部头统一改为 `<deep_ep/impls/ep/ubx_native/...>`，外部 CANN 头使用 `<kernel_operator.h>`，共修改 35 处 include。不能只将内部 basename 改为角括号，否则它既不能从现有 include 根目录定位，也不会被 `deep_ep/` 前缀纳入依赖追踪。
+
+Host 回归使用锁定版本的原始 Parser，检查打包后的完整 Dispatch 依赖链、其余迁入头的解析，以及修改深层 `register_scan.h` 后入口依赖指纹的变化。测试仅替换诊断和摘要输出组件，以便不依赖 CANN、libdwfl 或 `std::format`；未改动 Parser，未模拟设备编译。本地先复现原错误，再验证 include 修复；目标 CANN JIT、32P 正确性和性能仍由绿区复测。

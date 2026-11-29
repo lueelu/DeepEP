@@ -2,7 +2,7 @@
 /* 功能：根据 token 命中掩码生成包头和包长增量。发送核和中转核共用跨块合包规则。 */
 #ifndef DEEPEP_UBX_NATIVE_VECTOR_PACKET_SHAPE_H
 #define DEEPEP_UBX_NATIVE_VECTOR_PACKET_SHAPE_H
-#include "register_scan.h"
+#include <deep_ep/impls/ep/ubx_native/register_scan.h>
 
 namespace deep_ep { namespace ubx_native {
 template <uint16_t Lanes, bool SaveCarry>

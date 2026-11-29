@@ -2,8 +2,8 @@
 /* 功能：relay规划结束后预计算目录搬入、包尾Flag和专家目标地址，复用首次就绪检查的V_S。 */
 #ifndef DEEPEP_UBX_NATIVE_VECTOR_RELAY_ADDRESSES_H
 #define DEEPEP_UBX_NATIVE_VECTOR_RELAY_ADDRESSES_H
-#include "relay_plan.h"
-#include "vector_send_addresses.h"
+#include <deep_ep/impls/ep/ubx_native/relay_plan.h>
+#include <deep_ep/impls/ep/ubx_native/vector_send_addresses.h>
 namespace deep_ep { namespace ubx_native {
 __simd_callee__ inline void StoreRelaySlotAddress(__ubuf__ uint32_t* output,
     uint64_t lowerBase,uint64_t upperBase,uint32_t bs,

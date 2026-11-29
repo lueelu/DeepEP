@@ -2,10 +2,10 @@
 /* 功能：按源rank统计路由并构建UB目录；完整入口在一次路由扫描中生成命中项和计数，再构建源内目录。 */
 #ifndef DEEPEP_UBX_NATIVE_VECTOR_RECEIVER_PLAN_H
 #define DEEPEP_UBX_NATIVE_VECTOR_RECEIVER_PLAN_H
-#include "receiver_plan.h"
-#include "sender_profile.h"
-#include "vector_local_plan.h"
-#include "vector_epoch.h"
+#include <deep_ep/impls/ep/ubx_native/receiver_plan.h>
+#include <deep_ep/impls/ep/ubx_native/sender_profile.h>
+#include <deep_ep/impls/ep/ubx_native/vector_local_plan.h>
+#include <deep_ep/impls/ep/ubx_native/vector_epoch.h>
 namespace deep_ep { namespace ubx_native {
 namespace receiver_plan {
 constexpr uint32_t kChannels=kExpertsPerRank,kStatsStride=ActiveTopology::prefixWidth;

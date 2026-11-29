@@ -2,8 +2,8 @@
 /* 功能：准备机内发送任务并按输入步长读取 scales。I/O 适配器负责 MTE 搬运和同步。 */
 #ifndef DEEPEP_UBX_NATIVE_LOCAL_SENDER_ENGINE_H
 #define DEEPEP_UBX_NATIVE_LOCAL_SENDER_ENGINE_H
-#include "local_sender_plan.h"
-#include "sender_profile.h"
+#include <deep_ep/impls/ep/ubx_native/local_sender_plan.h>
+#include <deep_ep/impls/ep/ubx_native/sender_profile.h>
 #if defined(__CCE_AICORE__) || defined(__CCE__) || defined(__NPU_ARCH__)
 #define DEEPEP_UBX_NATIVE_LOCAL_INLINE __aicore__ inline
 #else

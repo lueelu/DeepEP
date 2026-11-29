@@ -2,9 +2,9 @@
 /* 功能：独立专家任务的紧凑待处理表、按独立区或全局密排行号写出，16槽逐token搬入、分批搬出与排空。 */
 #ifndef DEEPEP_UBX_NATIVE_RECEIVER_ENGINE_H
 #define DEEPEP_UBX_NATIVE_RECEIVER_ENGINE_H
-#include "dense_receiver_plan.h"
-#include "sender_profile.h"
-#include "vector_epoch.h"
+#include <deep_ep/impls/ep/ubx_native/dense_receiver_plan.h>
+#include <deep_ep/impls/ep/ubx_native/sender_profile.h>
+#include <deep_ep/impls/ep/ubx_native/vector_epoch.h>
 namespace deep_ep { namespace ubx_native {
 // 检查一个采样段的8片Flag，结果每任务一个255/0；不逐段读回Scalar。
 __aicore__ inline void ReceiverCheckFlags(const AscendC::LocalTensor<uint8_t>& w,const ReceiverUbLayout& layout,

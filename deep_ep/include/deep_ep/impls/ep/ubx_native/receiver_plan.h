@@ -2,7 +2,7 @@
 /* 功能：阶段四接收ABI、独立专家任务、4096 B自描述输出与分时UB分区；地址与容量由Host预分配。 */
 #ifndef DEEPEP_UBX_NATIVE_RECEIVER_PLAN_H
 #define DEEPEP_UBX_NATIVE_RECEIVER_PLAN_H
-#include "local_sender_plan.h"
+#include <deep_ep/impls/ep/ubx_native/local_sender_plan.h>
 namespace deep_ep { namespace ubx_native {
 constexpr uint32_t kReceiverCores=16U, kReceiverSlots=16U;
 constexpr uint32_t kDispatchOutputSegments=1U;

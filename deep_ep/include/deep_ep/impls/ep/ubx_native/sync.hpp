@@ -1,6 +1,6 @@
 // Adapted from TileXR RdmaDeviceDetail::Sync (443c0696).
 #pragma once
-#include "kernel_operator.h"
+#include <kernel_operator.h>
 namespace deep_ep { namespace ubx_native {
 template <AscendC::HardEvent Event>
 __aicore__ inline void Sync() {

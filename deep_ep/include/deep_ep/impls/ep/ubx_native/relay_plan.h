@@ -2,7 +2,7 @@
 /* 功能：阶段三中转的启动 ABI、固定 UB 分区和轻量/诊断打点；全部地址由 Host 显式传入。 */
 #ifndef DEEPEP_UBX_NATIVE_RELAY_PLAN_H
 #define DEEPEP_UBX_NATIVE_RELAY_PLAN_H
-#include "local_sender_plan.h"
+#include <deep_ep/impls/ep/ubx_native/local_sender_plan.h>
 namespace deep_ep { namespace ubx_native {
 constexpr uint32_t kRelayCores = 16U, kRelaySlots = 8U;
 constexpr uint32_t kRelayDeliveriesPerSource = kMaxBs * kTopK / kRelayCores;
