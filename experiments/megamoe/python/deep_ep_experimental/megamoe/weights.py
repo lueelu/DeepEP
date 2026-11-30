@@ -83,7 +83,6 @@ def _reorder(pair, inverse):
 
     weight, scale = pair
     physical = _bound_weight(weight)
-    nd = _fp4_cast(physical, 2).reshape(weight.shape)
 
     def reorder(t):
         if not inverse:
@@ -91,13 +90,19 @@ def _reorder(pair, inverse):
         e, n, *tail = t.shape
         return t.reshape((e, n // 256, 2, 128, *tail)).transpose(1, 2).contiguous().reshape(t.shape)
 
+    def linear(tensor):
+        result = reorder(tensor.view(torch.uint8))
+        if result.data_ptr() == tensor.data_ptr():
+            result = result.clone()
+        return result.view(tensor.dtype)
+
+    if weight.dtype != torch.uint8:
+        return linear(weight), linear(scale)
+    nd = _fp4_cast(physical, 2).reshape(weight.shape)
     nz = _fp4_cast(reorder(nd).reshape(physical.shape), 29)
     if nz.ndim == 2:
         nz = _single((nz, scale), "prepared")[0]
-    reordered = reorder(scale.view(torch.uint8))
-    if reordered.data_ptr() == scale.data_ptr():
-        reordered = reordered.clone()
-    return nz, reordered.view(torch.float8_e8m0fnu)
+    return nz, linear(scale)
 
 
 def _validate(l1, l2, planar):
@@ -136,11 +141,12 @@ def _prepare(l1, l2, shared, layout, planar_l1, *, single_expert=False):
 
     def pair(value):
         w, s = value
-        if layout != "nd" and s.dtype == torch.int32:
+        if layout != "nd" and s.dtype in (torch.int16, torch.int32):
             if w.ndim != 3:
                 raise ValueError("prepared weights must have three dimensions")
             k = w.shape[-1] * (2 if w.dtype == torch.uint8 else 1)
-            if k % 128 or tuple(s.shape) != (*w.shape[:2], k // 128) or not s.is_contiguous() or _format_class(s) != 2:
+            pack = 64 if s.dtype == torch.int16 else 128
+            if k % pack or tuple(s.shape) != (*w.shape[:2], k // pack) or not s.is_contiguous() or _format_class(s) != 2:
                 raise ValueError("invalid packed int32 scale shape or storage")
             unpacked = s.view(torch.uint8).view(torch.float8_e8m0fnu).reshape((*w.shape[:2], k // 64, 2))
             if unpacked.data_ptr() != s.data_ptr() or _format_class(unpacked) != 2:
@@ -156,7 +162,7 @@ def _prepare(l1, l2, shared, layout, planar_l1, *, single_expert=False):
         if planar_l1 is not None:
             raise ValueError("planar_l1 belongs to prepared input")
         l1, l2 = _transform_nd_pairs(l1, l2, shared=shared, single_expert=single_expert)
-        planar = getattr(l1, "_planar", l1)
+        planar = getattr(l1, "planar", getattr(l1, "_planar", l1))
     elif layout == "planar_nz":
         if l1[0].dtype != torch.uint8 or planar_l1 is not None:
             raise ValueError("planar_nz requires packed NZ weights")
@@ -168,10 +174,17 @@ def _prepare(l1, l2, shared, layout, planar_l1, *, single_expert=False):
         if dual != (planar_l1 is not None):
             raise ValueError("prepared routed FP4 requires planar_l1")
         planar = pair(planar_l1) if dual else l1
+        if shared and l1[0].dtype == torch.float8_e4m3fn:
+            planar = _reorder(l1, inverse=True)
     else:
         raise ValueError("input_layout must be nd, planar_nz or prepared")
     _validate(l1, l2, planar)
-    l1 = _SharedFp8Pair(l1) if shared and l1[0].dtype == torch.float8_e4m3fn else tuple(l1)
+    if shared and l1[0].dtype == torch.float8_e4m3fn:
+        if not isinstance(l1, _SharedFp8Pair):
+            l1 = _SharedFp8Pair(l1)
+        l1.planar = planar
+    else:
+        l1 = tuple(l1)
     return l1, tuple(l2), tuple(planar)
 
 
@@ -212,7 +225,7 @@ def _single(pair, layout):
             raise ValueError("list entries require a single expert with an optional leading dimension of one")
         return t.unsqueeze(0)
 
-    expanded = expand(w, 2), expand(s, 2 if s.dtype == torch.int32 else 3)
+    expanded = expand(w, 2), expand(s, 2 if s.dtype in (torch.int16, torch.int32) else 3)
     for tensor, view in zip(pair, expanded):
         if (
             view.data_ptr() != tensor.data_ptr()
@@ -331,12 +344,13 @@ class PreparedWeights:
         self.shared = shared
         self.list_mode, self._records = _records(l1, l2, shared, layout, planar)
 
-        self._dual = not shared and self._records[0][0][0].dtype == torch.uint8
+        self._dual = self._records[0][0][0].data_ptr() != self._records[0][2][0].data_ptr()
         _validate_slots(self._records, self._dual)
         self._remember_storage()
         self.count = len(self._records) if self.list_mode else self._records[0][0][0].shape[0]
         self.l1, self.l2 = WeightHandle(self), WeightHandle(self)
         self._tables = {}
+        self._stacked = {}
         self._retired = []
         self._retirement_batches = []
         self._exported = {}
@@ -385,11 +399,34 @@ class PreparedWeights:
                 self._tables[fused] = torch.empty_like(host, device=self._records[0][0][0].device)
             self._tables[fused].copy_(host, non_blocking=True)
 
-    def select(self, fused):
+    def _stack_pairs(self, fused):
+        import torch
+
+        pairs = []
+        for projection in ((0 if fused and not self.shared else 2), 1):
+            weights, scales = zip(*(record[projection] for record in self._records))
+            if weights[0].dtype == torch.uint8:
+                flat = [_fp4_cast(_bound_weight(w), 2).reshape(w.shape) for w in weights]
+                weight = _fp4_cast(torch.cat(flat), 29)
+            else:
+                weight = torch.cat(weights)
+            scale = torch.cat([s.view(torch.uint8) for s in scales]).view(torch.float8_e8m0fnu)
+            pairs.append((weight, scale))
+        return pairs
+
+    def select(self, fused, *, address_tables=True):
         if not self._valid:
             raise RuntimeError("weight update incomplete")
+        if self.list_mode and not address_tables:
+            if fused not in self._stacked:
+                self._stacked[fused] = self._stack_pairs(fused)
+            return self._stacked[fused][0], self._stacked[fused][1], None
         first, second, planar = self._records[0]
-        return (first if fused or self.shared else planar), second, self._tables.get(fused)
+        if self.shared:
+            first = first if address_tables else planar
+        elif not fused:
+            first = planar
+        return first, second, self._tables.get(fused)
 
     def expert_views(self, expert=None, *, layout="planar"):
         import torch
@@ -449,6 +486,10 @@ class PreparedWeights:
     def commit_prepared_update(self):
         """Publish a complete externally ordered update to all weight representations."""
         self._check_bindings()
+        for fused, pairs in self._stacked.items():
+            for dest, source in zip(pairs, self._stack_pairs(fused)):
+                for dst, src_tensor in zip(dest, source):
+                    _copy_prepared(dst, src_tensor)
         if self._dirty_tables:
             self._publish_tables()
             self._dirty_tables = False

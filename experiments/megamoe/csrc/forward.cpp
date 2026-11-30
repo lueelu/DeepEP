@@ -2,11 +2,14 @@
 // Modified by SimpleBright_Man 2026
 
 #include "forward.hpp"
+#include "csrc_ep32/forward.hpp"
 #include "kernel_launch.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 #include "kernels/mega_moe_urma/common/mega_moe_compute_contract.hpp"
 #include "kernels/mega_moe_urma/common/mega_moe_route_plan.hpp"
@@ -349,21 +352,49 @@ uint32_t SelectCv(int64_t world, int64_t bs)
     return world == 16 && bs <= 2560 ? 128U : 256U;
 }
 
+struct SharedWorkspaceKey {
+    int device_index;
+    uint64_t symmetric_address;
+    bool operator==(const SharedWorkspaceKey& other) const
+    {
+        return device_index == other.device_index && symmetric_address == other.symmetric_address;
+    }
+};
+
+struct SharedWorkspaceKeyHash {
+    std::size_t operator()(const SharedWorkspaceKey& key) const
+    {
+        return std::hash<int>{}(key.device_index) ^ (std::hash<uint64_t>{}(key.symmetric_address) << 1);
+    }
+};
+
+// Local MTE/URMA scratch is transient within one SymmBuffer's serial execution.
+// Plans bound to the same (device, symmetric_address) share one backing buffer,
+// while distinct SymmBuffers keep independent workspaces.
+
+std::shared_ptr<torch::Tensor> AcquireSharedWorkspace(const torch::Tensor& example, uint64_t symmetric_address,
+                                                      int64_t bytes)
+{
+    static std::mutex mutex;
+    static std::unordered_map<SharedWorkspaceKey, std::weak_ptr<torch::Tensor>, SharedWorkspaceKeyHash>
+        shared_by_buffer;
+    const SharedWorkspaceKey key{static_cast<int>(example.device().index()), symmetric_address};
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& entry = shared_by_buffer[key];
+    if (auto existing = entry.lock(); existing && existing->defined() && existing->nbytes() >= bytes) {
+        return existing;
+    }
+    auto allocated = std::make_shared<torch::Tensor>(torch::empty({bytes}, example.options().dtype(torch::kUInt8)));
+    entry = allocated;
+    return allocated;
+}
+
 }  // namespace
 
 struct UrmaWorkspace {
     MegaMoeUrma::Arguments args_{};
-    torch::Tensor expanded_x_, expanded_scale_, gmm1_, activation_, activation_scale_, gmm2_;
-    torch::Tensor gathered_input_scale_, input_scale_done_, gathered_route_weights_;
-    torch::Tensor gmm_issued_, gmm2_contiguous_, peer_reorder_ranges_, peer_reorder_spans_;
-    torch::Tensor fragments_, send_chunks_, recv_chunks_, gmm1_done_, activation_done_, gmm2_done_, local_flags_;
-    torch::Tensor segments_, compute_batches_, compute_tasks_, chunk_group_indices_;
-    torch::Tensor pack_rounds_, pack_ready_;
-    torch::Tensor reduce_dependencies_, order_, inverse_, route_counts_, route_offsets_;
-    torch::Tensor route_histogram_, route_info_, route_config_, expert_routes_;
-    torch::Tensor system_workspace_;
-    torch::Tensor shared_gmm1_, shared_activation_, shared_scale_, shared_output_, shared_routed_output_, shared_done1_,
-        shared_done_act_;
+    std::shared_ptr<torch::Tensor> backing_owner_;
+    torch::Tensor backing_;
 
     UrmaWorkspace(torch::Tensor example, int64_t world, int64_t intermediate, int64_t topk, int64_t cv_rows,
                   int64_t max_tokens, int64_t rank, uint64_t ffts, uint64_t symmetric_address, int64_t shared_experts,
@@ -381,104 +412,76 @@ struct UrmaWorkspace {
         args_.sharedIntermediate = shared_experts ? shared_intermediate : 0;
         args_.symmetric = symmetric_address;
         args_.ffts = ffts;
-        const auto options = example.options().dtype(torch::kUInt8);
         const uint64_t expanded_rows = static_cast<uint64_t>(max_tokens) * topk;
         const uint64_t groups = MegaMoeUrma::RouteGroupCapacity(max_recv_rows, config.localExperts);
         const uint64_t chunks = uint64_t(world) * config.maxPeerChunks;
-        auto allocate = [&](uint64_t bytes) {
-            return torch::empty({static_cast<int64_t>(std::max<uint64_t>(bytes, 512))}, options);
-        };
-        if (args_.sharedExperts) {
-            const uint64_t si = args_.sharedIntermediate, groups = (max_tokens + 255U) / 256U;
-            shared_gmm1_ = allocate(max_tokens * si * 4);
-            shared_activation_ = allocate(max_tokens * si);
-            shared_scale_ = allocate(max_tokens * (si / 32));
-            shared_output_ = allocate(uint64_t(max_tokens) * config.hidden * 2);
-            shared_routed_output_ = allocate(uint64_t(max_tokens) * config.hidden * 4);
-            args_.sharedRoutedOutput = Address(shared_routed_output_);
-            shared_done1_ = allocate(groups * (si / 256) * MegaMoeUrma::kFlagBytes);
-            shared_done_act_ = allocate(groups * MegaMoeUrma::kFlagBytes);
-            args_.sharedGmm1 = Address(shared_gmm1_);
-            args_.sharedActivation = Address(shared_activation_);
-            args_.sharedActivationScale = Address(shared_scale_);
-            args_.sharedOutput = Address(shared_output_);
-            args_.sharedGmm1Done = Address(shared_done1_);
-            args_.sharedActivationDone = Address(shared_done_act_);
-        }
-        expanded_x_ = allocate(expanded_rows * config.hidden);
-        expanded_scale_ = allocate(expanded_rows * config.dispatchScaleStride);
-        gathered_input_scale_ = allocate(max_recv_rows * (config.hidden / 32));
-        gathered_route_weights_ = allocate(topk_weights_type ? max_recv_rows * 32U : 0U);
-        gmm1_ = allocate(0);  // routed fused GMM1 writes to paired UB
-        activation_ = allocate(max_recv_rows * intermediate);
-        activation_scale_ = allocate(max_recv_rows * (intermediate / 32));
-        gmm2_ = allocate(max_recv_rows * config.hidden * 2);
-        fragments_ = allocate(0);  // lazy descriptor; placeholder for lifetime bookkeeping
-        segments_ = allocate(0);   // lazy descriptor; placeholder for lifetime bookkeeping
-        compute_batches_ = allocate(groups * sizeof(MegaMoeUrma::ComputeBatch));
-        compute_tasks_ = allocate(2 * groups * sizeof(MegaMoeUrma::ComputeBatchTask));
-        chunk_group_indices_ = allocate(0);  // lazy descriptor; placeholder for lifetime bookkeeping
-        send_chunks_ = allocate(0);          // lazy descriptor; placeholder for lifetime bookkeeping
-        recv_chunks_ = allocate(0);          // lazy descriptor; placeholder for lifetime bookkeeping
-        pack_rounds_ = allocate(0);          // lazy descriptor; placeholder for lifetime bookkeeping
-        pack_ready_ = allocate(chunks * MegaMoeUrma::kFlagBytes);
-        gmm1_done_ = allocate(0);  // FIFO hardware completion replaces per-tile GM flags
-        input_scale_done_ = allocate(groups * MegaMoeUrma::kFlagBytes);
-        activation_done_ = allocate(groups * MegaMoeUrma::kFlagBytes);
-        gmm2_done_ = allocate(groups * MegaMoeUrma::kFlagBytes);
-        order_ = allocate(0);  // compact order exists only in explicit post-run diagnostics
-        inverse_ = torch::empty({int64_t(expanded_rows)}, example.options().dtype(torch::kInt64));
-        reduce_dependencies_ = allocate(0);  // Reduce constructs its own UB dependency cache
-        expert_routes_ = torch::empty({num_experts, int64_t(expanded_rows)}, example.options().dtype(torch::kInt32));
-        route_counts_ = torch::empty({num_experts}, example.options().dtype(torch::kInt64));
-        route_offsets_ = torch::empty({num_experts + 1}, example.options().dtype(torch::kInt64));
-        route_histogram_ = allocate(num_experts * sizeof(uint32_t));
-        route_info_ = allocate(Align(sizeof(MegaMoeUrma::DeviceRouteInfo)));
-        route_config_ = allocate(Align(sizeof(Config)));
-        args_.order = Address(order_);
-        args_.reduceIndex = Address(inverse_);
-        args_.expertRoutes = Address(expert_routes_);
-        args_.reduceDependencies = Address(reduce_dependencies_);
-        args_.routeCounts = Address(route_counts_);
-        args_.routeOffsets = Address(route_offsets_);
-        args_.routeHistogram = Address(route_histogram_);
-        args_.routeInfo = Address(route_info_);
-        args_.routeConfig = Address(route_config_);
-        gmm2_contiguous_ = allocate(0);      // routed GMM2 writes directly to paired UB
-        peer_reorder_ranges_ = allocate(0);  // lazy descriptor; placeholder for lifetime bookkeeping
-        peer_reorder_spans_ = allocate(0);   // lazy descriptor; placeholder for lifetime bookkeeping
-        local_flags_ = allocate((shared_experts ? MegaMoeUrma::kSharedLocalFlagCount : 16U) * MegaMoeUrma::kFlagBytes);
-        gmm_issued_ = allocate(MegaMoeUrma::kAic * MegaMoeUrma::kFlagBytes);
-        args_.gmmIssued = Address(gmm_issued_);
-        system_workspace_ = allocate(platform.system_workspace + (2ULL << 20));
 
-        args_.expandedX = Address(expanded_x_);
-        args_.expandedScale = Address(expanded_scale_);
-        args_.gatheredInputScale = Address(gathered_input_scale_);
-        args_.gatheredRouteWeights = Address(gathered_route_weights_);
-        args_.gmm1Output = Address(gmm1_);
-        args_.activation = Address(activation_);
-        args_.activationScale = Address(activation_scale_);
-        args_.gmm2Output = Address(gmm2_);
-        args_.gmm2Contiguous = Address(gmm2_contiguous_);
-        args_.fragments = Address(fragments_);
-        args_.segments = Address(segments_);
-        args_.computeBatches = Address(compute_batches_);
-        args_.computeTasks = Address(compute_tasks_);
-        args_.chunkGroupIndices = Address(chunk_group_indices_);
-        args_.peerReorderRanges = Address(peer_reorder_ranges_);
-        args_.peerReorderSpans = Address(peer_reorder_spans_);
-        args_.sendChunks = Address(send_chunks_);
-        args_.recvChunks = Address(recv_chunks_);
-        args_.packRounds = Address(pack_rounds_);
-        args_.packReady = Address(pack_ready_);
-        args_.gmm1Done = Address(gmm1_done_);
-        args_.inputScaleDone = Address(input_scale_done_);
-        args_.activationDone = Address(activation_done_);
-        args_.gmm2Done = Address(gmm2_done_);
+        uint64_t offset = 0;
+        std::vector<std::pair<uint64_t*, uint64_t>> regions;
+        regions.reserve(44);
+        auto reserve = [&](uint64_t& slot, uint64_t bytes) {
+            regions.emplace_back(&slot, offset);
+            offset += Align(std::max<uint64_t>(bytes, kAlignment));
+        };
+
+        if (args_.sharedExperts) {
+            const uint64_t si = args_.sharedIntermediate;
+            const uint64_t shared_groups = (max_tokens + 255U) / 256U;
+            reserve(args_.sharedGmm1, static_cast<uint64_t>(max_tokens) * si * 4);
+            reserve(args_.sharedActivation, static_cast<uint64_t>(max_tokens) * si);
+            reserve(args_.sharedActivationScale, static_cast<uint64_t>(max_tokens) * (si / 32));
+            reserve(args_.sharedOutput, static_cast<uint64_t>(max_tokens) * config.hidden * 2);
+            reserve(args_.sharedRoutedOutput, static_cast<uint64_t>(max_tokens) * config.hidden * 4);
+            reserve(args_.sharedGmm1Done, shared_groups * (si / 256) * MegaMoeUrma::kFlagBytes);
+            reserve(args_.sharedActivationDone, shared_groups * MegaMoeUrma::kFlagBytes);
+        }
+        reserve(args_.expandedX, expanded_rows * config.hidden);
+        reserve(args_.expandedScale, expanded_rows * config.dispatchScaleStride);
+        reserve(args_.gatheredInputScale, static_cast<uint64_t>(max_recv_rows) * (config.hidden / 32));
+        reserve(args_.gatheredRouteWeights, topk_weights_type ? static_cast<uint64_t>(max_recv_rows) * 32U : 0U);
+        reserve(args_.gmm1Output, 0);  // routed fused GMM1 writes to paired UB
+        reserve(args_.activation, static_cast<uint64_t>(max_recv_rows) * intermediate);
+        reserve(args_.activationScale, static_cast<uint64_t>(max_recv_rows) * (intermediate / 32));
+        reserve(args_.gmm2Output, static_cast<uint64_t>(max_recv_rows) * config.hidden * 2);
+        reserve(args_.fragments, 0);  // lazy descriptor; placeholder for lifetime bookkeeping
+        reserve(args_.segments, 0);   // lazy descriptor; placeholder for lifetime bookkeeping
+        reserve(args_.computeBatches, groups * sizeof(MegaMoeUrma::ComputeBatch));
+        reserve(args_.computeTasks, 2 * groups * sizeof(MegaMoeUrma::ComputeBatchTask));
+        reserve(args_.chunkGroupIndices, 0);  // lazy descriptor; placeholder for lifetime bookkeeping
+        reserve(args_.sendChunks, 0);         // lazy descriptor; placeholder for lifetime bookkeeping
+        reserve(args_.recvChunks, 0);         // lazy descriptor; placeholder for lifetime bookkeeping
+        reserve(args_.packRounds, 0);         // lazy descriptor; placeholder for lifetime bookkeeping
+        reserve(args_.packReady, chunks * MegaMoeUrma::kFlagBytes);
+        reserve(args_.gmm1Done, 0);  // FIFO hardware completion replaces per-tile GM flags
+        reserve(args_.inputScaleDone, groups * MegaMoeUrma::kFlagBytes);
+        reserve(args_.activationDone, groups * MegaMoeUrma::kFlagBytes);
+        reserve(args_.gmm2Done, groups * MegaMoeUrma::kFlagBytes);
+        reserve(args_.order, 0);  // compact order exists only in explicit post-run diagnostics
+        reserve(args_.reduceIndex, expanded_rows * sizeof(int64_t));
+        reserve(args_.reduceDependencies, 0);  // Reduce constructs its own UB dependency cache
+        reserve(args_.expertRoutes, static_cast<uint64_t>(num_experts) * expanded_rows * sizeof(int32_t));
+        reserve(args_.routeCounts, static_cast<uint64_t>(num_experts) * sizeof(int64_t));
+        reserve(args_.routeOffsets, static_cast<uint64_t>(num_experts + 1) * sizeof(int64_t));
+        reserve(args_.routeHistogram, static_cast<uint64_t>(num_experts) * sizeof(uint32_t));
+        reserve(args_.routeInfo, Align(sizeof(MegaMoeUrma::DeviceRouteInfo)));
+        reserve(args_.routeConfig, Align(sizeof(Config)));
+        reserve(args_.gmm2Contiguous, 0);     // routed GMM2 writes directly to paired UB
+        reserve(args_.peerReorderRanges, 0);  // lazy descriptor; placeholder for lifetime bookkeeping
+        reserve(args_.peerReorderSpans, 0);   // lazy descriptor; placeholder for lifetime bookkeeping
+        reserve(args_.localFlags,
+                (shared_experts ? MegaMoeUrma::kSharedLocalFlagCount : 16U) * MegaMoeUrma::kFlagBytes);
+        reserve(args_.gmmIssued, MegaMoeUrma::kAic * MegaMoeUrma::kFlagBytes);
+        reserve(args_.systemWorkspace, platform.system_workspace + (2ULL << 20));
         args_.gmm2MatmulDone = 0;  // reserved ABI slot; direct same-core completion -> Reorder
-        args_.localFlags = Address(local_flags_);
-        args_.systemWorkspace = Address(system_workspace_);
+
+        TORCH_CHECK(offset <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+                    "URMA workspace size overflow");
+        backing_owner_ = AcquireSharedWorkspace(example, symmetric_address, static_cast<int64_t>(offset));
+        backing_ = *backing_owner_;
+        const uint64_t base = Address(backing_);
+        for (const auto& [slot, region_offset] : regions) {
+            *slot = base + region_offset;
+        }
     }
 
     // Rebuild only the active URMA configuration. All local tensors and the
@@ -506,56 +509,14 @@ struct UrmaWorkspace {
     template <class Visitor>
     void for_each_tensor(Visitor&& visit) const
     {
-        for (const auto* tensor : {&expanded_x_,
-                                   &expanded_scale_,
-                                   &gathered_input_scale_,
-                                   &gathered_route_weights_,
-                                   &gmm1_,
-                                   &activation_,
-                                   &activation_scale_,
-                                   &gmm2_,
-                                   &gmm2_contiguous_,
-                                   &gmm_issued_,
-                                   &fragments_,
-                                   &segments_,
-                                   &compute_batches_,
-                                   &compute_tasks_,
-                                   &chunk_group_indices_,
-                                   &peer_reorder_ranges_,
-                                   &peer_reorder_spans_,
-                                   &order_,
-                                   &inverse_,
-                                   &route_counts_,
-                                   &route_offsets_,
-                                   &route_histogram_,
-                                   &route_info_,
-                                   &route_config_,
-                                   &expert_routes_,
-                                   &reduce_dependencies_,
-                                   &send_chunks_,
-                                   &recv_chunks_,
-                                   &pack_rounds_,
-                                   &pack_ready_,
-                                   &gmm1_done_,
-                                   &input_scale_done_,
-                                   &activation_done_,
-                                   &gmm2_done_,
-                                   &local_flags_,
-                                   &system_workspace_,
-                                   &shared_gmm1_,
-                                   &shared_activation_,
-                                   &shared_scale_,
-                                   &shared_output_,
-                                   &shared_routed_output_,
-                                   &shared_done1_,
-                                   &shared_done_act_})
-            visit(*tensor);
+        if (backing_.defined()) visit(backing_);
     }
 };
 
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
-           uint64_t symmetric_address, int64_t symmetric_bytes, const std::string& backend, int64_t topk_weights_type)
+           uint64_t symmetric_address, int64_t symmetric_bytes, const std::string& backend, int64_t topk_weights_type,
+           int64_t private_offset, uint32_t domain, Plan* base_plan)
     : backend_(backend == "mte" ? Backend::Mte : Backend::Urma),
       topk_weights_type_(topk_weights_type),
       ffts_(ffts),
@@ -566,10 +527,19 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
       world_(world),
       max_tokens_(max_tokens),
       shared_experts_(shared_experts),
+      ranks_per_node_(ranks_per_node),
       is_a8w4_(is_a8w4),
       symmetric_address_(symmetric_address),
       symmetric_bytes_(symmetric_bytes)
 {
+    if (backend == "ep32") {
+        TORCH_CHECK(world == 32 && ranks_per_node == 16 && max_tokens <= 256 && is_a8w4 && topk_weights_type == 0,
+                    "Invalid hierarchical EP32 plan");
+        ep32_ = std::make_unique<megamoe_ep32::Plan>(example, intermediate, topk, experts, world, max_tokens,
+            is_a8w4, shared_experts, ranks_per_node, ffts, symmetric_address, symmetric_bytes, private_offset, domain,
+            base_plan ? base_plan->ep32_.get() : nullptr);
+        return;
+    }
     TORCH_CHECK(topk_weights_type == 0 || topk_weights_type == 1, "topk_weights_type must be 0 or 1");
     TORCH_CHECK(backend == "mte" || backend == "urma", "MegaMoE backend must be mte or urma");
     CheckTensor(example, 2, "plan input");
@@ -624,7 +594,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         const int64_t bytes =
             info.workspaceSize + static_cast<int64_t>(platform_.system_workspace) + kReservedWorkspaceBytes;
         TORCH_CHECK(bytes > info.workspaceSize, "MegaMoE workspace size overflow");
-        workspace_ = torch::empty({bytes}, example.options().dtype(torch::kUInt8));
+        workspace_owner_ = AcquireSharedWorkspace(example, symmetric_address, bytes);
+        workspace_ = *workspace_owner_;
         context_ = torch::empty({static_cast<int64_t>(sizeof(context))}, workspace_.options());
         ASCEND_DEEPEP_CHECK_ACL(
             aclrtMemcpy(context_.data_ptr(), sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE));
@@ -634,9 +605,12 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
 }
 
 Plan::~Plan() = default;
+uint32_t Plan::effective_wave() const { return ep32_ ? ep32_->effective_wave() : 0; }
+bool Plan::bf16_bs96_active() const { return ep32_ && ep32_->bf16_bs96_active(); }
 
 int64_t Plan::workspace_bytes() const
 {
+    if (ep32_) return ep32_->workspace_bytes();
     if (backend_ == Backend::Mte) return workspace_.defined() ? workspace_.nbytes() : 0;
     int64_t bytes = 0;
     if (urma_)
@@ -651,8 +625,13 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     torch::Tensor weight1, torch::Tensor weight2, torch::Tensor weight_scales1, torch::Tensor weight_scales2,
     c10::optional<torch::Tensor> timer, c10::optional<torch::Tensor> shared_weight1,
     c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
-    c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, int64_t generation, float activation_clamp)
+    c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, int64_t generation, float activation_clamp,
+    c10::optional<torch::Tensor> routed_table, c10::optional<torch::Tensor> shared_table)
 {
+    if (ep32_) return ep32_->forward(x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1,
+        weight_scales2, timer, shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2,
+        routed_table, shared_table, activation_clamp, generation, out);
+    TORCH_CHECK(!routed_table && !shared_table, "Expert address tables require the hierarchical EP32 backend");
     const bool urma = backend_ == Backend::Urma;
     CheckTensor(x, 2, "x");
     CheckTensor(topk_ids, 2, "topk_ids");
@@ -664,8 +643,9 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const int64_t bs = x.size(0), h = x.size(1), hidden = 2 * intermediate_;
     TORCH_CHECK(x.device() == example_.device() && bs > 0 && bs <= max_tokens_ && h == example_.size(1),
                 "Input shape/device exceeds prepared plan capacity");
-    TORCH_CHECK(topk_ids.scalar_type() == torch::kInt32 && topk_ids.sizes() == torch::IntArrayRef({bs, topk_}),
-                "topk_ids must be int32 [BS,TopK]");
+    TORCH_CHECK((topk_ids.scalar_type() == torch::kInt32 || topk_ids.scalar_type() == torch::kInt64) &&
+                    topk_ids.sizes() == torch::IntArrayRef({bs, topk_}),
+                "topk_ids must be int32 or int64 [BS,TopK]");
     TORCH_CHECK(topk_weights.scalar_type() == torch::kFloat32 && topk_weights.sizes() == topk_ids.sizes(),
                 "topk_weights must be FP32 [BS,TopK]");
     TORCH_CHECK(activation_clamp >= 0.0F, "activation_clamp must be nonnegative and not NaN");
@@ -674,7 +654,12 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     TORCH_CHECK(x.scalar_type() == (prequantized ? c10::ScalarType::Float8_e4m3fn : torch::kBFloat16),
                 "x must be BF16, or FP8 E4M3 with E8M0 scales");
     if (prequantized) {
-        if (urma && x_scales->dim() == 3) {
+        if (x_scales->dim() == 2 && x_scales->scalar_type() == torch::kInt16) {
+            CheckTensor(*x_scales, 2, "x_scales");
+            TORCH_CHECK(x_scales->sizes() == torch::IntArrayRef({bs, CeilDiv(h, int64_t{64})}),
+                        "x_scales int16 must be [BS,H/64]");
+            x_scales = x_scales->view(torch::kUInt8).view(c10::ScalarType::Float8_e8m0fnu).reshape({bs, CeilDiv(h, int64_t{32})});
+        } else if (urma && x_scales->dim() == 3) {
             CheckTensor(*x_scales, 3, "x_scales");
             TORCH_CHECK(x_scales->sizes() == torch::IntArrayRef({bs, h / 64, 2}), "Invalid URMA input scale shape");
             x_scales = x_scales->reshape({bs, h / 32});
@@ -682,7 +667,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         CheckTensor(*x_scales, 2, "x_scales");
         TORCH_CHECK(x_scales->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
                         x_scales->sizes() == torch::IntArrayRef({bs, CeilDiv(h, int64_t{32})}),
-                    "x_scales must be E8M0 [BS,H/32]");
+                    "x_scales must be E8M0 [BS,H/32] or packed int16 [BS,H/64]");
     }
     const auto weight_type = is_a8w4_ ? torch::kUInt8 : c10::ScalarType::Float8_e4m3fn;
     TORCH_CHECK(weight1.scalar_type() == weight_type && weight2.scalar_type() == weight_type,
@@ -779,10 +764,14 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         }
     }
     if (!urma) {
+        if (topk_ids.scalar_type() == torch::kInt64) {
+            topk_ids = topk_ids.to(torch::kInt32);
+        }
         // Workspace/context capacity was prepared for max_tokens_. Recompute
         // only BS-dependent scheduling fields on the host for this launch.
         tiling_ = MakeTiling(bs, h, hidden, topk_, experts_, world_, max_tokens_, 0, is_a8w4_, shared_experts_,
                              platform_, topk_weights_type_);
+        tiling_.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node_);
     }
     tiling_.clampLimit = std::min(activation_clamp, std::numeric_limits<float>::max());
     // Common dispatch stage; only the device argument representation differs.
@@ -867,7 +856,7 @@ torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend)
     TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before allocating timer");
 #endif
     CheckTensor(example, 2, "timer example");
-    TORCH_CHECK(backend == "mte" || backend == "urma", "MegaMoE backend must be mte or urma");
+    TORCH_CHECK(backend == "mte" || backend == "urma" || backend == "ep32", "Unknown MegaMoE timer backend");
     int64_t elements = AscendTimer::TOTAL_BUFFER_SIZE;
     if (backend == "urma") {
         elements = int64_t{MegaMoeUrma::kTimerCores} *
@@ -881,6 +870,7 @@ torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend)
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
                     const std::string& backend, int64_t topk_weights_type)
 {
+    if (backend == "ep32") return megamoe_ep32::layout(experts, tokens, topk, hidden)[0];
     TORCH_CHECK(topk_weights_type == 0 || topk_weights_type == 1, "topk_weights_type must be 0 or 1");
     TORCH_CHECK(backend == "mte" || backend == "urma", "MegaMoE backend must be mte or urma");
     if (backend == "urma") {

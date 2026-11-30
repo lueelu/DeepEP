@@ -7,7 +7,7 @@
 #include "../common/mega_moe_mxfp8_utils.hpp"
 #include "kernels/mega_moe_common/common/mega_moe_utils.hpp"
 #ifdef DEEPEP_MEGAMOE_ROCE
-#include "csrc_ep32/kernels/mega_moe/stage/mega_moe_dispatch_packet_vf.hpp"
+#include "kernels/mega_moe_ep32/stage/mega_moe_dispatch_packet_vf.hpp"
 #endif
 
 namespace MegaMoeImpl {

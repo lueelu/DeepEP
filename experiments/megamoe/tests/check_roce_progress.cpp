@@ -40,7 +40,7 @@ void aclshmemi_roce_hns_1825_dump_cqe(const aclshmemi_hns_1825_cqe_t* e)
 template<aclshmemi_rdma_backend_t, class... T> void aclshmemi_roce_ring_cq_doorbell(unsigned, unsigned, unsigned tail, T...)
 { ++acks; cqTail = tail; std::memset(scratch, 0, 64); }
 [[noreturn]] void trap() { throw 1; }
-#include "csrc_ep32/kernels/mega_moe/common/mega_moe_roce_progress.hpp"
+#include "kernels/mega_moe_ep32/common/mega_moe_roce_progress.hpp"
 
 void put(unsigned pos, unsigned wqe, unsigned opcode = 0, bool stale = false)
 {

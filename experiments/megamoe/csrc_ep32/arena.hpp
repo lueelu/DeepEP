@@ -6,12 +6,11 @@
 #include "kernels/mega_moe_common/common/mega_moe_workspace.hpp"
 
 namespace MegaMoeImpl {
-// Control records are plan-private. Every payload class is independently sized
-// against the root envelope so a view may use different H, K and packet strides.
+// Private control records grow from the front. Transient payloads share the end of the root allocation.
 inline int64_t LayoutArena(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t h,
-                           int64_t ranks_per_node, uint32_t domain, uint32_t configs, MegaMoeArenaOffsets& out)
+                           int64_t ranks_per_node, uint32_t domain, int64_t private_offset, int64_t capacity, MegaMoeArenaOffsets& out,
+                           int64_t& control_bytes, int64_t& payload_bytes)
 {
-    if (configs < 1 || configs > 4096 || domain >= configs) throw std::invalid_argument("invalid MegaMoE plan domain");
     const bool roce = ranks_per_node == 16 && world == 32;
     const int64_t dump = EXCEPTION_DUMP_REGION_SIZE;
     int64_t offset = dump + PEERMEM_DATA_OFFSET;
@@ -31,9 +30,9 @@ inline int64_t LayoutArena(int64_t world, int64_t experts, int64_t tokens, int64
     out.compact = reserve(roce ? (1 + 2 * tokens) * 4 : 0) - dump;
     out.gather = reserve(roce ? world * CalcRailTopkIdsSlotDataBytes(tokens, topk) : 0) - dump;
     out.closure = reserve(roce ? PLAN_FLAG_SLOTS * HIERARCHICAL_FLAG_BYTES : 0) - dump;
-    const int64_t stride = offset;
-    const int64_t origin = domain * stride + dump;
-    offset = stride * configs;
+    control_bytes = offset;
+    const int64_t origin = private_offset + dump;
+    offset = 0;
     const int64_t plain = CalcQuantTokenScaleBytes(h, 1, topk, false);
     const int64_t packet = Ops::Base::CeilDiv(plain, int64_t{480}) * 512;
     out.route = reserve(Ops::Base::CeilAlign(tokens, int64_t{32}) * 4 * experts * world) - origin;
@@ -44,10 +43,14 @@ inline int64_t LayoutArena(int64_t world, int64_t experts, int64_t tokens, int64
     out.gateway = reserve(roce ? CalcGatewayCombineBytes(tokens, topk, h) : 0) - origin;
     out.partialSend = reserve(roce ? tokens * h * 4 : 0) - origin;
     out.partialRecv = reserve(roce ? tokens * h * 4 : 0) - origin;
+    payload_bytes = offset;
+    // Views have private control slots at the front and reuse the payload at the end.
+    const int64_t payload_begin = capacity - payload_bytes;
+    for (auto* field : {&out.route, &out.quant, &out.combine, &out.relay, &out.packetSend,
+                        &out.gateway, &out.partialSend, &out.partialRecv})
+        *field += payload_begin;
     out.domain = domain;
-    out.domainBits = 0;
-    while ((1U << out.domainBits) < configs) ++out.domainBits;
-    return Ops::Base::CeilAlign(offset, int64_t{2} << 20);
+    out.domainBits = 6;
+    return Ops::Base::CeilAlign(control_bytes * 16 + payload_bytes, int64_t{2} << 20);
 }
-
 }  // namespace MegaMoeImpl

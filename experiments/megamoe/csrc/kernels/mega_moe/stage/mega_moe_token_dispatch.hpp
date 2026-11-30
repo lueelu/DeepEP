@@ -21,14 +21,14 @@
 #include "kernels/mega_moe_common/common/mega_moe_utils.hpp"
 #include "../common/mega_moe_peer_rows.hpp"
 #ifdef DEEPEP_MEGAMOE_ROCE
-#include "csrc_ep32/kernels/mega_moe/common/mega_moe_roce.hpp"
+#include "kernels/mega_moe_ep32/common/mega_moe_roce.hpp"
 #include "kernels/mega_moe_common/common/ascend_timer_v2_device.hpp"
 #endif
 #include "mega_moe_token_quant.hpp"
 #include "mega_moe_count_arrival.hpp"
 #ifdef DEEPEP_MEGAMOE_ROCE
-#include "csrc_ep32/kernels/mega_moe/stage/mega_moe_gateway_readiness.hpp"
-#include "csrc_ep32/kernels/mega_moe/stage/mega_moe_route_histogram.hpp"
+#include "kernels/mega_moe_ep32/stage/mega_moe_gateway_readiness.hpp"
+#include "kernels/mega_moe_ep32/stage/mega_moe_route_histogram.hpp"
 #endif
 
 namespace MegaMoeImpl {

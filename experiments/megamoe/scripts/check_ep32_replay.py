@@ -99,11 +99,9 @@ def run(args, config, group, torch):
     weight_hashes = dict(routed=rh, shared=sh)
     if meta and weight_hashes != meta["weights"]:
         raise ValueError("Weight bank checksum mismatch")
-    opts = dict(ranks_per_node=16, num_max_tokens_per_rank=bs, num_max_configs=16, **config["model"])
+    opts = dict(ranks_per_node=16, num_max_tokens_per_rank=bs, **config["model"])
     root = SymmBuffer(group, **opts)
     buf = SymmBuffer(group, base=root, **opts)
-    root.prepare(bs)
-    buf.prepare(bs)
     y = torch.empty_like(buf.x, dtype=torch.bfloat16)
     x = torch.empty_like(y) if kind == "bf16" else None
     experts = config["model"]["num_experts"]
@@ -115,7 +113,7 @@ def run(args, config, group, torch):
         *features, ids, coeff = map(torch.from_numpy, sample)
         if x is None:
             target.x.copy_(features[0].view(torch.float8_e4m3fn))
-            target.x_sf.copy_(features[1].view(torch.float8_e8m0fnu))
+            target.x_sf.view(torch.uint8).reshape(-1).copy_(features[1].view(torch.uint8).reshape(-1))
         else:
             x.copy_(features[0].view(torch.bfloat16))
         target.topk_idx.copy_(ids)
@@ -166,7 +164,7 @@ def run(args, config, group, torch):
                 from deep_ep_experimental.megamoe.reference import quantize_input
                 codes, sf = quantize_input(x.float().cpu().numpy())
                 root.x.copy_(torch.from_numpy(codes).view(torch.float8_e4m3fn))
-                root.x_sf.copy_(torch.from_numpy(sf).view(torch.float8_e8m0fnu))
+                root.x_sf.view(torch.uint8).reshape(-1).copy_(torch.from_numpy(sf).view(torch.uint8).reshape(-1))
                 stats.zero_()
                 forward(target=root, activation=None)
                 mixed = digest((y.float().cpu().numpy(), stats.cpu().numpy()))

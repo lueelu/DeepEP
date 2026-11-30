@@ -56,16 +56,19 @@ def wheel(tmp_path, enabled, payload, ep_gmm_fused=False):
         for name in (
             "api.py",
             "benchmark.py",
-            "configs/smoke.json",
-            "libmegamoe_kernel.so",
-            "libmegamoe_urma_kernel.so",
-            "libmegamoe_ep32_kernel.so",
             "weights.py",
-            "_platform_api.py",
-            "_ep32_C.fake.so",
+            "configs/smoke.json",
             "_C.fake.so",
         ):
             entries["deep_ep_experimental/megamoe/" + name] = b"fixture"
+        for name in (
+            "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe/mega_moe_entry.hpp",
+            "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe_ep32/stage/mega_moe_hierarchical_dispatch.hpp",
+            "deep_ep/_kernel_src/megamoe/mte/kernels/megamoe_combine_config.hpp",
+            "deep_ep/_kernel_src/megamoe/urma/kernels/mega_moe_urma/mega_moe_urma_entry.hpp",
+            "deep_ep/_kernel_src/megamoe/catlass/include/catlass/catlass.hpp",
+        ):
+            entries[name] = b"fixture"
         entries["test.dist-info/licenses/cann.LICENSE"] = b"fixture"
     if ep_gmm_fused:
         prefix = "deep_ep_experimental/ep_gmm_fused/"
@@ -166,10 +169,8 @@ def test_stale_or_missing_beta_rejected(tmp_path, enabled, payload):
 
 
 @pytest.mark.parametrize("fault", ["missing", "json", "list", "revision", "header", "checksum"])
-def test_megamoe_build_keeps_strict_sdk_validation(tmp_path, monkeypatch, fault):
+def test_megamoe_build_keeps_strict_sdk_validation(tmp_path, fault):
     build = load(ROOT / "build_support.py")
-    # Exercise SDK validation independently of the machine running this unit test.
-    monkeypatch.setattr(build.platform, "system", lambda: "Linux")
     lock = json.loads((ROOT / "dependencies.lock.json").read_text())["shmem"]
     cann, sdk = tmp_path / "cann", tmp_path / "sdk"
     (cann / "include/acl").mkdir(parents=True)

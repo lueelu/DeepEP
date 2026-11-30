@@ -30,7 +30,7 @@
 #include "stage/mega_moe_token_quant.hpp"
 #include "stage/mega_moe_send_mask.hpp"
 #ifdef DEEPEP_MEGAMOE_ROCE
-#include "csrc_ep32/kernels/mega_moe/stage/mega_moe_hierarchical_dispatch.hpp"
+#include "kernels/mega_moe_ep32/stage/mega_moe_hierarchical_dispatch.hpp"
 #endif
 #include "stage/mega_moe_workspace_reset.hpp"
 #include "stage/mega_moe_shared_expert_input.hpp"
@@ -38,9 +38,9 @@
 #include "kernels/mega_moe_common/stage/mega_moe_gmm1_activation.hpp"
 #include "stage/mega_moe_gmm2_combine.hpp"
 #ifdef DEEPEP_MEGAMOE_ROCE
-#include "csrc_ep32/kernels/mega_moe/stage/mega_moe_combine_pipeline.hpp"
-#include "csrc_ep32/kernels/mega_moe/stage/mega_moe_hierarchical_combine.hpp"
-#include "csrc_ep32/kernels/mega_moe/stage/mega_moe_hierarchical_reduce.hpp"
+#include "kernels/mega_moe_ep32/stage/mega_moe_combine_pipeline.hpp"
+#include "kernels/mega_moe_ep32/stage/mega_moe_hierarchical_combine.hpp"
+#include "kernels/mega_moe_ep32/stage/mega_moe_hierarchical_reduce.hpp"
 #endif
 #include "stage/mega_moe_unpermute.hpp"
 #include "mc2_common/quantize_functions.hpp"

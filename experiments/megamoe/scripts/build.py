@@ -97,7 +97,7 @@ def build(root=ROOT, *, rebuild_shmem=False, rdma_backend=None):
     run([sys.executable, "-m", "pip", "install", "--force-reinstall", "--no-deps", str(wheels[0])])
     probe = "from deep_ep._native import require_native; require_native('build smoke')"
     if beta == "ON":
-        probe += "; import torch, torch_npu; import deep_ep_experimental.megamoe._C, deep_ep_experimental.megamoe._ep32_C"
+        probe += "; import torch, torch_npu; import deep_ep_experimental.megamoe._C"
     # -I 不从源码目录/PYTHONPATH 导入；这里只加载扩展，不分配 NPU 或启动通信。
     run([sys.executable, "-I", "-c", probe], cwd=wheel_dir)
     print(f"[BUILD] Installed: {wheels[0]}", flush=True)

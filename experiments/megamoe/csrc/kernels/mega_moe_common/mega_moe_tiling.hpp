@@ -182,8 +182,10 @@ struct MegaMoeArenaOffsets {
     uint32_t domainBits;
 };
 
-#endif
+struct Ep32TilingData {
+#else
 struct MegaMoeTilingData {
+#endif
     uint32_t moeExpertPerRank;  // 本卡参与 topK 路由的 MoE 专家数，与 weight1 表达的专家数一致
     uint32_t bs;
     uint32_t h;
@@ -245,4 +247,7 @@ struct MegaMoeTilingData {
     MegaMoeArenaOffsets arena;
 #endif
 };
+#ifdef DEEPEP_MEGAMOE_ROCE
+using MegaMoeTilingData = Ep32TilingData;
+#endif
 #endif

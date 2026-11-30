@@ -10,8 +10,8 @@
 #endif
 #include "mega_moe_route_compact.hpp"
 #ifdef DEEPEP_MEGAMOE_ROCE
-#include "csrc_ep32/kernels/mega_moe/stage/mega_moe_route_host_masks.hpp"
-#include "csrc_ep32/kernels/mega_moe/stage/mega_moe_combine_vf.hpp"
+#include "kernels/mega_moe_ep32/stage/mega_moe_route_host_masks.hpp"
+#include "kernels/mega_moe_ep32/stage/mega_moe_combine_vf.hpp"
 #endif
 
 namespace MegaMoeImpl {
@@ -373,9 +373,14 @@ __aicore__ inline void PackBf16Bs96RailMetadata(const MoeStageCommonConfig& comm
     prefix.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(record - HierarchicalMetadataPrefixBytes(params.tilingData)));
     DataCopy(weights, coefficients, items);
     DataCopyPadExtParams<int32_t> pad{true, 0U, 0U, 0U};
+#ifdef DEEPEP_EP32_INT64_IDS
+    LocalTensor<int32_t> wide(TPosition::VECCALC, bytes + items * sizeof(float), 2U * items);
+    LoadWideRouteIds<true>(packets, wide, params.expertIdxGmAddr, 0, items);
+#else
     DataCopyPad(packets, ids, {full, RAIL_PACKET_DATA_WORDS * sizeof(int32_t), 0U, 0U, 0U}, pad);
     DataCopyPad(packets[full * RAIL_PACKET_WORDS], ids[full * RAIL_PACKET_DATA_WORDS],
                 {1U, tail * sizeof(int32_t), 0U, 0U, 0U}, pad);
+#endif
     SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID0>();
     for (uint32_t p = 0; p <= full; ++p) {
         packets.SetValue(p * RAIL_PACKET_WORDS + RAIL_PACKET_DATA_WORDS, params.tilingData->hierarchicalSequence);
@@ -453,6 +458,16 @@ __aicore__ inline void SendTopkIdsToRailServer(const MoeStageCommonConfig& commo
             SyncFuncStatic<AscendC::HardEvent::MTE3_MTE2, SYNC_EVENT_ID0>();
         }
         DataCopyPadExtParams<int32_t> pad{true, 0U, 0U, 0U};
+#ifdef DEEPEP_EP32_INT64_IDS
+        const int32_t group = config.bufferConfig.routeItemsPerBatch / (2 * RAIL_PACKET_WORDS);
+        for (int32_t packet = 0; packet < packetCount; packet += group) {
+            const int32_t begin = packet * RAIL_PACKET_DATA_WORDS;
+            const int32_t limit = group * RAIL_PACKET_DATA_WORDS;
+            const int32_t count = valid - begin < limit ? valid - begin : limit;
+            LoadWideRouteIds<true>(scratch.topkIdsTensor[packet * RAIL_PACKET_WORDS], scratch.topkIndexTensor,
+                                   params.expertIdxGmAddr, start + begin, count);
+        }
+#else
         if (fullPackets > 0) {
             // Normal MTE2 pads each 508B data block to 512B, reserving the marker word.
             DataCopyPad(scratch.topkIdsTensor, topkIdsGm[start],
@@ -464,6 +479,7 @@ __aicore__ inline void SendTopkIdsToRailServer(const MoeStageCommonConfig& commo
                         topkIdsGm[start + fullPackets * RAIL_PACKET_DATA_WORDS],
                         {1U, static_cast<uint32_t>(tailItems * sizeof(int32_t)), 0U, 0U, 0U}, pad);
         }
+#endif
         // MTE2 padding may touch the marker word; stamp it only after input loads complete.
         SyncFuncStatic<AscendC::HardEvent::MTE2_S, SYNC_EVENT_ID0>();
         for (int32_t packet = 0; packet < packetCount; ++packet) {

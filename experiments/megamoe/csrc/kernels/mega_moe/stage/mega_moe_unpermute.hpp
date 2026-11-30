@@ -11,15 +11,11 @@
 
 #ifndef MEGA_MOE_UNPERMUTE_H
 #define MEGA_MOE_UNPERMUTE_H
-#ifdef DEEPEP_MEGAMOE_ROCE
-
-#include "csrc_ep32/kernels/mega_moe/stage/mega_moe_route_host_masks.hpp"
-#endif
-
 #include "../common/mega_moe_mxfp8_utils.hpp"
 #include "kernels/mega_moe_common/common/mega_moe_utils.hpp"
 #ifdef DEEPEP_MEGAMOE_ROCE
-#include "csrc_ep32/kernels/mega_moe/common/mega_moe_roce.hpp"
+#include "kernels/mega_moe_ep32/common/mega_moe_roce.hpp"
+#include "kernels/mega_moe_ep32/stage/mega_moe_route_host_masks.hpp"
 #endif
 
 namespace MegaMoeImpl {
@@ -166,11 +162,15 @@ __aicore__ inline void AccumulateHierarchicalReducedToken(const TokenUnpermuteCo
     } else {
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         auto ids = scratch.dataResFp32Tensor[bufferConfig.fp32SlotElementCount].template ReinterpretCast<int32_t>();
+#ifdef DEEPEP_EP32_INT64_IDS
+        LoadWideRouteIds(ids, ids[32], params.expertIdxGmAddr, tokenIdx * common.topK, common.topK);
+#else
         GlobalTensor<int32_t> idsGm;
         idsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
         DataCopyPad(ids, idsGm[static_cast<uint64_t>(tokenIdx) * common.topK], {1U, common.topK * 4U, 0U, 0U, 0U},
                     {false, 0U, 0U, 0U});
         SyncFuncStatic<HardEvent::MTE2_S, EVENT_ID0>();
+#endif
         const uint32_t expertsPerHost = HIERARCHICAL_RANKS_PER_HOST * common.moeExpertPerRank;
         for (uint32_t k = 0U; k < common.topK; ++k) {
             const uint32_t host = static_cast<uint32_t>(ids.GetValue(k)) / expertsPerHost;
@@ -414,10 +414,15 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
         auto ids = scratch.dataResFp32Tensor[bufferConfig.fp32SlotElementCount].template ReinterpretCast<uint32_t>();
         const uint32_t words = common.tokenNum * common.topK;
         auto masks = ids[(words + 7U) / 8U * 8U];
+#ifdef DEEPEP_EP32_INT64_IDS
+        auto signedIds = ids.template ReinterpretCast<int32_t>();
+        LoadWideRouteIds(signedIds, signedIds[(words + 7U) / 8U * 8U], params.expertIdxGmAddr, 0, words);
+#else
         GlobalTensor<uint32_t> source;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(params.expertIdxGmAddr));
         DataCopy(ids, source, words);
         SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
+#endif
         const uint32_t width = common.moeExpertPerRank * HIERARCHICAL_RANKS_PER_HOST;
         auto* ptr = reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr());
         auto* out = reinterpret_cast<__ubuf__ uint32_t*>(masks.GetPhyAddr());

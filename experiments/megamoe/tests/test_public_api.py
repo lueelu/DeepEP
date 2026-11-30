@@ -23,6 +23,7 @@ class Device(str):
 DTYPES = dict(
     uint8=np.uint8,
     int8=np.int8,
+    int16=np.int16,
     int32=np.int32,
     int64=np.int64,
     float32=np.float32,
@@ -48,16 +49,29 @@ class Tensor:
     def ndim(self):
         return self.data.ndim
 
+    @property
+    def nbytes(self):
+        return self.data.nbytes
+
     def __getitem__(self, index):
-        result = Tensor(self.data[index], self.dtype, self.device)
-        result.npu_format = self.npu_format
-        return result
+        return Tensor(self.data[index], self.dtype, self.device)
 
     def view(self, dtype):
         return Tensor(self.data.view(DTYPES[dtype]), dtype, self.device)
 
     def reshape(self, shape):
         return Tensor(self.data.reshape(shape), self.dtype, self.device)
+
+    def unsqueeze(self, axis):
+        result = Tensor(np.expand_dims(self.data, axis), self.dtype, self.device)
+        result.npu_format = self.npu_format
+        return result
+
+    def squeeze(self, axis):
+        return Tensor(self.data.squeeze(axis), self.dtype, self.device)
+
+    def storage_offset(self):
+        return (self.data.ctypes.data - self.untyped_storage().data_ptr()) // self.data.itemsize
 
     def transpose(self, first, second):
         return Tensor(self.data.swapaxes(first, second), self.dtype, self.device)
@@ -75,35 +89,7 @@ class Tensor:
         base = self.data
         while isinstance(base.base, np.ndarray):
             base = base.base
-        return SimpleNamespace(data_ptr=lambda: base.ctypes.data, nbytes=lambda: base.nbytes)
-
-    def data_ptr(self):
-        return self.data.ctypes.data
-
-    def storage_offset(self):
-        return (self.data_ptr() - self.untyped_storage().data_ptr()) // self.data.itemsize
-
-    def numel(self):
-        return self.data.size
-
-    def element_size(self):
-        return self.data.itemsize
-
-    def stride(self):
-        return tuple(n // self.data.itemsize for n in self.data.strides)
-
-    def unsqueeze(self, axis):
-        result = Tensor(np.expand_dims(self.data, axis), self.dtype, self.device)
-        result.npu_format = self.npu_format
-        return result
-
-    def is_inference(self):
-        return False
-
-    def copy_(self, other, non_blocking=False):
-        np.copyto(self.data, other.data)
-        self._version += 1
-        return self
+        return SimpleNamespace(data_ptr=lambda: base.ctypes.data)
 
     def record_stream(self, stream):
         self.streams.append(stream)
@@ -136,15 +122,12 @@ def backend(monkeypatch):
 
     dist = SimpleNamespace(ProcessGroup=Group, get_world_size=lambda group: group.size(), all_gather_object=gather)
     torch = SimpleNamespace(
-        Tensor=Tensor,
         **{name: name for name in DTYPES},
+        Tensor=Tensor,
         device=Device,
         empty=lambda shape, dtype, device: Tensor(np.empty(shape, dtype=DTYPES[dtype]), dtype, device),
         zeros=lambda shape, dtype, device: Tensor(np.zeros(shape), dtype, device),
-        empty_like=lambda t, dtype=None, device=None: Tensor(
-            np.empty(t.shape, dtype=DTYPES[dtype or t.dtype]), dtype or t.dtype, device or t.device
-        ),
-        tensor=lambda data, dtype, device, pin_memory=False: Tensor(data, dtype, device),
+        empty_like=lambda t, dtype: Tensor(np.empty(t.shape, dtype=DTYPES[dtype]), dtype, t.device),
         distributed=dist,
         inference_mode=lambda _: contextlib.nullcontext(),
     )
@@ -153,13 +136,11 @@ def backend(monkeypatch):
 
     def format_cast(t, acl_format, *, customize_dtype, input_dtype):
         # 检查实际传入的协议，不能把所有 format_cast 参数都静默忽略。
-        assert t.dtype == "uint8" and acl_format in (2, 29)
-        if acl_format == 2:
-            assert t.npu_format == 50
+        assert t.dtype == "uint8" and acl_format == 29
         assert customize_dtype == "float8_e4m3fn" and input_dtype == "float4_e2m1fn_x2"
         events.append(("format_cast", t))
         t = Tensor(t.data.copy(), t.dtype, t.device)
-        t.npu_format = 2 if acl_format == 2 else 50  # FP4 打包成 uint8 后，输出码与请求的29不同。
+        t.npu_format = 50  # FP4 打包成 uint8 后，输出码与请求的29不同。
         return t
 
     monkeypatch.setitem(
@@ -169,32 +150,19 @@ def backend(monkeypatch):
             get_npu_format=lambda t: t.npu_format, npu_format_cast=format_cast, float4_e2m1fn_x2="float4_e2m1fn_x2"
         ),
     )
-    stream = SimpleNamespace(wait_stream=lambda _: events.append("wait"), synchronize=lambda: events.append("sync"))
+    stream = SimpleNamespace(
+        wait_stream=lambda _: events.append("wait"), synchronize=lambda: events.append("synchronize")
+    )
     npu = SimpleNamespace(
-        Event=lambda: SimpleNamespace(record=lambda stream: None, query=lambda: True),
-        is_current_stream_capturing=lambda: False,
-        device=lambda _: contextlib.nullcontext(),
-        current_device=lambda: 0,
-        current_stream=lambda _: stream,
-        stream=lambda _: contextlib.nullcontext(),
+        current_device=lambda: 0, current_stream=lambda _: stream, stream=lambda _: contextlib.nullcontext()
     )
     monkeypatch.setattr(api, "npu_api", lambda: npu)
-    monkeypatch.setattr(
-        api,
-        "require_native",
-        lambda _: SimpleNamespace(
-            megamoe_workspace_address=lambda _: 4096,
-            megamoe_combine_reduce_version=5,
-            megamoe_combine_qps=24,
-            megamoe_dispatch_qps=8,
-            megamoe_dispatch_workers=14,
-        ),
-    )
+    monkeypatch.setattr(api, "require_native", lambda _: SimpleNamespace(megamoe_workspace_address=lambda _: 4096))
 
     class Runtime:
-        def __init__(self, group, capacity, timeout, *, ranks_per_node=0):
+        def __init__(self, group, capacity, timeout, *, backend="mte"):
             self.device, self.stream, self.native = 0, stream, SimpleNamespace(capacity=capacity)
-            self.ranks_per_node = ranks_per_node
+            self.backend = backend
             self.closed = False
 
         def ensure_alive(self):
@@ -207,39 +175,6 @@ def backend(monkeypatch):
 
     monkeypatch.setattr(api, "_MegaRuntime", Runtime)
 
-    class Plan:
-        def __init__(self, example, *args):
-            self.bs, self.workspace_bytes = example.shape[0], 4096
-            self.options = args
-            events.append(("prepare", self.bs))
-
-        def forward(self, *args):
-            events.append(("launch", args))
-            output = args[-1]
-            output.data.fill(3)
-            return output, Tensor([2, 3], "int32")
-
-    ext = SimpleNamespace(
-        buffer_size=lambda *args: 2 << 20,
-        _LocalScratch=object,
-        Plan=Plan,
-        ffts_config=lambda: 123,
-        timer_enabled=True,
-        timer_numel=64,
-        small_batch_max_tokens=256,
-        hierarchical_max_tokens=256,
-        combine_reduce_version=5,
-        combine_qps=24,
-        dispatch_qps=8,
-        dispatch_workers=14,
-    )
-    monkeypatch.setattr(api, "_extension", lambda: ext)
-    from deep_ep_experimental.megamoe import _platform_api as platform_api
-
-    ep32_ext = ext
-    monkeypatch.setattr(platform_api, "npu_api", api.npu_api)
-    monkeypatch.setattr(platform_api, "require_native", api.require_native)
-    monkeypatch.setattr(platform_api, "_MegaRuntime", lambda group, capacity, timeout, **kw: Runtime(group, capacity, timeout))
     class Plan:
         def __init__(
             self,
@@ -257,7 +192,9 @@ def backend(monkeypatch):
             capacity,
             backend="mte",
             topk_weights_type=0,
+            private_offset=0, domain=0, base_plan=None,
         ):
+            self.base_plan = base_plan
             self.bs, self.workspace_bytes = example.shape[0], 4096
             self.backend = backend
             self.topk_weights_type = topk_weights_type
@@ -322,60 +259,12 @@ def backend(monkeypatch):
         allocate_timer=lambda example, backend="mte": Tensor(np.zeros(65536 if backend == "urma" else 64), "int64"),
         small_batch_max_tokens=256,
     )
-    monkeypatch.setattr(platform_api, "_extension", lambda: platform_ext)
-    platform_ext = ext
-    ext = ep32_ext
+    monkeypatch.setattr(api, "_extension", lambda: ext)
     buffer = api.SymmBuffer(Group(), 4, 17, 2, 1024, 256)
     buffer.topk_idx.data[:] = [0, 1]
     buffer.topk_weights.data[:] = [0.4, 0.6]
-    yield SimpleNamespace(buffer=buffer, events=events, ext=ext, platform_ext=platform_ext, dist=dist, group_type=Group)
+    yield SimpleNamespace(buffer=buffer, events=events, ext=ext, dist=dist, group_type=Group)
     buffer.destroy()
-
-
-def test_ep32_views_share_scratch_until_last_destroy(backend):
-    group = backend.group_type(32)
-    root = api.SymmBuffer(group, 64, 256, 6, 1024, 256, ranks_per_node=16, num_max_configs=64)
-    draft = api.SymmBuffer(group, 64, 256, 3, 1024, 256, ranks_per_node=16, base=root)
-    draft.prepare(17)
-    for bs in range(1, 37):
-        draft.prepare(bs)
-    for bs in [*range(6, 109, 6), 256]:
-        root.prepare(bs)
-    plans = [*root._plans.values(), *draft._plans.values()]
-    shared = root._domains
-    assert shared.next_domain == 55
-    assert {p.options[-3] for p in plans} == set(range(55))
-    assert all(p.options[-1] is shared.scratch for p in plans)
-    y = Tensor(np.zeros((17, 1024)), "bfloat16")
-    api.fp8_fp4_mega_moe(y, *weights(), draft)
-    assert shared.frozen
-    with pytest.raises(ValueError, match="frozen"):
-        root.prepare(17)
-    with pytest.raises(ValueError, match="BS"):
-        root.prepare(257)
-    root.destroy()
-    draft.prepare(17)
-    assert draft._plan is draft._plans[17] and shared.scratch is not None
-    api.fp8_fp4_mega_moe(y, *weights(), draft)
-    draft.destroy()
-    assert shared.scratch is None
-
-
-def test_ep32_shared_prepare_allocation_failure(backend, monkeypatch):
-    group = backend.group_type(32)
-    root = api.SymmBuffer(group, 64, 96, 6, 1024, 256, ranks_per_node=16)
-    draft = api.SymmBuffer(group, 64, 36, 3, 1024, 256, ranks_per_node=16, base=root)
-    draft.prepare(17)
-
-    def oom(*args):
-        raise RuntimeError("scratch allocation failed")
-
-    monkeypatch.setattr(backend.ext, "Plan", oom)
-    with pytest.raises(ValueError, match="scratch allocation failed"):
-        root.prepare(96)
-    assert draft._domains.failed and not root._plans
-    root.destroy()
-    draft.destroy()
 
 
 def weights():
@@ -391,13 +280,17 @@ def weights():
 @pytest.mark.parametrize("bf16", [False, True])
 def test_public_workflow_output_stats_timer_and_preparation_reuse(backend, bf16):
     b = backend.buffer
-    assert b.x.shape == (17, 1024) and b.x_sf.shape == (17, 32)
-    original = b.x
-    assert b.allocate_inputs() is b and b.x is original
+    assert b.x.shape == (17, 1024) and b.x.dtype == "float8_e4m3fn"
+    assert b.x_sf.shape == (17, 16) and b.x_sf.dtype == "int16"
+    assert b.topk_idx.shape == (17, 2) and b.topk_idx.dtype == "int64"
+    assert b.topk_weights.shape == (17, 2) and b.topk_weights.dtype == "float32"
+    assert not hasattr(b, "allocate_inputs")
+    assert not hasattr(b, "prepare")
+    assert not hasattr(b, "validate_inputs")
+    assert not hasattr(b, "workspace_bytes")
+    assert not hasattr(b, "symmetric_buffer_bytes")
+    assert b.num_bytes == 2 << 20
     x = Tensor(np.ones((17, 1024)), "bfloat16") if bf16 else None
-    b.validate_inputs(17, x=x)
-    b.prepare(17)
-    b.prepare(17)
     y, stats = Tensor(np.zeros((17, 1024)), "bfloat16"), Tensor([7, 11], "int32")
     assert api.fp8_fp4_mega_moe(y, *weights(), b, cumulative_local_expert_recv_stats=stats, x=x) is None
     np.testing.assert_array_equal(y.data, 3)
@@ -409,32 +302,47 @@ def test_public_workflow_output_stats_timer_and_preparation_reuse(backend, bf16)
     launches = [event[1] for event in backend.events if isinstance(event, tuple) and event[0] == "launch"]
     assert launches[0][8] is None and launches[1][8] is timer
     assert (launches[0][1] is None) == bf16
-    assert launches[0][-1] is y and launches[1][-1] is y
+    if not bf16:
+        assert launches[0][1].dtype == "float8_e8m0fnu" and launches[0][1].shape == (17, 32)
+    assert launches[0][-2] is y and launches[1][-2] is y
     assert (
         sum(event == ("prepare", 17) for event in backend.events if isinstance(event, tuple) and event[0] == "prepare")
         == 1
     )
     assert stats.streams == [b._runtime.stream, b._runtime.stream]
-    assert b.workspace_bytes == 4096 and b.symmetric_buffer_bytes == 2 << 20
-    b.prepare(1)
-    assert b._plan.bs == b._plan_bs == b.num_max_tokens_per_rank
+    assert b._plan.bs == 17 and b._plan_bs == 17
 
 
 def test_output_and_stats_aliases_rejected_before_launch(backend):
     b = backend.buffer
     y = Tensor(np.zeros((17, 1024)), "bfloat16")
+    aliased_stats = b.topk_weights[0].view("int32")
     with pytest.raises(ValueError, match="alias"):
-        api.fp8_fp4_mega_moe(y, *weights(), b, cumulative_local_expert_recv_stats=b.topk_idx[0])
+        api.fp8_fp4_mega_moe(y, *weights(), b, cumulative_local_expert_recv_stats=aliased_stats)
     with pytest.raises(ValueError, match="overlap"):
         api.fp8_fp4_mega_moe(y, *weights(), b, x=y)
     assert not any(isinstance(event, tuple) and event[0] == "launch" for event in backend.events)
 
 
-@pytest.mark.parametrize("bad", [-1, 4, 0])
-def test_collective_routing_preflight_rejects_bad_ids(backend, bad):
-    backend.buffer.topk_idx.data[0, 1] = bad
-    with pytest.raises(ValueError, match="rank=0.*token=0"):
-        backend.buffer.validate_inputs(17)
+def test_symm_buffer_base_reuses_runtime(backend):
+    import inspect
+
+    assert "timeout" not in inspect.signature(api.SymmBuffer).parameters
+    base = backend.buffer
+    y_base = Tensor(np.zeros((17, 1024)), "bfloat16")
+    api.fp8_fp4_mega_moe(y_base, *weights(), base)
+    derived = api.SymmBuffer(base.group, 4, 8, 2, 1024, 256, base=base)
+    try:
+        assert derived._runtime is base._runtime
+        assert derived.num_bytes == base.num_bytes
+        y_derived = Tensor(np.zeros((8, 1024)), "bfloat16")
+        api.fp8_fp4_mega_moe(y_derived, *weights(), derived)
+        assert derived._plan is not None
+    finally:
+        derived.destroy()
+    # Destroying derived view must not close base's shared runtime.
+    assert not base._runtime.closed
+    api.fp8_fp4_mega_moe(y_base, *weights(), base)
 
 
 def test_collective_remote_error_and_bs_mismatch(backend):
@@ -488,13 +396,45 @@ def test_fp4_and_packed_e8m0_are_reinterpreted_without_numeric_cast(backend, dty
     np.testing.assert_array_equal(planar_scale.data, sf.reshape(1, 512, 2, 2))
 
 
-def test_shared_fp4_preparation_retains_planar_weights_and_scales(backend):
-    raw = np.arange(512 * 64, dtype=np.uint8).reshape(1, 512, 64)
-    sf = np.arange(512 * 4, dtype=np.uint8).reshape(1, 512, 2, 2)
-    pair = Tensor(raw, "uint8"), Tensor(sf, "float8_e8m0fnu")
-    for weight, scale in api.transform_weights_for_mega_moe(pair, pair, shared=True):
-        np.testing.assert_array_equal(weight.data, raw)
-        np.testing.assert_array_equal(scale.data, sf)
+def test_shared_2d_preparation_retains_planar_weights_and_int16_scales(backend):
+    import inspect
+
+    assert "shared" not in inspect.signature(api.transform_weights_for_mega_moe).parameters
+    raw_fp4 = np.arange(512 * 64, dtype=np.uint8).reshape(512, 64)
+    sf_bytes = np.arange(512 * 4, dtype=np.uint8).reshape(512, 4)
+    sf_i16 = sf_bytes.view(np.int16)
+    pair_fp4 = Tensor(raw_fp4.view(np.int8), "int8"), Tensor(sf_i16, "int16")
+    for weight, scale in api.transform_weights_for_mega_moe(pair_fp4, pair_fp4):
+        np.testing.assert_array_equal(weight.data, raw_fp4)
+        np.testing.assert_array_equal(scale.data, sf_bytes.reshape(512, 2, 2))
+        assert weight.dtype == "uint8" and scale.dtype == "float8_e8m0fnu"
+
+    raw_fp8 = np.arange(512 * 128, dtype=np.uint8).reshape(512, 128)
+    pair_fp8 = Tensor(raw_fp8, "float8_e4m3fn"), Tensor(sf_i16, "int16")
+    for weight, scale in api.transform_weights_for_mega_moe(pair_fp8, pair_fp8):
+        assert weight is pair_fp8[0]
+        np.testing.assert_array_equal(scale.data, sf_bytes.reshape(512, 2, 2))
+
+
+def test_weight_list_selects_ep32_table_or_stable_planar_stack():
+    torch = pytest.importorskip("torch")
+    from deep_ep_experimental.megamoe.weights import PreparedWeights
+
+    owner = PreparedWeights.__new__(PreparedWeights)
+    owner.shared = owner.list_mode = owner._valid = True
+    owner._stacked, owner._tables = {}, {True: object()}
+    owner._records = []
+    for base in (1, 3):
+        def pair(value):
+            return (torch.full((1, 4), value, dtype=torch.uint8).view(torch.float8_e4m3fn),
+                    torch.full((1, 2), value, dtype=torch.uint8).view(torch.float8_e8m0fnu))
+        owner._records.append((pair(base), pair(base + 4), pair(base + 8)))
+    first, _, table = owner.select(True)
+    assert table is owner._tables[True] and first is owner._records[0][0]
+    first, _, table = owner.select(True, address_tables=False)
+    assert table is None and first[0].view(torch.uint8)[:, 0].tolist() == [9, 11]
+    assert first[1].view(torch.uint8)[:, 0].tolist() == [9, 11]
+    assert owner.select(True, address_tables=False)[0][0].data_ptr() == first[0].data_ptr()
 
 
 @pytest.mark.parametrize("bf16", [False, True])
@@ -502,8 +442,8 @@ def test_routed_layout_switches_with_actual_bs_without_hot_path_cast(backend, bf
     b = backend.buffer
     b.num_max_tokens_per_rank = 4096
     b.x = Tensor(np.zeros((4096, 1024)), "float8_e4m3fn")
-    b.x_sf = Tensor(np.zeros((4096, 32)), "float8_e8m0fnu")
-    b.topk_idx = Tensor(np.tile([0, 1], (4096, 1)), "int32")
+    b.x_sf = Tensor(np.zeros((4096, 16)), "int16")
+    b.topk_idx = Tensor(np.tile([0, 1], (4096, 1)), "int64")
     b.topk_weights = Tensor(np.ones((4096, 2)), "float32")
     raw = weights()
     for weight, _ in raw:
@@ -520,7 +460,7 @@ def test_routed_layout_switches_with_actual_bs_without_hot_path_cast(backend, bf
         launch = [e[1] for e in backend.events if isinstance(e, tuple) and e[0] == "launch"][-1]
         selected = w1.select(bs <= 256)
         assert launch[4] is selected[0] and launch[6] is selected[1]
-        assert b._plan.bs == b.num_max_tokens_per_rank
+        assert b._plan.bs == 4096  # one plan owns the configured maximum capacity
     assert sum(isinstance(e, tuple) and e[0] == "format_cast" for e in backend.events) == casts
     with pytest.raises(ValueError, match="keep its returned l1 pair intact"):
         api.fp8_fp4_mega_moe(Tensor(np.zeros((257, 1024)), "bfloat16"), tuple(w1), w2, b)
@@ -608,47 +548,38 @@ def test_store_group_public_configuration_and_prepare_without_process_group(back
     buffer = api.SymmBuffer(group, 4, 17, 2, 1024, 256)
     buffer.topk_idx.data[:] = [0, 1]
     buffer.topk_weights.data[:] = [0.4, 0.6]
-    buffer.validate_inputs(17)
-    buffer.prepare(17)
     buffer.destroy()
     assert stages == [
         "check:MegaMoE product selection",
-        "check:buffer implementation",
         "check:configuration",
         "check:input allocation",
-        "check:input preflight",
-        "check:prepare",
-        "check:prepare BS=17",
     ]
 
 
-def test_non_finite_route_weights_and_bad_capacity_fail_before_launch(backend):
-    backend.buffer.topk_weights.data[2, 0] = np.nan
-    with pytest.raises(ValueError, match="token=2.*finite"):
-        backend.buffer.validate_inputs(17)
-    with pytest.raises(ValueError, match="prepare.*BS"):
-        backend.buffer.prepare(18)
+def test_bad_capacity_fails_before_launch(backend):
+    with pytest.raises(ValueError, match="within the buffer capacity"):
+        api.fp8_fp4_mega_moe(Tensor(np.zeros((18, 1024)), "bfloat16"), *weights(), backend.buffer)
     assert not any(isinstance(event, tuple) and event[0] == "launch" for event in backend.events)
 
 
-def test_plan_allocation_failure_is_collective_and_retryable(backend):
+def test_plan_allocation_failure_is_retryable(backend):
     plan_type = backend.ext.Plan
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise RuntimeError("workspace allocation failed")
 
     backend.ext.Plan = fail
-    with pytest.raises(ValueError, match="rank=0: workspace allocation failed"):
-        backend.buffer.prepare(17)
+    y = Tensor(np.zeros((17, 1024)), "bfloat16")
+    with pytest.raises(RuntimeError, match="workspace allocation failed"):
+        api.fp8_fp4_mega_moe(y, *weights(), backend.buffer)
     assert backend.buffer._plan is None and backend.buffer._plan_bs is None
     backend.ext.Plan = plan_type
-    backend.buffer.prepare(17)
-    assert backend.buffer._plan_bs == 17
+    api.fp8_fp4_mega_moe(y, *weights(), backend.buffer)
+    assert backend.buffer._plan_bs == backend.buffer.num_max_tokens_per_rank
 
 
 @pytest.mark.parametrize("board,expected", [(0x44, "urma"), (7, "mte"), (3, "mte"), (None, "mte"), (0x6C, "mte")])
-@pytest.mark.parametrize("capacity", [256, 257])
-def test_megamoe_product_selection(monkeypatch, board, expected, capacity):
+def test_megamoe_product_selection(monkeypatch, board, expected):
     from deep_ep_experimental.megamoe import backend as selector
     from deep_ep import _machine
 
@@ -656,15 +587,63 @@ def test_megamoe_product_selection(monkeypatch, board, expected, capacity):
     monkeypatch.setattr(_machine, "physical_device", lambda: 17)
     monkeypatch.setattr(_machine, "board_id", lambda physical: board)
     monkeypatch.setattr(selector, "collective_check", lambda group, stage, error, value: calls.append(value))
-    selected = expected if capacity > 256 else "mte"
-    assert selector.select_backend(SimpleNamespace(size=lambda: 16), capacity, 16) == selected
-    assert calls == [(selected, capacity, 16, board == 0x44)]
+    assert selector.select_backend(object()) == expected
+    assert calls == [expected]
+
+
+@pytest.mark.parametrize("board,world,capacity,local,hosts,expected", [
+    (0x44, 32, 256, 0, ["a"] * 16 + ["b"] * 16, "ep32"),
+    (0x44, 32, 1, 16, ["a"] * 16 + ["b"] * 16, "ep32"),
+    (0x44, 32, 256, 16, ["a", "b"] * 16, "urma"),
+    (0x44, 32, 256, 0, ["a"] * 32, "urma"),
+    (0x44, 32, 257, 16, [], "urma"), (0x44, 16, 96, 16, [], "urma"),
+    (0x44, 8, 96, 8, [], "urma"), (0x44, 4, 96, 4, [], "urma"),
+    (7, 32, 96, 16, [], "mte"),
+])
+def test_ep32_selection(backend, monkeypatch, board, world, capacity, local, hosts, expected):
+    from deep_ep import _machine
+    from deep_ep_experimental.megamoe import backend as selector
+
+    monkeypatch.setattr(_machine, "physical_device", lambda: 0)
+    monkeypatch.setattr(_machine, "board_id", lambda _: board)
+    def gather(dest, value, **kwargs):
+        dest[:] = [value] * world if isinstance(value, tuple) else hosts
+    monkeypatch.setattr(backend.dist, "all_gather_object", gather)
+    assert selector.select_backend(backend.group_type(world), capacity, local) == expected
+
+
+def test_ep32_base_views(backend, monkeypatch):
+    from deep_ep_experimental.megamoe import backend as selector
+
+    monkeypatch.setattr(selector, "select_backend", lambda *args: "ep32")
+    fields = ("combine_reduce_version", "combine_qps", "dispatch_qps", "dispatch_workers")
+    for field in fields:
+        setattr(backend.ext, field, 1)
+    core = SimpleNamespace(**{"megamoe_" + field: 1 for field in fields})
+    core.megamoe_workspace_address = lambda _: 4096
+    monkeypatch.setattr(api, "require_native", lambda _: core)
+    backend.ext._ep32_layout = lambda *args: (2 << 20, 512, 4096)
+    group = backend.group_type(32)
+    root = api.SymmBuffer(group, 64, 96, 2, 1024, 256)
+    draft = api.SymmBuffer(group, 32, 17, 1, 1024, 256, base=root)
+    assert draft._runtime is root._runtime and draft._plan.base_plan is root._plan
+    assert root._plan_options == dict(private_offset=0, domain=0)
+    assert draft._plan_options == dict(private_offset=512, domain=1)
+    assert draft.ranks_per_node == 16 and draft._plan.local_experts == 1
+    runtime = draft._runtime
+    root.destroy()
+    assert not runtime.closed and draft.num_bytes == 2 << 20
+    draft.destroy()
+    assert runtime.closed
 
 
 def urma_buffer(backend, monkeypatch, *, shared=0):
     from deep_ep_experimental.megamoe import backend as selector
 
-    monkeypatch.setattr(selector, "select_backend", lambda group, capacity, ranks_per_node, *, base=None: "urma")
+    monkeypatch.setattr(selector, "select_backend", lambda group, *args: "urma")
+    # Also cover a module-level imported selector without coupling the test to
+    # whether api.py imports the helper locally or at module initialization.
+    monkeypatch.setattr(api, "select_backend", lambda group, *args: "urma", raising=False)
     b = api.SymmBuffer(backend.group_type(16), 32, 2048, 2, 256, 256, num_shared_experts=shared)
     b.topk_idx.data[:] = [0, 1]
     b.topk_weights.data[:] = [0.4, 0.6]
@@ -694,7 +673,7 @@ def test_urma_uses_unified_plan_and_generation_survives_bs_changes(backend, monk
             launch = [e[1] for e in backend.events if isinstance(e, tuple) and e[0] == "launch"][-1]
             assert launch[-2] is y
             assert launch[4] is w1.select(True)[0]  # URMA uses fused layout even above the MTE threshold.
-            assert isinstance(b._plan, backend.platform_ext.Plan)
+            assert isinstance(b._plan, backend.ext.Plan)
             assert b._plan.backend == "urma"
             generations.append(launch[-1])
             plans.append(b._plan)
@@ -725,7 +704,7 @@ def test_urma_shared_shapes_reach_same_forward_without_extra_host_interface(back
         launch = [e[1] for e in backend.events if isinstance(e, tuple) and e[0] == "launch"][-1]
         assert launch[9:13] == (sw1, sw2, ss1, ss2)
         assert b._plan.backend == "urma"
-        assert b._plan.workspace_bytes == b.workspace_bytes
+        assert b.num_bytes == 2 << 20
     finally:
         b.destroy()
 
@@ -734,7 +713,7 @@ def test_urma_timer_uses_unified_forward_and_plan_diagnostics(backend, monkeypat
     b, weights = urma_buffer(backend, monkeypatch)
     try:
         timer = b.allocate_timer()
-        assert timer.data.size > backend.platform_ext.timer_numel
+        assert timer.data.size > backend.ext.timer_numel
         y = Tensor(np.zeros((17, 256)), "bfloat16")
         api.fp8_fp4_mega_moe(y, *weights, b, timer=timer)
         launch = [e[1] for e in backend.events if isinstance(e, tuple) and e[0] == "launch"][-1]
@@ -749,14 +728,14 @@ def test_urma_timer_uses_unified_forward_and_plan_diagnostics(backend, monkeypat
 
 def test_urma_plan_allocation_failure_poisoned_without_caching_shape(backend, monkeypatch):
     b, weights = urma_buffer(backend, monkeypatch)
-    original_plan = backend.platform_ext.Plan
+    original_plan = backend.ext.Plan
     attempts = []
 
     def fail(*args, **kwargs):
         attempts.append((args, kwargs))
         raise RuntimeError("URMA workspace allocation failed")
 
-    backend.platform_ext.Plan = fail
+    backend.ext.Plan = fail
     y = Tensor(np.zeros((17, 256)), "bfloat16")
     try:
         with pytest.raises(RuntimeError, match="URMA workspace allocation failed"):
@@ -764,21 +743,21 @@ def test_urma_plan_allocation_failure_poisoned_without_caching_shape(backend, mo
         assert b._failure == "URMA workspace allocation failed"
         assert b._plan is None and b._plan_bs is None
         assert len(attempts) == 1
-        backend.platform_ext.Plan = original_plan
+        backend.ext.Plan = original_plan
         with pytest.raises(RuntimeError, match="buffer failed.*restart"):
             api.fp8_fp4_mega_moe(y, *weights, b)
         assert b._plan is None and b._plan_bs is None
         assert len(attempts) == 1
         assert not any(isinstance(e, tuple) and e[0] == "launch" for e in backend.events)
     finally:
-        backend.platform_ext.Plan = original_plan
+        backend.ext.Plan = original_plan
         b.destroy()
 
 
 def test_activation_clamp_reaches_native_forward(backend):
     y = Tensor(np.zeros((17, 1024)), "bfloat16")
     api.fp8_fp4_mega_moe(y, *weights(), backend.buffer, activation_clamp=0.25)
-    assert [e[1] for e in backend.events if isinstance(e, tuple) and e[0] == "launch"][-1][-3] == 0.25
+    assert ("activation_clamp", 0.25) in backend.events
     with pytest.raises(ValueError, match="activation_clamp"):
         api.fp8_fp4_mega_moe(y, *weights(), backend.buffer, activation_clamp=-1)
 
@@ -787,8 +766,9 @@ def test_activation_clamp_reaches_native_forward(backend):
 def test_route_weight_mode_reaches_plan(backend, mode):
     b = api.SymmBuffer(backend.group_type(), 4, 17, 2, 1024, 256, topk_weights_type=mode)
     try:
-        b.prepare(17)
-        assert getattr(b._plan, "topk_weights_type", 0) == mode
+        y = Tensor(np.zeros((17, 1024)), "bfloat16")
+        api.fp8_fp4_mega_moe(y, *weights(), b)
+        assert b._plan.topk_weights_type == mode
     finally:
         b.destroy()
 
@@ -797,3 +777,43 @@ def test_route_weight_mode_reaches_plan(backend, mode):
 def test_invalid_route_weight_mode(backend, mode):
     with pytest.raises((ValueError, TypeError), match="topk_weights_type"):
         api.SymmBuffer(backend.group_type(), 4, 17, 2, 1024, 256, topk_weights_type=mode)
+
+
+@pytest.mark.parametrize("backend_name", ["mte", "urma"])
+def test_continuous_bs_ramp_up_and_down_reuses_single_plan(backend, monkeypatch, backend_name):
+    ramp = (1, 2, 16, 128, 255, 256, 257, 512, 1024, 512, 257, 256, 255, 128, 16, 2, 1)
+    if backend_name == "urma":
+        b, (w1, w2) = urma_buffer(backend, monkeypatch)
+        hidden = 256
+    else:
+        b = api.SymmBuffer(backend.group_type(), 4, 1024, 2, 1024, 256)
+        b.topk_idx.data[:] = [0, 1]
+        b.topk_weights.data[:] = [0.4, 0.6]
+        raw = weights()
+        for weight, _ in raw:
+            weight.npu_format = 2
+        w1, w2 = api.transform_weights_for_mega_moe(*raw)
+        hidden = 1024
+
+    try:
+        stats = Tensor([0, 0], "int32")
+        casts_before = sum(isinstance(e, tuple) and e[0] == "format_cast" for e in backend.events)
+        plans = []
+        for step, bs in enumerate(ramp, start=1):
+            y = Tensor(np.zeros((bs, hidden)), "bfloat16")
+            assert api.fp8_fp4_mega_moe(y, w1, w2, b, cumulative_local_expert_recv_stats=stats) is None
+            np.testing.assert_array_equal(y.data, 3)
+            launch = [e[1] for e in backend.events if isinstance(e, tuple) and e[0] == "launch"][-1]
+            assert launch[0].shape == (bs, hidden)
+            assert launch[1].dtype == "float8_e8m0fnu" and launch[1].shape == (bs, hidden // 32)
+            assert launch[2].dtype == "int64" and launch[2].shape == (bs, 2)
+            expected_fused = backend_name == "urma" or bs <= 256
+            selected = w1.select(expected_fused)
+            assert launch[4] is selected[0] and launch[6] is selected[1]
+            assert launch[-1] == step
+            plans.append(b._plan)
+        assert len({id(p) for p in plans}) == 1
+        assert sum(isinstance(e, tuple) and e[0] == "format_cast" for e in backend.events) == casts_before
+        np.testing.assert_array_equal(stats.data, [2 * len(ramp), 3 * len(ramp)])
+    finally:
+        b.destroy()

@@ -31,7 +31,7 @@
 #include "../mc2_common/mc2_kernel_utils.hpp"
 #include "../mc2_common/quantize_functions.hpp"
 #ifdef DEEPEP_MEGAMOE_ROCE
-#include "csrc_ep32/kernels/mega_moe/stage/mega_moe_combine_packet.hpp"
+#include "kernels/mega_moe_ep32/stage/mega_moe_combine_packet.hpp"
 #endif
 
 namespace MegaMoeImpl {

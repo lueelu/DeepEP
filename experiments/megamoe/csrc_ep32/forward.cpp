@@ -3,7 +3,8 @@
 
 #include "forward.hpp"
 #include "arena.hpp"
-#include "kernel_launch.hpp"
+#include "csrc/kernel_launch.hpp"
+#include "csrc/jit/mega_moe_jit.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -343,31 +344,23 @@ int64_t WorkspaceBytes(MegaMoeTilingData t, uint32_t system_bytes)
 
 }  // namespace
 
-void LocalScratch::reserve(const torch::Tensor& example, int64_t bytes)
-{
-    TORCH_CHECK(!frozen_, "Cannot prepare a new Plan after first launch on shared scratch");
-    if (storage_.defined()) {
-        TORCH_CHECK(storage_.device() == example.device(), "Plans sharing scratch must use the same device");
-        if (storage_.numel() >= bytes) return;
-        storage_.reset();  // No launch has used this storage. Release it before allocating the larger tensor.
-    }
-    storage_ = torch::empty({bytes}, example.options().dtype(torch::kUInt8));
-}
+// The first launch allocates the largest requirement registered by the root and its views.
+struct LocalScratch {
+    int64_t bytes = 0;
+    uint64_t domains = 0;
+    torch::Tensor storage;
+};
 
-torch::Tensor& LocalScratch::acquire(const torch::Tensor& input, int64_t bytes)
-{
-    TORCH_CHECK(storage_.defined() && storage_.device() == input.device() && storage_.numel() >= bytes,
-                "Prepared MegaMoE scratch has insufficient capacity or a different device");
-    frozen_ = true;
-    return storage_;
-}
+Plan::~Plan() = default;
+uint32_t Plan::effective_wave() const { return tiling_storage_->mGroupsPerWave; }
+bool Plan::bf16_bs96_active() const { return tiling_storage_->bf16Bs96; }
 
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
-           uint64_t symmetric_address, int64_t symmetric_bytes, std::array<int64_t, 4> envelope, uint32_t domain,
-           uint32_t configs, std::shared_ptr<LocalScratch> scratch)
-    : scratch_(scratch ? scratch : std::make_shared<LocalScratch>()), ffts_(ffts)
+           uint64_t symmetric_address, int64_t symmetric_bytes, int64_t private_offset, uint32_t domain, Plan* base)
+    : tiling_storage_(std::make_unique<Ep32TilingData>()), ffts_(ffts)
 {
+    auto& tiling_ = *tiling_storage_;
     CheckTensor(example, 2, "plan input");
     TORCH_CHECK(c10_npu::getCurrentNPUStream().device_index() == example.get_device(),
                 "Prepare the Plan on its input device");
@@ -379,42 +372,34 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 "Plan shared experts require W4A8, with count in [0,8]");
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
                 "Plan ranks_per_node must divide EP");
-    const auto [root_e, root_bs, root_k, root_h] = envelope;
-    TORCH_CHECK(root_e >= experts && root_bs >= max_tokens && root_k >= topk && root_h >= example.size(1),
-                "view exceeds root envelope");
-    const auto required = buffer_size(world, root_e, root_bs, root_k, root_h, ranks_per_node, configs);
-    TORCH_CHECK(symmetric_address != 0 && symmetric_bytes >= required, "MegaMoE symmetric buffer needs ", required,
-                " bytes, got ", symmetric_bytes);
     platform_ = GetPlatformInfo();
     tiling_ = MakeTiling(example.size(0), example.size(1), intermediate * 2, topk, experts, world, max_tokens, 0,
                          is_a8w4, shared_experts, ranks_per_node, platform_);
     default_wave_ = tiling_.mGroupsPerWave;
-    if (configs > 1 || MegaMoeImpl::UseHierarchicalRoce(&tiling_)) {
-        MegaMoeImpl::LayoutArena(world, root_e, root_bs, root_k, root_h, ranks_per_node, domain, configs,
-                                 tiling_.arena);
-        // The first private record follows the domain's dump and sync header.
-        MegaMoeArenaOffsets first{};
-        MegaMoeImpl::LayoutArena(world, root_e, root_bs, root_k, root_h, ranks_per_node, 0, configs, first);
-        symmetric_address += first.route - tiling_.arena.route;
+    int64_t controls, payload;
+    MegaMoeImpl::LayoutArena(world, experts, max_tokens, topk, example.size(1), ranks_per_node, domain,
+                             private_offset, symmetric_bytes, tiling_.arena, controls, payload);
+    TORCH_CHECK(domain < 64 && private_offset >= 0 && private_offset % 512 == 0 &&
+                private_offset + controls <= symmetric_bytes - payload, "Invalid EP32 view allocation");
+    static_assert(sizeof(Ep32TilingData) == 368, "MegaMoE tiling ABI changed");
+    workspace_bytes_ = 0;
+    auto candidate = tiling_;
+    for (candidate.bs = 1; candidate.bs <= max_tokens; ++candidate.bs)
+        workspace_bytes_ = std::max(workspace_bytes_, WorkspaceBytes(candidate, platform_.system_workspace));
+    scratch_ = base ? base->scratch_ : std::make_shared<LocalScratch>();
+    scratch_->bytes = std::max(scratch_->bytes, workspace_bytes_);
+    if (base) {
+        // All ranks have drained the shared stream. Reused flags or packet trailers must
+        // never match the first epoch of a newly constructed view.
+        auto clear = [](uint64_t address, size_t bytes) {
+            ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address), bytes, 0, bytes));
+        };
+        clear(symmetric_address + private_offset, controls);
+        if (scratch_->domains & (uint64_t{1} << domain))
+            clear(symmetric_address + symmetric_bytes - payload, payload);
     }
-    static_assert(sizeof(MegaMoeTilingData) == 368, "MegaMoE tiling ABI changed");
-    workspace_bytes_ = WorkspaceBytes(tiling_, platform_.system_workspace);
-    int64_t capacity = workspace_bytes_;
-    if (scratch) {
-        TORCH_CHECK(configs > 1 && MegaMoeImpl::UseHierarchicalRoce(&tiling_), "Shared scratch requires multi-config EP32");
-        // maxOutputSize is based on view capacity. Of the workspace dimensions only bs varies within a view.
-        auto candidate = tiling_;
-        const auto limit = std::min<uint32_t>(candidate.numMaxTokensPerRank, MegaMoeImpl::HIERARCHICAL_MAX_TOKENS);
-        for (candidate.bs = 1; candidate.bs <= limit; ++candidate.bs) {
-            capacity = std::max(capacity, WorkspaceBytes(candidate, platform_.system_workspace));
-        }
-    } else if (!MegaMoeImpl::UseHierarchicalRoce(&tiling_) && example.size(0) < max_tokens) {
-        // The legacy MTE Plan also accepts BS changes up to its advertised capacity.
-        auto largest = tiling_;
-        largest.bs = max_tokens;
-        capacity = WorkspaceBytes(largest, platform_.system_workspace);
-    }
-    scratch_->reserve(example, capacity);
+    scratch_->domains |= uint64_t{1} << domain;
+    symmetric_address += private_offset;
     context_ = torch::empty({static_cast<int64_t>(sizeof(Mc2Aclnn::Mc2MoeContext))}, example.options().dtype(torch::kUInt8));
 
     // peer 地址和 context 只在准备阶段解析，不在每次 forward 中重新分配、同步拷贝。
@@ -449,6 +434,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> shared_table, float activation_clamp, uint64_t sequence,
     c10::optional<torch::Tensor> out)
 {
+    auto& tiling_ = *tiling_storage_;
     CheckTensor(x, 2, "x");
     CheckTensor(topk_ids, 2, "topk_ids");
     CheckTensor(topk_weights, 2, "topk_weights");
@@ -465,7 +451,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                         x_scales->sizes() == torch::IntArrayRef({x.size(0), CeilDiv(x.size(1), int64_t{32})}),
                     "x_scales must be E8M0 [BS, H/32]");
     }
-    TORCH_CHECK(topk_ids.scalar_type() == torch::kInt32, "topk_ids must be int32");
+    TORCH_CHECK(topk_ids.scalar_type() == torch::kInt32 || topk_ids.scalar_type() == torch::kInt64, "invalid topk_ids dtype");
     TORCH_CHECK(topk_weights.scalar_type() == torch::kFloat32, "topk_weights must be float32");
     const bool is_a8w4 = weight1.scalar_type() == torch::kUInt8;
     if (timer.has_value()) {
@@ -511,8 +497,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                 "weight_scales1 shape must be [local_experts, hiddenDim, ceil(h/64), 2]");
     TORCH_CHECK(weight_scales2.sizes() == torch::IntArrayRef({stored, h, CeilDiv(hidden / 2, int64_t{64}), 2}),
                 "weight_scales2 shape must be [local_experts, h, ceil(hiddenDim/2/64), 2]");
-    TORCH_CHECK(x.device() == context_.device() && (MegaMoeImpl::UseHierarchicalRoce(&tiling_)
-                    ? bs == tiling_.bs : bs > 0 && bs <= tiling_.numMaxTokensPerRank) && h == tiling_.h &&
+    TORCH_CHECK(x.device() == context_.device() && (bs > 0 && bs <= tiling_.numMaxTokensPerRank) && h == tiling_.h &&
                     hidden == tiling_.hiddenDim && topk == tiling_.topK && experts == tiling_.moeExpertPerRank &&
                     is_a8w4 == (tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4),
                 "Input/device/weights differ from the prepared plan");
@@ -568,10 +553,11 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     TORCH_CHECK(activation_clamp >= 0 && activation_clamp <= std::numeric_limits<float>::max(),
                 "invalid activation clamp");
     if (bs != tiling_.bs) {
+        const auto arena = tiling_.arena;
         tiling_ = MakeTiling(bs, h, hidden, topk, experts, tiling_.epWorldSize, tiling_.numMaxTokensPerRank, 0,
                              is_a8w4, tiling_.sharedExpertNum, tiling_.dispatchRanksPerNode, platform_);
         default_wave_ = tiling_.mGroupsPerWave;
-        workspace_bytes_ = WorkspaceBytes(tiling_, platform_.system_workspace);
+        tiling_.arena = arena;
     }
     tiling_.sharedFp8 = has_shared && shared_weight1->scalar_type() == c10::ScalarType::Float8_e4m3fn;
     const bool bf16Bs96 = MegaMoeImpl::UseBf16Bs96(&tiling_, prequantized);
@@ -586,7 +572,6 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         const auto tiles = CeilDiv(tiling_.hiddenDim / 2U, MegaMoeImpl::GMM1_FUSED_TILE_N);
         tiling_.mGroupsPerWave = CeilDiv(tiling_.aicNum * (tiling_.sharedFp8 ? 3U : 2U), tiles);
     }
-    if (wave_override_) tiling_.mGroupsPerWave = wave_override_;
     tiling_.clampLimit = activation_clamp;
     tiling_.hierarchicalSequence = static_cast<uint32_t>(sequence);
     const auto stream = c10_npu::getCurrentNPUStream();
@@ -608,14 +593,23 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     auto row = [&](const c10::optional<torch::Tensor>& table, unsigned i, uint8_t* contiguous) {
         return table ? ptr(*table) + i * table->size(1) * sizeof(int64_t) : contiguous;
     };
-    auto& workspace = scratch_->acquire(x, workspace_bytes_);
-    ep32_mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
+    if (!workspace_.defined()) {
+        auto& storage = scratch_->storage;
+        if (!storage.defined() || storage.nbytes() < static_cast<size_t>(scratch_->bytes))
+            storage = torch::empty({scratch_->bytes}, x.options().dtype(torch::kUInt8));
+        // A later, larger view may grow the shared backing. Keep captured addresses alive.
+        workspace_ = storage;
+    }
+    auto& workspace = workspace_;
+    deepep::megamoe::MteLaunchArgs args{is_a8w4, ptr(context_), ptr(x),
                        opt(x_scales), ptr(topk_ids), ptr(topk_weights), row(routed_table, 0, ptr(weight1)),
                        row(routed_table, 1, ptr(weight2)), row(routed_table, 2, ptr(weight_scales1)),
                        row(routed_table, 3, ptr(weight_scales2)), row(shared_table, 0, opt(shared_weight1)),
                        row(shared_table, 1, opt(shared_weight2)), row(shared_table, 2, opt(shared_weight_scales1)),
                        row(shared_table, 3, opt(shared_weight_scales2)), ptr(y), ptr(expert_tokens), ptr(workspace),
-                       opt(timer), reinterpret_cast<const uint8_t*>(&tiling_), ffts_);
+                       opt(timer), reinterpret_cast<const uint8_t*>(&tiling_), ffts_};
+    deepep::megamoe::launch_ep32_jit(platform_.block_dim, platform_.ub, stream.stream(), args,
+                                    bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS, topk_ids.scalar_type() == torch::kInt64);
     // The direct kernel launch bypasses the PyTorch dispatcher; record that
     // every argument remains live until the current NPU stream reaches it.
     for (const auto* tensor : {&x, &topk_ids, &topk_weights, &weight1, &weight2, &weight_scales1, &weight_scales2,
@@ -637,33 +631,13 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     return {y, expert_tokens};
 }
 
-int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
-                    int64_t ranks_per_node, uint32_t configs)
+std::array<int64_t, 3> layout(int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
 {
-    TORCH_CHECK(world >= 2 && world <= 128 && experts >= 1 && experts <= 128 && tokens >= 1 && tokens <= 65536 &&
-                    topk >= 1 && topk <= 32 && topk <= world * experts && hidden >= 1024 && hidden <= 8192 &&
-                    hidden % 64 == 0,
-                "Invalid buffer shape");
-    TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
-                "ranks_per_node must divide EP");
-    const bool hierarchical = ranks_per_node == MegaMoeImpl::HIERARCHICAL_RANKS_PER_HOST && world > ranks_per_node;
-    TORCH_CHECK(!hierarchical || world == MegaMoeImpl::HIERARCHICAL_WORLD_SIZE,
-                "MTE+RoCE MegaMoE currently requires EP32 on two 16-rank hosts");
-    if (configs != 1 || hierarchical) {
-        MegaMoeArenaOffsets layout{};
-        return MegaMoeImpl::LayoutArena(world, experts, tokens, topk, hidden, ranks_per_node, 0, configs, layout);
-    }
-    // The buffer outlives BS/weight-mode changes. Reserve the decode rail/count
-    // layout as well; prefill continues to bind its original device offsets.
-    const MegaMoeImpl::PeermemSizeParams params{
-        tokens, topk,
-        hidden, experts,
-        world,  2,
-        1,      false,
-        false,  hierarchical ? MegaMoeImpl::TOPO_TYPE_MTE_ROCE : MegaMoeImpl::TOPO_TYPE_MTE,
-        true,   static_cast<uint32_t>(ranks_per_node)};
-    return AlignUp<int64_t>(MegaMoeImpl::EXCEPTION_DUMP_REGION_SIZE + MegaMoeImpl::CalcPeermemLeastSize(params),
-                            2LL << 20);
+    TORCH_CHECK(experts >= 1 && experts <= 128 && tokens >= 1 && tokens <= 256 && topk >= 1 && topk <= 32 &&
+                hidden >= 1024 && hidden <= 8192 && hidden % 64 == 0, "Invalid EP32 buffer shape");
+    int64_t controls, payload;
+    MegaMoeArenaOffsets offsets{};
+    auto capacity = MegaMoeImpl::LayoutArena(32, experts, tokens, topk, hidden, 16, 0, 0, 0, offsets, controls, payload);
+    return {capacity, controls, payload};
 }
-
 }  // namespace deepep::megamoe_ep32

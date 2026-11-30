@@ -28,9 +28,9 @@ def fp8_fp4_mega_moe(
 | 参数/输入 | 类型、形状与用途 |
 | --- | --- |
 | `y` | 调用方预分配的 BF16 `[B,H]` 输出，不能与输入重叠 |
-| `sym_buffer.x / x_sf` | 默认输入：FP8 E4M3 `[B,H]` + E8M0 `[B,H/32]`，调用前填入 buffer 的前 B 行 |
+| `sym_buffer.x / x_sf` | 默认输入：FP8 E4M3 `[B,H]` + packed int16 `[B,H/64]`（每个 int16 包含两个 E8M0），调用前填入 buffer 的前 B 行 |
 | `x` | 可选 BF16 `[B,H]`，覆盖 buffer 中的 FP8 输入；内部量化为 FP8，**不是 BF16 GEMM** |
-| `sym_buffer.topk_idx` | int32 `[B,K]`，全局专家 ID，同 token 不重复且不能为 -1 |
+| `sym_buffer.topk_idx` | 默认 int64 `[B,K]`，也接受 int32，全局专家 ID，同 token 不重复且不能为 -1 |
 | `sym_buffer.topk_weights` | FP32 `[B,K]` 路由权重；BF16/FP8 输入均从 buffer 读取路由 |
 | `l1_weights / l2_weights` | 两对 `(weight, scale)`，当前测试使用 FP4 E2M1 权重 + E8M0 scale |
 | `shared_l1_weights / shared_l2_weights` | 共享专家的两对权重，必须同时传入，数量与 buffer 的 S 一致；默认不使用 |
@@ -48,7 +48,7 @@ FP8 输入仍需打包到通信区，因此流水中的 `AIV_QUANT` 此时表示
 | GMM2 | `[L,H,I/2]` | `[L,H,I/64,2]` |
 
 调用 `w1, w2 = transform_weights_for_mega_moe(raw_w1, raw_w2)` 得到 Ascend NZ 权重。FP4 routed GMM1 一次准备两套 weight/scale：实际 B≤256 使用 `[gate128, up128]` 融合布局，B>256 使用 `[gate | up]` 配对布局。转换不进入计时区间，但额外保留一份 GMM1 权重和 scale；GMM2 不复制。
-请完整保留返回的 `w1`，不要解包后重组、原地修改或自行搬运其张量；权重更新或设备变化时从原始 ND 重新转换。共享专家将首维 L 换成 S，并传入 `shared=True`，FP4 使用 planar；原生 E4M3 的两层保持 ND，第一层同时交织 gate/up 与 E8M0 scale。
+请完整保留返回的 `w1`，不要解包后重组、原地修改或自行搬运其张量；权重更新或设备变化时从原始 ND 重新转换。单个共享专家传二维 ND 权重。EP32 在准备阶段额外生成原生 FP8 共享 GMM1 的交织布局。
 不能直接传入已经做过 CUDA 专用重排的权重。
 
 buffer 的构造参数如下，模型参数含义与测试 JSON 相同：
@@ -64,11 +64,11 @@ buffer = SymmBuffer(
     group, num_experts=384, num_max_tokens_per_rank=4096, num_topk=6,
     hidden=7168, intermediate_hidden=3072,
     num_shared_experts=0, mma_type="fp8xfp4", activation="swiglu",
-    ranks_per_node=8, timeout=120,
+    ranks_per_node=8,
 )
 ```
 
-准备输入后依次调用 `buffer.validate_inputs(B)`（BF16 时额外传入 `x=x_bf16`）、`buffer.prepare(B)` 和算子。
+填入输入后直接调用算子。首次 eager forward 完成设备代码编译，图捕获前按实际的输入 dtype 和配置预热。
 执行成功后，所有 rank 按相同顺序调用 `buffer.destroy()`、`group.close()`；
 异常处理及完整可运行调用示例见 [example.py](python/deep_ep_experimental/megamoe/example.py)。
 
@@ -80,9 +80,9 @@ H=1024～8192 且为64的倍数，I=256～4096 且为128的倍数，1≤K≤min(
 
 ### 共享计划和权重更新
 
-两机 EP32、每机 16 rank 且最大 BS≤256 时，默认容量为 16 个 (view, BS) 计划。显式 `num_max_configs=1` 沿用单计划工作区。用 `SymmBuffer(group, ..., base=root)` 创建同设备、同组的 view。root 的 E、最大 BS、K、H 需要逐维覆盖每个 view。各 rank 在首次 forward 前按相同顺序调用各 view 的 `prepare(bs)`。不同 view 或图串行使用共享 payload，最后一个 view 的 `destroy()` 关闭通信资源。
+EP32 使用 `SymmBuffer(group, ..., base=root)` 为主模型和草稿模型分别建立 view。各 view 可以使用不同的专家数、Top-K 和最大 BS，在根 buffer 容量内分别保留控制区，共用通信 payload。最后一个 view 的 `destroy()` 关闭通信资源。
 
-同一 root 的多配置 Plan 共用一块本地 scratch。准备阶段按各 view 的最大需求扩容，首次启动后地址固定。`workspace_bytes` 表示当前 Plan 所需字节数，对同一 root 下的 Plan 求和会重复计数。直接提交 ACL Graph replay 时，与其他共享该 scratch 的 replay/eager 使用同一 stream，或用 completion event 排定先后。销毁最后一个 view 前先等待设备工作完成并释放相关图。
+同一 root 的多配置 Plan 共用一块本地 scratch。先创建所有 view，再执行首次 forward，按各 view 需求的最大值分配。后续增加更大 view 时，已启动计划保留旧地址，已有图可以继续执行。`workspace_bytes` 表示当前 Plan 所需字节数，对同一 root 下的 Plan 求和会重复计数。直接提交 ACL Graph replay 时，与其他共享该 scratch 的 replay/eager 使用同一 stream，或用 completion event 排定先后。销毁最后一个 view 前先等待设备工作完成并释放相关图。
 
 `owner = prepare_weights_for_mega_moe(l1, l2, shared=False, input_layout="nd")` 接受连续权重对或两组逐专家的 (weight, scale) 列表。两个投影传 `owner.l1, owner.l2`。routed FP4 也可从 `planar_nz` 生成 fused 布局，或用 `prepared` 和 `planar_l1` 导入两份已有布局。路由 ID 使用 EPLB 映射后的物理专家号。
 
@@ -107,11 +107,10 @@ Token Combine 按实际单卡 B 选择：B≤256 使用六槽，B>256 使用两�
 输出握手再推进一次；大 BS 使用输入/输出跨卡握手。共享 GMM1 后无需全核屏障。
 共享 SwiGLU 在 AIV1 上优先于 Combine，共享 GMM2 按本核路由完成及共享激活就绪推进。
 S=0 的 W4A8 小 BS 也使用上述量化完成/count 就绪协议；W8A8 使用输入/输出跨卡握手。
-tiling ABI 为 224 字节。
+基础 MTE tiling 为 224 字节，EP32 专用 tiling 为 368 字节。
 CATLASS GMM 的布局和同步机制见 [GMM 说明](csrc/kernels/mega_moe/catlass_gmm/README.md)。
 
-所有 rank 必须按相同顺序、相同 B 调用，切换 B 时在计时前集体调用 `prepare(B)`。
-已有 `prepare` 一致性检查用于防止各 rank 选择不同握手策略。共享计算五类 timer 保留，
+所有 rank 按相同顺序、相同 B 调用算子，在计时前预热相应配置。共享计算五类 timer 保留，
 不添加 count 诊断事件；N192/N224 的 tile 元数据按实际 N 分块记录，JSON 格式不变。
 
 验证边界建议覆盖 B=255/256/257/512、S=0/1/2，以及同一 buffer 下反复切换
@@ -147,7 +146,6 @@ buffer = SymmBuffer(
     num_shared_experts=0, ranks_per_node=group.size(), topk_weights_type=1,
 )
 # 填入 buffer.x/x_sf/topk_idx/topk_weights，并提前转换 w1/w2。
-buffer.prepare(bs)
 fp8_fp4_mega_moe(y, w1, w2, buffer, activation_clamp=7.0)
 buffer.destroy()
 dist.destroy_process_group()
@@ -157,8 +155,7 @@ dist.destroy_process_group()
 
 ### 双机 EP32 decode
 
-每机 16 个连续 rank，HNS_1825，两端安装相同的 wheel 和 SHMEM SDK。UBX 在 EP4/8/16、
-每 rank 容量不超过 256 时选基础 MTE，更大的容量选 URMA。双机 EP32 decode 采用分层 MTE + RoCE。
+每机 16 个连续 rank，HNS_1825，两端安装相同的 wheel 和 SHMEM SDK。仅 UBX 双机 2×16、EP32 且 `num_max_tokens_per_rank <= 256` 时使用分层 MTE + RoCE。rank 须按主机连续排列。`ranks_per_node=0` 时自动核对布局，显式 16 时也核对。其他配置沿用上游选择，UBX EP4/8/16 走 URMA。
 在 28 AIC / 56 AIV 上，BS96、H5120、I2304、K6、每 rank 12 或 13 个 routed FP4 专家和 1 个原生 FP8 shared 专家的 BF16 输入默认启用优化调度。公共输入屏障后，AIV0 执行 shared SwiGLU，AIV1 优先处理已就绪的 routed activation，再发下一个 Dispatch slice。
 
 ```bash
@@ -210,6 +207,12 @@ python -m pip show ascend-deepep
 需要重建仓内 SHMEM 时，停止使用该 SDK 的作业后传 `--rebuild-shmem`。
 wheel 位于 `dist/build-*/`；运行前按构建输出设置 SHMEM 的 `LD_LIBRARY_PATH`。
 基础包的 `pip wheel` 默认关闭 MegaMoE，详见[构建文档](../../docs/build.md)。
+
+MegaMoE 的设备代码不再预编译进 wheel：首次调用时由 DeepJIT 使用 wheel 内的
+`deep_ep/_kernel_src/megamoe`（含 CATLASS 头文件闭包）和当前 CANN 的 `bisheng`
+在运行期编译，并按变体缓存到 DeepJIT 的磁盘缓存目录。因此运行环境必须与构建环境
+使用同一 CANN 版本，并保留 `tools/bisheng_compiler/bin/bisheng`；首次调用会包含一次
+编译耗时，之后复用缓存。启动流程与预编译版本相同，不需要额外开关。
 
 ## 3. 多机测试
 
