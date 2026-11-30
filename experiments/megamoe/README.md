@@ -180,8 +180,9 @@ launch=(torchrun --nnodes=2 --nproc-per-node=16 --node-rank="$NODE_RANK" --maste
 验证不同 BS 时，给 `golden`、`fixed`、`replay` 和 `perf` 传入相同的 `--bs`，为每个 BS 单独指定输出目录。可用 `--bs 128` 对照通用调度。
 
 `fixed` 按实际物理路由独立核对专家计数，每个 rank 的 `fixed_metrics.json` 记录逐位不一致数、最大绝对误差和相对 RMSE。另测 graph replay 时，对照版用 `eager`，当前版用 `replay`，使用新的输出目录。脚本比对全 32 rank 的 160 轮输出摘要及 8 轮交替调用。
-同一双机 `torchrun` 命令可运行 `experiments/megamoe/scripts/check_ep32_workspace.py small --out DIR`，检查小视图先准备时的扩容与销毁。模式 `stress` 准备 Top-6/Top-3 共 55 个 Plan，逐 rank 记录实占、缓存和峰值。模式 `graph` 交替运行 BS17 eager 与 BS96 replay，候选版加 `--reference BASE_DIR` 比对基线版同模式输出。
+同一双机 `torchrun` 命令可运行 `"$script" small --out DIR`，检查小视图先准备时的扩容与销毁。模式 `stress` 在 Top-6 和 Top-3 两个视图上切换 55 组 BS，并记录分配和释放的 workspace 显存。模式 `graph` 交替运行 BS17 eager 与 BS96 replay，候选版加 `--reference BASE_DIR` 比对基线版同模式输出。
 用 `--input fp8` 重复 golden、eager 和 replay 可复查调用方提供 scale 的路径。
+EP32 的 timer 使用上游 MTE 格式，包含 kernel 总耗时、各阶段和计算 tile 事件。历史逐包、逐 QP 的 trace 需使用采集该 trace 的版本解析。
 性能作业在 timer-off 的两套 wheel 上按 A/B/B/A 顺序运行 `perf --out 新目录`；
 历史输入对照需在四批作业中传入同一 `--bank`。每批预热 20 次、采集 30 次，`fixed_perf.json` 保存每次的 32 个 rank 耗时和后 15 轮汇总。
 

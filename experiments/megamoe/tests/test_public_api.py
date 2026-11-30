@@ -192,9 +192,7 @@ def backend(monkeypatch):
             capacity,
             backend="mte",
             topk_weights_type=0,
-            private_offset=0, domain=0, base_plan=None,
         ):
-            self.base_plan = base_plan
             self.bs, self.workspace_bytes = example.shape[0], 4096
             self.backend = backend
             self.topk_weights_type = topk_weights_type
@@ -610,31 +608,6 @@ def test_ep32_selection(backend, monkeypatch, board, world, capacity, local, hos
         dest[:] = [value] * world if isinstance(value, tuple) else hosts
     monkeypatch.setattr(backend.dist, "all_gather_object", gather)
     assert selector.select_backend(backend.group_type(world), capacity, local) == expected
-
-
-def test_ep32_base_views(backend, monkeypatch):
-    from deep_ep_experimental.megamoe import backend as selector
-
-    monkeypatch.setattr(selector, "select_backend", lambda *args: "ep32")
-    fields = ("combine_reduce_version", "combine_qps", "dispatch_qps", "dispatch_workers")
-    for field in fields:
-        setattr(backend.ext, field, 1)
-    core = SimpleNamespace(**{"megamoe_" + field: 1 for field in fields})
-    core.megamoe_workspace_address = lambda _: 4096
-    monkeypatch.setattr(api, "require_native", lambda _: core)
-    backend.ext._ep32_layout = lambda *args: (2 << 20, 512, 4096)
-    group = backend.group_type(32)
-    root = api.SymmBuffer(group, 64, 96, 2, 1024, 256)
-    draft = api.SymmBuffer(group, 32, 17, 1, 1024, 256, base=root)
-    assert draft._runtime is root._runtime and draft._plan.base_plan is root._plan
-    assert root._plan_options == dict(private_offset=0, domain=0)
-    assert draft._plan_options == dict(private_offset=512, domain=1)
-    assert draft.ranks_per_node == 16 and draft._plan.local_experts == 1
-    runtime = draft._runtime
-    root.destroy()
-    assert not runtime.closed and draft.num_bytes == 2 << 20
-    draft.destroy()
-    assert runtime.closed
 
 
 def urma_buffer(backend, monkeypatch, *, shared=0):

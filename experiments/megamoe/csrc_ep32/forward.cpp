@@ -14,7 +14,6 @@
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 
 #include "csrc/check.hpp"
-#include "kernels/mega_moe_common/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe_common/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe_common/common/mega_moe_workspace.hpp"
 #include "kernels/mega_moe_common/mc2_common/mc2_moe_context.hpp"
@@ -184,8 +183,6 @@ struct LocalScratch {
     uint64_t domains = 0;
     torch::Tensor storage;
 };
-
-int64_t timer_elements() { return AscendTimer::TOTAL_BUFFER_SIZE; }
 
 Plan::~Plan() = default;
 uint32_t Plan::effective_wave() const { return tiling_storage_->mGroupsPerWave; }

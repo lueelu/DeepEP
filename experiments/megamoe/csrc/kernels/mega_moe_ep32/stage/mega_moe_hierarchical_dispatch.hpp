@@ -63,7 +63,7 @@ __aicore__ inline void PackHierarchicalCombineWeights(const MoeStageCommonConfig
 // copy, never the packer's reusable UB. Payload rows retain their original token
 // indices at the gateway; route metadata determines which rows consumers read.
 __aicore__ inline void PostHierarchicalDispatch(const MoeStageCommonConfig& common, const Params& params,
-                                                const SendMaskConfig& config, AscendTimerDevice* timer = nullptr)
+                                                const SendMaskConfig& config)
 {
     const uint32_t myHost = HierarchicalHost(common.rankId);
     const uint32_t gateway = HierarchicalGateway(common.rankId);
@@ -76,14 +76,14 @@ __aicore__ inline void PostHierarchicalDispatch(const MoeStageCommonConfig& comm
     GM_ADDR packedRail = params.peermemInfo.railTopkIdsRecvPtr + myHost * config.railTopkIdsSlotBytes - prefixBytes;
     const uint32_t railBytes =
         static_cast<uint32_t>(prefixBytes + CalcRailTopkIdsSlotDataBytes(common.tokenNum, common.topK));
-    RocePutBytes(packedRail, packedRail, railBytes, gateway, roceScratch, timer, AscendTimer::RdmaPhase::DispatchMeta);
+    RocePutBytes(packedRail, packedRail, railBytes, gateway, roceScratch);
 #if !defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
     // XSCALE has no established packet/SO contract. Preserve its explicit
     // quiet/commit/quiet protocol before posting the independent payload.
     RocePublishCommit(
         reinterpret_cast<GM_ADDR>(HierarchicalSignalAddress(params.peermemInfo, HierarchicalSignal::NetMetaCommit)),
         reinterpret_cast<GM_ADDR>(HierarchicalSignalAddress(params.peermemInfo, HierarchicalSignal::Sequence)), gateway,
-        roceScratch, timer, AscendTimer::RdmaPhase::DispatchMeta);
+        roceScratch);
 #endif
 }
 
@@ -95,7 +95,7 @@ __aicore__ inline __gm__ int32_t* HierarchicalPayloadCommit(const Params& params
 }
 
 __aicore__ inline void PostHierarchicalPayloadLane(const MoeStageCommonConfig& common, const Params& params,
-                                                   uint32_t lane, AscendTimerDevice* timer)
+                                                   uint32_t lane)
 {
     const uint32_t begin = HierarchicalPayloadTokenBegin(common.tokenNum, lane);
     const uint32_t end = HierarchicalPayloadTokenBegin(common.tokenNum, lane + 1U);
@@ -106,14 +106,13 @@ __aicore__ inline void PostHierarchicalPayloadLane(const MoeStageCommonConfig& c
     auto* scratch = HierarchicalRoceScratch(params);
     RocePutBytes(params.peermemInfo.relayPayloadPtr + static_cast<uint64_t>(begin) * rowBytes,
                  params.peermemInfo.dispatchPacketPtr + static_cast<uint64_t>(begin) * rowBytes,
-                 (end - begin) * rowBytes, gateway, scratch, timer, AscendTimer::RdmaPhase::DispatchPayload, false,
-                 lane + 1U, begin, end - begin);
+                 (end - begin) * rowBytes, gateway, scratch, lane + 1U);
 #if !defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
     // Empty lanes still commit. Only this QP can certify its own preceding Put.
     RocePublishCommit(
         reinterpret_cast<GM_ADDR>(HierarchicalPayloadCommit(params, lane)),
         reinterpret_cast<GM_ADDR>(HierarchicalSignalAddress(params.peermemInfo, HierarchicalSignal::Sequence)), gateway,
-        scratch, timer, AscendTimer::RdmaPhase::DispatchPayload, lane + 1U);
+        scratch, lane + 1U);
 #endif
 }
 
@@ -164,7 +163,7 @@ __aicore__ inline void BuildCompactPlan(const MoeStageCommonConfig& common, cons
 
 __aicore__ inline void GatherRouteStripes(const AivJobContext& job, const MoeStageCommonConfig& common,
                                           const Params& params, GM_ADDR* peers, const SendMaskConfig& config,
-                                          SendMaskScratch& scratch, AscendTimerDevice* timer)
+                                          SendMaskScratch& scratch)
 {
     const uint32_t host = HierarchicalHost(common.rankId);
     const uint32_t local = common.rankId % 16U, mesh = local / 4U, lane = local % 4U;
@@ -178,8 +177,7 @@ __aicore__ inline void GatherRouteStripes(const AivJobContext& job, const MoeSta
             if (job.jobIndex >= 16U && job.jobIndex < 20U) {
                 const uint32_t targetMesh = job.jobIndex - 16U;
                 auto* marker = reinterpret_cast<__gm__ int32_t*>(ids + bytes) - 1;
-                RoceWaitCommit(marker, params.tilingData->hierarchicalSequence, timer,
-                               AscendTimer::RdmaPhase::DispatchMeta, HierarchicalGateway(common.rankId));
+                RoceWaitCommit(marker, params.tilingData->hierarchicalSequence, HierarchicalGateway(common.rankId));
                 AcquireRoutePackets(ids, bytes / RAIL_PACKET_BYTES, params.tilingData->hierarchicalSequence,
                                     scratch.topkIndexTensor);
                 const uint32_t index = RouteGatherSlot(sourceHost * 16U + local);
@@ -195,20 +193,13 @@ __aicore__ inline void GatherRouteStripes(const AivJobContext& job, const MoeSta
 #else
                 auto* marker = HierarchicalSignalAddress(params.peermemInfo, HierarchicalSignal::NetMetaCommit);
 #endif
-                RoceWaitCommit(marker, params.tilingData->hierarchicalSequence, timer,
-                               AscendTimer::RdmaPhase::DispatchMeta, HierarchicalGateway(common.rankId));
+                RoceWaitCommit(marker, params.tilingData->hierarchicalSequence, HierarchicalGateway(common.rankId));
             }
 
             const uint32_t index = RouteGatherSlot(sourceHost * HIERARCHICAL_RANKS_PER_HOST + local);
-#ifdef DEEPEP_MEGAMOE_TIMER
-            AscendTimerRelayScope exchange(timer, AscendTimer::RelayStep::Clos, sourceHost, 0U, bytes);
-#endif
             BroadcastRouteBlock(peers, offset + index * bytes, ids, bytes, host * 16U + lane, 4U, 4U, params);
         } else if (job.jobIndex == 4U) {
             const uint32_t first = sourceHost * 16U + lane * 4U;
-#ifdef DEEPEP_MEGAMOE_TIMER
-            AscendTimerRelayScope exchange(timer, AscendTimer::RelayStep::Mesh, sourceHost, 0U, 4U * bytes);
-#endif
             AcquireRoutePackets(params.peermemInfo.gatherPtr + first * bytes, 4U * bytes / RAIL_PACKET_BYTES,
                                 params.tilingData->hierarchicalSequence, scratch.topkIndexTensor);
             BroadcastRouteBlock(peers, offset + first * bytes, params.peermemInfo.gatherPtr + first * bytes, 4U * bytes,
@@ -225,25 +216,16 @@ __aicore__ inline void GatherRouteStripes(const AivJobContext& job, const MoeSta
         const uint32_t index = RouteGatherSlot(rank);
         auto* record = params.peermemInfo.gatherPtr + index * bytes;
         {
-#ifdef DEEPEP_MEGAMOE_TIMER
-            AscendTimerRelayScope wait(timer, AscendTimer::RelayStep::SourceWait, rank, 0U, bytes);
-#endif
             AcquireRoutePackets(record, bytes / RAIL_PACKET_BYTES, params.tilingData->hierarchicalSequence,
                                 scratch.topkIndexTensor);
         }
         bool compactIds = false;
         {
-#ifdef DEEPEP_MEGAMOE_TIMER
-            AscendTimerRelayScope route(timer, AscendTimer::RelayStep::LocalRoute, rank, 0U, common.tokenNum);
-#endif
             RelayRailTopkIdsToExperts(common, peers, config, params, scratch, rank / 16U, job.jobIndex,
-                                      common.rankId * common.moeExpertPerRank, common.moeExpertPerRank, timer, record,
+                                      common.rankId * common.moeExpertPerRank, common.moeExpertPerRank, record,
                                       rank, &compactIds);
         }
         if (rank == HierarchicalGateway(common.rankId)) {
-#ifdef DEEPEP_MEGAMOE_TIMER
-            AscendTimerRelayScope plan(timer, AscendTimer::RelayStep::CompactPlan, rank, 0U, common.tokenNum);
-#endif
             BuildCompactPlan(common, params, record, compactIds ? &scratch.topkIdsTensor : nullptr);
         }
     }
@@ -251,8 +233,7 @@ __aicore__ inline void GatherRouteStripes(const AivJobContext& job, const MoeSta
 
 __aicore__ inline void GatherAndPostHierarchicalDispatch(const AivJobContext& job, const MoeStageCommonConfig& common,
                                                          const Params& params, GM_ADDR* winRankAddr,
-                                                         const SendMaskConfig& config, SendMaskScratch& scratch,
-                                                         AscendTimerDevice* timer = nullptr)
+                                                         const SendMaskConfig& config, SendMaskScratch& scratch)
 {
     if constexpr (g_coreType == AIC) {
         return;
@@ -263,9 +244,9 @@ __aicore__ inline void GatherAndPostHierarchicalDispatch(const AivJobContext& jo
     const uint32_t myHost = HierarchicalHost(common.rankId);
     const uint32_t otherHost = 1U - myHost;
     const uint32_t lane = HierarchicalDispatchLane(job.jobIndex);
-    if (lane < HIERARCHICAL_DISPATCH_QPS) PostHierarchicalPayloadLane(common, params, lane, timer);
+    if (lane < HIERARCHICAL_DISPATCH_QPS) PostHierarchicalPayloadLane(common, params, lane);
     if (UseRouteAllGather(params.tilingData)) {
-        GatherRouteStripes(job, common, params, winRankAddr, config, scratch, timer);
+        GatherRouteStripes(job, common, params, winRankAddr, config, scratch);
         return;
     }
     // Only g1..last AIV0 relay. Each keeps its former group's expert range
@@ -291,7 +272,7 @@ __aicore__ inline void GatherAndPostHierarchicalDispatch(const AivJobContext& jo
 #else
             auto* marker = HierarchicalSignalAddress(params.peermemInfo, HierarchicalSignal::NetMetaCommit);
 #endif
-            RoceWaitCommit(marker, params.tilingData->hierarchicalSequence, timer, AscendTimer::RdmaPhase::DispatchMeta,
+            RoceWaitCommit(marker, params.tilingData->hierarchicalSequence,
                            HierarchicalGateway(common.rankId));
             PublishHierarchicalLocalSignal(params, HierarchicalSignal::MetaReady);
             BuildCompactPlan(common, params,
@@ -303,7 +284,7 @@ __aicore__ inline void GatherAndPostHierarchicalDispatch(const AivJobContext& jo
         if (expertCount != 0U) {
             RelayRailTopkIdsToExperts(common, winRankAddr, config, params, scratch, sourceHost, job.jobIndex,
                                       static_cast<int32_t>(myHost * expertsPerHost + firstExpert),
-                                      static_cast<int32_t>(expertCount), timer);
+                                      static_cast<int32_t>(expertCount));
         }
     }
 }
@@ -353,7 +334,7 @@ __aicore__ inline uint32_t ProbePayloadLanes(const MoeStageCommonConfig& common,
 }
 
 __aicore__ inline void FinishHierarchicalDispatch(const AivJobContext& job, const MoeStageCommonConfig& common,
-                                                  const Params& params, AscendTimerDevice* timer = nullptr,
+                                                  const Params& params,
                                                   uint32_t* remembered = nullptr)
 {
     if constexpr (g_coreType == AIC) {
@@ -367,43 +348,22 @@ __aicore__ inline void FinishHierarchicalDispatch(const AivJobContext& job, cons
     const uint32_t half = (job.jobIndex - firstHelper) / 2U;
     // Helpers only observe incoming payloads. The sender retains CQ ownership.
     const uint32_t gateway = HierarchicalGateway(common.rankId);
-    const bool profile = timer != nullptr && timer->Enabled();
-    const int64_t start = profile ? AscendC::GetSystemCycle() : 0;
     constexpr uint32_t fullMask = (1U << HIERARCHICAL_DISPATCH_QPS) - 1U;
     uint32_t readyMask = remembered ? *remembered : 0U;
     if (readyMask == fullMask) return;
-    uint32_t initialMissing = 0U;
-    uint32_t polls = 0U;
     RoceWaitState state;
     do {
         readyMask = ProbePayloadLanes(common, params, readyMask);
-        if (profile) {
-            if (polls == 0U) initialMissing = fullMask ^ readyMask;
-            ++polls;
-        }
-        if (remembered) {
-            const bool advanced = *remembered != readyMask;
-            if (readyMask != fullMask) {
-                *remembered = readyMask;
-                if (profile && advanced)
-                    timer->RecordDetail(AscendTimer::AIV_PAYLOAD_ALL_LANES_WAIT, start, AscendC::GetSystemCycle(),
-                                        (static_cast<uint64_t>(initialMissing) << 32) | polls,
-                                        params.tilingData->hierarchicalSequence);
-                return;
-            }
+        if (remembered && readyMask != fullMask) {
+            *remembered = readyMask;
+            return;
         }
         if (readyMask != fullMask) {
             // Combine may already own these queues after the input barrier.
             RoceCheckWait(state, gateway, nullptr, RoceWaitKind::Commit, fullMask, readyMask);
         }
     } while (readyMask != fullMask);
-    AscendTimerFixedScope broadcast(timer, AscendTimer::AIV_GATEWAY_PAYLOAD_BROADCAST);
     SyncFuncStatic<HardEvent::S_MTE2, MEGAMOE_ROCE_EVENT_ID>();
-    if (profile) {
-        timer->RecordDetail(AscendTimer::AIV_PAYLOAD_ALL_LANES_WAIT, start, AscendC::GetSystemCycle(),
-                            (static_cast<uint64_t>(initialMissing) << 32) | polls,
-                            params.tilingData->hierarchicalSequence);
-    }
     const uint32_t firstRank = HierarchicalHost(common.rankId) * HIERARCHICAL_RANKS_PER_HOST;
     const uint32_t slot = common.rankId - firstRank;
     const uint64_t offset = params.peermemInfo.gatewayPayloadReadyPtr - params.peermemInfo.rankSyncInWorldPtr +

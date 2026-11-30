@@ -5,9 +5,6 @@
 #define MEGA_MOE_SEND_MASK_H
 
 #include "kernels/mega_moe_common/common/mega_moe_utils.hpp"
-#ifdef DEEPEP_MEGAMOE_ROCE
-#include "kernels/mega_moe_common/common/ascend_timer_v2_device.hpp"
-#endif
 #include "mega_moe_route_compact.hpp"
 #ifdef DEEPEP_MEGAMOE_ROCE
 #include "kernels/mega_moe_ep32/stage/mega_moe_route_host_masks.hpp"
@@ -500,16 +497,6 @@ __aicore__ inline void SendTopkIdsToRailServer(const MoeStageCommonConfig& commo
 
 // 中转核按批处理 rail 槽内 src 卡的 topkIds：逐专家筛选出全局 topkIndex 并写入目标卡 compact 槽。
 // 逐专家直发：topkIds 源为本卡 rail 槽；route/count 的 source 下标用 src 卡号。
-#ifdef DEEPEP_MEGAMOE_ROCE
-__aicore__ inline void RelayExpertCompactRouteBatch(const MoeStageCommonConfig& common, GM_ADDR* winRankAddr,
-                                                    const SendMaskConfig& config, SendMaskScratch& scratch,
-                                                    GlobalTensor<int32_t>& topkIdsGm,
-                                                    GlobalTensor<int32_t>& dstRouteIndexGm, int32_t ownedExpertBegin,
-                                                    int32_t ownedExpertNum, int32_t sourceRank, int32_t srcTokenNum,
-                                                    int32_t realSendTotalNum, int32_t batchIdx,
-                                                    AscendTimerDevice* timer = nullptr)
-{
-#else
 __aicore__ inline void RelayExpertCompactRouteBatch(const MoeStageCommonConfig& common, GM_ADDR* winRankAddr,
                                                     const SendMaskConfig& config, SendMaskScratch& scratch,
                                                     GlobalTensor<int32_t>& topkIdsGm,
@@ -517,7 +504,6 @@ __aicore__ inline void RelayExpertCompactRouteBatch(const MoeStageCommonConfig& 
                                                     int32_t ownedExpertNum, int32_t sourceRank, int32_t srcTokenNum,
                                                     int32_t realSendTotalNum, int32_t batchIdx)
 {
-#endif
     const MegaMoeSendMaskBufferConfig& bufferConfig = config.bufferConfig;
     const uint32_t compareMaskBytes = static_cast<uint32_t>(bufferConfig.routeItemsPerBatch) / BITS_PER_BYTE;
     const int32_t batchStart = batchIdx * RailItemsPerBatch(bufferConfig);
@@ -527,23 +513,11 @@ __aicore__ inline void RelayExpertCompactRouteBatch(const MoeStageCommonConfig& 
         validLen = realRemain > 0 ? realRemain : 0;
     }
 
-#ifdef DEEPEP_MEGAMOE_ROCE
-    {
-        AscendTimerRelayScope load(timer, AscendTimer::RelayStep::TopkLoad, sourceRank, ownedExpertBegin,
-                                   ownedExpertNum);
-        SyncFuncStatic<AscendC::HardEvent::V_MTE2, SYNC_EVENT_ID1>();
-        if (validLen > 0) {
-            LoadRailTopkIdsBatch(config, scratch, topkIdsGm, batchIdx, validLen);
-            CreateVecIndex(scratch.topkIndexTensor, batchStart, validLen);
-        }
-    }
-#else
     SyncFuncStatic<AscendC::HardEvent::V_MTE2, SYNC_EVENT_ID1>();
     if (validLen > 0) {
         LoadRailTopkIdsBatch(config, scratch, topkIdsGm, batchIdx, validLen);
         CreateVecIndex(scratch.topkIndexTensor, batchStart, validLen);
     }
-#endif
 
     int32_t batchRingBegin = batchIdx * ownedExpertNum;
     for (int32_t ownedIdx = 0; ownedIdx < ownedExpertNum; ++ownedIdx) {
@@ -558,28 +532,8 @@ __aicore__ inline void RelayExpertCompactRouteBatch(const MoeStageCommonConfig& 
         LocalTensor<int32_t> tokValidIndexTensor =
             scratch.routeRingTensor[slotOffset + compareMaskBytes].template ReinterpretCast<int32_t>();
 
-#ifdef DEEPEP_MEGAMOE_ROCE
-        {
-            AscendTimerRelayScope complete(timer, AscendTimer::RelayStep::RouteComplete, sourceRank, globalExpertId,
-                                           1U);
-            WaitFlag<AscendC::HardEvent::MTE3_V>(eventId);
-        }
-#else
         WaitFlag<AscendC::HardEvent::MTE3_V>(eventId);
-#endif
         uint64_t batchMatchedRouteCount = 0U;
-#ifdef DEEPEP_MEGAMOE_ROCE
-        {
-            AscendTimerRelayScope build(timer, AscendTimer::RelayStep::RouteBuild, sourceRank, globalExpertId, 1U);
-            if (validLen > 0) {
-                CompareScalar(compareMaskTensor, scratch.topkIdsTensor, globalExpertId, AscendC::CMPMODE::EQ, validLen);
-                GatherMask(tokValidIndexTensor, scratch.topkIndexTensor, compareMaskU32Tensor, true,
-                           static_cast<uint32_t>(validLen), {1, 1, 0, 0}, batchMatchedRouteCount);
-            }
-            SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
-        }
-        AscendTimerRelayScope post(timer, AscendTimer::RelayStep::RoutePost, sourceRank, globalExpertId, 1U);
-#else
         if (validLen > 0) {
             CompareScalar(compareMaskTensor, scratch.topkIdsTensor, globalExpertId, AscendC::CMPMODE::EQ, validLen);
             GatherMask(tokValidIndexTensor, scratch.topkIndexTensor, compareMaskU32Tensor, true,
@@ -587,7 +541,6 @@ __aicore__ inline void RelayExpertCompactRouteBatch(const MoeStageCommonConfig& 
         }
         SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
 
-#endif
         int32_t previousCount = scratch.sendCntAccTensor.GetValue(ownedIdx);
         int32_t remainingCapacity = srcTokenNum - previousCount;
         int32_t copiedCount = static_cast<int32_t>(batchMatchedRouteCount);
@@ -742,21 +695,12 @@ __aicore__ inline void CalcRailRelayExpertRange(uint32_t serverExpertNum, uint32
 
 // 单批且 UB 足够时，一次 VF 生成本核所有专家的 route/count，再连续提交 route DMA。
 // 复用现有 ring 或 topkIndex 区，不增加 UB/tiling 空间；其余规格保持分批 ring 路径。
-#ifdef DEEPEP_MEGAMOE_ROCE
-__aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common, GM_ADDR* winRankAddr,
-                                             const SendMaskConfig& config, SendMaskScratch& scratch,
-                                             GlobalTensor<int32_t>& topkIdsGm, int32_t ownedExpertBegin,
-                                             int32_t ownedExpertNum, int32_t sourceRank, int32_t srcTokenNum,
-                                             int32_t realSendTotalNum, AscendTimerDevice* timer = nullptr)
-{
-#else
 __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common, GM_ADDR* winRankAddr,
                                              const SendMaskConfig& config, SendMaskScratch& scratch,
                                              GlobalTensor<int32_t>& topkIdsGm, int32_t ownedExpertBegin,
                                              int32_t ownedExpertNum, int32_t sourceRank, int32_t srcTokenNum,
                                              int32_t realSendTotalNum)
 {
-#endif
     const MegaMoeSendMaskBufferConfig& bufferConfig = config.bufferConfig;
     if (realSendTotalNum <= 0 || realSendTotalNum > RailItemsPerBatch(bufferConfig)) {
         return false;
@@ -776,44 +720,6 @@ __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common,
         }
         routeTensor = scratch.topkIndexTensor;
     }
-#ifdef DEEPEP_MEGAMOE_ROCE
-    {
-        AscendTimerRelayScope load(timer, AscendTimer::RelayStep::TopkLoad, sourceRank, ownedExpertBegin,
-                                   ownedExpertNum);
-        LoadRailTopkIdsBatch(config, scratch, topkIdsGm, 0, realSendTotalNum);
-    }
-    {
-        AscendTimerRelayScope build(timer, AscendTimer::RelayStep::RouteBuild, sourceRank, ownedExpertBegin,
-                                    ownedExpertNum);
-        RelayCompactRoutesVF(reinterpret_cast<__ubuf__ int32_t*>(scratch.topkIdsTensor.GetPhyAddr()),
-                             reinterpret_cast<__ubuf__ int32_t*>(routeTensor.GetPhyAddr()),
-                             reinterpret_cast<__ubuf__ int32_t*>(scratch.sendCntAccTensor.GetPhyAddr()),
-                             static_cast<uint32_t>(realSendTotalNum), common.topK, ownedExpertBegin,
-                             static_cast<uint32_t>(ownedExpertNum), routeStrideItems);
-        SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
-    }
-    {
-        AscendTimerRelayScope post(timer, AscendTimer::RelayStep::RoutePost, sourceRank, ownedExpertBegin,
-                                   ownedExpertNum);
-        SyncFuncStatic<AscendC::HardEvent::V_MTE3, SYNC_EVENT_ID3>();
-        GlobalTensor<int32_t> dstRouteGm;
-        for (int32_t ownedIdx = 0; ownedIdx < ownedExpertNum; ++ownedIdx) {
-            const int32_t routeCount = scratch.sendCntAccTensor.GetValue(ownedIdx);
-            if (routeCount == 0) {
-                continue;
-            }
-            const uint32_t globalExpertId = static_cast<uint32_t>(ownedExpertBegin + ownedIdx);
-            const uint64_t dstOffset =
-                config.routeIndexWinOffset +
-                (static_cast<uint64_t>(globalExpertId % common.moeExpertPerRank) * common.worldSize + sourceRank) *
-                    config.routeIndexAlignSize;
-            dstRouteGm.SetGlobalBuffer(
-                reinterpret_cast<__gm__ int32_t*>(winRankAddr[globalExpertId / common.moeExpertPerRank] + dstOffset));
-            DataCopyPad(dstRouteGm, routeTensor[static_cast<uint32_t>(ownedIdx) * routeStrideItems],
-                        {1U, static_cast<uint32_t>(routeCount * sizeof(int32_t)), 0U, 0U, 0U});
-        }
-    }
-#else
     LoadRailTopkIdsBatch(config, scratch, topkIdsGm, 0, realSendTotalNum);
     RelayCompactRoutesVF(reinterpret_cast<__ubuf__ int32_t*>(scratch.topkIdsTensor.GetPhyAddr()),
                          reinterpret_cast<__ubuf__ int32_t*>(routeTensor.GetPhyAddr()),
@@ -838,17 +744,8 @@ __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common,
         DataCopyPad(dstRouteGm, routeTensor[static_cast<uint32_t>(ownedIdx) * routeStrideItems],
                     {1U, static_cast<uint32_t>(routeCount * sizeof(int32_t)), 0U, 0U, 0U});
     }
-#endif
     // count 发布可能复用 topkIndex，必须等 route DMA 完成后才能改写它。
-#ifdef DEEPEP_MEGAMOE_ROCE
-    {
-        AscendTimerRelayScope complete(timer, AscendTimer::RelayStep::RouteComplete, sourceRank, ownedExpertBegin,
-                                       ownedExpertNum);
-        SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID3>();
-    }
-#else
     SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID3>();
-#endif
     return true;
 }
 
@@ -861,8 +758,7 @@ __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common,
 __aicore__ inline void RelayRailTopkIdsToExperts(const MoeStageCommonConfig& common, GM_ADDR* winRankAddr,
                                                  const SendMaskConfig& config, const Params& params,
                                                  SendMaskScratch& scratch, uint32_t relayIdx, uint32_t aivCoreIdx,
-                                                 int32_t ownedExpertBegin, int32_t ownedExpertNum,
-                                                 AscendTimerDevice* timer = nullptr, GM_ADDR gathered = nullptr,
+                                                 int32_t ownedExpertBegin, int32_t ownedExpertNum, GM_ADDR gathered = nullptr,
                                                  int32_t gatheredRank = -1, bool* compactIds = nullptr)
 {
 #else
@@ -898,8 +794,6 @@ __aicore__ inline void RelayRailTopkIdsToExperts(const MoeStageCommonConfig& com
     // length from those markers or repeat the leader's network acquisition.
     int32_t realSendTotalNum = static_cast<int32_t>(common.tokenNum * common.topK);
     if (!UseHierarchicalRoce(params.tilingData)) {
-        AscendTimerRelayScope packet(timer, AscendTimer::RelayStep::PacketWait, sourceRank, ownedExpertBegin,
-                                     ownedExpertNum);
         realSendTotalNum = WaitRailPacketArrival(railSlotBase, expectEpoch);
     }
 #else
@@ -913,15 +807,10 @@ __aicore__ inline void RelayRailTopkIdsToExperts(const MoeStageCommonConfig& com
 
     GlobalTensor<int32_t> topkIdsGm;
     topkIdsGm.SetGlobalBuffer(railSlotBase);
-#ifdef DEEPEP_MEGAMOE_ROCE
-    if (TryRelayCompactRoutes(common, winRankAddr, config, scratch, topkIdsGm, ownedExpertBegin, ownedExpertNum,
-                              sourceRank, srcTokenNum, realSendTotalNum, timer)) {
-        if (compactIds) *compactIds = true;
-        AscendTimerRelayScope publish(timer, AscendTimer::RelayStep::CountPublish, sourceRank, ownedExpertBegin,
-                                      ownedExpertNum);
-#else
     if (TryRelayCompactRoutes(common, winRankAddr, config, scratch, topkIdsGm, ownedExpertBegin, ownedExpertNum,
                               sourceRank, srcTokenNum, realSendTotalNum)) {
+#ifdef DEEPEP_MEGAMOE_ROCE
+        if (compactIds) *compactIds = true;
 #endif
         PublishRailExpertCounts(common, winRankAddr, config, scratch, ownedExpertBegin, ownedExpertNum, sourceRank,
                                 expectEpoch);
@@ -937,33 +826,14 @@ __aicore__ inline void RelayRailTopkIdsToExperts(const MoeStageCommonConfig& com
     const int32_t itemsPerBatch = RailItemsPerBatch(bufferConfig);
     const int32_t actualBatchCount = (realSendTotalNum + itemsPerBatch - 1) / itemsPerBatch;
     for (int32_t batchIdx = 0; batchIdx < actualBatchCount; ++batchIdx) {
-#ifdef DEEPEP_MEGAMOE_ROCE
-        RelayExpertCompactRouteBatch(common, winRankAddr, config, scratch, topkIdsGm, dstRouteIndexGm, ownedExpertBegin,
-                                     ownedExpertNum, sourceRank, srcTokenNum, realSendTotalNum, batchIdx, timer);
-#else
         RelayExpertCompactRouteBatch(common, winRankAddr, config, scratch, topkIdsGm, dstRouteIndexGm, ownedExpertBegin,
                                      ownedExpertNum, sourceRank, srcTokenNum, realSendTotalNum, batchIdx);
-#endif
     }
-#ifdef DEEPEP_MEGAMOE_ROCE
-    {
-        AscendTimerRelayScope complete(timer, AscendTimer::RelayStep::RouteComplete, sourceRank, ownedExpertBegin,
-                                       ownedExpertNum);
-        for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.bufferCount; ++bufferIdx) {
-            WaitFlag<AscendC::HardEvent::MTE3_V>(static_cast<TEventID>(bufferIdx));
-        }
-    }
-#else
     for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.bufferCount; ++bufferIdx) {
         WaitFlag<AscendC::HardEvent::MTE3_V>(static_cast<TEventID>(bufferIdx));
     }
-#endif
 
     int32_t arrivalEpoch = expectEpoch;
-#ifdef DEEPEP_MEGAMOE_ROCE
-    AscendTimerRelayScope publish(timer, AscendTimer::RelayStep::CountPublish, sourceRank, ownedExpertBegin,
-                                  ownedExpertNum);
-#endif
     PublishRailExpertCounts(common, winRankAddr, config, scratch, ownedExpertBegin, ownedExpertNum, sourceRank,
                             arrivalEpoch);
 }

@@ -227,7 +227,7 @@ __aicore__ inline void AccumulateHierarchicalReducedToken(const TokenUnpermuteCo
         if ((scratch.acquiredQps & (1U << qp)) == 0) {
             auto* commit = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.combineReduceCommitPtr +
                                                              qp * HIERARCHICAL_FLAG_BYTES);
-            RoceWaitCommit(commit, params.tilingData->hierarchicalSequence, nullptr, AscendTimer::RdmaPhase::Combine,
+            RoceWaitCommit(commit, params.tilingData->hierarchicalSequence,
                            HierarchicalGateway(common.rankId), nullptr, qp + 1U);
             scratch.acquiredQps |= 1U << qp;
         }

@@ -19,8 +19,7 @@ public:
     // The caller has acquired this slice's GMM2-ready counter. Ownership and
     // route metadata are identical to RunTokenCombineSlice<true>.
     __aicore__ inline void IssueSlice(const MoeStageCommonConfig& common, const Params& params,
-                                      const ExpertLoopState& state, uint32_t rowStart, const WorkRange& owned,
-                                      AscendTimerDevice& timer)
+                                      const ExpertLoopState& state, uint32_t rowStart, const WorkRange& owned)
     {
         if (!initialized_) {
             slots_ = params.tilingData->bf16Decode ? 4U : 2U;
@@ -33,28 +32,22 @@ public:
         const uint64_t offset = params.peermemInfo.combineSendPtr - params.peermemInfo.rankSyncInWorldPtr;
         for (uint32_t i = 0U; i < owned.count; ++i) {
             const uint32_t slot = nextSlot_;
-            Retire(slot, timer);
+            Retire(slot);
             const uint32_t row = rowStart + owned.start + i;
             const uint64_t globalRow = static_cast<uint64_t>(state.globalTokenStartIndex) + row;
-            expert_[slot] = state.expertIdx;
-            row_[slot] = row;
-            wave_[slot] = timer.CurrentWave();
-            const int issue = timer.BeginCombineRow(state.expertIdx, row, slot, AscendTimer::CombineRowPhase::Issue);
             PreloadWaveCombineMetaInfo(params, scratch_, globalRow, 1U, 0U);
-            lifetime_[slot] = timer.BeginCombineRow(state.expertIdx, row, slot, AscendTimer::CombineRowPhase::Lifetime);
             // Retire already consumed the old completion event, so the sender
             // must use first-use semantics even when wrapping across experts.
             SendWaveCombineToken<COMBINE_NO_QUANT, false>(common, buffers_, scratch_, params, source, offset, globalRow,
                                                           scratch_.metaInfoTensor, slot);
             active_[slot] = true;
-            timer.EndCombineRow(issue);
             nextSlot_ = (slot + 1U) % slots_;
         }
     }
 
-    __aicore__ inline void Drain(AscendTimerDevice& timer)
+    __aicore__ inline void Drain()
     {
-        for (uint32_t i = 0; i < slots_; ++i) Retire((nextSlot_ + i) % slots_, timer);
+        for (uint32_t i = 0; i < slots_; ++i) Retire((nextSlot_ + i) % slots_);
         nextSlot_ = 0U;
     }
 
@@ -65,23 +58,14 @@ private:
     uint32_t slots_ = 2U;
     bool active_[4]{};
     uint32_t nextSlot_ = 0U;
-    uint32_t expert_[4]{};
-    uint32_t row_[4]{};
-    int64_t wave_[4]{};
-    int lifetime_[4]{};
 
-    __aicore__ inline void Retire(uint32_t slot, AscendTimerDevice& timer)
+    __aicore__ inline void Retire(uint32_t slot)
     {
         if (!active_[slot]) return;
-        const int wait = timer.BeginCombineRowAtWave(expert_[slot], row_[slot], slot,
-                                                     AscendTimer::CombineRowPhase::ReuseWait, wave_[slot]);
         WaitFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(slot));
         // Observe completion on Scalar as well, before allowing V/Scalar to
         // overwrite stage UB. This orders through MTE2, not a global PIPE_ALL.
         SyncFuncStatic<HardEvent::MTE2_S, EVENT_ID0>();
-        timer.EndCombineRow(wait);
-        timer.EndCombineRow(lifetime_[slot]);
-        lifetime_[slot] = -1;
         active_[slot] = false;
     }
 };

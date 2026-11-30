@@ -730,10 +730,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                             trace_elements <= (int64_t{MegaMoeUrma::kTraceMaxCapacity} + 1) * row_elements,
                         "Invalid URMA fine trace allocation");
             trace_capacity = trace_elements / row_elements - 1;
-        } else {
-            const auto elements = ep32_ ? megamoe_ep32::timer_elements() : AscendTimer::TOTAL_BUFFER_SIZE;
-            TORCH_CHECK(timer->numel() == elements, "Invalid MTE timer allocation: expected ", elements, " int64 values");
-        }
+        } else
+            TORCH_CHECK(timer->numel() == AscendTimer::TOTAL_BUFFER_SIZE, "Invalid MTE timer allocation");
     }
     torch::Tensor y = out ? *out : torch::empty(x.sizes(), x.options().dtype(torch::kBFloat16));
     CheckTensor(y, 2, "out");
@@ -861,7 +859,7 @@ torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend)
 #endif
     CheckTensor(example, 2, "timer example");
     TORCH_CHECK(backend == "mte" || backend == "urma" || backend == "ep32", "Unknown MegaMoE timer backend");
-    int64_t elements = backend == "ep32" ? megamoe_ep32::timer_elements() : AscendTimer::TOTAL_BUFFER_SIZE;
+    int64_t elements = AscendTimer::TOTAL_BUFFER_SIZE;
     if (backend == "urma") {
         elements = int64_t{MegaMoeUrma::kTimerCores} *
                        (MegaMoeUrma::kTraceHeaderElements +

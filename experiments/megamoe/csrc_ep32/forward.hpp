@@ -45,6 +45,5 @@ private:
     torch::Tensor context_;
 };
 
-int64_t timer_elements();
 std::array<int64_t, 3> layout(int64_t experts, int64_t tokens, int64_t topk, int64_t hidden);
 }  // namespace deepep::megamoe_ep32

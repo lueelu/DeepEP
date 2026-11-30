@@ -480,7 +480,7 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
 #ifdef DEEPEP_MEGAMOE_ROCE
     // QP8 retains the row ring across experts; MTE-only calls remain synchronous.
     if (combinePipeline_.Enabled(params_)) {
-        combinePipeline_.IssueSlice(commonConfig_, params_, state, begin.tokenIndexInExpert, owned, timer_);
+        combinePipeline_.IssueSlice(commonConfig_, params_, state, begin.tokenIndexInExpert, owned);
     } else {
         RunTokenCombineSlice<true>(commonConfig_, combineJob, params_, state, begin.tokenIndexInExpert, rows, timer_,
                                    waveCombineScratch_, &owned);
@@ -522,7 +522,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     while (hasActivation || hasCombine || !shared.done || dispatch.expertIdx < commonConfig_.moeExpertPerRank) {
 #ifdef DEEPEP_MEGAMOE_ROCE
         if (hasActivation && IsActivationReady(activation, readySequence)) {
-            combinePipeline_.Drain(timer_);
+            combinePipeline_.Drain();
             RunReadyActivation(activation, readySequence);
 #else
         if (hasActivation && TryRunReadyActivation(activation, readySequence)) {
@@ -543,7 +543,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
                 ++dispatchWave;
             }
 #ifdef DEEPEP_MEGAMOE_ROCE
-            combinePipeline_.Drain(timer_);
+            combinePipeline_.Drain();
 #endif
             DispatchNextExpertSlice(dispatch, dispatchGroups, dispatchWave);
 #ifdef DEEPEP_MEGAMOE_ROCE
@@ -570,11 +570,11 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         this->ProgressGatewayHint(readersDone);
         if (!UseAiv0CombineOwners(params_.tilingData) &&
             IsHierarchicalCombineOwner(params_.tilingData, this->aivJob_.jobIndex)) {
-            combinePipeline_.Drain(timer_);
+            combinePipeline_.Drain();
             if (TryProgressHierarchicalReducedCombine(
                     commonConfig_, params_, this->hierarchicalCombine_,
                     HierarchicalCombineLane(params_.tilingData, this->aivJob_.jobIndex),
-                    HierarchicalRoceScratch(params_), timer_.Enabled() ? &timer_ : nullptr))
+                    HierarchicalRoceScratch(params_)))
                 continue;
         }
 #endif
@@ -584,7 +584,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         }
     }
 #ifdef DEEPEP_MEGAMOE_ROCE
-    combinePipeline_.Drain(timer_);
+    combinePipeline_.Drain();
 #endif
     timer_.ClearSlice();
     timer_.SetWave(AscendTimer::NO_WAVE);
@@ -640,9 +640,6 @@ template <TemplateMegaMoeA8W4WaveTypeClass>
 __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::ProcessMoeExpertStages(
     int32_t& gmm1TileReadySequence)
 {
-#ifdef DEEPEP_MEGAMOE_ROCE
-    AscendTimerStartupScope startup(timer_.Enabled() ? &timer_ : nullptr);
-#endif
     // GMM1/GMM2 交错流水只记录一次阶段入口，各 Wave 完成轮次由独立计数记录。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::MOE_GMM1_ACTIVATION);
     uint64_t gmm1Count = 0U;
@@ -650,8 +647,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     DispatchBuffInit();
 #ifdef DEEPEP_MEGAMOE_ROCE
     if (!countWorkspace_.shared)
-        PrepareMoeExpertTokenCountTable<true>(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_,
-                                              timer_.Enabled() ? &timer_ : nullptr);
+        PrepareMoeExpertTokenCountTable<true>(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
 #else
     PrepareMoeExpertTokenCountTable<true>(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
 #endif

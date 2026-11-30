@@ -83,18 +83,3 @@ target_link_directories(megamoe_ext PRIVATE "${ASCEND_HOME_PATH}/lib64")
 target_link_libraries(megamoe_ext PRIVATE platform tiling_api ${CMAKE_DL_LIBS})
 target_link_options(megamoe_ext PRIVATE -Wl,-z,relro,-z,now,-z,noexecstack)
 install(TARGETS megamoe_ext LIBRARY DESTINATION ../deep_ep_experimental/megamoe)
-
-# Standalone on-device diagnostic, built only when this target is requested.
-set(fp4_check_flags -O2 -std=c++17 -xasc --npu-arch=dav-3510 --cce-auto-infer-kernel-type=false
-    --cce-auto-sync=off --cce-fatobj-link -DCATLASS_ARCH=3510 -DDEEPEP_MEGAMOE_ROCE=1
-    -DASCEND_DEEPEP_DIRECT_TENSOR_INPUT=1 -DASCEND_DEEPEP_DISABLE_MEGA_MOE_EXCEPTION_DUMP=1
-    -DENABLE_TENSOR_API -DNOT_DYNAMIC_COMPILE -DHIGH_PERFORMANCE=1 -DDETERMINISTIC_MODE=0 -DL2_CACHE_HINT)
-foreach(path IN LISTS beta_include)
-    list(APPEND fp4_check_flags "-I${path}")
-endforeach()
-add_custom_target(megamoe_check_fp4_l1
-    COMMAND "${ASCEND_HOME_PATH}/tools/bisheng_compiler/bin/bisheng" ${fp4_check_flags}
-        tests/check_fp4_l1.cpp "-L${ASCEND_HOME_PATH}/lib64" -lruntime -lascendcl -lstdc++ -lm
-        -o "${CMAKE_CURRENT_BINARY_DIR}/check_fp4_l1"
-    COMMAND "${CMAKE_CURRENT_BINARY_DIR}/check_fp4_l1"
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)

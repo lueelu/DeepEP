@@ -22,7 +22,6 @@
 #include "../common/mega_moe_peer_rows.hpp"
 #ifdef DEEPEP_MEGAMOE_ROCE
 #include "kernels/mega_moe_ep32/common/mega_moe_roce.hpp"
-#include "kernels/mega_moe_common/common/ascend_timer_v2_device.hpp"
 #endif
 #include "mega_moe_token_quant.hpp"
 #include "mega_moe_count_arrival.hpp"
@@ -51,10 +50,6 @@ struct TokenDispatchConfig {
 template <typename ActivationType>
 struct TokenDispatchScratch {
 #ifdef DEEPEP_MEGAMOE_ROCE
-#ifdef DEEPEP_MEGAMOE_TIMER
-    AscendTimerDevice* trace = nullptr;
-    uint32_t traceRank = 0;
-#endif
     uint32_t gatewayReady = 0;
 #endif
     PeerRowLimitsCache peerRowLimitsCache{};  // 标量对象状态；与可复用的 UB Tensor 内容分离。
@@ -89,16 +84,9 @@ __aicore__ inline void LoadGatheredRouteCounts(const MoeStageCommonConfig& commo
         const uint32_t first = 16U * (HierarchicalHost(common.rankId) ^ pass);
         auto snapshot = ids.template ReinterpretCast<int32_t>();
         {
-#ifdef DEEPEP_MEGAMOE_TIMER
-            AscendTimerRelayScope wait(scratch.trace, AscendTimer::RelayStep::TableWait, first / 16U, 0U,
-                                       16U * packets);
-#endif
             AcquireRoutePackets(params.peermemInfo.gatherPtr + first * bytes, 16U * packets,
                                 params.tilingData->hierarchicalSequence, snapshot);
         }
-#ifdef DEEPEP_MEGAMOE_TIMER
-        AscendTimerRelayScope histogram(scratch.trace, AscendTimer::RelayStep::Histogram, first / 16U, 0U, 16U * items);
-#endif
         for (uint32_t i = 0; i < 16; ++i) {
             DataCopyPad<uint32_t, PaddingMode::Compact>(
                 ids[i * bytes / 4U], records[RouteGatherSlot(first + i) * bytes / 4U],
@@ -305,9 +293,6 @@ __aicore__ inline void IssueDispatchRow(const TokenDispatchConfig& context, cons
                                         TokenDispatchScratch<ActivationType>& scratch, DispatchCopyProgress& progress,
                                         const DispatchRow& row)
 {
-#ifdef DEEPEP_MEGAMOE_TIMER
-    AscendTimerRelayScope copy(scratch.trace, AscendTimer::RelayStep::PayloadCopy, row.source, row.destination, 1U);
-#endif
     const int32_t bufferCount = context.bufferConfig.bufferCount;
     GlobalTensor<ActivationType> remoteRankGlobalTensor;
     GM_ADDR payload;
@@ -351,18 +336,8 @@ __aicore__ inline void ObserveDispatchGateway(const Params& params, uint32_t sou
     auto* hint =
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.gatewayPayloadReadyPtr + slot * HIERARCHICAL_FLAG_BYTES);
     if (static_cast<uint32_t>(ReadGmByPassDCache(hint)) == params.tilingData->hierarchicalSequence) {
-#ifdef DEEPEP_MEGAMOE_TIMER
-        const auto start = scratch.trace ? GetSystemCycle() : 0;
-#endif
         SyncFuncStatic<HardEvent::S_MTE2, MEGAMOE_ROCE_EVENT_ID>();
         scratch.gatewayReady |= bit;
-#ifdef DEEPEP_MEGAMOE_TIMER
-        if (scratch.trace) {
-            const uint64_t ranks = (static_cast<uint64_t>(source + 1U) << 32) | (HierarchicalGateway(source) + 1U);
-            scratch.trace->RecordDetail(AscendTimer::AIV_GATEWAY_PAYLOAD_WAIT, start, GetSystemCycle(), ranks,
-                                        params.tilingData->hierarchicalSequence);
-        }
-#endif
     }
 }
 #else
@@ -475,17 +450,6 @@ __aicore__ inline uint32_t ReadyDispatchRows(const TokenDispatchConfig& context,
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
     const uint32_t pending = ((1U << n) - 1U) & ~acquired;
     if (!pending) return acquired;
-#ifdef DEEPEP_MEGAMOE_TIMER
-    uint32_t sources = 0U, probed = 0U;
-    for (uint32_t j = 0; j < n; ++j) {
-        if (pending & (1U << j)) {
-            sources |= 1U << rows[j].copy.source;
-            ++probed;
-        }
-    }
-    AscendTimerRelayScope check(scratch.trace, AscendTimer::RelayStep::FlagCheck, scratch.traceRank, sources,
-                                0x80000000U | probed);
-#endif
     const uint32_t packets = DispatchPacketCount(context.quantTokenScaleAlignBytes);
     const uint64_t offset = params.peermemInfo.relayPayloadPtr - params.peermemInfo.rankSyncInWorldPtr;
     const uint32_t base = params.tilingData->roceScratchUbOffset + HIERARCHICAL_ROCE_UB_BYTES;
@@ -563,9 +527,6 @@ __aicore__ inline void LoadDispatchIndices(const TokenDispatchConfig& context, c
     GlobalTensor<int32_t> remoteRouteIndexGlobal;
     remoteRouteIndexGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(
         params.peermemInfo.maskRecvPtr + slotOffset + static_cast<uint64_t>(ordinal) * sizeof(int32_t)));
-#ifdef DEEPEP_MEGAMOE_TIMER
-    AscendTimerRelayScope route(scratch.trace, AscendTimer::RelayStep::RouteRead, source, ordinal, take);
-#endif
     DataCopyPad(scratch.validTopkIndexTensor[offset], remoteRouteIndexGlobal,
                 {1U, take * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
 }
@@ -671,9 +632,6 @@ __aicore__ inline void DispatchDeferredSources(const TokenDispatchConfig& contex
         }
         SyncFuncStatic<HardEvent::MTE2_S, MAX_DISPATCH_BUFFER_COUNT>();
     }
-#ifdef DEEPEP_MEGAMOE_TIMER
-    AscendTimerRelayScope retry(scratch.trace, AscendTimer::RelayStep::Retry, scratch.traceRank, 0U, remaining);
-#endif
     RoceWaitState wait{};
     while (remaining) {
         const uint32_t before = remaining;
@@ -723,10 +681,6 @@ __aicore__ inline void DispatchDeferredSources(const TokenDispatchConfig& contex
         SubmitDispatchProbe<MarkInUb, ActivationType, QuantScaleType, TopkWeightsPrefetch>(
             context, params, peers, scratch, progress, candidates, count, remaining, waitingSource);
         if (remaining == before) {
-#ifdef DEEPEP_MEGAMOE_TIMER
-            AscendTimerRelayScope backoff(scratch.trace, AscendTimer::RelayStep::Backoff, scratch.traceRank, 0U,
-                                          remaining);
-#endif
             DrainDispatchCopyBuffers<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, scratch,
                                                                                           progress);
             RoceCheckWait(wait, waitingSource, nullptr, RoceWaitKind::LocalReadiness,
@@ -769,10 +723,6 @@ __aicore__ inline void FinishDispatchSources(const TokenDispatchConfig& context,
                 context, common, params, peers, scratch, expert, batch, progress, remaining, fits);
         }
     }
-#ifdef DEEPEP_MEGAMOE_TIMER
-    AscendTimerRelayScope drain(scratch.trace, AscendTimer::RelayStep::Drain, scratch.traceRank, 0U,
-                                progress.issuedRows);
-#endif
     DrainDispatchCopyBuffers<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, scratch, progress);
 }
 #else
@@ -853,11 +803,6 @@ __aicore__ inline void DispatchOwnedExpertRows(const TokenDispatchConfig& contex
 #ifdef DEEPEP_MEGAMOE_ROCE
     FinishDispatchSources<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, common, params, winRankAddr,
                                                                                scratch, localExpertId, batch, progress);
-#ifdef DEEPEP_MEGAMOE_TIMER
-    AscendTimerRelayScope publish(scratch.trace, AscendTimer::RelayStep::TilePublish, common.rankId,
-                                  coreRange.localExpertRowBegin,
-                                  coreRange.localExpertRowEnd - coreRange.localExpertRowBegin);
-#endif
 #else
     FlushDispatchRouteBatch<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, winRankAddr, scratch,
                                                                                  batch, progress);
@@ -950,11 +895,6 @@ __aicore__ inline void DispatchPeerBalancedRows(const TokenDispatchConfig& conte
 #ifdef DEEPEP_MEGAMOE_ROCE
     FinishDispatchSources<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, common, params, winRankAddr,
                                                                                scratch, expertIdx, batch, progress);
-#ifdef DEEPEP_MEGAMOE_TIMER
-    AscendTimerRelayScope publish(scratch.trace, AscendTimer::RelayStep::TilePublish, common.rankId,
-                                  coreRange.localExpertRowBegin,
-                                  coreRange.localExpertRowEnd - coreRange.localExpertRowBegin);
-#endif
 #else
     FlushDispatchRouteBatch<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, winRankAddr, scratch,
                                                                                  batch, progress);
@@ -1046,18 +986,10 @@ __aicore__ inline void DispatchTokenRange(const TokenDispatchConfig& context, co
     }
 }
 
-#ifdef DEEPEP_MEGAMOE_ROCE
-template <typename ActivationType>
-__aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, const Params& params,
-                                           TokenDispatchScratch<ActivationType>& scratch, uint32_t expectedEpoch,
-                                           AscendTimerDevice* timer = nullptr)
-{
-#else
 template <typename ActivationType>
 __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, const Params& params,
                                            TokenDispatchScratch<ActivationType>& scratch, uint32_t expectedEpoch)
 {
-#endif
     const uint32_t stride = static_cast<uint32_t>(CalcMteExpertCountRankStride(common.moeExpertPerRank));
     const uint32_t wireWords = common.worldSize * stride;
     const auto& buffers = params.tilingData->dispatchBufferConfig;
@@ -1066,48 +998,15 @@ __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, c
     __gm__ int32_t* wire = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.expertCountRecvPtr);
     if (static_cast<uint64_t>(wireWords) * sizeof(int32_t) <= availableBytes) {
         const uint32_t stagingAddr = static_cast<uint32_t>(scratch.validTopkIndexTensor.GetPhyAddr());
-#ifndef DEEPEP_MEGAMOE_ROCE
         LocalTensor<int32_t> snapshot(TPosition::VECCALC, stagingAddr, wireWords);
-#endif
         GlobalTensor<int32_t> global;
         global.SetGlobalBuffer(wire);
         uint32_t stale = 0;
-#ifdef DEEPEP_MEGAMOE_ROCE
-        uint32_t snapshotAddr = stagingAddr;
-#ifdef DEEPEP_MEGAMOE_TIMER
-        using namespace AscendTimer;
-        const bool profile = timer != nullptr && timer->Enabled();
-        uint64_t stats[COUNT_DIAGNOSTIC_COUNT]{};
-        stats[COUNT_PROFILE_VALID] = 1;
-        stats[COUNT_EXPECTED_EPOCH] = expectedEpoch;
-        stats[COUNT_SNAPSHOT_BYTES] = wireWords * sizeof(int32_t);
-        stats[COUNT_SNAPSHOT_SOURCES] = common.worldSize;
-        stats[COUNT_SNAPSHOT_EXPERTS] = common.moeExpertPerRank;
-        // Reuse the idle Dispatch copy buffers. Alternating snapshots preserves
-        // the last failed poll without extra DMA, vector calls or barriers.
-        const bool preserveFailure =
-            profile && wireWords <= COUNT_SNAPSHOT_MAX_WORDS && 2U * stats[COUNT_SNAPSHOT_BYTES] <= availableBytes;
-        uint32_t failedAddr = stagingAddr;
-#else
-        (void)timer;
-#endif
-#endif
         do {
-#ifdef DEEPEP_MEGAMOE_ROCE
-            LocalTensor<int32_t> snapshot(TPosition::VECCALC, snapshotAddr, wireWords);
-#ifdef DEEPEP_MEGAMOE_TIMER
-            const int64_t dmaStart = profile ? AscendC::GetSystemCycle() : 0;
-#endif
-#endif
             SyncFuncStatic<AscendC::HardEvent::V_MTE2, SYNC_EVENT_ID2>();
             DataCopyPad(snapshot, global, {1U, static_cast<uint32_t>(wireWords * sizeof(int32_t)), 0U, 0U, 0U},
                         {false, 0U, 0U, 0U});
             SyncFuncStatic<AscendC::HardEvent::MTE2_V, SYNC_EVENT_ID2>();
-#ifdef DEEPEP_MEGAMOE_ROCE
-#ifdef DEEPEP_MEGAMOE_TIMER
-            const int64_t dmaEnd = profile ? AscendC::GetSystemCycle() : 0;
-#endif
-#endif
             asc_vf_call<CheckTransposeExpertCountsVF>(
                 reinterpret_cast<__ubuf__ uint32_t*>(snapshot.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ uint32_t*>(scratch.cumsumInfoTensor.GetPhyAddr()),
@@ -1115,60 +1014,12 @@ __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, c
                 common.moeExpertPerRank, stride, expectedEpoch);
             SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
             stale = static_cast<uint32_t>(scratch.expertTokenNumsOutTensor.GetValue(0));
-#ifdef DEEPEP_MEGAMOE_ROCE
-#ifdef DEEPEP_MEGAMOE_TIMER
-            if (profile) {
-                const int64_t checkEnd = AscendC::GetSystemCycle();
-                ++stats[COUNT_SNAPSHOT_ATTEMPTS];
-                stats[COUNT_DMA_CYCLES] += dmaEnd - dmaStart;
-                stats[COUNT_CHECK_CYCLES] += checkEnd - dmaEnd;
-                if (stale == 0U) {
-                    stats[COUNT_SUCCESS_DMA_CYCLES] = dmaEnd - dmaStart;
-                    stats[COUNT_SUCCESS_CHECK_CYCLES] = checkEnd - dmaEnd;
-                } else {
-                    ++stats[COUNT_SNAPSHOT_FAILURES];
-                    stats[COUNT_LAST_STALE_WORDS] = stale;
-                    failedAddr = snapshotAddr;
-                    if (preserveFailure) {
-                        snapshotAddr =
-                            snapshotAddr == stagingAddr ? stagingAddr + wireWords * sizeof(int32_t) : stagingAddr;
-                    }
-                }
-            }
-#endif
-#endif
             if (stale != 0U) {
                 int64_t startCycle = AscendC::GetSystemCycle();
                 while (AscendC::GetSystemCycle() - startCycle < GM_FLAG_POLL_BACKOFF_CYCLES) {
                 }
-#ifdef DEEPEP_MEGAMOE_ROCE
-#ifdef DEEPEP_MEGAMOE_TIMER
-                if (profile) {
-                    stats[COUNT_BACKOFF_CYCLES] += AscendC::GetSystemCycle() - startCycle;
-                }
-#endif
-#endif
             }
         } while (stale != 0U);
-#ifdef DEEPEP_MEGAMOE_ROCE
-#ifdef DEEPEP_MEGAMOE_TIMER
-        if (profile) {
-            if (preserveFailure && stats[COUNT_SNAPSHOT_FAILURES] != 0U) {
-                const int64_t captureStart = AscendC::GetSystemCycle();
-                LocalTensor<int32_t> failed(TPosition::VECCALC, failedAddr, wireWords);
-                GlobalTensor<int32_t> captured;
-                captured.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(timer->CountSnapshotAddress()));
-                SyncFuncStatic<AscendC::HardEvent::V_MTE3, SYNC_EVENT_ID2>();
-                DataCopyPad(captured, failed, {1U, static_cast<uint32_t>(stats[COUNT_SNAPSHOT_BYTES]), 0U, 0U, 0U});
-                // Complete the one diagnostic copy before Dispatch reuses this UB.
-                SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID2>();
-                stats[COUNT_CAPTURED_SNAPSHOT_WORDS] = wireWords;
-                stats[COUNT_DIAGNOSTIC_CYCLES] += AscendC::GetSystemCycle() - captureStart;
-            }
-            timer->WriteCountDiagnostics(stats);
-        }
-#endif
-#endif
         return;
     }
     // Unusual small-token-buffer / large-expert-table shapes retain a bounded-UB path.
@@ -1189,22 +1040,12 @@ __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, c
 
 // Wave 进入逐专家流水前一次准备完整 count 表；每个物理 block 只发布一次 ready。
 // W4 Wave-ahead 路径同时将 prefix 持久化到 GM，避免后续 Activation 覆盖 UB 后丢失 Dispatch 状态。
-#ifdef DEEPEP_MEGAMOE_ROCE
-template <bool NeedCumsumReload = false, typename ActivationType>
-__aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfig& common,
-                                                       const BlockWorkspaceContext& countWorkspace,
-                                                       const Params& params,
-                                                       TokenDispatchScratch<ActivationType>& scratch,
-                                                       AscendTimerDevice* timer = nullptr)
-{
-#else
 template <bool NeedCumsumReload = false, typename ActivationType>
 __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfig& common,
                                                        const BlockWorkspaceContext& countWorkspace,
                                                        const Params& params,
                                                        TokenDispatchScratch<ActivationType>& scratch)
 {
-#endif
     if constexpr (g_coreType == AIC) {
         return;
     }
@@ -1217,9 +1058,6 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
     }
 #endif
 
-#ifdef DEEPEP_MEGAMOE_ROCE
-    AscendTimerFixedScope preparation(timer, AscendTimer::AIV_COUNT_TABLE_PREPARE);
-#endif
     uint32_t rawCountElementCount = common.worldSize * common.moeExpertPerRank;
     // 每次重新准备输入路由都失效缓存。不能仅靠 expertId，否则重复 launch 可能复用旧计数。
     scratch.peerRowLimitsCache = {};
@@ -1229,21 +1067,11 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
 #ifdef DEEPEP_MEGAMOE_ROCE
     if (countWorkspace.shared) {
         LoadGatheredRouteCounts(common, params, scratch);
-    } else if (UseDecodeRailRouting(params.tilingData)) {
-        {
-            // Includes DMA snapshots, epoch validation and any poll/backoff;
-            // it is readiness acquisition time, not pure network latency.
-            AscendTimerFixedScope counts(timer, AscendTimer::AIV_COUNT_METADATA_WAIT);
-            LoadMteExpertCounts(common, params, scratch, static_cast<uint32_t>(expectEpoch), timer);
-        }
-#else
+    } else
+#endif
     if (UseDecodeRailRouting(params.tilingData)) {
         LoadMteExpertCounts(common, params, scratch, static_cast<uint32_t>(expectEpoch));
-#endif
     } else {
-#ifdef DEEPEP_MEGAMOE_ROCE
-        AscendTimerFixedScope counts(timer, AscendTimer::AIV_COUNT_METADATA_WAIT);
-#endif
         GlobalTensor<int32_t> expertCountGlobal;
         expertCountGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.expertCountRecvPtr));
         DataCopyPad(scratch.cumsumInfoTensor, expertCountGlobal,
@@ -1277,32 +1105,6 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
             }
         }
     }
-#ifdef DEEPEP_MEGAMOE_ROCE
-    {
-        AscendTimerFixedScope prefix(timer, AscendTimer::AIV_COUNT_PREFIX_BUILD);
-        SyncFuncStatic<AscendC::HardEvent::S_V, SYNC_EVENT_ID2>();
-        ComputeExpertCountTables(scratch.cumsumInfoTensor, scratch.expertTokenNumsOutTensor, common.moeExpertPerRank,
-                                 common.worldSize, params.tilingData->maxOutputSize);
-        SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
-    }
-    {
-        AscendTimerFixedScope publish(timer, AscendTimer::AIV_COUNT_TABLE_PUBLISH);
-        uint64_t countOffset = GetExpertCountWorkspaceOffset(countWorkspace, common.moeExpertPerRank, 0U, true);
-        SyncFuncStatic<AscendC::HardEvent::V_MTE3, SYNC_EVENT_ID2>();
-        DataCopyPad(scratch.expertRevNumsGlobalTensor[countOffset], scratch.expertTokenNumsOutTensor,
-                    {1U, common.moeExpertPerRank * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
-        if constexpr (NeedCumsumReload) {
-            DataCopyPad(scratch.cumsumInfoGlobalTensor, scratch.cumsumInfoTensor,
-                        {1U, rawCountElementCount * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
-        }
-        SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID2>();
-
-        __gm__ int32_t* countTableReady =
-            reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagSendCntCalToUpdParamsPtr) +
-            static_cast<uint64_t>(countWorkspace.blockIdx) * INT_CACHELINE;
-        if (!countWorkspace.shared) WriteGmByPassDCache(countTableReady, static_cast<int32_t>(1));
-    }
-#else
     SyncFuncStatic<AscendC::HardEvent::S_V, SYNC_EVENT_ID2>();
 
     ComputeExpertCountTables(scratch.cumsumInfoTensor, scratch.expertTokenNumsOutTensor, common.moeExpertPerRank,
@@ -1321,8 +1123,10 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
     __gm__ int32_t* countTableReady =
         reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagSendCntCalToUpdParamsPtr) +
         static_cast<uint64_t>(countWorkspace.blockIdx) * INT_CACHELINE;
-    WriteGmByPassDCache(countTableReady, static_cast<int32_t>(1));
+#ifdef DEEPEP_MEGAMOE_ROCE
+    if (countWorkspace.shared) return;
 #endif
+    WriteGmByPassDCache(countTableReady, static_cast<int32_t>(1));
 }
 
 /*

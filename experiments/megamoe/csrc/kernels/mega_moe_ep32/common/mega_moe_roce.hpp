@@ -6,7 +6,6 @@
 #include <cstdint>
 #include "kernel_operator.h"
 #include "shmem.h"
-#include "kernels/mega_moe_common/common/ascend_timer_v2_device.hpp"
 #include "mega_moe_roce_progress.hpp"
 
 namespace MegaMoeImpl {
@@ -133,16 +132,11 @@ __aicore__ inline bool RoceTestFlagEquals(__gm__ int32_t* flag, uint32_t sequenc
 // scalar producers must write through to GM. The source stays immutable until Quiet.
 // Scratch is private to this AIV, 32B-aligned, and at least 256B; no default SDK UB is used.
 __aicore__ inline void RocePutBytes(GM_ADDR dstLocalSym, GM_ADDR srcLocalSym, uint32_t bytes, uint32_t peer,
-                                    __ubuf__ uint8_t* scratch, AscendTimerDevice* timer = nullptr,
-                                    AscendTimer::RdmaPhase phase = AscendTimer::RdmaPhase::DispatchPayload,
-                                    bool isCommit = false, uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX,
-                                    uint32_t rowStart = 0U, uint32_t rowCount = 0U)
+                                    __ubuf__ uint8_t* scratch, uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX)
 {
     if (bytes == 0U) {
         return;
     }
-    AscendTimerRdmaScope timing(timer, AscendTimer::AIV_RDMA_POST, phase, peer, bytes, isCommit, qpIndex, rowStart,
-                                rowCount);
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_XSCALE) || defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
     aclshmemx_roce_qp_put_nbi<uint8_t>(dstLocalSym, srcLocalSym, scratch, bytes, static_cast<int>(peer), qpIndex,
                                        MEGAMOE_ROCE_EVENT_ID);
@@ -157,12 +151,8 @@ __aicore__ inline void RocePutBytes(GM_ADDR dstLocalSym, GM_ADDR srcLocalSym, ui
 #endif
 }
 
-__aicore__ inline void RoceQuiet(uint32_t peer, __ubuf__ uint8_t* scratch, AscendTimerDevice* timer = nullptr,
-                                 AscendTimer::RdmaPhase phase = AscendTimer::RdmaPhase::DispatchPayload,
-                                 bool isCommit = false, uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX)
+__aicore__ inline void RoceQuiet(uint32_t peer, __ubuf__ uint8_t* scratch, uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX)
 {
-    AscendTimerRdmaScope timing(timer, AscendTimer::AIV_RDMA_QUIET_WAIT, phase, peer, isCommit ? sizeof(uint32_t) : 0U,
-                                isCommit, qpIndex);
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_XSCALE) || defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
     aclshmemx_roce_qp_quiet<uint8_t>(peer, qpIndex, scratch, MEGAMOE_ROCE_EVENT_ID);
 #else
@@ -181,16 +171,15 @@ __aicore__ inline void RoceQuiet(uint32_t peer, __ubuf__ uint8_t* scratch, Ascen
 // HNS sources, including Sequence, stay immutable until RoceFinishOutstanding.
 // Each sequence/commit owns a distinct 512B line; the receiver never clears an inbox.
 __aicore__ inline void RocePublishCommit(GM_ADDR dstFlagLocalSym, GM_ADDR srcSeqLocalSym, uint32_t peer,
-                                         __ubuf__ uint8_t* scratch, AscendTimerDevice* timer = nullptr,
-                                         AscendTimer::RdmaPhase phase = AscendTimer::RdmaPhase::DispatchPayload,
+                                         __ubuf__ uint8_t* scratch,
                                          uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX)
 {
 #if !defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
-    RoceQuiet(peer, scratch, timer, phase, false, qpIndex);
+    RoceQuiet(peer, scratch, qpIndex);
 #endif
-    RocePutBytes(dstFlagLocalSym, srcSeqLocalSym, sizeof(uint32_t), peer, scratch, timer, phase, true, qpIndex);
+    RocePutBytes(dstFlagLocalSym, srcSeqLocalSym, sizeof(uint32_t), peer, scratch, qpIndex);
 #if !defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
-    RoceQuiet(peer, scratch, timer, phase, true, qpIndex);
+    RoceQuiet(peer, scratch, qpIndex);
 #endif
 }
 
@@ -199,17 +188,13 @@ __aicore__ inline void RocePublishCommit(GM_ADDR dstFlagLocalSym, GM_ADDR srcSeq
 // It closes the source/Sequence lifetime and retires all remaining SQ/CQ entries.
 // The reciprocal receive commit does not replace this local completion boundary.
 __aicore__ inline void RoceFinishOutstanding(uint32_t peer, __ubuf__ uint8_t* scratch,
-                                             AscendTimerDevice* timer = nullptr,
-                                             AscendTimer::RdmaPhase phase = AscendTimer::RdmaPhase::Combine,
                                              uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX)
 {
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
-    RoceQuiet(peer, scratch, timer, phase, false, qpIndex);
+    RoceQuiet(peer, scratch, qpIndex);
 #else
     (void)peer;
     (void)scratch;
-    (void)timer;
-    (void)phase;
     (void)qpIndex;
 #endif
 }
@@ -222,12 +207,10 @@ __aicore__ inline void RoceFinishOutstanding(uint32_t peer, __ubuf__ uint8_t* sc
 // the last aligned 512B packet of a Write: packet visibility is indivisible and
 // every packet in the final 2KiB fragment carries SO. Other backends must not
 // infer completion from an ordinary MTE packet-tail flag.
-__aicore__ inline void RoceWaitCommit(__gm__ int32_t* localFlag, uint32_t sequence, AscendTimerDevice* timer = nullptr,
-                                      AscendTimer::RdmaPhase phase = AscendTimer::RdmaPhase::DispatchPayload,
+__aicore__ inline void RoceWaitCommit(__gm__ int32_t* localFlag, uint32_t sequence,
                                       uint32_t peer = 0U, __ubuf__ uint8_t* scratch = nullptr,
                                       uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX)
 {
-    AscendTimerRdmaScope timing(timer, AscendTimer::AIV_RDMA_RECV_WAIT, phase, peer, sizeof(uint32_t), true, qpIndex);
     RoceWaitFlagEquals(localFlag, sequence, peer, scratch, RoceWaitKind::Commit, qpIndex);
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(static_cast<AscendC::TEventID>(MEGAMOE_ROCE_EVENT_ID));
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(static_cast<AscendC::TEventID>(MEGAMOE_ROCE_EVENT_ID));

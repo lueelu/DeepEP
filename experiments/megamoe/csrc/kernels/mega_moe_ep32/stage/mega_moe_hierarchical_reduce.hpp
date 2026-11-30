@@ -64,8 +64,7 @@ __aicore__ inline uint32_t CombineMaskCount(uint32_t mask)
 }
 
 __aicore__ inline void InitializeHierarchicalReducedCombine(const MoeStageCommonConfig& common, const Params& params,
-                                                            HierarchicalCombineProgress& progress, uint32_t lane,
-                                                            AscendTimerDevice* timer)
+                                                            HierarchicalCombineProgress& progress, uint32_t lane)
 {
     if (progress.initialized) {
         return;
@@ -73,7 +72,7 @@ __aicore__ inline void InitializeHierarchicalReducedCombine(const MoeStageCommon
     const uint32_t owners = HierarchicalCombineOwnerCount(params.tilingData);
     if (!params.peermemInfo.compactPtr) {
         const uint32_t first = common.tokenNum * lane / owners, end = common.tokenNum * (lane + 1U) / owners;
-        InitializeHierarchicalCombineProgressRange(common, params, progress, first, end, timer);
+        InitializeHierarchicalCombineProgressRange(common, params, progress, first, end);
         progress.nextRow = 0U;
         for (uint32_t t = first; t < end; ++t) progress.tokens[progress.owned++] = t;
         return;
@@ -99,7 +98,7 @@ __aicore__ inline void InitializeHierarchicalReducedCombine(const MoeStageCommon
 // this host's top-k subset. Only the final source-rank output is cast to BF16.
 __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig& common, const Params& params,
                                                       uint32_t token, uint32_t mask, uint32_t lane,
-                                                      __ubuf__ uint8_t* roceScratch, AscendTimerDevice* timer)
+                                                      __ubuf__ uint8_t* roceScratch)
 {
     const uint32_t hidden = common.tokenHiddenDim;
     constexpr uint32_t inputBuffers = 2U;
@@ -117,7 +116,6 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
     partialGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.peermemInfo.combinePartialSendPtr));
     GlobalTensor<bfloat16_t> rows;
     rows.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.gatewayCombinePtr));
-    const int64_t start = timer != nullptr && timer->Enabled() ? GetSystemCycle() : 0;
     {
         DataCopyPad(weights, weightGm[static_cast<uint64_t>(token) * common.topK], {1U, common.topK * 4U, 0U, 0U, 0U},
                     {false, 0U, 0U, 0U});
@@ -178,23 +176,16 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
         DataCopy(partialGm[static_cast<uint64_t>(token) * hidden], sum, hidden);
         SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID0>();
     }
-    if (timer != nullptr && timer->Enabled()) {
-        timer->RecordDetail(AscendTimer::AIV_COMBINE_REDUCE, start, GetSystemCycle(),
-                            (static_cast<uint64_t>(lane + 1U) << 32) | token,
-                            (static_cast<uint64_t>(mask) << 32) | hidden);
-    }
     // The same AIV produced this GM row and owns this QP. No cross-core ready
     // flag or separate sender is needed. Each row stays immutable until quiet.
     const uint64_t offset = static_cast<uint64_t>(token) * hidden * sizeof(float);
     RocePutBytes(params.peermemInfo.combinePartialRecvPtr + offset, params.peermemInfo.combinePartialSendPtr + offset,
-                 hidden * sizeof(float), HierarchicalGateway(common.rankId), roceScratch, timer,
-                 AscendTimer::RdmaPhase::Combine, false, lane + 1U);
+                 hidden * sizeof(float), HierarchicalGateway(common.rankId), roceScratch, lane + 1U);
 }
 
 __aicore__ inline bool TryProgressHierarchicalReducedCombine(const MoeStageCommonConfig& common, const Params& params,
                                                              HierarchicalCombineProgress& progress, uint32_t lane,
-                                                             __ubuf__ uint8_t* roceScratch,
-                                                             AscendTimerDevice* timer = nullptr, uint32_t maxPosts = 1U)
+                                                             __ubuf__ uint8_t* roceScratch, uint32_t maxPosts = 1U)
 {
     if constexpr (g_coreType == AIC) {
         return false;
@@ -202,15 +193,10 @@ __aicore__ inline bool TryProgressHierarchicalReducedCombine(const MoeStageCommo
     if (!UseHierarchicalCombineReduction(params.tilingData) || lane >= HierarchicalCombineOwnerCount(params.tilingData) || maxPosts == 0U) {
         return false;
     }
-    InitializeHierarchicalReducedCombine(common, params, progress, lane, timer);
+    InitializeHierarchicalReducedCombine(common, params, progress, lane);
     if (progress.sentRows == progress.expectedRows) {
         return false;
     }
-    const bool diagnostic = timer != nullptr && timer->Enabled();
-    AscendTimerCombineProgressScope timing(diagnostic ? timer : nullptr, AscendTimer::AIV_COMBINE_PROGRESS);
-    const uint32_t pendingBefore = progress.expectedRows - progress.sentRows;
-    uint32_t scannedRows = 0U;
-    timing.StartScan();
     uint32_t cursor = progress.nextRow;
     uint32_t posts = 0U;
     const bool skipDone = params.tilingData->bf16Decode && maxPosts == 1U;
@@ -219,22 +205,12 @@ __aicore__ inline bool TryProgressHierarchicalReducedCombine(const MoeStageCommo
         if (++cursor == progress.owned) cursor = 0U;
         const uint32_t mask = progress.pendingTopkMasks[token];
         if (skipDone && !mask) continue;
-        const int64_t scanStart = diagnostic ? GetSystemCycle() : 0;
         const uint32_t observed = GatewayCombinePacketReadyMask(params, token, mask);
-        scannedRows += CombineMaskCount(mask);
 
-        if (diagnostic && mask != 0U && observed != progress.deferredTopkMasks[token]) {
-            timer->RecordDetail(AscendTimer::AIV_COMBINE_READY, scanStart, GetSystemCycle(),
-                                (static_cast<uint64_t>(lane + 1U) << 32) | token,
-                                (static_cast<uint64_t>(mask) << 32) | observed);
-            progress.deferredTopkMasks[token] = observed;
-        }
         if (mask && observed == mask) {
-            timing.StopScan();
 
-            ReduceAndPostHierarchicalToken(common, params, token, mask, lane, roceScratch, timer);
+            ReduceAndPostHierarchicalToken(common, params, token, mask, lane, roceScratch);
 
-            timing.StartScan();
             progress.pendingTopkMasks[token] = 0U;
             progress.sentRows += CombineMaskCount(mask);
             ++posts;
@@ -242,38 +218,7 @@ __aicore__ inline bool TryProgressHierarchicalReducedCombine(const MoeStageCommo
         if (maxPosts == 1U) break;
     }
     progress.nextRow = cursor;
-    timing.Finish(pendingBefore, progress.expectedRows - progress.sentRows, posts, scannedRows);
     return posts != 0U;
-}
-
-// Explicit snapshots at synchronization edges include zero-ready tokens. A
-// snapshot is an observation at poll time, not the exact producer-ready time.
-// Phase: 1=before export sync, 2=after export sync, 3=before host barrier,
-// 4=after host barrier. Progress envelopes show the last poll before each edge.
-__aicore__ inline void TraceHierarchicalCombineBoundary(const MoeStageCommonConfig& common, const Params& params,
-                                                        HierarchicalCombineProgress& progress, uint32_t lane,
-                                                        AscendTimerDevice* timer, uint32_t phase)
-{
-    if (timer == nullptr || !timer->Enabled()) {
-        return;
-    }
-    InitializeHierarchicalReducedCombine(common, params, progress, lane, timer);
-    for (uint32_t i = 0; i < progress.owned; ++i) {
-        const uint32_t token = progress.tokens[i];
-        const int64_t start = GetSystemCycle();
-        const uint32_t mask = progress.pendingTopkMasks[token];
-        uint32_t observed = 0U;
-
-        observed = GatewayCombinePacketReadyMask(params, token, mask);
-
-        timer->RecordDetail(AscendTimer::AIV_COMBINE_READY, start, GetSystemCycle(),
-                            (static_cast<uint64_t>(lane + 1U) << 32) | token,
-                            (static_cast<uint64_t>(mask) << 32) | observed);
-        progress.deferredTopkMasks[token] = observed;
-    }
-    const int64_t start = GetSystemCycle();
-    timer->RecordDetail(AscendTimer::AIV_COMBINE_SYNC, start, GetSystemCycle(),
-                        (static_cast<uint64_t>(lane + 1U) << 32) | phase, progress.expectedRows - progress.sentRows);
 }
 
 // Each AIV0 owner may drain after ALL its prologues: AIV1 producers make
@@ -281,13 +226,12 @@ __aicore__ inline void TraceHierarchicalCombineBoundary(const MoeStageCommonConf
 // Commits still require the host barrier, including lanes with no remote rows.
 __aicore__ inline void DrainHierarchicalReducedCombine(const MoeStageCommonConfig& common, const Params& params,
                                                        HierarchicalCombineProgress& progress, uint32_t lane,
-                                                       __ubuf__ uint8_t* roceScratch,
-                                                       AscendTimerDevice* timer = nullptr)
+                                                       __ubuf__ uint8_t* roceScratch)
 {
-    InitializeHierarchicalReducedCombine(common, params, progress, lane, timer);
+    InitializeHierarchicalReducedCombine(common, params, progress, lane);
     RoceWaitState wait{};
     while (progress.sentRows < progress.expectedRows) {
-        if (!TryProgressHierarchicalReducedCombine(common, params, progress, lane, roceScratch, timer, 8U)) {
+        if (!TryProgressHierarchicalReducedCombine(common, params, progress, lane, roceScratch, 8U)) {
             RoceCheckWait(wait, HierarchicalGateway(common.rankId), roceScratch, RoceWaitKind::CombineRows,
                           progress.expectedRows, progress.sentRows, nullptr, lane + 1U);
         } else {

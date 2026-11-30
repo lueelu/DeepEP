@@ -21,8 +21,6 @@ namespace MegaMoeImpl {
 // only this private pending mask changes as rows are submitted to the NIC.
 struct HierarchicalCombineProgress {
     uint32_t pendingTopkMasks[HIERARCHICAL_MAX_TOKENS + 1U]{};
-    // Last observed ready mask, used only by trace diagnostics.
-    uint32_t deferredTopkMasks[HIERARCHICAL_MAX_TOKENS + 1U]{};
     uint32_t expectedRows = 0U;
     uint32_t sentRows = 0U;
     uint32_t nextRow = 0U;
@@ -37,13 +35,11 @@ struct HierarchicalCombineProgress {
 __aicore__ inline void InitializeHierarchicalCombineProgressRange(const MoeStageCommonConfig& common,
                                                                   const Params& params,
                                                                   HierarchicalCombineProgress& progress,
-                                                                  uint32_t firstToken, uint32_t endToken,
-                                                                  AscendTimerDevice* timer = nullptr)
+                                                                  uint32_t firstToken, uint32_t endToken)
 {
     if (progress.initialized) {
         return;
     }
-    AscendTimerFixedScope initialization(timer, AscendTimer::AIV_COMBINE_INIT);
     const uint32_t localHost = HierarchicalHost(common.rankId);
     const uint32_t sourceHost = HierarchicalHost(HierarchicalGateway(common.rankId));
     const uint64_t sourceSlotOffset = static_cast<uint64_t>(sourceHost) * CalcRailTopkIdsSlotBytes(params.tilingData);
@@ -56,7 +52,6 @@ __aicore__ inline void InitializeHierarchicalCombineProgressRange(const MoeStage
     progress.expectedRows = 0U;
     for (uint32_t token = firstToken; token < endToken; ++token) {
         progress.pendingTopkMasks[token] = 0U;
-        progress.deferredTopkMasks[token] = 0U;
     }
     // Dispatch transferred whole 512B packets. Read each in two aligned chunks
     // using the owner's reserved 256B UB; the last word is a marker, not an ID.

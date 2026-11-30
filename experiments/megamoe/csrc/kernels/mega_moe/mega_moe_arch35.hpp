@@ -157,7 +157,7 @@ protected:
             UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr))
             ProgressHostClosure(params_, rankId_, false, hostClosure_);
         if (UseHierarchicalRoce(params_.tilingData))
-            FinishHierarchicalDispatch(aivJob_, commonConfig_, params_, timer_.Enabled() ? &timer_ : nullptr,
+            FinishHierarchicalDispatch(aivJob_, commonConfig_, params_,
                                        &confirmedPayloadLanes_);
 #endif
     }
@@ -393,11 +393,6 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
 template <TemplateMegaMoeTypeClass>
 __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::DispatchBuffInit()
 {
-#ifdef DEEPEP_MEGAMOE_ROCE
-    AscendTimerFixedScope timing(timer_.Enabled() ? &timer_ : nullptr, g_coreType == AIC
-                                                                           ? AscendTimer::AIC_DISPATCH_BUFFER_INIT
-                                                                           : AscendTimer::AIV_DISPATCH_BUFFER_INIT);
-#endif
     const TokenDispatchConfig& context = tokenDispatchConfig_;
     TokenDispatchScratch<ActivationType>& scratch = tokenDispatchScratch_;
     scratch.expertRevNumsGlobalTensor.SetGlobalBuffer(
@@ -414,12 +409,6 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::DispatchBuffInit()
     }
 
     const MegaMoeDispatchBufferConfig& bufferConfig = context.bufferConfig;
-#ifdef DEEPEP_MEGAMOE_ROCE
-#ifdef DEEPEP_MEGAMOE_TIMER
-    scratch.trace = timer_.Enabled() ? &timer_ : nullptr;
-    scratch.traceRank = rankId_;
-#endif
-#endif
     scratch.revTokenElemCnt = commonConfig_.tokenHiddenDim / A_ELEMS_PER_BYTE;
     scratch.revScaleElemCnt = Ops::Base::CeilDiv(static_cast<int64_t>(commonConfig_.tokenHiddenDim),
                                                  static_cast<int64_t>(MXFP_DIVISOR_SIZE)) *
@@ -821,7 +810,7 @@ __aicore__ inline bool MegaMoe<TemplateMegaMoeTypeFunc>::TryRunSharedExpertActiv
     }
 #ifdef DEEPEP_MEGAMOE_ROCE
     // Failed readiness probes above leave consecutive Combine rows in flight.
-    if (combinePipeline != nullptr) combinePipeline->Drain(timer_);
+    if (combinePipeline != nullptr) combinePipeline->Drain();
 #endif
     if (cursor.nextTile < cursor.tileCount) {
         // AIV1 did not enter shared GMM1. Rebind its separate epilogue and shared GM views;
@@ -1085,11 +1074,6 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::PrepareGmmExpertState(E
 {
     if constexpr (WaitForTokenCountReady) {
         if (GetSubBlockIdx() == 0U && !state.expertCountTableReady) {
-#ifdef DEEPEP_MEGAMOE_ROCE
-            AscendTimerFixedScope timing(timer_.Enabled() ? &timer_ : nullptr, g_coreType == AIC
-                                                                                   ? AscendTimer::AIC_COUNT_READY_WAIT
-                                                                                   : AscendTimer::AIV_COUNT_READY_WAIT);
-#endif
             WaitForMoeExpertTokenCountReady(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_, 0U);
             state.expertCountTableReady = true;
         }
@@ -1104,10 +1088,6 @@ template <TemplateMegaMoeTypeClass>
 __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::PackOrPostRailMetadata()
 {
     if (aivJob_.jobIndex == HierarchicalPackJob()) {
-#ifdef DEEPEP_MEGAMOE_TIMER
-        AscendTimerRelayScope pack(timer_.Enabled() ? &timer_ : nullptr, AscendTimer::RelayStep::MetaPack, rankId_, 0U,
-                                   commonConfig_.tokenNum);
-#endif
         if (params_.tilingData->bf16Decode) {
             PackBf16DecodeRailMetadata(commonConfig_, params_);
         } else {
@@ -1117,7 +1097,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::PackOrPostRailMetadata(
         }
         PublishHierarchicalLocalSignal(params_, HierarchicalSignal::LocalRailPacked);
     } else if (aivJob_.jobIndex == HierarchicalSendJob()) {
-        PostHierarchicalDispatch(commonConfig_, params_, sendMaskConfig_, timer_.Enabled() ? &timer_ : nullptr);
+        PostHierarchicalDispatch(commonConfig_, params_, sendMaskConfig_);
     }
 }
 
@@ -1211,7 +1191,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
 #ifdef DEEPEP_MEGAMOE_ROCE
         if (UseHierarchicalRoce(params_.tilingData)) {
             GatherAndPostHierarchicalDispatch(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
-                                              sendMaskScratch_, timer_.Enabled() ? &timer_ : nullptr);
+                                              sendMaskScratch_);
         } else {
             GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
                                              sendMaskScratch_);
@@ -1236,8 +1216,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
         if (countWorkspace_.shared && aivJob_.jobIndex == 0U) {
             PipeBarrier<PIPE_ALL>();
             DispatchBuffInit();
-            PrepareMoeExpertTokenCountTable<true>(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_,
-                                                  timer_.Enabled() ? &timer_ : nullptr);
+            PrepareMoeExpertTokenCountTable<true>(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
         }
     }
     if (sharedExpertNum_ > 0 && !params_.tilingData->bf16Decode &&
@@ -1277,9 +1256,6 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
 #endif
     ProcessInputPreparationStage();
     if constexpr (g_coreType == AIV) {
-#ifdef DEEPEP_MEGAMOE_ROCE
-        timer_.StartUnfenced(AscendTimer::AIV_INPUT_PREP_BARRIER_WAIT);
-#endif
         PipeBarrier<PIPE_ALL>();
     } else {
         timer_.Start(AscendTimer::AIC_WAIT_INPUT_PREP);
@@ -1290,7 +1266,6 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
     }
 #ifdef DEEPEP_MEGAMOE_ROCE
     if constexpr (g_coreType == AIV) {
-        timer_.EndUnfenced(AscendTimer::AIV_INPUT_PREP_BARRIER_WAIT);
         const auto& workspace = params_.workspaceInfo;
         if (countWorkspace_.shared && aivJob_.jobIndex == 0U)
             WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(workspace.flagSendCntCalToUpdParamsPtr), 1);
@@ -1314,7 +1289,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
         ProgressGatewayHint();
 #else
-        FinishHierarchicalDispatch(aivJob_, commonConfig_, params_, timer_.Enabled() ? &timer_ : nullptr);
+        FinishHierarchicalDispatch(aivJob_, commonConfig_, params_);
 #endif
     }
 #endif
@@ -1399,37 +1374,22 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             PipeBarrier<PIPE_ALL>();
             DrainHierarchicalReducedCombine(commonConfig_, params_, hierarchicalCombine_,
                                             HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex),
-                                            HierarchicalRoceScratch(params_), timer_.Enabled() ? &timer_ : nullptr);
+                                            HierarchicalRoceScratch(params_));
             if (early) {
                 const uint32_t lane = HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex);
                 WaitUntilGmFlagEquals(ClosureSlot(params_, 96U), params_.tilingData->hierarchicalSequence);
                 RocePublishCommit(params_.peermemInfo.combineReduceCommitPtr + lane * HIERARCHICAL_FLAG_BYTES,
                                   reinterpret_cast<GM_ADDR>(
                                       HierarchicalSignalAddress(params_.peermemInfo, HierarchicalSignal::Sequence)),
-                                  HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_),
-                                  timer_.Enabled() ? &timer_ : nullptr, AscendTimer::RdmaPhase::Combine, lane + 1U);
+                                  HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_), lane + 1U);
             }
         }
 #endif
         timer_.Start(AscendTimer::AIV_EXPORT_SYNC);
         ExportCompactExpertTokenCounts(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
-#ifdef DEEPEP_MEGAMOE_ROCE
-        const bool reduceOwner = UseHierarchicalCombineReduction(params_.tilingData) &&
-                                 IsHierarchicalCombineOwner(params_.tilingData, aivJob_.jobIndex);
-        if (reduceOwner) {
-            TraceHierarchicalCombineBoundary(commonConfig_, params_, hierarchicalCombine_,
-                                             HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex),
-                                             timer_.Enabled() ? &timer_ : nullptr, 1U);
-        }
-#endif
         PipeBarrier<PIPE_ALL>();
 #ifdef DEEPEP_MEGAMOE_ROCE
         if (!early) SyncAll<true>();
-        if (reduceOwner) {
-            TraceHierarchicalCombineBoundary(commonConfig_, params_, hierarchicalCombine_,
-                                             HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex),
-                                             timer_.Enabled() ? &timer_ : nullptr, 2U);
-        }
 #else
         SyncAll<true>();
 #endif
@@ -1450,35 +1410,20 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             // The host barrier closes every local producer and Dispatch reader,
             // including ranks with no rows for this gateway. The reciprocal
             // commits then close the two-host buffer lifetime before reuse.
-            {
-                AscendTimerFixedScope barrier(timer_.Enabled() ? &timer_ : nullptr,
-                                              AscendTimer::AIV_HOST_COMBINE_BARRIER_WAIT);
-                const bool owner = IsHierarchicalCombineOwner(params_.tilingData, aivJob_.jobIndex);
-                const uint32_t lane = HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex);
-                if (owner) {
-                    TraceHierarchicalCombineBoundary(commonConfig_, params_, hierarchicalCombine_, lane,
-                                                     timer_.Enabled() ? &timer_ : nullptr, 3U);
-                }
-                if (UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr)) {
-                    if (!owner)
-                        WaitUntilGmFlagEquals(ClosureSlot(params_, 97U), params_.tilingData->hierarchicalSequence);
-                    AdvanceInputEpochLocally(params_.peermemInfo.rankSyncInWorldPtr, aivJob_);
-                } else {
-                    CrossRankSyncInHierarchicalHost(aivJob_, commonConfig_, params_);
-                }
-                if (owner) {
-                    TraceHierarchicalCombineBoundary(commonConfig_, params_, hierarchicalCombine_, lane,
-                                                     timer_.Enabled() ? &timer_ : nullptr, 4U);
-                }
+            const bool owner = IsHierarchicalCombineOwner(params_.tilingData, aivJob_.jobIndex);
+            if (UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr)) {
+                if (!owner)
+                    WaitUntilGmFlagEquals(ClosureSlot(params_, 97U), params_.tilingData->hierarchicalSequence);
+                AdvanceInputEpochLocally(params_.peermemInfo.rankSyncInWorldPtr, aivJob_);
+            } else {
+                CrossRankSyncInHierarchicalHost(aivJob_, commonConfig_, params_);
             }
-            if (IsHierarchicalCombineOwner(params_.tilingData, aivJob_.jobIndex)) {
+            if (owner) {
                 auto* scratch = HierarchicalRoceScratch(params_);
-                auto* rdmaTimer = timer_.Enabled() ? &timer_ : nullptr;
                 const uint32_t lane = HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex);
                 const bool posted = UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr);
                 if (!posted)
-                    DrainHierarchicalReducedCombine(commonConfig_, params_, hierarchicalCombine_, lane, scratch,
-                                                    rdmaTimer);
+                    DrainHierarchicalReducedCombine(commonConfig_, params_, hierarchicalCombine_, lane, scratch);
                 auto* commit = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.combineReduceCommitPtr +
                                                                  lane * HIERARCHICAL_FLAG_BYTES);
                 // The generic path commits here. Early owners already posted, including empty lanes.
@@ -1486,10 +1431,9 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
                     RocePublishCommit(reinterpret_cast<GM_ADDR>(commit),
                                       reinterpret_cast<GM_ADDR>(
                                           HierarchicalSignalAddress(params_.peermemInfo, HierarchicalSignal::Sequence)),
-                                      HierarchicalGateway(rankId_), scratch, rdmaTimer, AscendTimer::RdmaPhase::Combine,
-                                      lane + 1U);
-                RoceWaitCommit(commit, params_.tilingData->hierarchicalSequence, rdmaTimer,
-                               AscendTimer::RdmaPhase::Combine, HierarchicalGateway(rankId_), scratch, lane + 1U);
+                                      HierarchicalGateway(rankId_), scratch, lane + 1U);
+                RoceWaitCommit(commit, params_.tilingData->hierarchicalSequence, HierarchicalGateway(rankId_),
+                               scratch, lane + 1U);
             }
             PipeBarrier<PIPE_ALL>();
             if (!(UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr) && params_.tilingData->aicNum == 28))
@@ -1508,7 +1452,6 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             // outgoing sources while the other AIVs unpermute disjoint output
             // rows; kernel completion still waits for both groups of work.
             RoceFinishOutstanding(HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_),
-                                  timer_.Enabled() ? &timer_ : nullptr, AscendTimer::RdmaPhase::Combine,
                                   HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex) + 1U);
 
         } else {

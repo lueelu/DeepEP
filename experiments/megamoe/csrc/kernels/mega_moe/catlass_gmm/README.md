@@ -44,7 +44,6 @@ GMM2 写回行主序结果。共享专家的 A8W4 调用也复用此 kernel。
 所有 GMM 后端均使用 CATLASS。
 后处理位于 `../epilogue`。
 
-在配置过 MegaMoE 的 Ascend950 构建目录运行 `cmake --build . --target megamoe_check_fp4_l1` 可核对四个 UB 槽在单向量、奇数尾块和完整块上的逐字节解码及 L1 写回。
 设备验收还需覆盖完整 K/尾 K、gate/up 列偏移、跨专家复用、共享专家和不同 BS。
 CPU 接口及数值参考测试见 [MegaMoE 使用说明](../../../../README.md#4-测试与验证范围)，
 不能替代 Ascend950 的设备编译、FP8/FP4 精度、跨核同步和性能验证。
