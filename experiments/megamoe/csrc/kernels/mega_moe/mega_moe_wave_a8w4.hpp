@@ -89,7 +89,7 @@ private:
 #ifdef DEEPEP_MEGAMOE_ROCE
         if constexpr (FuseGateUp && !TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
                       std::is_same_v<QuantOutType, ActivationQuantOutType>) {
-            return params_.tilingData->bf16Bs96 ? &gmm1CatlassContext_ : nullptr;
+            return params_.tilingData->bf16Decode ? &gmm1CatlassContext_ : nullptr;
         } else
 #endif
         {
@@ -121,7 +121,7 @@ private:
     }
     __aicore__ inline uint32_t WaveGroups(uint64_t wave) const
     {
-        return params_.tilingData->bf16Bs96 && mGroupsPerWave_ == 5U && wave == 1U ? 6U : mGroupsPerWave_;
+        return params_.tilingData->bf16Decode && mGroupsPerWave_ == 5U && wave == 1U ? 6U : mGroupsPerWave_;
     }
 
     __aicore__ inline uint32_t ReverseWaveStart(uint32_t gmm1Cursor, uint32_t actualGroups,
@@ -366,7 +366,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunRead
     RunReadyGmm1ActivationTileA8W4<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType, QuantScaleOutType,
                                    GMM1_TILE_M, TopkWeightsPrefetch, FuseGateUp>(
         epilogueOp_, state.problemShape, addr, gmmExecutionConfig_.blockJob, cursor.nextTile,
-        static_cast<uint32_t>(begin.globalTokenIndex), AscendTimer::AIV_SWIGLU, params_.tilingData->bf16Bs96, direct);
+        static_cast<uint32_t>(begin.globalTokenIndex), AscendTimer::AIV_SWIGLU, params_.tilingData->bf16Decode, direct);
     timer_.ClearSlice();
     if constexpr (!TopkWeightsPrefetch) {
         ++readySequence;
@@ -503,7 +503,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     ExpertTokenPosition dispatch{};
     uint32_t dispatchGroups = 0U;
     uint64_t dispatchWave = 0U;
-    if (!params_.tilingData->bf16Bs96) DispatchNextExpertSlice(dispatch, dispatchGroups, dispatchWave);
+    if (!params_.tilingData->bf16Decode) DispatchNextExpertSlice(dispatch, dispatchGroups, dispatchWave);
     const bool early = UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr);
     bool readersDone = dispatch.expertIdx >= commonConfig_.moeExpertPerRank;
     if (early && readersDone) PublishCoreClosure(params_, countWorkspace_.blockIdx, false);
@@ -512,7 +512,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     bool hasCombine = NextAivSlice(combine, false);
     SharedActivationCursor shared{};
 #ifdef DEEPEP_MEGAMOE_ROCE
-    shared.done = sharedExpertNum_ == 0U || params_.tilingData->bf16Bs96;
+    shared.done = sharedExpertNum_ == 0U || params_.tilingData->bf16Decode;
 #else
     shared.done = sharedExpertNum_ == 0U;
     ExpertTokenPosition dispatch{};
@@ -804,7 +804,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
             // 当前 Wave 完成后立即消费，使其 GMM2/Combine 与下一 Wave 的输入预取重叠。
             timer_.SetWave(static_cast<int64_t>(gmm2Count));
 #ifdef DEEPEP_MEGAMOE_ROCE
-            if (params_.tilingData->bf16Bs96 && mGroupsPerWave_ == 5U && gmm2Count > 0U) {
+            if (params_.tilingData->bf16Decode && mGroupsPerWave_ == 5U && gmm2Count > 0U) {
                 const uint32_t columns = Ops::Base::CeilDiv(commonConfig_.tokenHiddenDim, static_cast<uint32_t>(L1_TILE_N));
                 const uint32_t cores = gmmExecutionConfig_.blockJob.totalJobs;
                 gmm2StartBlockIdx = ReverseWaveStart(gmm1StartBlockIdx, currentWaveMGroupCount, columns, cores);

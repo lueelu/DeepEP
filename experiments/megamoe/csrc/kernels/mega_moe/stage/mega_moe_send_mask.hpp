@@ -354,35 +354,41 @@ __aicore__ inline void LoadRailTopkIdsBatch(const SendMaskConfig& config, SendMa
 }
 
 #ifdef DEEPEP_MEGAMOE_ROCE
-// The BS96 packer owns its stage UB until LocalRailPacked. The RoCE reservation is untouched.
-__aicore__ inline void PackBf16Bs96RailMetadata(const MoeStageCommonConfig& common, const Params& params)
+// The BF16 decode packer owns its stage UB until LocalRailPacked. The RoCE reservation is untouched.
+__aicore__ inline void PackBf16DecodeRailMetadata(const MoeStageCommonConfig& common, const Params& params)
 {
-    constexpr uint32_t items = 96U * 6U;
-    constexpr uint32_t full = items / RAIL_PACKET_DATA_WORDS;
-    constexpr uint32_t tail = items % RAIL_PACKET_DATA_WORDS;
-    constexpr uint32_t bytes = (full + 1U) * RAIL_PACKET_BYTES;
+    const uint32_t items = common.tokenNum * common.topK;
+    const uint16_t full = static_cast<uint16_t>(items / RAIL_PACKET_DATA_WORDS);
+    const uint32_t tail = items % RAIL_PACKET_DATA_WORDS;
+    const uint32_t packetCount = full + (tail != 0U);
+    const uint32_t bytes = packetCount * RAIL_PACKET_BYTES;
     LocalTensor<int32_t> packets(TPosition::VECCALC, 0, bytes / sizeof(int32_t));
     LocalTensor<float> weights(TPosition::VECCALC, bytes, items);
-    GlobalTensor<int32_t> ids, rail;
+    GlobalTensor<int32_t> rail;
     GlobalTensor<float> coefficients, prefix;
-    ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
     coefficients.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.probsGmAddr));
     auto* record = params.peermemInfo.railTopkIdsRecvPtr +
                    HierarchicalHost(common.rankId) * CalcRailTopkIdsSlotBytes(params.tilingData);
     rail.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(record));
     prefix.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(record - HierarchicalMetadataPrefixBytes(params.tilingData)));
     DataCopy(weights, coefficients, items);
-    DataCopyPadExtParams<int32_t> pad{true, 0U, 0U, 0U};
 #ifdef DEEPEP_EP32_INT64_IDS
     LocalTensor<int32_t> wide(TPosition::VECCALC, bytes + items * sizeof(float), 2U * items);
     LoadWideRouteIds<true>(packets, wide, params.expertIdxGmAddr, 0, items);
 #else
-    DataCopyPad(packets, ids, {full, RAIL_PACKET_DATA_WORDS * sizeof(int32_t), 0U, 0U, 0U}, pad);
-    DataCopyPad(packets[full * RAIL_PACKET_WORDS], ids[full * RAIL_PACKET_DATA_WORDS],
-                {1U, tail * sizeof(int32_t), 0U, 0U, 0U}, pad);
+    GlobalTensor<int32_t> ids;
+    ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
+    DataCopyPadExtParams<int32_t> pad{true, 0U, 0U, 0U};
+    if (full != 0U) {
+        DataCopyPad(packets, ids, {full, RAIL_PACKET_DATA_WORDS * sizeof(int32_t), 0U, 0U, 0U}, pad);
+    }
+    if (tail != 0U) {
+        DataCopyPad(packets[full * RAIL_PACKET_WORDS], ids[full * RAIL_PACKET_DATA_WORDS],
+                    {1U, tail * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U}, pad);
+    }
 #endif
     SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID0>();
-    for (uint32_t p = 0; p <= full; ++p) {
+    for (uint32_t p = 0; p < packetCount; ++p) {
         packets.SetValue(p * RAIL_PACKET_WORDS + RAIL_PACKET_DATA_WORDS, params.tilingData->hierarchicalSequence);
     }
     SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID3>();

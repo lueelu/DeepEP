@@ -73,11 +73,13 @@ constexpr uint32_t HIERARCHICAL_WORLD_SIZE = 32U;
 // Covers the DSV41 sweep (original BS 1..24, six tokens per sequence).
 // Per-token Combine state has one uint32 top-k mask, not one bit per token.
 constexpr uint32_t HIERARCHICAL_MAX_TOKENS = 256U;
+constexpr uint32_t BF16_DECODE_MAX_TOKENS = 144U;
+constexpr uint32_t BF16_DECODE_AICS = 28U;
 constexpr uint32_t DISPATCH_PROBE_ROWS = 8U;  // One delivery bitmap byte per window.
 constexpr uint32_t HIERARCHICAL_FLAG_BYTES = 512U;
 constexpr uint32_t CLOSURE_SLOT_COUNT = 64U + 2U * HIERARCHICAL_RANKS_PER_HOST + 2U;
 constexpr uint32_t BF16_GMM1_READY_SLOT = CLOSURE_SLOT_COUNT;
-constexpr uint32_t PLAN_FLAG_SLOTS = BF16_GMM1_READY_SLOT + 28U;
+constexpr uint32_t PLAN_FLAG_SLOTS = BF16_GMM1_READY_SLOT + BF16_DECODE_AICS;
 // The QP backend uses the first 256B; startup consumers reuse this reservation
 // for a single strided snapshot of sixteen 32B flag heads (512B total).
 constexpr uint32_t HIERARCHICAL_ROCE_UB_BYTES = HIERARCHICAL_RANKS_PER_HOST * 32U;
@@ -107,7 +109,7 @@ HOST_DEVICE bool UseRouteAllGather(const MegaMoeTilingData* t)
                         t->topK == 8U && t->moeExpertPerRank == 12U;
     const bool dsv = (t->bs == 96U || t->bs == 128U) && t->h == 5120U && t->topK == 6U && t->moeExpertPerRank == 13U &&
                      t->sharedExpertNum <= 1U;
-    return UseHierarchicalRoce(t) && t->blockAivNum >= 8U && (common || dsv || t->bf16Bs96);
+    return UseHierarchicalRoce(t) && t->blockAivNum >= 8U && (common || dsv || t->bf16Decode);
 }
 
 HOST_DEVICE uint32_t NextDomainSequence(uint32_t previous, uint32_t domain, uint32_t bits)
@@ -162,13 +164,13 @@ HOST_DEVICE uint32_t HierarchicalPayloadTokenBegin(uint32_t tokens, uint32_t lan
 
 HOST_DEVICE uint32_t HierarchicalCombineOwnerCount(const MegaMoeTilingData* t)
 {
-    const uint32_t lanes = t->bf16Bs96 ? HIERARCHICAL_COMBINE_QPS : 16U;
+    const uint32_t lanes = t->bf16Decode ? HIERARCHICAL_COMBINE_QPS : 16U;
     return t->aicNum != 0U && t->aicNum < lanes ? t->aicNum : lanes;
 }
 
-HOST_DEVICE bool IsDsv96CombineShape(const MegaMoeTilingData* t)
+HOST_DEVICE bool IsDsvSharedCombineShape(const MegaMoeTilingData* t)
 {
-    return t->bs == 96U && t->h == 5120U && t->hiddenDim == 4608U &&
+    return t->h == 5120U && t->hiddenDim == 4608U &&
            (t->moeExpertPerRank == 12U || t->moeExpertPerRank == 13U) &&
            t->topK == 6U && t->sharedExpertNum == 1U &&
            t->dispatchRanksPerNode == HIERARCHICAL_RANKS_PER_HOST &&
@@ -179,18 +181,20 @@ HOST_DEVICE bool IsDsv96CombineShape(const MegaMoeTilingData* t)
 
 HOST_DEVICE bool UseAiv0CombineOwners(const MegaMoeTilingData* t)
 {
-    return UseHierarchicalRoce(t) && !t->bf16Bs96 &&
-           !(t->moeExpertPerRank == 13U && t->sharedFp8 && IsDsv96CombineShape(t));
+    return UseHierarchicalRoce(t) && !t->bf16Decode &&
+           !(t->bs == 96U && t->moeExpertPerRank == 13U && t->sharedFp8 && IsDsvSharedCombineShape(t));
 }
 
-HOST_DEVICE bool SupportsBf16Bs96(const MegaMoeTilingData* t)
+HOST_DEVICE bool SupportsBf16Decode(const MegaMoeTilingData* t)
 {
-    return UseHierarchicalRoce(t) && IsDsv96CombineShape(t) && t->aicNum == 28U;
+    const bool batch = t->bs == 24U || t->bs == 48U || t->bs == 96U || t->bs == 120U ||
+                       t->bs == BF16_DECODE_MAX_TOKENS;
+    return batch && UseHierarchicalRoce(t) && IsDsvSharedCombineShape(t) && t->aicNum == BF16_DECODE_AICS;
 }
 
-HOST_DEVICE bool UseBf16Bs96(const MegaMoeTilingData* t, bool prequantized)
+HOST_DEVICE bool UseBf16Decode(const MegaMoeTilingData* t, bool prequantized)
 {
-    return !prequantized && t->sharedFp8 && SupportsBf16Bs96(t);
+    return !prequantized && t->sharedFp8 && SupportsBf16Decode(t);
 }
 
 // Each active Combine QP has one physical owner. The input barrier closes Dispatch's use of QP1..8.
@@ -211,7 +215,7 @@ HOST_DEVICE bool UseEarlyClosure(const MegaMoeTilingData* t)
 #ifdef ACLSHMEMI_RDMA_K_BACKEND_HNS_1825
     return UseSharedRouteTable(t) && t->epWorldSize == 32 && t->aicNum >= 16 && t->aicNum <= 32 &&
            t->blockAivNum == 2 * t->aicNum && !t->topkWeightsPrefetch &&
-           ((t->bs == 32 && t->hiddenDim == 2560 && !t->sharedExpertNum) ||
+           (t->bf16Decode || (t->bs == 32 && t->hiddenDim == 2560 && !t->sharedExpertNum) ||
             ((t->bs == 96 || (t->bs == 128 && t->aicNum == 28)) && t->hiddenDim == 4608 && t->sharedExpertNum == 1U &&
              t->sharedFp8));
 #else
@@ -222,7 +226,7 @@ HOST_DEVICE bool UseEarlyClosure(const MegaMoeTilingData* t)
 
 HOST_DEVICE bool UseInputEarlyClosure(const MegaMoeTilingData* t, bool hasInputScales)
 {
-    return (hasInputScales || t->bf16Bs96) && UseEarlyClosure(t);
+    return (hasInputScales || t->bf16Decode) && UseEarlyClosure(t);
 }
 
 HOST_DEVICE bool IsHierarchicalCombineOwner(const MegaMoeTilingData* t, uint32_t physicalJob)

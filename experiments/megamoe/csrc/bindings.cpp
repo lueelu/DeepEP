@@ -40,7 +40,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("shared_weight_scales2"), py::arg("out"), py::arg("generation") = 0, py::arg("activation_clamp") = std::numeric_limits<float>::max(),
              py::arg("routed_table") = py::none(), py::arg("shared_table") = py::none())
         .def_property_readonly("effective_wave", &Plan::effective_wave)
-        .def_property_readonly("bf16_bs96_active", &Plan::bf16_bs96_active)
+        .def_property_readonly("bf16_decode_active", [](const Plan& plan) { return plan.bf16_decode_active(); })
+        .def_property_readonly("bf16_bs96_active", [](const Plan& plan) { return plan.bf16_decode_active(96); })
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes);
     module.def("ffts_config", [] { return shmemx_get_ffts_config(); });
     module.attr("timer_numel") = AscendTimer::TOTAL_BUFFER_SIZE;

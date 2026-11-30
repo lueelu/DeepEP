@@ -173,7 +173,7 @@ __aicore__ inline void GatherRouteStripes(const AivJobContext& job, const MoeSta
     for (uint32_t pass = 0; pass < 2; ++pass) {
         const uint32_t sourceHost = pass ^ host;
         auto* ids = params.peermemInfo.railTopkIdsRecvPtr + sourceHost * config.railTopkIdsSlotBytes;
-        if (pass && params.tilingData->bf16Bs96) {
+        if (pass && params.tilingData->bf16Decode) {
             // Four independent workers each broadcast the gateway record to one local mesh.
             if (job.jobIndex >= 16U && job.jobIndex < 20U) {
                 const uint32_t targetMesh = job.jobIndex - 16U;
@@ -216,7 +216,7 @@ __aicore__ inline void GatherRouteStripes(const AivJobContext& job, const MoeSta
         }
     }
     uint32_t first = job.jobIndex;
-    if (params.tilingData->bf16Bs96 && UseSharedRouteTable(params.tilingData) && job.totalJobs > common.worldSize) {
+    if (params.tilingData->bf16Decode && UseSharedRouteTable(params.tilingData) && job.totalJobs > common.worldSize) {
         // Leave job 0 free to coordinate shared counts. The first spare job publishes source 0.
         if (first == 0U) first = common.worldSize;
         else if (first == common.worldSize) first = 0U;

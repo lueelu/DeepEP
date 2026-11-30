@@ -759,7 +759,7 @@ __aicore__ inline void FinishDispatchSources(const TokenDispatchConfig& context,
             remaining += rows;
         }
         const bool fits = extent <= static_cast<uint32_t>(context.bufferConfig.routeItemsPerBatch);
-        if (fits && params.tilingData->bf16Bs96) {
+        if (fits && params.tilingData->bf16Decode) {
             DispatchDeferredSources<true, ActivationType, QuantScaleType, TopkWeightsPrefetch>(
                 context, common, params, peers, scratch, expert, batch, progress, remaining, true);
         } else {

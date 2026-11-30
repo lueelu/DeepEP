@@ -237,7 +237,7 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
         DataCopyPad(dstGlobalTensor[static_cast<uint64_t>(index) * config.quantTokenScaleAlignBytes], xOutBytesTensor,
                     xCopyOutParams);
 #ifdef DEEPEP_MEGAMOE_ROCE
-        if (params.tilingData->bf16Bs96) {
+        if (params.tilingData->bf16Decode) {
             const uint32_t row = tokenRange.start + index;
             GlobalTensor<uint8_t> sharedData, sharedScales;
             sharedData.SetGlobalBuffer(params.workspaceInfo.sharedExpertInputDataPtr);

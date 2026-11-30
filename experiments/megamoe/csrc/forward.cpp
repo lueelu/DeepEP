@@ -606,7 +606,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
 
 Plan::~Plan() = default;
 uint32_t Plan::effective_wave() const { return ep32_ ? ep32_->effective_wave() : 0; }
-bool Plan::bf16_bs96_active() const { return ep32_ && ep32_->bf16_bs96_active(); }
+bool Plan::bf16_decode_active(uint32_t bs) const { return ep32_ && ep32_->bf16_decode_active(bs); }
 
 int64_t Plan::workspace_bytes() const
 {

@@ -32,9 +32,11 @@ struct TokenUnpermuteConfig {
 
 struct TokenUnpermuteScratch {
 #ifdef DEEPEP_MEGAMOE_ROCE
+    static constexpr uint32_t outputJobs = 2U * BF16_DECODE_AICS - HIERARCHICAL_COMBINE_QPS;
+    static constexpr uint32_t maxRows = (BF16_DECODE_MAX_TOKENS + outputJobs - 1U) / outputJobs;
     uint32_t acquiredQps = 0;
-    int32_t incomingQp[4]{};
-    uint32_t localMasks[4]{};
+    int32_t incomingQp[maxRows]{};
+    uint32_t localMasks[maxRows]{};
     uint32_t firstOutput = 0;
 #endif
     LocalTensor<bfloat16_t> dataResTensor;
@@ -156,7 +158,7 @@ __aicore__ inline void AccumulateHierarchicalReducedToken(const TokenUnpermuteCo
     // may still be reading that output. Return the slot event before normal use.
     uint32_t localMask = 0U;
     bool hasRemote = false;
-    if (UseInputEarlyClosure(params.tilingData, params.inputScaleGmAddr != nullptr) && params.tilingData->aicNum == 28) {
+    if (UseInputEarlyClosure(params.tilingData, params.inputScaleGmAddr != nullptr) && params.tilingData->aicNum == BF16_DECODE_AICS) {
         localMask = scratch.localMasks[tokenIdx - scratch.firstOutput];
         hasRemote = scratch.incomingQp[tokenIdx - scratch.firstOutput] >= 0;
     } else {
@@ -220,7 +222,7 @@ __aicore__ inline void AccumulateHierarchicalReducedToken(const TokenUnpermuteCo
         return;
     }
     // Acquire the remote partial while the vector pipe finishes using the local input slot.
-    if (UseInputEarlyClosure(params.tilingData, params.inputScaleGmAddr != nullptr) && params.tilingData->aicNum == 28) {
+    if (UseInputEarlyClosure(params.tilingData, params.inputScaleGmAddr != nullptr) && params.tilingData->aicNum == BF16_DECODE_AICS) {
         const uint32_t qp = scratch.incomingQp[tokenIdx - scratch.firstOutput];
         if ((scratch.acquiredQps & (1U << qp)) == 0) {
             auto* commit = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.combineReduceCommitPtr +
@@ -408,9 +410,9 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
         return;
     }
 #ifdef DEEPEP_MEGAMOE_ROCE
-    if (UseInputEarlyClosure(params.tilingData, params.inputScaleGmAddr != nullptr) && params.tilingData->aicNum == 28) {
+    if (UseInputEarlyClosure(params.tilingData, params.inputScaleGmAddr != nullptr) && params.tilingData->aicNum == BF16_DECODE_AICS) {
         // Borrow a full FP32 input slot before output DMA starts. Both masks and
-        // the dense ID snapshot fit into H words for the three gated shapes.
+        // the dense ID snapshot fit into H words for all supported early-closure shapes.
         auto ids = scratch.dataResFp32Tensor[bufferConfig.fp32SlotElementCount].template ReinterpretCast<uint32_t>();
         const uint32_t words = common.tokenNum * common.topK;
         auto masks = ids[(words + 7U) / 8U * 8U];

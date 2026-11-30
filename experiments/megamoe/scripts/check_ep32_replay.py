@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 WORLD, STEPS = 32, 160
+BF16_DECODE_BATCHES = (24, 48, 96, 120, 144)
 TAIL = (159, 0, 80, 1, 158, 2, 79, 3)
 
 
@@ -105,7 +106,6 @@ def run(args, config, group, torch):
     y = torch.empty_like(buf.x, dtype=torch.bfloat16)
     x = torch.empty_like(y) if kind == "bf16" else None
     experts = config["model"]["num_experts"]
-    expected_active = kind == "bf16" and bs == 96 and (experts == 416 or not args.baseline_b78fd2c)
     stats = torch.zeros(experts // WORLD, dtype=torch.int32, device="npu")
 
     def install(target, step):
@@ -135,10 +135,15 @@ def run(args, config, group, torch):
             forward(None)
         stream.synchronize()
         ext = _extension()
+        # The comparison wheel exposes only the original BS96 diagnostic.
+        multi_batch = hasattr(buf._plan, "bf16_decode_active")
+        schedule = "bf16_decode_active" if multi_batch else "bf16_bs96_active"
+        batches = BF16_DECODE_BATCHES if multi_batch else (96,)
+        expected_active = kind == "bf16" and bs in batches and (experts == 416 or not args.baseline_b78fd2c)
         plan = dict(protocol=ext.combine_reduce_version, dispatch_qps=ext.dispatch_qps, combine_qps=ext.combine_qps,
-                    wave=buf._plan.effective_wave, bf16_bs96_active=buf._plan.bf16_bs96_active, extension=ext.__file__)
+                    wave=buf._plan.effective_wave, bf16_decode_active=getattr(buf._plan, schedule), extension=ext.__file__)
         (dest / "plan.json").write_text(json.dumps(plan))
-        if (plan["protocol"], plan["dispatch_qps"], plan["combine_qps"], plan["wave"], plan["bf16_bs96_active"]) != (
+        if (plan["protocol"], plan["dispatch_qps"], plan["combine_qps"], plan["wave"], plan["bf16_decode_active"]) != (
             5, 8, 24, 5, expected_active
         ):
             raise ValueError(f"Unexpected schedule: {plan}")
@@ -168,11 +173,12 @@ def run(args, config, group, torch):
                 stats.zero_()
                 forward(target=root, activation=None)
                 mixed = digest((y.float().cpu().numpy(), stats.cpu().numpy()))
-                if root._plan.bf16_bs96_active:
+                if getattr(root._plan, schedule):
                     raise ValueError("Prequantized input selected the BF16 path")
                 stats.zero_()
                 forward(target=root)
-                if root._plan.bf16_bs96_active != expected_active or digest((y.float().cpu().numpy(), stats.cpu().numpy())) != root_result:
+                recovered = digest((y.float().cpu().numpy(), stats.cpu().numpy()))
+                if getattr(root._plan, schedule) != expected_active or recovered != root_result:
                     raise ValueError("Same-plan BF16 re-entry changed the schedule or result")
             replay = args.mode == "replay"
             if replay:
@@ -226,7 +232,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("golden", "fixed", "eager", "replay", "perf"))
     parser.add_argument("--experts", type=int, choices=(384, 416), default=416)
-    parser.add_argument("--bs", type=int, choices=(96, 128), default=96)
+    parser.add_argument("--bs", type=int, choices=(*BF16_DECODE_BATCHES, 128), default=96)
     parser.add_argument("--baseline-b78fd2c", action="store_true", help="Expect the E384 fallback on the original wheel")
     parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
     parser.add_argument("--bank", type=Path, help="Existing fixed input bank, overrides generated inputs")

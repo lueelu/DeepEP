@@ -1108,8 +1108,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::PackOrPostRailMetadata(
         AscendTimerRelayScope pack(timer_.Enabled() ? &timer_ : nullptr, AscendTimer::RelayStep::MetaPack, rankId_, 0U,
                                    commonConfig_.tokenNum);
 #endif
-        if (params_.tilingData->bf16Bs96) {
-            PackBf16Bs96RailMetadata(commonConfig_, params_);
+        if (params_.tilingData->bf16Decode) {
+            PackBf16DecodeRailMetadata(commonConfig_, params_);
         } else {
             PackHierarchicalCombineWeights(commonConfig_, params_);
             SendTopkIdsToRailServer(commonConfig_, g_winRankAddr_, sendMaskConfig_, params_, sendMaskScratch_,
@@ -1166,7 +1166,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
 #ifdef DEEPEP_MEGAMOE_ROCE
     if constexpr (g_coreType == AIV) {
         if (!earlyMetadata && UseHierarchicalRoce(params_.tilingData)) PackOrPostRailMetadata();
-        if (earlyMetadata && params_.tilingData->bf16Bs96 && aivJob_.totalJobs > 2U) {
+        if (earlyMetadata && params_.tilingData->bf16Decode && aivJob_.totalJobs > 2U) {
             const uint32_t sender = HierarchicalSendJob(), spare = aivJob_.totalJobs - 2U;
             if ((aivJob_.jobIndex == sender || aivJob_.jobIndex == spare) &&
                 TilingByJobContext(commonConfig_.tokenNum, spare, aivJob_.totalJobs, 1U).count == 0U) {
@@ -1178,7 +1178,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
     QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
         quantJob, commonConfig_, params_, quantProcessConfig_, quantScratch_);
 #ifdef DEEPEP_MEGAMOE_ROCE
-    if (params_.tilingData->bf16Bs96) {
+    if (params_.tilingData->bf16Decode) {
         // Only quant/packet stores precede this mixed barrier. Routing and count work can overlap GMM1.
         if constexpr (g_coreType == AIV) PipeBarrier<PIPE_ALL>();
         SyncAll<false>();
@@ -1240,7 +1240,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
                                                   timer_.Enabled() ? &timer_ : nullptr);
         }
     }
-    if (sharedExpertNum_ > 0 && !params_.tilingData->bf16Bs96 &&
+    if (sharedExpertNum_ > 0 && !params_.tilingData->bf16Decode &&
         !(params_.tilingData->sharedFp8 && params_.inputScaleGmAddr && commonConfig_.tokenNum <= 128U &&
           CombineQuantMode == COMBINE_NO_QUANT)) {
 #else
@@ -1295,7 +1295,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
         if (countWorkspace_.shared && aivJob_.jobIndex == 0U)
             WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(workspace.flagSendCntCalToUpdParamsPtr), 1);
         if constexpr (ENABLE_A8W4) {
-            if (params_.tilingData->bf16Bs96 && GetSubBlockIdx() == 0U) {
+            if (params_.tilingData->bf16Decode && GetSubBlockIdx() == 0U) {
                 // AIV1 can dispatch while AIV0 consumes its own GMM1 tiles for this invocation.
                 WaitUntilGmFlagEquals(ClosureSlot(params_, BF16_GMM1_READY_SLOT + blockIdx_),
                                       params_.tilingData->hierarchicalSequence);
@@ -1321,7 +1321,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
 
     int32_t gmm1TileReadySequence = 0;
 #ifdef DEEPEP_MEGAMOE_ROCE
-    if (sharedExpertNum_ > 0U && !params_.tilingData->bf16Bs96) {
+    if (sharedExpertNum_ > 0U && !params_.tilingData->bf16Decode) {
 #else
     if (sharedExpertNum_ > 0U) {
 #endif

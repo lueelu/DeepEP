@@ -29,7 +29,7 @@ public:
 
     ~Plan();
     uint32_t effective_wave() const;
-    bool bf16_bs96_active() const;
+    bool bf16_decode_active(uint32_t bs = 0) const;
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
         torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_ids, torch::Tensor topk_weights,

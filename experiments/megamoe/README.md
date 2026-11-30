@@ -156,7 +156,7 @@ dist.destroy_process_group()
 ### 双机 EP32 decode
 
 每机 16 个连续 rank，HNS_1825，两端安装相同的 wheel 和 SHMEM SDK。仅 UBX 双机 2×16、EP32 且 `num_max_tokens_per_rank <= 256` 时使用分层 MTE + RoCE。rank 须按主机连续排列。`ranks_per_node=0` 时自动核对布局，显式 16 时也核对。其他配置沿用上游选择，UBX EP4/8/16 走 URMA。
-在 28 AIC / 56 AIV 上，BS96、H5120、I2304、K6、每 rank 12 或 13 个 routed FP4 专家和 1 个原生 FP8 shared 专家的 BF16 输入默认启用优化调度。公共输入屏障后，AIV0 执行 shared SwiGLU，AIV1 优先处理已就绪的 routed activation，再发下一个 Dispatch slice。
+在 28 AIC / 56 AIV 上，实际每 rank 的 BS 为 24、48、96、120 或 144，H5120、I2304、K6、每 rank 12 或 13 个 routed FP4 专家和 1 个原生 FP8 shared 专家的 BF16 输入默认启用优化调度。公共输入屏障后，AIV0 执行 shared SwiGLU，AIV1 优先处理已就绪的 routed activation，再发下一个 Dispatch slice。
 
 ```bash
 CATLASS_ROOT="$PWD/third-party/catlass" DEEPEP_MEGAMOE_TIMER=OFF bash experiments/megamoe/scripts/build.sh --rdma-backend HNS_1825
@@ -176,6 +176,8 @@ launch=(torchrun --nnodes=2 --nproc-per-node=16 --node-rank="$NODE_RANK" --maste
 # 两机均切换到当前 wheel
 "${launch[@]}" "$script" fixed --golden "$CASE/golden" --reference "$CASE/before" --out "$CASE/after"
 ```
+
+验证不同 BS 时，给 `golden`、`fixed`、`replay` 和 `perf` 传入相同的 `--bs`，为每个 BS 单独指定输出目录。可用 `--bs 128` 对照通用调度。
 
 `fixed` 按实际物理路由独立核对专家计数，每个 rank 的 `fixed_metrics.json` 记录逐位不一致数、最大绝对误差和相对 RMSE。另测 graph replay 时，对照版用 `eager`，当前版用 `replay`，使用新的输出目录。脚本比对全 32 rank 的 160 轮输出摘要及 8 轮交替调用。
 同一双机 `torchrun` 命令可运行 `experiments/megamoe/scripts/check_ep32_workspace.py small --out DIR`，检查小视图先准备时的扩容与销毁。模式 `stress` 准备 Top-6/Top-3 共 55 个 Plan，逐 rank 记录实占、缓存和峰值。模式 `graph` 交替运行 BS17 eager 与 BS96 replay，候选版加 `--reference BASE_DIR` 比对基线版同模式输出。

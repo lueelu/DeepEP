@@ -265,7 +265,7 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
 #endif
     const uint32_t packets = MegaMoeImpl::DispatchPacketCount(AlignUp(t.h, 256U) + AlignUp(CeilDiv(t.h, 32U), 32U));
     t.sharedExpertNum = static_cast<uint32_t>(shared_experts);
-    const bool bf16Shape = MegaMoeImpl::SupportsBf16Bs96(&t);
+    const bool bf16Shape = MegaMoeImpl::SupportsBf16Decode(&t);
     const uint32_t stripe = (MegaMoeImpl::UseRouteAllGather(&t) || bf16Shape)
                                 ? static_cast<uint32_t>(4U * MegaMoeImpl::CalcRailTopkIdsSlotDataBytes(t.bs, t.topK))
                                 : 0U;
@@ -333,8 +333,8 @@ int64_t WorkspaceBytes(MegaMoeTilingData t, uint32_t system_bytes)
     // Both input modes can launch this Plan. Reserve their larger effective layout.
     int64_t bytes = MegaMoeImpl::WorkspaceInfo(nullptr, &t).workspaceSize;
     t.sharedFp8 = true;
-    if (MegaMoeImpl::UseBf16Bs96(&t, false)) {
-        t.bf16Bs96 = true;
+    if (MegaMoeImpl::UseBf16Decode(&t, false)) {
+        t.bf16Decode = true;
         bytes = std::max(bytes, MegaMoeImpl::WorkspaceInfo(nullptr, &t).workspaceSize);
     }
     const int64_t extra = kReservedWorkspaceBytes + system_bytes;
@@ -353,7 +353,10 @@ struct LocalScratch {
 
 Plan::~Plan() = default;
 uint32_t Plan::effective_wave() const { return tiling_storage_->mGroupsPerWave; }
-bool Plan::bf16_bs96_active() const { return tiling_storage_->bf16Bs96; }
+bool Plan::bf16_decode_active(uint32_t bs) const
+{
+    return tiling_storage_->bf16Decode && (bs == 0U || bs == tiling_storage_->bs);
+}
 
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
@@ -560,9 +563,9 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         tiling_.arena = arena;
     }
     tiling_.sharedFp8 = has_shared && shared_weight1->scalar_type() == c10::ScalarType::Float8_e4m3fn;
-    const bool bf16Bs96 = MegaMoeImpl::UseBf16Bs96(&tiling_, prequantized);
-    if (tiling_.bf16Bs96 != bf16Bs96) {
-        tiling_.bf16Bs96 = bf16Bs96;
+    const bool bf16Decode = MegaMoeImpl::UseBf16Decode(&tiling_, prequantized);
+    if (tiling_.bf16Decode != bf16Decode) {
+        tiling_.bf16Decode = bf16Decode;
         const uint32_t stageUb = std::min(tiling_.routeStripeUbOffset, tiling_.roceScratchUbOffset);
         SetSendMaskConfigs(tiling_, stageUb);
         SetUnpermuteConfigs(tiling_, stageUb);

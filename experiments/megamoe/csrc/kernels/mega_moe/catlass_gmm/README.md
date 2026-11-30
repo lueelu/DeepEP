@@ -15,7 +15,7 @@ GMM 使用 CATLASS 的 `PackedMxA8W4TileCopyTla`、MX MMAD 和 NZ 权重反量�
 - `resource.hpp`：本地存储的非拥有视图；不创建 TPipe，不重置 Wave 中其他阶段的事件。
 
 AIC 以 mode 4 的 flag 8/9 发布 L1 B 空闲，AIV0 以 flag 6/7 发布权重就绪。
-EP32 BF16 BS96 的 routed GMM1/GMM2 共用这两个 L1 槽和 AIV0 的四个解码槽。投影或专家切换时更新权重、激活、scale 和输出地址，最后一个 routed wave 完成后归还 credit，再进入 shared 尾部。其他路径按 slice 归还资源。
+EP32 BF16 优化调度（BS24/48/96/120/144）的 routed GMM1/GMM2 共用这两个 L1 槽和 AIV0 的四个解码槽。投影或专家切换时更新权重、激活、scale 和输出地址，最后一个 routed wave 完成后归还 credit，再进入 shared 尾部。其他路径按 slice 归还资源。
 符合条件的 GMM1 短切片（至多 64 行，gate/up 各 128 列）可用同一 FP32×64 到 BF16 的 FIX 转换写入 AIV1 的 208–240 KiB UB。在 248 KiB UB 上，输入 AllGather 临时区位于 RoCE scratch 下方，输入 barrier 后可复用。AIC 的 mode 4 flag 26 对应 AIV1 flag 10。AIV1 按来源序号取数，量化输出和 scale 写回后归还消费序号。槽忙、空间不足或 tile 不符合条件时使用 GM。
 EP32 将 512 KiB L1 分成两个 256 KiB 槽。每槽的 B、A、scaleA、scaleB 分别从 0、128、192、224 KiB 开始。
 UB 的 FP4 输入在 0/16/32/48 KiB；FP8 输出从 64 KiB 开始，每个 256 字节向量按四个 stage 交错，步长 1024 字节。

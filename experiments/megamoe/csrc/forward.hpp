@@ -46,7 +46,7 @@ public:
 
     int64_t workspace_bytes() const;
     uint32_t effective_wave() const;
-    bool bf16_bs96_active() const;
+    bool bf16_decode_active(uint32_t bs = 0) const;
 
 private:
     std::unique_ptr<megamoe_ep32::Plan> ep32_;

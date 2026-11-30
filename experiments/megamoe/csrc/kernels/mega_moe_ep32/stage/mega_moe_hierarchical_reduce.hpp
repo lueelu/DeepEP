@@ -213,7 +213,7 @@ __aicore__ inline bool TryProgressHierarchicalReducedCombine(const MoeStageCommo
     timing.StartScan();
     uint32_t cursor = progress.nextRow;
     uint32_t posts = 0U;
-    const bool skipDone = params.tilingData->bf16Bs96 && maxPosts == 1U;
+    const bool skipDone = params.tilingData->bf16Decode && maxPosts == 1U;
     for (uint32_t checked = 0U; checked < progress.owned && posts < maxPosts; ++checked) {
         const uint32_t token = progress.tokens[cursor];
         if (++cursor == progress.owned) cursor = 0U;
