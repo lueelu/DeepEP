@@ -296,7 +296,8 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
          c10::optional<int64_t> num_max_tokens_per_rank, int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit,
          c10::optional<torch::Tensor> cached_dispatch_plan, std::vector<torch::Tensor>* public_handle,
          bool defer_public_expert_prefix, void* dispatch_output_control, const std::vector<int64_t>& launch_plan,
-         c10::optional<torch::Tensor> cached_send_head, bool allow_omit_topk_output, bool layout_inputs_prepared)
+         c10::optional<torch::Tensor> cached_send_head, bool allow_omit_topk_output, bool layout_inputs_prepared,
+         int64_t notify_num_aiv)
 {
     DispatchHostTiming host_timing;
     const auto udma_launch =
@@ -452,7 +453,11 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
 
     const int64_t resolved_num_aiv = ResolveNumAiv(num_aiv);
     TORCH_CHECK(resolved_num_aiv >= 8, "communication num_aiv must be at least 8");
-    const int64_t num_channels = resolved_num_aiv;
+    TORCH_CHECK(notify_num_aiv >= 0, "notify_num_aiv must be nonnegative");
+    const int64_t num_channels = notify_num_aiv ? ResolveNumAiv(notify_num_aiv) : resolved_num_aiv;
+    TORCH_CHECK(num_channels >= 8, "notify_num_aiv must be at least 8");
+    TORCH_CHECK(num_channels == resolved_num_aiv || (use_udma && !shmem.TokenSchedule() && !zero_copy),
+                "independent notify cores require ordinary UDMA peer dispatch");
     if (use_udma) {
         TORCH_CHECK(shmem.SharedJetty(), "UDMA requires a shared-Jetty Buffer runtime");
         TORCH_CHECK(udma_peers_per_worker > 0 && udma_peers_per_worker <= ascend_deepep::udma::kMaxRankPeers &&
@@ -542,7 +547,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
                 "rank_prefix_matrix must have shape [world_size, world_size]");
     TORCH_CHECK(channel_prefix_matrix.dim() == 2 && channel_prefix_matrix.size(0) == world_size &&
                     channel_prefix_matrix.size(1) == num_channels,
-                "channel_prefix_matrix must have shape [world_size, num_aiv]");
+                "channel_prefix_matrix must have shape [world_size, num_channels]");
     TORCH_CHECK(rank_prefix_matrix.scalar_type() == torch::kInt32, "rank_prefix_matrix must be int32");
     TORCH_CHECK(channel_prefix_matrix.scalar_type() == torch::kInt32, "channel_prefix_matrix must be int32");
 
@@ -575,7 +580,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
             const auto& plan = *cached_dispatch_plan;
             TORCH_CHECK(plan.scalar_type() == torch::kInt32 && plan.dim() == 3 && plan.size(0) == world_size &&
                             plan.size(1) == num_channels && plan.size(2) == stride,
-                        "cached dispatch plan must be int32 [world_size, num_aiv, aligned channel tokens]");
+                        "cached dispatch plan must be int32 [world_size, num_channels, aligned channel tokens]");
         }
         if (cached_dispatch_plan.has_value() && (!topk_idx.has_value() || cached_weight_pack)) {
             dispatch_plan = cached_dispatch_plan;
@@ -643,8 +648,9 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
             requested_tile = static_cast<uint32_t>(std::atoi(tile_option));
         }
         const uint32_t peer_capacity = ascend_deepep::udma::RankPeerCapacity(udma_launch.peers);
-        const uint32_t packing_ub = ascend_deepep::platform::kKernelUbBytes -
-                                    ascend_deepep::udma::DispatchLiveSendUbBytes(peer_capacity, udma_launch.qps);
+        const uint32_t packing_ub =
+            ascend_deepep::platform::kKernelUbBytes - ascend_deepep::udma::DispatchMetadataScratchOffset(
+                                                          peer_capacity, udma_launch.qps, world_size, num_channels);
         const uint32_t descriptor_bytes =
             AlignUpInt64(peer_capacity * ascend_deepep::kChannelMetadataDescriptorWords * sizeof(uint32_t), 32);
         const auto metadata_tile = ascend_deepep::SelectChannelMetadataTile(
@@ -819,15 +825,20 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         tiling.notify_host_counts = reinterpret_cast<uint64_t>(shmem.PrepareNotifyHostCounts(1 + num_local_experts));
     }
     host_timing.Value(MappedCounts, tiling.notify_host_counts != 0);
+    // One notify/plan AIV owns each logical channel. Dispatch still launches
+    // block_dim communication AIVs and consumes every channel in this layout.
+    auto notify_tiling = tiling;
+    notify_tiling.block_dim = static_cast<uint32_t>(num_channels);
     host_timing.Mark(NotifySubmitBegin);
     if (cached_mode) {
         LaunchCachedNotifyDispatchKernel(tiling, shmem.FftsAddr());
         if (rebuild_cached_plan)
-            LaunchCachedDispatchPlanKernel(is_token_in_rank, *dispatch_plan, send_head, tiling, shmem.FftsAddr());
+            LaunchCachedDispatchPlanKernel(is_token_in_rank, *dispatch_plan, send_head, notify_tiling,
+                                           shmem.FftsAddr());
     } else {
         LaunchNotifyDispatchKernel(*num_tokens_per_rank, *num_tokens_per_expert, is_token_in_rank, rank_prefix_matrix,
                                    channel_prefix_matrix, recv_channel_prefix_matrix, notify_num_recv_tokens,
-                                   notify_num_recv_tokens_per_expert, dispatch_plan, send_head, tiling,
+                                   notify_num_recv_tokens_per_expert, dispatch_plan, send_head, notify_tiling,
                                    symmetric_buffer, shmem.FftsAddr());
     }
     host_timing.Mark(NotifySubmitted);

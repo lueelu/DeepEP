@@ -126,6 +126,7 @@ def run_rank(local_rank, args):
     torch.npu.set_device(device)
     dist.init_process_group("hccl", init_method=args.dist_init_method, rank=rank, world_size=args.ep_size)
     group = dist.group.WORLD
+    args.num_channels = 32 if args.api == "v2" else args.num_aiv
     small = copy(args)
     small.num_tokens = args.small_tokens
     size_hint = max(

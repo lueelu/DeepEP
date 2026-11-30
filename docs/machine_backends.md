@@ -231,6 +231,36 @@ SHMEM 初始化后、DeepEP 算子启动前，逐 peer 查询 metadata/workspace
 映射存在不等于物理链路健康或已验证性能。Mesh+PCIe 域内 EP4、跨域 EP8/EP16、多组 EP4 的
 NPU 精度与稳定性尚待实机验证；不能将 Mesh+Clos 环境结果视为 Mesh+PCIe 验证通过。
 
+## Global Clos V2 的 notify 与通信核数
+
+UDMA peer 路径的 fresh dispatch 默认使用32个 notify AIV 和32个逻辑 channel，
+通信、独立 layout 及 expand 的核数仍由 `num_sms` 决定。融合 layout/notify 时整个融合
+kernel 使用 notify 核数；发送 P/W/Q、visit 和 QP 分配仍按通信核数选择。
+
+```python
+recv_x, recv_topk, recv_weights, handle, event = buffer.dispatch(
+    x, topk_idx=topk_idx, topk_weights=topk_weights, num_experts=256,
+    num_sms=8, notify_num_sms=32, do_expand=True,
+)
+# handle.num_sms == 8; handle.num_channels == 32
+```
+
+`notify_num_sms=None`（省略）在 fresh UDMA peer 调用中取32，在 cached 调用中继承
+handle 的 channel 数；显式0在 fresh 调用中跟随 `num_sms`，在 cached 中仍继承 handle。
+非零值使用设备支持的8～64之间偶数，所有 rank 必须一致。cached 调用不能改变 channel
+布局，纯同步 cached notify 仍使用通信核数，plan 如需重建则按逻辑 channel 数启动。
+普通展开和非展开都支持；aggregate/通信重叠流水模式仍要求通信核数等于 channel 数。
+MTE、token 调度和 V1 保留原有默认核数规则，不支持独立 notify 核数。
+
+`combine_num_sms`、`reduce_num_sms` 继续独立控制 combine 和 reduce，默认继承
+`handle.num_sms`，不继承 notify 核数。独立 notify 更快不代表完整 dispatch 更快；通信
+仍包含 metadata、本卡处理和 handle 构建。需要重新编译安装 Host/kernel 后验证精度。
+
+带宽入口 `benchmarks/clos/bench_v2_bandwidth.py` 新增 `--notify-aiv`（默认32），
+可用 `--aiv 8 --notify-aiv 0` 对照跟随通信核数的配置；`--expand 0 1` 验证两种布局。
+每个 case 内的 fresh/cached/combine 复用同一 Buffer 和 handle，profiler 分别检查 notify
+与通信的实际核数。本参数不改变采样、精度检查或已有多 case 的会话划分。
+
 ## 生命周期
 
 同一进程不能并存 Mesh+Clos 和 Direct SHMEM 会话。初始化/销毁使用共享锁，native 端检查

@@ -119,10 +119,11 @@ def _layout_reference(topk_idx: torch.Tensor, args):
 
 
 def _channel_metadata(membership: torch.Tensor, args):
-    counts = torch.zeros(args.ep_size, args.num_aiv, dtype=torch.int32)
+    num_channels = getattr(args, "num_channels", args.num_aiv)
+    counts = torch.zeros(args.ep_size, num_channels, dtype=torch.int32)
     send_head = torch.full((args.num_tokens, args.ep_size), -1, dtype=torch.int32)
-    tokens_per_channel = (args.num_tokens + args.num_aiv - 1) // args.num_aiv
-    for channel in range(args.num_aiv):
+    tokens_per_channel = (args.num_tokens + num_channels - 1) // num_channels
+    for channel in range(num_channels):
         begin = min(channel * tokens_per_channel, args.num_tokens)
         end = min(begin + tokens_per_channel, args.num_tokens)
         routed = membership[begin:end]
@@ -144,13 +145,14 @@ def _make_x_rows(rank: int, args, tokens: torch.Tensor, delta: float):
 
 
 def _dispatch_reference_plan(rank: int, args):
+    num_channels = getattr(args, "num_channels", args.num_aiv)
     key = (
         rank,
         args.ep_size,
         args.experts_per_rank,
         args.num_tokens,
         args.num_topk,
-        args.num_aiv,
+        num_channels,
         args.seed,
         args.expert_alignment,
         topk_idx_t,
@@ -163,7 +165,7 @@ def _dispatch_reference_plan(rank: int, args):
     source_tokens, recv_topk, recv_weights = [], [], []
     expert_begin = rank * args.experts_per_rank
     expert_end = expert_begin + args.experts_per_rank
-    tokens_per_channel = (args.num_tokens + args.num_aiv - 1) // args.num_aiv
+    tokens_per_channel = (args.num_tokens + num_channels - 1) // num_channels
     for source_rank in range(args.ep_size):
         topk = _make_topk_idx(source_rank, args)
         counts, per_expert, membership = _layout_reference(topk, args)
@@ -173,8 +175,8 @@ def _dispatch_reference_plan(rank: int, args):
         # need just this destination's channel counts, not full T x EP scans.
         if source_rank == rank:
             local_prefix, _, local_send_head = _channel_metadata(membership, args)
-        channel_counts = torch.zeros(args.num_aiv, dtype=torch.int32)
-        for channel in range(args.num_aiv):
+        channel_counts = torch.zeros(num_channels, dtype=torch.int32)
+        for channel in range(num_channels):
             begin = channel * tokens_per_channel
             channel_counts[channel] = membership[begin : begin + tokens_per_channel, rank].sum(dtype=torch.int32)
         exclusive = torch.zeros_like(channel_counts)

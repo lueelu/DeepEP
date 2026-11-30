@@ -259,6 +259,7 @@ def test_v2_core_defaults_and_handle_inheritance(operation, requested):
             yield
         for name in ('_validate_dispatch_scope', '_validate_dispatch_tensors', '_validate_combine_tensors'):
             setattr(m, name, lambda *a: None)
+        m.load_native_module = lambda: SimpleNamespace(dispatch_notify_cores_version=1)
         m._get_allocation_stream_id = lambda _: 0
         m._try_record_event = lambda _: None
         m._use_stream_after_event = stop_before_device
@@ -272,7 +273,7 @@ def test_v2_core_defaults_and_handle_inheritance(operation, requested):
             use_fp8_dispatch=False, fused_layout_notify=False, num_max_tokens_per_rank=129, num_ranks=8, hidden=6144, num_topk=8,
             get_buffer_size_hint=lambda *a: 0, group=None, allow_hybrid_mode=True,
             num_bytes=1, num_device_aiv=64, get_theoretical_num_sms=no_estimate,
-            _udma_auto_policy=SimpleNamespace(for_launch=resolve), transport='udma',
+            _udma_auto_policy=SimpleNamespace(for_launch=resolve), transport='udma', _udma_schedule="peer",
             _communication_stream=None, _unpack_bias=lambda _: (None, None),
             _udma_config=SimpleNamespace(udma_peers_per_worker=1, udma_wqes_per_visit=8))
         requested = {requested!r}

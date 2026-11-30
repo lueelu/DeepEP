@@ -35,6 +35,23 @@ inline constexpr uint32_t DispatchLiveSendUbBytes(uint32_t capacity, uint32_t qp
         capacity * kTileTokens * sizeof(int32_t);
 }
 
+// Prefixes live after the sender/index windows until remote metadata drains.
+// Every DMA destination row is 32-byte aligned, including non-multiple-of-eight
+// channel counts. Rank bases need only one source-rank row, not the EP x EP matrix.
+ASCEND_DEEPEP_SCHEDULE_FN uint32_t DispatchPrefixRowStride(uint32_t count)
+{
+    return (count + 7U) / 8U * 8U;
+}
+ASCEND_DEEPEP_SCHEDULE_FN uint32_t DispatchPrefixUbBytes(uint32_t capacity, uint32_t world, uint32_t channels)
+{
+    return (DispatchPrefixRowStride(world) + capacity * DispatchPrefixRowStride(channels)) * sizeof(int32_t);
+}
+ASCEND_DEEPEP_SCHEDULE_FN uint32_t DispatchMetadataScratchOffset(
+    uint32_t capacity, uint32_t qps, uint32_t world, uint32_t channels)
+{
+    return DispatchLiveSendUbBytes(capacity, qps) + DispatchPrefixUbBytes(capacity, world, channels);
+}
+
 ASCEND_DEEPEP_SCHEDULE_FN bool ValidPeers(uint32_t peers)
 {
     return peers == 1 || peers == 2 || peers == 4 || peers == 8 || peers == 16 || peers == 32;
