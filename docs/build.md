@@ -95,7 +95,7 @@ MegaMoE 的构建和多机测试入口位于 `experiments/megamoe/scripts/`，
 命令、依赖和环境配置见 [MegaMoE 使用说明](../experiments/megamoe/README.md#2-编译安装)。
 Ascend950 的 W4A8、W8A8 和 BF16 前反向统一通过 `DEEPEP_BUILD_MEGAMOE=ON` 构建。
 使用根仓锁定的 CATLASS/SHMEM、兼容的 PyTorch/torch_npu，并通过 wheel 安装。
-BF16 的调用方式见 [MegaMoE BF16 推理与训练](../experiments/megamoe/README.md#bf16前向与训练)。
+BF16 的调用方式见 [MegaMoE BF16 推理与训练](../experiments/megamoe/README.md#bf16-接口)。
 EpGmmFused 通过 `DEEPEP_BUILD_EP_GMM_FUSED=ON` 构建 AllToAllV → GMM 和 GMM → AllToAllV，
 需要单独准备 CatCCOS、其 CATLASS 依赖及 SHMEM SDK，见 [EpGmmFused 使用说明](../experiments/ep_gmm_fused/README.md#构建)。
 基础包使用下面的通用构建流程，这些可选组件默认均关闭。
@@ -246,7 +246,7 @@ python scripts/validate_package.py --output /path/to/another-new-directory \
 
 `--runtime-ranks` 只验证资源、事件与生命周期，不是 dispatch/combine 正确性或带宽。安装后分别运行 HT dispatch、HT combine 和 LL 系统测试，命令集中在[测试入口](../tests/README.md)。普通 pytest 和默认构建安装检查不自动执行设备 ST。
 
-`--ep-roundtrip npu-stub` 可在构建安装后追加双卡 NPU Tensor/HCCL 参考闭环；使用同一组两张已分配设备。该入口不是 DeepEP 原生通信验收。`--ep-roundtrip native` 要求 V1 Buffer 通信方法，不能用于当前 V2 算子，详细边界见[参考闭环说明](../tests/README.md#cpu-与-npu-参考闭环)。
+`--ep-roundtrip npu-stub` 可在构建安装后追加双卡 NPU Tensor/HCCL 参考闭环；使用同一组两张已分配设备。该入口不是 DeepEP 原生通信验收。`--ep-roundtrip native` 要求 wheel 在能力元数据中声明所需 V1 Buffer 通信方法。当前主构建只登记 V2 操作，该适配器会拒绝此产物。 [参考闭环说明](../tests/README.md#cpu-与-npu-参考闭环)
 
 ## CI 与产物
 

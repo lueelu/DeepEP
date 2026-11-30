@@ -5,29 +5,31 @@ Modified by Joyce_An 2026
 
 # 架构与源码组织
 
-DeepEP 的 Python 接口负责参数、路由 handle 与框架流依赖；C++ Host 层负责设备参数和启动；Device kernel 执行 token 通信与归并。模型侧提供路由、专家计算及与通信路径匹配的乘权操作。
+DeepEP 的 Python 接口处理参数、路由 handle 和框架流依赖。C++ Host 层配置和启动设备 kernel，设备执行 token 通信与归并。模型侧提供路由、专家计算及与通信路径匹配的乘权操作。下文的 HT 和 LL 专指 A5 1D PoD 的 `mesh_clos` 后端。
 
 ## 调用链
 
 ```text
-deep_ep.ElasticBuffer
-    → deep_ep/buffers/elastic.py
-    → deep_ep._C（csrc/bindings/module.cpp）
-    → csrc/ops/{notify,dispatch,combine,low_latency}.cpp
-    → csrc/kernels/ 中的对应 kernel
-
-Python Runtime → C++ Session → SHMEM / CANN
+deep_ep.Buffer / deep_ep.ElasticBuffer
+    → deep_ep/buffer.py / deep_ep/buffers/elastic.py
+    → deep_ep/_machine.py（构造时选择）
+    ├── mesh_clos → deep_ep/backends/mesh_clos/ → _C → csrc/ops/ → csrc/kernels/
+    ├── global_clos → Direct UDMA ┐
+    └── mesh_pcie   → Direct MTE  ┴→ deep_ep/backends/direct/ → _clos_C → csrc/direct/
 ```
 
-`module.cpp` 集中注册运行时和算子入口。`csrc/ops` 校验 Host/Device 参数、组织 tiling 和 kernel 启动，不存在额外的 execution/plan 调用层。Host 扩展使用 C++17；Device 子工程用 Bisheng 编译为 `libdeepep_kernels.so`。构建和安装方式见[构建指南](build.md)。
+Mesh+Clos 的 `csrc/bindings/module.cpp` 注册运行时和算子入口，`csrc/ops/` 校验参数、配置 tiling 并启动 kernel。Direct 在 `csrc/direct/bindings/` 注册入口，由其 `ops/` 和 `kernels/` 实现通信。两个后端共用 SHMEM SDK。 [后端和二进制说明](machine_backends.md#源码和生命周期) · [构建指南](build.md)
 
 ## 模块职责
 
 | 路径 | 职责 |
 | --- | --- |
 | `deep_ep/__init__.py` | 公开对象导出 |
-| `deep_ep/buffers/elastic.py`、`_elastic_layout.py` | V2 参数校验、HT/LL 选择、容量计算、返回组织 |
-| `deep_ep/buffers/legacy.py`、`deep_ep/_config.py` | V1 资源入口及兼容签名 |
+| `deep_ep/buffer.py`、`deep_ep/buffers/elastic.py`、`deep_ep/_machine.py` | V1/V2 公开入口、机型选择和后端感知的 V2 容量计算 |
+| `deep_ep/backends/mesh_clos/` | V2 HT/LL 参数、路由和容量，V1 资源接口 |
+| `deep_ep/backends/global_clos/`、`deep_ep/backends/mesh_pcie/` | 选择 Direct 引擎，Atlas 350 同机与映射校验 |
+| `deep_ep/backends/direct/`、`csrc/direct/` | 共用的 V1/V2 Python、C++、MTE 与 UDMA 设备实现 |
+| `deep_ep/buffers/legacy.py`、`deep_ep/_config.py` | V1 兼容导入和公开配置 |
 | `deep_ep/_native.py` | 原生扩展延迟加载与 SDK 身份校验 |
 | `deep_ep/_runtime.py` | 进程级资源 owner、框架通信流和进程组协调 |
 | `deep_ep/utils/event.py` | NPU 事件、流等待与 Tensor 引用管理 |
@@ -50,13 +52,13 @@ fresh dispatch 先运行 Notify，计算接收计数、转发与归并元数据�
 
 ## 低时延路径
 
-LL 通过同一组 dispatch/combine 方法进入独立 kernel。fresh dispatch 在实际 shape、选项与容量符合要求时选择 LL；combine 按 handle 的路径执行。LL 使用固定 8 GiB 对称工作区，保留路由元数据供 combine 复用。
+LL 通过同一组 dispatch/combine 方法进入独立 kernel。fresh dispatch 按 shape、token 容量上限和调用选项选择 LL，随后校验工作区大小。combine 按 handle 的路径执行。LL 使用固定 8 GiB 对称工作区，保留路由元数据供 combine 复用。
 
 使用显式 rank/world_size 时返回容量缓冲区。可选地传入已有 Gloo/HCCL EP group 并允许 CPU 同步，可通过该组汇总计数、返回精确接收行数；payload 仍由 SHMEM 和 LL kernel 传输。内部计数、路由表和有效区域由 LL 实现管理，不能按 HT 的字段与布局解释。
 
 ## 资源与完成关系
 
-一个活跃 Buffer 对应一个进程级 Runtime 和 SHMEM Session。Runtime 管理通信流、在途引用与错误状态；Session 管理其自身的 SHMEM 和工作区，不拥有调用方的设备或进程组。
+各 Buffer 管理自己的运行时、SHMEM 工作区和在途资源。Direct 的同设备 Buffer 共用通信流。调用方管理设备和进程组。
 
 所有 rank 以一致顺序执行通信与显式销毁。事件为消费流建立数据依赖；Python 方法返回和向流添加等待都不等于 CPU 已观察到设备完成。详细约束见 [API 与运行时](api.md)。
 
