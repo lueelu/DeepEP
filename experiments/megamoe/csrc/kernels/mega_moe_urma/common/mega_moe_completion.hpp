@@ -384,14 +384,16 @@ URMA_COMPLETION_INLINE uint32_t ConsumeIssuedReorders(Consumer& completion, Work
         RoutedCompletionItem item;
         completion.CompleteIssuedOne(item, timer);  // real hardware wait; retain UB ownership
         ++count;
-        if (item.gmm1)
+        if (item.gmm1) {
             work.Activate(item, timer);
-        else
-            work.Reorder(item, timer);
-        // Single RX mailbox stays owned through all V/MTE3 reads, including
-        // GM-backed GMM1 activation, which also uses this low-UB workspace.
+            completion.ReleaseCompleted();
+            break;
+        }
+        const uint32_t slot = work.ReorderAsync(item, timer);
+        // PIPE_MTE3 arrival is ordered after DataCopyPad; release UB mailbox
+        // to AIC before draining the previous tile's MTE3->GM completion.
         completion.ReleaseCompleted();
-        if (item.gmm1) break;
+        work.CommitPrevAndTrack(item.group, slot);
     }
     return count;
 }
