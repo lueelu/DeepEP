@@ -10,17 +10,11 @@
 #include <limits>
 #include "kernel_launch.hpp"
 #include <torch/extension.h>
-#include "kernels/mega_moe_common/mega_moe_tiling.hpp"
+#include "host_plan.hpp"
+
+namespace deepep::megamoe_ep32 { class Plan; }
 
 namespace deepep::megamoe {
-
-struct PlatformInfo {
-    uint32_t aic;
-    uint32_t aiv;
-    uint32_t ub;
-    uint32_t block_dim;
-    uint32_t system_workspace;
-};
 
 struct UrmaWorkspace;
 
@@ -29,7 +23,8 @@ class Plan {
 public:
     Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world, int64_t max_tokens,
          bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts, uint64_t symmetric_address,
-         int64_t symmetric_bytes, const std::string& backend = "mte", int64_t topk_weights_type = 0);
+         int64_t symmetric_bytes, const std::string& backend = "mte", int64_t topk_weights_type = 0,
+         int64_t private_offset = 0, uint32_t domain = 0, Plan* base_plan = nullptr);
     ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
@@ -38,11 +33,15 @@ public:
         c10::optional<torch::Tensor> timer, c10::optional<torch::Tensor> shared_weight1,
         c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
         c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, int64_t generation = 0,
-        float activation_clamp = std::numeric_limits<float>::max());
+        float activation_clamp = std::numeric_limits<float>::max(),
+        c10::optional<torch::Tensor> routed_table = {}, c10::optional<torch::Tensor> shared_table = {});
 
     int64_t workspace_bytes() const;
+    uint32_t effective_wave() const;
+    bool bf16_decode_active(uint32_t bs = 0) const;
 
 private:
+    std::unique_ptr<megamoe_ep32::Plan> ep32_;
     Backend backend_;
     int64_t topk_weights_type_;
     std::unique_ptr<UrmaWorkspace> urma_;

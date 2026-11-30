@@ -4,6 +4,8 @@
 #include "jit/mega_moe_jit.hpp"
 
 #include <cstdlib>
+#include <array>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
@@ -164,7 +166,8 @@ void EnsureMegaJit()
             "MegaMoE JIT is not initialized; import deep_ep_experimental.megamoe before the first launch");
 }
 
-std::shared_ptr<Kernel> CompiledKernel(const std::string& key, const std::string& source, bool urma)
+std::shared_ptr<Kernel> CompiledKernel(const std::string& key, const std::string& source, bool urma,
+                                       bool ep32 = false, bool wide_ids = false)
 {
     // The generated source and the compiler options are part of DeepJIT's
     // content identity, so its own memory/disk caches distinguish every
@@ -172,6 +175,13 @@ std::shared_ptr<Kernel> CompiledKernel(const std::string& key, const std::string
     // binary compiled for different capacities or weight modes.
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags = MegaMoEJitFlags(urma);
+    if (ep32) {
+        auto& flags = options.extra_bisheng_flags;
+        flags.emplace_back("-DDEEPEP_MEGAMOE_ROCE=1");
+        flags.emplace_back("-DACLSHMEMI_RDMA_K_BACKEND_HNS_1825=1");
+        flags.emplace_back("-DDEEPEP_EP32_SGID=" + std::to_string(DEEPEP_EP32_SGID));
+        if (wide_ids) flags.emplace_back("-DDEEPEP_EP32_INT64_IDS=1");
+    }
     return (urma ? urma_jit : mte_jit)->compile(key, source, options);
 }
 
@@ -184,6 +194,17 @@ LaunchOptions MegaLaunchOptions(uint32_t block_dim, uint32_t ub_bytes, void* str
     options.num_blocks = static_cast<int>(block_dim);
     options.num_ubuf_bytes = static_cast<int>(ub_bytes);
     return options;
+}
+
+template <typename Tiling>
+void LaunchMte(const std::shared_ptr<Kernel>& kernel, uint32_t block_dim, uint32_t ub_bytes, void* stream,
+               const MteLaunchArgs& args, const Tiling& tiling)
+{
+    mte_jit->launch(kernel, MegaLaunchOptions(block_dim, ub_bytes, stream), args.context, args.x, args.x_scales,
+                     args.topk_ids, args.topk_weights, args.weight1, args.weight2, args.weight_scales1,
+                     args.weight_scales2, args.shared_weight1, args.shared_weight2, args.shared_weight_scales1,
+                     args.shared_weight_scales2, args.y, args.expert_token_nums, args.workspace, args.timer, tiling,
+                     args.ffts);
 }
 
 const char* MteParameters()
@@ -303,11 +324,18 @@ void launch_mega_moe_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, co
         variant = "mega_moe_w8";
     }
     auto kernel = CompiledKernel(variant, MteSource(args.is_a8w4, fuse_gate_up, early_weights), false);
-    mte_jit->launch(kernel, MegaLaunchOptions(block_dim, ub_bytes, stream), args.context, args.x, args.x_scales,
-                     args.topk_ids, args.topk_weights, args.weight1, args.weight2, args.weight_scales1,
-                     args.weight_scales2, args.shared_weight1, args.shared_weight2, args.shared_weight_scales1,
-                     args.shared_weight_scales2, args.y, args.expert_token_nums, args.workspace, args.timer, tiling,
-                     args.ffts);
+    LaunchMte(kernel, block_dim, ub_bytes, stream, args, tiling);
+}
+
+void launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& args,
+                     bool small_batch, bool int64_ids)
+{
+    EnsureMegaJit();
+    // DeepJIT passes the tiling by value. Keep the EP32 ABI out of the ordinary MTE translation unit.
+    std::array<uint64_t, 46> tiling;
+    std::memcpy(tiling.data(), args.tiling, sizeof(tiling));
+    auto kernel = CompiledKernel("mega_moe_ep32", MteSource(true, small_batch, false), false, true, int64_ids);
+    LaunchMte(kernel, block_dim, ub_bytes, stream, args, tiling);
 }
 
 void launch_mega_moe_urma_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,

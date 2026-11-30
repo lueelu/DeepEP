@@ -62,6 +62,17 @@ class Tensor:
     def reshape(self, shape):
         return Tensor(self.data.reshape(shape), self.dtype, self.device)
 
+    def unsqueeze(self, axis):
+        result = Tensor(np.expand_dims(self.data, axis), self.dtype, self.device)
+        result.npu_format = self.npu_format
+        return result
+
+    def squeeze(self, axis):
+        return Tensor(self.data.squeeze(axis), self.dtype, self.device)
+
+    def storage_offset(self):
+        return (self.data.ctypes.data - self.untyped_storage().data_ptr()) // self.data.itemsize
+
     def transpose(self, first, second):
         return Tensor(self.data.swapaxes(first, second), self.dtype, self.device)
 
@@ -112,6 +123,7 @@ def backend(monkeypatch):
     dist = SimpleNamespace(ProcessGroup=Group, get_world_size=lambda group: group.size(), all_gather_object=gather)
     torch = SimpleNamespace(
         **{name: name for name in DTYPES},
+        Tensor=Tensor,
         device=Device,
         empty=lambda shape, dtype, device: Tensor(np.empty(shape, dtype=DTYPES[dtype]), dtype, device),
         zeros=lambda shape, dtype, device: Tensor(np.zeros(shape), dtype, device),
@@ -402,6 +414,27 @@ def test_shared_2d_preparation_retains_planar_weights_and_int16_scales(backend):
         np.testing.assert_array_equal(scale.data, sf_bytes.reshape(512, 2, 2))
 
 
+def test_weight_list_selects_ep32_table_or_stable_planar_stack():
+    torch = pytest.importorskip("torch")
+    from deep_ep_experimental.megamoe.weights import PreparedWeights
+
+    owner = PreparedWeights.__new__(PreparedWeights)
+    owner.shared = owner.list_mode = owner._valid = True
+    owner._stacked, owner._tables = {}, {True: object()}
+    owner._records = []
+    for base in (1, 3):
+        def pair(value):
+            return (torch.full((1, 4), value, dtype=torch.uint8).view(torch.float8_e4m3fn),
+                    torch.full((1, 2), value, dtype=torch.uint8).view(torch.float8_e8m0fnu))
+        owner._records.append((pair(base), pair(base + 4), pair(base + 8)))
+    first, _, table = owner.select(True)
+    assert table is owner._tables[True] and first is owner._records[0][0]
+    first, _, table = owner.select(True, address_tables=False)
+    assert table is None and first[0].view(torch.uint8)[:, 0].tolist() == [9, 11]
+    assert first[1].view(torch.uint8)[:, 0].tolist() == [9, 11]
+    assert owner.select(True, address_tables=False)[0][0].data_ptr() == first[0].data_ptr()
+
+
 @pytest.mark.parametrize("bf16", [False, True])
 def test_routed_layout_switches_with_actual_bs_without_hot_path_cast(backend, bf16):
     b = backend.buffer
@@ -556,13 +589,34 @@ def test_megamoe_product_selection(monkeypatch, board, expected):
     assert calls == [expected]
 
 
+@pytest.mark.parametrize("board,world,capacity,local,hosts,expected", [
+    (0x44, 32, 256, 0, ["a"] * 16 + ["b"] * 16, "ep32"),
+    (0x44, 32, 1, 16, ["a"] * 16 + ["b"] * 16, "ep32"),
+    (0x44, 32, 256, 16, ["a", "b"] * 16, "urma"),
+    (0x44, 32, 256, 0, ["a"] * 32, "urma"),
+    (0x44, 32, 257, 16, [], "urma"), (0x44, 16, 96, 16, [], "urma"),
+    (0x44, 8, 96, 8, [], "urma"), (0x44, 4, 96, 4, [], "urma"),
+    (7, 32, 96, 16, [], "mte"),
+])
+def test_ep32_selection(backend, monkeypatch, board, world, capacity, local, hosts, expected):
+    from deep_ep import _machine
+    from deep_ep_experimental.megamoe import backend as selector
+
+    monkeypatch.setattr(_machine, "physical_device", lambda: 0)
+    monkeypatch.setattr(_machine, "board_id", lambda _: board)
+    def gather(dest, value, **kwargs):
+        dest[:] = [value] * world if isinstance(value, tuple) else hosts
+    monkeypatch.setattr(backend.dist, "all_gather_object", gather)
+    assert selector.select_backend(backend.group_type(world), capacity, local) == expected
+
+
 def urma_buffer(backend, monkeypatch, *, shared=0):
     from deep_ep_experimental.megamoe import backend as selector
 
-    monkeypatch.setattr(selector, "select_backend", lambda group: "urma")
+    monkeypatch.setattr(selector, "select_backend", lambda group, *args: "urma")
     # Also cover a module-level imported selector without coupling the test to
     # whether api.py imports the helper locally or at module initialization.
-    monkeypatch.setattr(api, "select_backend", lambda group: "urma", raising=False)
+    monkeypatch.setattr(api, "select_backend", lambda group, *args: "urma", raising=False)
     b = api.SymmBuffer(backend.group_type(16), 32, 2048, 2, 256, 256, num_shared_experts=shared)
     b.topk_idx.data[:] = [0, 1]
     b.topk_weights.data[:] = [0.4, 0.6]

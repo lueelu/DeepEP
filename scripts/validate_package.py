@@ -71,6 +71,7 @@ def inspect_wheel(path):
         if beta:
             required = {
                 "deep_ep_experimental/megamoe/api.py",
+                "deep_ep_experimental/megamoe/weights.py",
                 "deep_ep_experimental/megamoe/benchmark.py",
                 "deep_ep_experimental/megamoe/configs/smoke.json",
             }
@@ -82,6 +83,8 @@ def inspect_wheel(path):
             # prebuilt device libraries.
             kernel_required = {
                 "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe/mega_moe_entry.hpp",
+                "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe_ep32/stage/mega_moe_hierarchical_dispatch.hpp",
+                "deep_ep/_kernel_src/megamoe/mte/kernels/megamoe_combine_config.hpp",
                 "deep_ep/_kernel_src/megamoe/urma/kernels/mega_moe_urma/mega_moe_urma_entry.hpp",
                 "deep_ep/_kernel_src/megamoe/catlass/include/catlass/catlass.hpp",
             }
@@ -91,7 +94,8 @@ def inspect_wheel(path):
                 n
                 for n in names
                 if n.startswith("deep_ep_experimental/megamoe/")
-                and (n.endswith("libmegamoe_kernel.so") or n.endswith("libmegamoe_urma_kernel.so"))
+                and (n.endswith(("libmegamoe_kernel.so", "libmegamoe_urma_kernel.so", "libmegamoe_ep32_kernel.so"))
+                     or ("/_ep32_C." in n and n.endswith(".so")))
             ]
             if stale:
                 raise RuntimeError("Wheel carries a prebuilt MegaMoE device library; rebuild the package")
@@ -369,7 +373,7 @@ def main():
         probe_beta = (
             "import pathlib,sys; from deep_ep_experimental.megamoe.api import _extension; "
             "m=_extension(); assert pathlib.Path(m.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()); "
-            "assert callable(m.buffer_size) and callable(m.init_megamoe_jit) and m.api_protocol == 11; "
+            "assert callable(m.buffer_size) and callable(m.init_megamoe_jit) and m.api_protocol == 19; "
             "assert pathlib.Path(m.__file__).parent.parent.parent.joinpath('deep_ep/_kernel_src/megamoe').is_dir(); "
             "print('Installed MegaMoE extension loaded; no device call')"
         )

@@ -24,6 +24,11 @@ namespace MegaMoeEntry {
 // Runtime argument block of the SuperKernel sub-entry. One field per explicit
 // kernel parameter and in the same order, so the bind record and the ordinary
 // launch share one ABI.
+#ifdef DEEPEP_MEGAMOE_ROCE
+static_assert(sizeof(MegaMoeTilingData) == 368U);
+#else
+static_assert(sizeof(MegaMoeTilingData) == 224U);
+#endif
 struct MegaMoeArgs {
     __gm__ uint8_t* context;
     __gm__ uint8_t* x;
@@ -45,9 +50,9 @@ struct MegaMoeArgs {
     MegaMoeTilingData tiling;
     uint64_t ffts;
 };
-static_assert(sizeof(MegaMoeArgs) == 368U, "MegaMoE SuperKernel argument view must match the global ABI");
+static_assert(sizeof(MegaMoeArgs) == 144U + sizeof(MegaMoeTilingData), "MegaMoE SuperKernel argument view must match the global ABI");
 static_assert(offsetof(MegaMoeArgs, tiling) == 136U, "MegaMoE tiling slot offset");
-static_assert(offsetof(MegaMoeArgs, ffts) == 360U, "MegaMoE ffts slot offset");
+static_assert(offsetof(MegaMoeArgs, ffts) == 136U + sizeof(MegaMoeTilingData), "MegaMoE ffts slot offset");
 
 #if defined(__NPU_DEVICE__)
 using namespace AscendC;

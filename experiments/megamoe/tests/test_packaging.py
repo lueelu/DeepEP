@@ -56,12 +56,15 @@ def wheel(tmp_path, enabled, payload, ep_gmm_fused=False):
         for name in (
             "api.py",
             "benchmark.py",
+            "weights.py",
             "configs/smoke.json",
             "_C.fake.so",
         ):
             entries["deep_ep_experimental/megamoe/" + name] = b"fixture"
         for name in (
             "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe/mega_moe_entry.hpp",
+            "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe_ep32/stage/mega_moe_hierarchical_dispatch.hpp",
+            "deep_ep/_kernel_src/megamoe/mte/kernels/megamoe_combine_config.hpp",
             "deep_ep/_kernel_src/megamoe/urma/kernels/mega_moe_urma/mega_moe_urma_entry.hpp",
             "deep_ep/_kernel_src/megamoe/catlass/include/catlass/catlass.hpp",
         ):
