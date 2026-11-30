@@ -446,6 +446,7 @@ struct ReceiverDeviceIo {
     int32_t tailReady=-1,tailConsumed=-1;bool tailPending=false;
     int32_t loadReady[u::kReceiverLoadChannels]={};
     uint32_t loadOwner[u::kReceiverLoadChannels]={};
+    bool llCountsPending=false;
     __aicore__ inline void Init() {
         for(uint32_t group=0U;group<u::kReceiverGroups;++group)
             ids[group]=pipe->AllocEventID<AscendC::HardEvent::MTE3_MTE2>();
@@ -470,8 +471,20 @@ struct ReceiverDeviceIo {
     __aicore__ inline void Read(uint64_t address,uint32_t offset,uint32_t bytes) { ReadGm(address,workspace[offset],bytes); }
     __aicore__ inline void ReadVector(uint64_t address,uint32_t offset,uint32_t bytes) { ReadGmVector(address,workspace[offset],bytes); }
     __aicore__ inline void Write(uint64_t address,uint32_t offset,uint32_t bytes) {
-        if (address == uint64_t(ctx->view.local_ptr()) + mem->descriptor) EmitLlCounts();
-        else WriteGm(address,workspace[offset],bytes);
+        if (address == uint64_t(ctx->view.local_ptr()) + mem->descriptor) {
+            // Product statistics are not consumed by the receiver pipeline.
+            llCountsPending=true;
+            return;
+        }
+        WriteGm(address,workspace[offset],bytes);
+        if (llCountsPending && address == uint64_t(ctx->view.local_ptr()) +
+                mem->plan + u::kDenseGlobalReady) {
+            // WriteGm drains MTE3: all receiver bases and GlobalReady are visible
+            // before the Scalar conversion. This core has not begun payload IO;
+            // its conversion scratch remains disjoint from the live directory.
+            llCountsPending=false;
+            EmitLlCounts();
+        }
     }
     // Convert the original vector planner's counts/exclusive prefixes to LL's
     // inclusive expert/source prefix. No independent Count exchange or plan.

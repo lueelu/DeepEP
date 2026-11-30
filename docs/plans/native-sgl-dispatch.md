@@ -23,3 +23,20 @@ Local: production bank/staging layout tests plus the imported P6 CPU wire/queue 
 Initial hardware gate: EP32 BS32/MaxBS32 H3584 E384 K8 FP8, Dispatch-only, fixed route, clock-align off. Build the exact candidate, check outputs/counts, then collect10 warmups and100 profiler iterations with the last50 per rank (1600 samples). Compare with the unmodified native base using identical configuration and routing; record SDK and loaded artifact identities. Do not compare this limited output test with the older complete metadata oracle.
 
 Inherited limitations: variable routes/packet shapes can alias stale payload bytes with packet-tail flags; extra banks or epoch hashing alone do not prove correctness. Combine metadata is not emitted. No full variable-route or Combine acceptance is claimed. Device compilation and EP32 measurements remain pending at this commit.
+
+## Count publication scheduling experiment
+
+The next candidate defers `EmitLlCounts` until the owner's `GlobalReady` write has
+completed MTE3. Group prefixes and bases retain their original publication order.
+Other receiver cores can consume their dense plans and move payload while core40
+converts the same GM count/prefix tables to product outputs. The owner performs
+this conversion before its own payload IO starts; the existing conversion
+scratch and live receiver directory retain their previous lifetimes. No queue,
+wire, packet-tail, arithmetic or output-format changes are included.
+
+Host scheduling regression checks execute the production `ReceiverDeviceIo::Write`
+method against an IO recorder: no conversion at the descriptor or unrelated ready
+writes, one conversion after GlobalReady, and repeated calls do not duplicate it.
+Device MTE visibility, actual output equivalence and performance still require
+EP32 verification. Compare to2609f15 with the same fixed inputs and graph clock
+configuration; do not infer a gain from host tests.
