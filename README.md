@@ -5,33 +5,25 @@ Modified by Joyce_An 2026
 
 # DeepEP
 
----
-
 简体中文 | [English](readme_en.md)
 
 **DeepEP 昇腾版本**（`Ascend/DeepEP`）是面向 Ascend NPU 混合专家模型（Mixture-of-Experts，MoE）推理与训练的专家并行（Expert Parallelism，EP）通信库，提供高吞吐 **Prefill**、低时延 **Decode** 通信，以及用于融合专家通信与计算的实验性 **MegaMoE** 算子。
 
-支持 Mesh+PCIe、Mesh+Clos 和 Global Clos 三种拓扑入口，共用 CANN SHMEM。
-自动识别、手动选择及使用方式见 [机型后端说明](docs/machine_backends.md)。
-以下 HT/LL/MegaMoE 描述对应 Mesh+Clos 路径。
-
 ## 最新进展
 
----
-
-**DeepEP V2 昇腾版。** Prefill 与 Decode 共用 `deep_ep.ElasticBuffer` 接口，通过 `dispatch()` 和 `combine()` 完成 token 分发与结果归并。
+**DeepEP [v1.0.0](https://github.com/lueelu/DeepEP/releases#release-1.0.0) 正式发布。** 本版面向 Ascend 950，提供 MoE 推理与训练所需的专家并行通信，支持源码构建和 `ascend-deepep` wheel 安装。 [快速开始](#快速开始)
 
 ### 新增特性
 
-- **高吞吐 Prefill：** 基于 URMA 的 dispatch/combine，集成 notify 与 Server 级 token 去重，支持 EP32/64/128/256；具体支持范围见 [Elastic 文档](docs/elastic.md)。
-- **低时延 Decode：** 通过同一 V2 接口提供小批量 dispatch/combine，覆盖 EP64/128。
-- **MegaMoE Prefill（实验性）：** W4A8 通信与专家计算融合，覆盖 EP32/64/128。
-- **MegaMoE Decode（实验性）：** 小批量 W4A8 融合推理，覆盖 EP64/128，与 Prefill 共用同一个 MegaMoE 前向入口。
-- **MegaMoE BF16 推理与训练（实验性）：** Ascend950 上的推理和训练共用 BF16 前向接口，训练支持 PyTorch autograd。
+- **支持 DeepEP V1 和 V2 接口。**
+- **V1、V2接口支持按机型选择后端。**
+- **Atlas 950 SuperPoD上支持高吞吐 Prefill 和低时延 Decode 共用的 V2 dispatch/combine 接口。**
+- **支持 MegaMoE（实验性）。**
+- **支持通算融合算子 `alltoallv_gmm` 和 `gmm_alltoallv`（实验性）。**
 
 ### 架构
 
-DeepEP V2 提供 token 分发与归并接口。MegaMoE 将分发、专家计算和归并融合在同一次前向调用中，并为 BF16 训练提供反向算子。
+DeepEP 的公开接口按机型选择通信后端。下图展示核心 EP 接口、实验性 MegaMoE 接口，以及它们使用的运行时、算子和通信组件。
 
 <p align="center">
   <a href="figures/architecture.svg">
@@ -42,66 +34,217 @@ DeepEP V2 提供 token 分发与归并接口。MegaMoE 将分发、专家计算�
 ```text
 DeepEP/
 ├── deep_ep/
-│   ├── buffers/             # Python 接口
+│   ├── backends/            # 机型后端和 Direct 公共实现
+│   ├── buffers/             # V2 公开入口与 V1 兼容导入
 │   └── utils/               # 事件与公共工具
+├── ascend_deepep/           # 旧版 Python 导入兼容层
 ├── csrc/
-│   ├── bindings/            # Python/C++ 绑定
-│   ├── runtime/             # 通信资源与生命周期
-│   ├── ops/                 # Host 校验与算子启动
-│   └── kernels/             # Ascend C 通信算子
+│   ├── bindings/            # mesh_clos Python/C++ 绑定
+│   ├── direct/              # 全 Clos 与 Atlas 350 共用的原生实现
+│   ├── runtime/             # mesh_clos 通信资源与生命周期
+│   ├── ops/                 # mesh_clos Host 校验与算子启动
+│   └── kernels/             # mesh_clos Ascend C 通信算子
 ├── experiments/
 │   ├── megamoe/             # MegaMoE 量化推理、BF16 推理与训练
-│   └── ep_gmm_fused/        # 通信与矩阵乘融合算子
+│   └── ep_gmm_fused/        # 通信与分组矩阵乘融合算子
 ├── cmake/                   # 构建与安装
 ├── third-party/             # 依赖组件
 ├── configs/                 # 部署与执行配置
+├── scripts/                 # SDK 准备、机型检查与打包验证
 ├── tests/                   # 正确性与回归测试
 ├── benchmarks/              # 性能测试
-├── examples/                # 集成示例
 ├── docs/                    # 详细文档
 └── figures/                 # 架构与性能图
 ```
 
-模块职责见[架构文档](docs/architecture.md)。
+[架构说明](docs/architecture.md) · [文档导航](docs/README.md) · [贡献指南](CONTRIBUTING.md)
+
+## 支持的硬件与组网
+
+| 硬件或部署 | 支持的通信接口 | 详细指南 |
+| --- | --- | --- |
+| Atlas 950 SuperPoD（华为云 A5 1D PoD） | V2 `ElasticBuffer` 高吞吐和低时延 dispatch/combine | [A5 1D PoD](docs/machine_backends.md#atlas-950-superpod华为云-a5-1d-pod) |
+| 灵衢全 Clos 组网 | V1 `Buffer`、V2 `ElasticBuffer` 的 dispatch/combine | [全 Clos](docs/machine_backends.md#灵衢全-clos-组网) |
+| Atlas 350 加速卡（昇腾 950PR，四卡灵衢互联） | 单机 V1 `Buffer`、V2 `ElasticBuffer` 的 dispatch/combine | [Atlas 350](docs/machine_backends.md#atlas-350-加速卡) |
+
+## Atlas 950 SuperPoD
+
+### 支持功能
+
+V2 `ElasticBuffer` 提供高吞吐（HT）Prefill 和低时延（LL）Decode。V1 `Buffer` 提供工作区、通信流、事件和销毁等资源接口，V1 的 `get_dispatch_layout()`、`dispatch()` 和 `combine()` 尚未实现。 [API 指南](docs/api.md)
+
+MegaMoE 是可选实验组件，支持 W4A8/W8A8 量化推理及 BF16 推理与训练，构建和完整示例见 [MegaMoE 文档](experiments/megamoe/README.md)。
+
+### 最小运行示例
+
+#### 高吞吐 Prefill
+
+单机 EP8。在[共用脚本](#示例启动与清理)中填入以下代码。每个 rank 有一个专家，示例以恒等变换代替专家计算，并在 Combine 前应用一次路由权重。HT 使用展开布局，结果按专家分行。
+
+```python
+tokens, hidden = 64, 7168
+x = torch.full((tokens, hidden), float(rank + 1), dtype=torch.bfloat16, device=device)
+topk_idx = torch.full((tokens, 1), (rank + 1) % ep_size, dtype=torch.int64, device=device)
+topk_weights = torch.ones((tokens, 1), dtype=torch.float32, device=device)
+
+buffer = ElasticBuffer(
+    group=ep_group, machine_type="mesh_clos",
+    num_max_tokens_per_rank=257, hidden=hidden, num_topk=1,
+    explicitly_destroy=True,
+)
+recv_x, _, recv_weights, handle, _ = buffer.dispatch(
+    x, topk_idx=topk_idx, topk_weights=topk_weights,
+    num_experts=ep_size, do_expand=True,
+)
+expert_out = (recv_x * recv_weights[:, None]).to(torch.bfloat16).contiguous()
+out, _, _ = buffer.combine(expert_out, handle)
+torch.testing.assert_close(out, x)
+```
+
+HT 训练可用前向 handle 接通手动反向通信。 [前向与反向通信](docs/elastic.md#前向与反向通信)
+
+#### 低时延 Decode
+
+两机各 8 卡组成 EP16。单独运行此示例，每个 rank 的 token 上限为 32。`do_cpu_sync=True` 配合 EP 进程组获取精确接收行数。专家输出保持未乘权，LL Combine 从 handle 读取路由权重。
+
+```python
+tokens, hidden = 32, 7168
+x = torch.full((tokens, hidden), float(rank + 1), dtype=torch.bfloat16, device=device)
+topk_idx = torch.full((tokens, 1), (rank + 1) % ep_size, dtype=torch.int64, device=device)
+topk_weights = torch.ones((tokens, 1), dtype=torch.float32, device=device)
+
+buffer = ElasticBuffer(
+    group=ep_group, machine_type="mesh_clos", num_bytes=8 << 30,
+    num_max_tokens_per_rank=tokens, hidden=hidden, num_topk=1,
+    explicitly_destroy=True,
+)
+recv_x, _, _, handle, _ = buffer.dispatch(
+    x, topk_idx=topk_idx, topk_weights=topk_weights,
+    num_experts=ep_size, do_cpu_sync=True,
+)
+assert handle.is_low_latency
+expert_out = recv_x * 2
+out, _, _ = buffer.combine(expert_out, handle)
+torch.testing.assert_close(out, x * 2)
+```
+
+### 使用约束
+
+- HT 支持 BF16/FP8 Dispatch。显式 `do_expand=True` 使用每个有效专家槽位一行的展开布局。fresh dispatch 读取计数，cached dispatch 按原 handle 复用路由。
+- LL 路径由容量上限 `M`、实际 token 数 `B`、EP 规模、dtype、权重和调用选项共同决定。选择 LL 时须满足 `0 < B ≤ M ≤ 256`，且 Buffer 工作区恰好为 8 GiB。`M ≤ 32` 使用无 server 去重路径，`32 < M ≤ 256` 使用 server 去重路径。大小提示计算的是 HT 容量。LL 使用默认流选项，支持用同一个 handle 重复 Combine。
+- 按物理互联域安排连续的 8 个 EP rank。工作区默认使用 1 GiB 大页。 [布局、权重和 shape 限制](docs/elastic.md) · [大页设置](docs/machine_backends.md#atlas-950-superpod华为云-a5-1d-pod)
+
+### 对应测试
+
+HT 运行 `tests/elastic/test_dispatch.py`、`test_combine.py`，随机路由和 peer-table 检查也在 HT 下。LL 运行 `tests/elastic/test_ep_low_latency.py`。 [HT 测试](tests/README.md#ht-单机测试) · [LL 测试](tests/README.md#ll-正确性与性能)
+
+## 灵衢全 Clos 组网
+
+### 支持功能
+
+V1 与 V2 均提供 dispatch/combine，支持 fresh 和 cached dispatch、BF16/FP8 Dispatch。V2 可分别配置 UDMA Combine 通信和末端归约的核数。 [V1 入口](docs/machine_backends.md#全-clos-v1-入口)
+
+### 最小运行示例
+
+单机 EP8，使用 BF16、`do_expand=False`。每个 rank 有一个专家，用乘 2 代替专家计算。fresh dispatch 返回 handle，随后复用它发送新输入。将下面代码放进[共用脚本](#示例启动与清理)。
+
+```python
+tokens, hidden = 128, 6144
+x = torch.full((tokens, hidden), float(rank + 1), dtype=torch.bfloat16, device=device)
+topk_idx = torch.full((tokens, 1), (rank + 1) % ep_size, dtype=torch.int64, device=device)
+
+buffer = ElasticBuffer(
+    group=ep_group, machine_type="global_clos",
+    num_max_tokens_per_rank=tokens, hidden=hidden, num_topk=1,
+    explicitly_destroy=True,
+)
+recv_x, _, _, handle, _ = buffer.dispatch(
+    x, topk_idx=topk_idx, num_experts=ep_size, num_sms=8, do_expand=False,
+)
+expert_out = recv_x * 2
+out, _, _ = buffer.combine(expert_out, handle, combine_num_sms=8, reduce_num_sms=48)
+torch.testing.assert_close(out, x * 2)
+
+next_x = x + 1
+cached_x, _, _, _, _ = buffer.dispatch(next_x, handle=handle, do_expand=False)
+next_out, _, _ = buffer.combine(cached_x * 2, handle, combine_num_sms=8, reduce_num_sms=48)
+torch.testing.assert_close(next_out, next_x * 2)
+```
+
+### 使用约束
+
+不展开时，每个源 token 发往同一目标 rank 的数据合并为一行。本例每个 token 只路由到一个专家。集成多个本地专家时，需根据接收索引与权重在本 rank 生成对应的专家结果，保持 Combine 所需的行布局。
+
+fresh dispatch 的 `num_sms=8` 存入 `handle.num_sms`。cached dispatch 和 Combine 的 `num_sms=0` 都沿用该值，显式传入时须与 handle 一致。`combine_num_sms=8` 与 `reduce_num_sms=48` 分别影响 UDMA 通信 kernel 和最终归约 kernel。各值为 0 时沿用解析后的 `num_sms`。 [核数规则](docs/elastic.md#global-clos-v2-的独立-combine--reduce-核数)
+
+SHMEM 初始化超时、融合和大页的默认值见 [Direct 初始化参数](docs/machine_backends.md#direct-初始化参数)。
+
+### 对应测试
+
+单机用 `tests/clos/source/test_v1_v2_shared_backend.py` 验证公开 V1/V2 接口。单机和多机带宽入口为 `benchmarks/clos/bench_v1_bandwidth.py` 与 `bench_v2_bandwidth.py`。 [全 Clos 测试命令](tests/README.md#灵衢全-clos-组网)
+
+## Atlas 350 加速卡
+
+### 支持功能
+
+V1 `Buffer` 和 V2 `ElasticBuffer` 提供同机 dispatch/combine。当前 DeepEP 的 `mesh_pcie` 后端只支持同机 MTE 通信，跨机 RDMA 路径未实现。
+
+### 最小运行示例
+
+单机 EP4。在[共用脚本](#示例启动与清理)中使用以下 V2 调用。每个 rank 有一个专家，乘 2 代表专家计算。
+
+```python
+assert ep_size == 4
+tokens, hidden = 64, 6144
+x = torch.full((tokens, hidden), float(rank + 1), dtype=torch.bfloat16, device=device)
+topk_idx = torch.full((tokens, 1), (rank + 1) % ep_size, dtype=torch.int64, device=device)
+
+buffer = ElasticBuffer(
+    group=ep_group, machine_type="mesh_pcie",
+    num_max_tokens_per_rank=tokens, hidden=hidden, num_topk=1,
+    explicitly_destroy=True,
+)
+recv_x, _, _, handle, _ = buffer.dispatch(
+    x, topk_idx=topk_idx, num_experts=ep_size, num_sms=8, do_expand=False,
+)
+out, _, _ = buffer.combine(recv_x * 2, handle)
+torch.testing.assert_close(out, x * 2)
+```
+
+### 使用约束
+
+传入同一主机上的 EP 进程组或 MPI communicator。构造期核对组内 Linux boot ID，并在 SHMEM 初始化后检查 peer 的 metadata 和 workspace 映射范围，全部通过才启动通信。MTE 的 Combine 与归约沿用 dispatch 的核数。 [同机与映射检查](docs/machine_backends.md#atlas-350-加速卡)
+
+### 对应测试
+
+当前入口包含机型识别、同机约束和 MTE 映射检查。共享 Direct MTE 用例覆盖公共实现，Atlas 350 公开入口仍缺专用设备验收用例。 [Atlas 350 测试范围](tests/README.md#atlas-350-加速卡)
 
 ## 快速开始
-
----
 
 ### 环境要求
 
 | 组件 | 要求 |
 | --- | --- |
-| 平台 | Linux、Ascend950、CANN 9.2.0（此版本包含达成极致性能所需的配置，该版本计划于10.15发布） |
+| 平台 | Linux、Ascend 950、兼容的 CANN 9.2.0 构建及配套 950 ops 算子包 |
 | Python | ≥ 3.11 |
 | 构建工具 | C++17、CMake ≥ 3.20、Make 或 Ninja、Ascend C/Bisheng |
-| 驱动和固件 | 请配套使用华为发布的Q3 HDK版本，此版本包含达成极致性能所需的配置，该版本计划于10.15发布 |
+| 驱动和固件 | 请配套使用华为发布的 Q3 HDK 版本，此版本包含达成极致性能所需的配置 |
 | 框架 | PyTorch 与 `torch_npu` |
-| 通信 | [dependencies.lock.json](dependencies.lock.json) 固定版本的 SHMEM；URMA 运行时 |
+| 通信 | [dependencies.lock.json](dependencies.lock.json) 固定版本的 SHMEM，以及 URMA 运行时 |
 | MegaMoE | CATLASS、SHMEM，依赖版本见 [MegaMoE 使用说明](experiments/megamoe/README.md) |
 
-### 安装 SHMEM 依赖
+### 安装
 
-源码构建时按照[构建指南](docs/build.md)准备 SHMEM SDK，并加载 CANN 环境：
+[构建指南](docs/build.md)
+
+#### 方式一：源码构建
+
+加载 CANN 环境并选择已准备好的 SHMEM SDK。
 
 ```bash
 source /path/to/ascend-toolkit/set_env.sh
 export SHMEM_ROOT=/path/to/shmem-sdk
 ```
-
-wheel 包含构建所用的 SHMEM 运行库。安装后只需加载匹配的 CANN 环境，
-无需设置 `SHMEM_ROOT` 或手动添加 SHMEM 的 `LD_LIBRARY_PATH`；`SHMEM_ROOT` 仅用于选择构建 SDK。
-
-### 开发
-
-```bash
-python -m pip install -r requirements-dev.txt
-python -m pytest tests/elastic/test_dispatch.py tests/elastic/test_combine.py -q
-```
-
-贡献要求见 [CONTRIBUTING.md](CONTRIBUTING.md)，NPU 测试命令见[测试说明](tests/README.md)。
-
-### 安装
 
 ```bash
 git clone https://github.com/lueelu/DeepEP.git
@@ -111,219 +254,70 @@ python -m pip install -r requirements-build.txt
 python -m pip install -v --no-build-isolation --no-deps .
 ```
 
-发行包名为 `ascend-deepep`，Python 导入名为 `deep_ep`。Wheel 打包和多机安装见[构建指南](docs/build.md)。
+#### 方式二：从 PyPI 安装 wheel
 
-### 安装 MegaMoE
+激活目标 Python 环境并加载匹配的 CANN 环境，然后运行以下命令。
+
+```bash
+pip install ascend-deepep
+```
+
+wheel 自带 SHMEM 运行库。安装后在 Python 中使用 `import deep_ep`。
+
+#### 构建 MegaMoE（可选）
 
 在匹配 Torch/torch_npu 的环境中加载 CANN 9.2.0 后运行：
 
-```bash
 bash experiments/megamoe/scripts/build.sh
-```
+脚本准备依赖并安装包含 W4A8、W8A8、BF16 和 Timer 支持的 MegaMoE wheel。再次构建时会复用已校验的 SHMEM。手动构建时设置 DEEPEP_BUILD_MEGAMOE=ON，多机配置和验证步骤见 MegaMoE 使用说明。
 
-脚本准备依赖并安装包含 W4A8、W8A8、BF16 和 Timer 支持的 MegaMoE wheel。再次构建时会复用已校验的 SHMEM。手动构建时设置 `DEEPEP_BUILD_MEGAMOE=ON`，多机配置和验证步骤见 [MegaMoE 使用说明](experiments/megamoe/README.md)。
+### 机型探测
 
-## 接口与示例
+运行前用 `scripts/check_machine.py` 核对各节点的物理 NPU chip ID 和自动识别结果。创建 Buffer 时可使用 `machine_type="auto"`，或显式指定已确认的后端。构造后查看 `buffer.machine_type` 和 `buffer.machine_selection`。 [检测命令与回退条件](docs/machine_backends.md#运行前检查机型)
 
----
+### 示例启动与清理
 
-| 场景 | 接口 |
-| --- | --- |
-| DeepEP Prefill / Decode | `deep_ep.ElasticBuffer.dispatch()` / `combine()` |
-| MegaMoE Prefill / Decode（实验性） | `deep_ep_experimental.megamoe.fp8_fp4_mega_moe()` |
-| MegaMoE BF16 推理与训练（实验性） | `deep_ep_experimental.megamoe.bf16_mega_moe()` |
-
-### Buffer 初始化
-
-Prefill 与 Decode 共用 `ElasticBuffer.dispatch()` / `combine()`。在支持的配置下，`num_max_tokens_per_rank ≤ 256` 适用低时延，其余配置使用高吞吐。该参数是每 rank 的 token 容量上限，不是本次实际 token 数。
-
-以下 `ElasticBuffer` 的 BF16 示例假定已设置 NPU、SHMEM endpoint 和 EP 进程组 `ep_group`。模型提供当前 NPU 上的 `x [T,H]`（BF16）、`topk_idx [T,K]`（INT64）和 `topk_weights [T,K]`（FP32）。各 rank 的 T/H/K 相同，且 `T ≤ max_tokens_per_rank`、专家数可被 EP size 整除。高吞吐支持 `0 < H ≤ 7168`，BF16 的 H 为 16 的倍数，FP8 的 H 为 128 的倍数，1≤K≤16。
-
-低时延使用 8 GiB 工作区，高吞吐由 Buffer 自动估算容量。
-
-```python
-from deep_ep import ElasticBuffer
-
-max_tokens_per_rank = 256
-num_experts = 384
-hidden = x.shape[1]
-num_topk = topk_idx.shape[1]
-
-buffer = ElasticBuffer(
-    group=ep_group,
-    num_bytes=(8 << 30) if max_tokens_per_rank <= 256 else None,
-    num_max_tokens_per_rank=max_tokens_per_rank,
-    hidden=hidden,
-    num_topk=num_topk,
-    explicitly_destroy=True,
-)
-```
-
-各 rank 使用相同配置，并在迭代间复用 Buffer。推理只执行前向，反向示例用于高吞吐训练；完整支持范围见 [Elastic 文档](docs/elastic.md)。
-
-### Dispatch/Combine 示例
-
-前向为 Dispatch → 专家计算并乘权 → Combine；反向为 Dispatch → 专家反向 → Combine。Combine 和反向调用均传入对应前向 Dispatch 返回的 handle。
-
-下面四个示例函数封装通信调用和结果等待，专家计算及梯度计算由模型负责。通信输入需连续且不带梯度。
-
-```python
-def dispatch_forward(x, topk_idx, topk_weights):
-    recv_x, _, recv_weights, handle, event = buffer.dispatch(
-        x.detach().contiguous(),
-        topk_idx=topk_idx.contiguous(),
-        topk_weights=topk_weights.detach().contiguous(),
-        num_experts=num_experts,
-        do_expand=True,
-    )
-    event.current_stream_wait()
-    return recv_x, recv_weights, handle
-
-
-def dispatch_backward(grad_recv_x, grad_recv_weights, handle):
-    grad_x, grad_weights, event = buffer.combine(
-        grad_recv_x.detach().contiguous(),
-        handle,
-        topk_weights=grad_recv_weights.detach().contiguous(),
-    )
-    event.current_stream_wait()
-    return grad_x, grad_weights
-
-
-def combine_forward(expert_out, handle):
-    out, _, event = buffer.combine(expert_out.detach().contiguous(), handle)
-    event.current_stream_wait()
-    return out
-
-
-def combine_backward(grad_out, handle):
-    grad_expert_out, _, _, _, event = buffer.dispatch(grad_out.detach().contiguous(), handle=handle)
-    event.current_stream_wait()
-    return grad_expert_out
-```
-
-`local_experts_forward/backward` 由模型提供，不是 DeepEP 接口。前向完成专家 FFN 并应用一次 `recv_weights`，返回保持接收行顺序的 BF16 输出及反向所需的 `expert_ctx`。反向负责专家参数梯度，并返回与 `recv_x`、`recv_weights` 同 shape 的 BF16 输入梯度和 FP32 权重梯度。
-
-```python
-# 前向：训练和推理共用调用方式。
-recv_x, recv_weights, handle = dispatch_forward(x, topk_idx, topk_weights)
-expert_out, expert_ctx = local_experts_forward(recv_x, recv_weights, handle)
-out = combine_forward(expert_out, handle)
-```
-
-训练时，在模型反向传播中调用：
-
-```python
-# grad_out 由模型反向传播传入，与 out 同 shape，使用 BF16。
-grad_expert_out = combine_backward(grad_out, handle)
-grad_recv_x, grad_recv_weights = local_experts_backward(grad_expert_out, expert_ctx)
-grad_x, grad_topk_weights = dispatch_backward(grad_recv_x, grad_recv_weights, handle)
-```
-
-模型将 `grad_x`、`grad_topk_weights` 分别接回输入网络和 router；推理只执行前向部分。
-
-所有 rank 按相同顺序参与通信，包括没有接收行的 rank；训练时保留 handle 到反向结束。所有迭代完成后，各 rank 同序调用 `buffer.destroy()`，再释放 EP 进程组。FP8、异步和 handle 复用见 [Elastic 文档](docs/elastic.md)与 [API 文档](docs/api.md)。
-
-### MegaMoE 量化推理示例
-
-MegaMoE 将 token 分发、两次专家矩阵计算、SwiGLU、量化和结果归并融合为一次前向调用。Prefill 与 Decode 共用以下接口。
-
-下面展示 FP8 输入、FP4 权重、每卡 1 个共享专家的集成流程。通过 `torchrun` 启动，所有 rank 设置相同的 `DEEPEP_SHMEM_ENDPOINT=tcp://<主节点IPv4>:<空闲端口>`，端口与 `MASTER_PORT` 分开。
-模型需提供当前 NPU 上的 `x_fp8`、`x_sf`、`topk_idx`、`topk_weights`，以及原始 ND 布局的路由和共享专家 `(weight, scale)` 权重对；形状与类型见 [MegaMoE 输入和权重布局](experiments/megamoe/README.md)。
+把以下初始化、所选场景的代码及末尾清理依次保存到同一个 `demo.py`。示例用 Gloo 协调 EP rank，payload 走对应的 SHMEM 通信后端。
 
 ```python
 import os
+
 import torch
-import torch_npu  # 注册 NPU 后端
-from deep_ep_experimental.megamoe import (
-    StoreGroup, SymmBuffer, fp8_fp4_mega_moe, transform_weights_for_mega_moe,
-)
+import torch.distributed as dist
+import torch_npu
+from deep_ep import ElasticBuffer
 
-torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
-group = StoreGroup.from_env()
-try:
-    # 初始化一次：384 个路由专家，每卡额外 1 个共享专家。
-    buffer = SymmBuffer(
-        group, num_experts=384, num_max_tokens_per_rank=4096,
-        num_topk=6, hidden=7168, intermediate_hidden=3072,
-        num_shared_experts=1, mma_type="fp8xfp4",
-        ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
-    )
-    w1, w2 = transform_weights_for_mega_moe(l1_weights, l2_weights)
-    shared_w1, shared_w2 = transform_weights_for_mega_moe(
-        shared_l1_weights, shared_l2_weights, shared=True,
-    )
-
-    # 每次调用前填入输入：各 rank 的 num_tokens 相同，且不超过预分配上限。
-    num_tokens = x_fp8.shape[0]
-    buffer.x[:num_tokens].copy_(x_fp8)                 # FP8 E4M3 [B, H]
-    buffer.x_sf[:num_tokens].copy_(x_sf)              # E8M0 [B, H / 32]
-    buffer.topk_idx[:num_tokens].copy_(topk_idx)      # int32 [B, K]
-    buffer.topk_weights[:num_tokens].copy_(topk_weights)  # FP32 [B, K]
-    buffer.validate_inputs(num_tokens)  # 输入检查和准备放在性能计时之外。
-    buffer.prepare(num_tokens)
-    y = torch.empty((num_tokens, 7168), dtype=torch.bfloat16, device="npu")
-    fp8_fp4_mega_moe(
-        y, w1, w2, buffer,
-        shared_l1_weights=shared_w1, shared_l2_weights=shared_w2,
-    )  # 结果写入 y，返回 None。
-    torch.npu.synchronize()
-
-    # 可继续复用 buffer 和转换后的权重；所有调用完成后，各 rank 同序释放。
-    group.barrier("before SHMEM teardown")
-    buffer.destroy()
-    group.close()
-except BaseException as error:
-    group.abort(f"MegaMoE: {type(error).__name__}: {error}")
-    raise
+device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
+torch.npu.set_device(device)
+dist.init_process_group("gloo")
+ep_group = dist.group.WORLD
+rank = dist.get_rank(ep_group)
+ep_size = dist.get_world_size(ep_group)
 ```
-
-不使用共享专家时，将 `num_shared_experts` 设为 `0`，省略共享权重的转换及传参。转换后的权重应完整保留并复用。
-包含输入生成和多进程运行步骤的示例见 [example.py](experiments/megamoe/python/deep_ep_experimental/megamoe/example.py)，完整接口约束见 [MegaMoE 文档](experiments/megamoe/README.md)。
-
-Tensor 布局、事件同步及 Buffer 生命周期见 [API 文档](docs/api.md)与 [Elastic 文档](docs/elastic.md)。
-
-### MegaMoE BF16 推理与训练示例
-
-推理和训练都调用 `bf16_mega_moe()`，结果写入 `y`。推理时使用 `need_grad=False`，输入和权重均关闭梯度。训练时设置 `need_grad=True`，并对需要梯度的张量启用 `requires_grad`。
-
-先设置当前 NPU、`DEEPEP_SHMEM_ENDPOINT` 和 EP 进程组 `ep_group`。
 
 ```python
-import torch
-from deep_ep_experimental.megamoe import SymmBuffer, bf16_mega_moe
-
-training = True  # 推理时设为 False。
-buffer = SymmBuffer(
-    ep_group,
-    num_experts=32, num_max_tokens_per_rank=4096, num_topk=6,
-    hidden=7168, intermediate_hidden=3072, mma_type="bf16xbf16",
-    need_grad=training, max_recv_tokens=27648,
-)
-buffer.x, buffer.topk_idx, buffer.topk_weights = x, topk_idx, topk_weights
-y = torch.empty_like(x, requires_grad=False)
-bf16_mega_moe(y, w1, w2, buffer)
-if training:
-    y.backward(grad_y)
+torch.npu.synchronize()
 buffer.destroy()
+dist.destroy_process_group()
 ```
 
-输入布局、接收容量和训练保存模式见 [MegaMoE BF16 使用说明](experiments/megamoe/README.md#bf16前向与训练)。
+在每台主机用 `ASCEND_RT_VISIBLE_DEVICES` 指定分配给作业的 NPU，`LOCAL_RANK` 对应可见列表中的逻辑卡号。单机按场景设置 `NPROC_PER_NODE` 为 8 或 4。运行 `mesh_clos` 时指定本作业独占的 SHMEM endpoint，例如 `export DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:19091`。
 
-### 环境变量
+```bash
+torchrun --standalone --nproc-per-node="$NPROC_PER_NODE" demo.py
+```
 
-| 变量 | 用途 |
-| --- | --- |
-| `DEEPEP_NPU_ARCH` | 构建目标：`Ascend950` |
-| `SHMEM_ROOT` | SHMEM SDK 目录 |
-| `DEEPEP_SHMEM_ENDPOINT` | EP 作业共享初始化 endpoint |
-| `ASCEND_RT_VISIBLE_DEVICES` | 分配给作业的 NPU 设备 |
+LL 示例在两台主机分别设置 `NODE_RANK=0/1`，`MASTER_ADDR` 指向首台可达 IPv4 地址。为作业分配独立的 torchrun 和 SHMEM 端口，并使用已分配的 NPU。
 
-## 网络配置
+```bash
+export DEEPEP_SHMEM_ENDPOINT="tcp://$MASTER_ADDR:19091"
+torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+    --master-addr="$MASTER_ADDR" --master-port=29500 demo.py
+```
 
----
+### 事件与生命周期
 
-同一个 EP 组使用共享的 SHMEM 初始化 endpoint，并配置 rank 与设备的映射。当前实现按连续 8 rank 划分逻辑 Server 进行去重；逻辑 Server 不一定与物理主机一一对应。
+以上示例使用默认流选项，调用返回前为当前计算流建立输出依赖。支持异步的路径在使用 `async_with_compute_stream=True` 后，消费输出的流须通过返回事件建立依赖。`current_stream_wait()` 添加流依赖。所有 rank 按相同顺序调用和销毁 Buffer，handle 交回原 Buffer 使用。作业异常时，由启动器协调结束各 rank。 [事件、资源与异常处理](docs/api.md)
 
 ## 实验性分支
 
