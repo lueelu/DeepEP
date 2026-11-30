@@ -39,10 +39,17 @@ set(beta_include
 # machine-independent; the flags themselves are hashed by DeepJIT separately.
 set(_mega_jit_identity "")
 file(GLOB_RECURSE _mega_jit_own CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/*" "${CMAKE_CURRENT_SOURCE_DIR}/csrc_ep32/*")
-list(APPEND _mega_jit_own "${PROJECT_SOURCE_DIR}/csrc/common/megamoe_combine_config.hpp")
-if(NOT DEFINED DEEPEP_HNS_1825_SGID_INDEX)
-    set(DEEPEP_HNS_1825_SGID_INDEX 1)
+set(_ep32_sgid 1)
+if(DEFINED ENV{DEEPEP_HNS_1825_SGID_INDEX})
+    set(_ep32_sgid "$ENV{DEEPEP_HNS_1825_SGID_INDEX}")
+    if(NOT _ep32_sgid MATCHES "^(0|[1-9][0-9]?[0-9]?)$" OR _ep32_sgid GREATER 127)
+        message(FATAL_ERROR "DEEPEP_HNS_1825_SGID_INDEX must be an integer in [0, 127]")
+    endif()
 endif()
+# The core wheel already records this identity in deep_ep/_build_info.json.
+execute_process(COMMAND "${Python_EXECUTABLE}" -c "from build_support import source_fingerprint; print(source_fingerprint())"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" OUTPUT_VARIABLE _source_sha256
+    OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 file(GLOB_RECURSE _mega_jit_catlass CONFIGURE_DEPENDS
     "${CATLASS_ROOT}/include/*.h" "${CATLASS_ROOT}/include/*.hpp"
     "${CATLASS_ROOT}/examples/common/*.h" "${CATLASS_ROOT}/examples/common/*.hpp")
@@ -70,7 +77,8 @@ set_target_properties(megamoe_ext PROPERTIES OUTPUT_NAME _C CXX_STANDARD 20 CXX_
 target_include_directories(megamoe_ext PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/csrc" ${beta_include} ${TORCH_INCLUDE_DIRS} "${torch_npu_root}/include")
 separate_arguments(torch_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 target_compile_options(megamoe_ext PRIVATE ${torch_flags} -O2 -fstack-protector-strong)
-target_compile_definitions(megamoe_ext PRIVATE CATLASS_ARCH=3510 DEEPEP_EP32_SGID=${DEEPEP_HNS_1825_SGID_INDEX}
+target_compile_definitions(megamoe_ext PRIVATE CATLASS_ARCH=3510 DEEPEP_EP32_SGID=${_ep32_sgid}
+    "DEEPEP_MEGAMOE_SOURCE_SHA256=\"${_source_sha256}\""
     "DEEPEP_MEGAMOE_PI_ON_CHIP=${DEEPEP_SHMEM_HNS_1825_PI_ON_CHIP}"
     "DEEPEP_MEGAMOE_JIT_SIGNATURE=\"${DEEPEP_MEGAMOE_JIT_SIGNATURE}\"")
 if(DEEPEP_MEGAMOE_TIMER)

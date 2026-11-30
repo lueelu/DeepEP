@@ -3,7 +3,7 @@
 
 #include "forward.hpp"
 #include "csrc_ep32/forward.hpp"
-#include "common/megamoe_combine_config.hpp"
+#include "kernels/mega_moe_ep32/common/megamoe_combine_config.hpp"
 #include "jit/mega_moe_jit.hpp"
 #include "shmem.h"
 #include "kernels/mega_moe_common/common/ascend_timer_v2.hpp"
@@ -14,7 +14,11 @@ namespace py = pybind11;
 PYBIND11_MODULE(_C, module)
 {
     using deepep::megamoe::Plan;
-    module.attr("api_protocol") = 19;
+    module.attr("api_protocol") = 11;
+    module.attr("ep32_api_protocol") = 19;
+    module.attr("source_sha256") = DEEPEP_MEGAMOE_SOURCE_SHA256;
+    module.attr("ep32_sgid") = DEEPEP_EP32_SGID;
+    module.attr("ep32_pi_on_chip") = DEEPEP_MEGAMOE_PI_ON_CHIP;
     module.def("_ep32_layout", &deepep::megamoe_ep32::layout);
     module.attr("combine_reduce_version") = deepep::megamoe_config::PROTOCOL;
     module.attr("combine_qps") = deepep::megamoe_config::COMBINE_QPS;

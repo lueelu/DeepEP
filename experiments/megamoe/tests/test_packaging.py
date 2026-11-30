@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from types import ModuleType
 import zipfile
 
 import pytest
@@ -64,7 +65,7 @@ def wheel(tmp_path, enabled, payload, ep_gmm_fused=False):
         for name in (
             "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe/mega_moe_entry.hpp",
             "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe_ep32/stage/mega_moe_hierarchical_dispatch.hpp",
-            "deep_ep/_kernel_src/megamoe/mte/kernels/megamoe_combine_config.hpp",
+            "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe_ep32/common/megamoe_combine_config.hpp",
             "deep_ep/_kernel_src/megamoe/urma/kernels/mega_moe_urma/mega_moe_urma_entry.hpp",
             "deep_ep/_kernel_src/megamoe/catlass/include/catlass/catlass.hpp",
         ):
@@ -102,7 +103,15 @@ def wheel(tmp_path, enabled, payload, ep_gmm_fused=False):
 @pytest.mark.parametrize("enabled,payload", [(False, False), (True, True)])
 def test_wheel_expected_payload(tmp_path, enabled, payload):
     validate = load(ROOT / "scripts/validate_package.py")
-    assert validate.inspect_wheel(wheel(tmp_path, enabled, payload))["megamoe"]["enabled"] == enabled
+    archive = wheel(tmp_path, enabled, payload)
+    assert validate.inspect_wheel(archive)["megamoe"]["enabled"] == enabled
+    if enabled:
+        builder = load(ROOT / "experiments/megamoe/scripts/build.py")
+        builder.check_ep32_wheel(archive)
+        with zipfile.ZipFile(archive, "a") as output:
+            output.writestr("deep_ep_experimental/megamoe/_ep32_C.fake.so", b"stale")
+        with pytest.raises(RuntimeError, match="Stale EP32"):
+            builder.check_ep32_wheel(archive)
 
 
 @pytest.mark.parametrize("megamoe,ep_gmm_fused", [(False, False), (False, True), (True, False), (True, True)])
@@ -111,6 +120,25 @@ def test_wheel_components_are_validated_independently(tmp_path, megamoe, ep_gmm_
     info = validate.inspect_wheel(wheel(tmp_path, megamoe, megamoe, ep_gmm_fused))
     assert info["megamoe"]["enabled"] is megamoe
     assert info["ep_gmm_fused"]["enabled"] is ep_gmm_fused
+
+
+@pytest.mark.parametrize("source,backend,pi", [("local", "HNS_1825", 1), ("other", "HNS_1825", 1),
+                                               ("local", "XSCALE", 1), ("local", "HNS_1825", 0)])
+def test_ep32_transport_matches_core_wheel(tmp_path, monkeypatch, source, backend, pi):
+    import deep_ep
+    from deep_ep_experimental.megamoe.api import _ep32_transport
+
+    monkeypatch.setattr(deep_ep, "__file__", str(tmp_path / "__init__.py"))
+    sdk = {"rdma_backend": backend, "hns_1825_pi_on_chip": pi}
+    (tmp_path / "_build_info.json").write_text(json.dumps({"source_sha256": source, "shmem": {"build": sdk}}))
+    ext = ModuleType("megamoe")
+    ext.source_sha256, ext.ep32_sgid, ext.ep32_pi_on_chip = "local", 3, 1
+    ext.combine_reduce_version, ext.combine_qps, ext.dispatch_qps, ext.dispatch_workers = 5, 24, 8, 14
+    if (source, backend, pi) == ("local", "HNS_1825", 1):
+        assert _ep32_transport(ext) == (5, 24, 8, 14, 3, 1)
+    else:
+        with pytest.raises(RuntimeError, match="matching core"):
+            _ep32_transport(ext)
 
 
 def test_component_switches_preserve_python_packages(tmp_path):
