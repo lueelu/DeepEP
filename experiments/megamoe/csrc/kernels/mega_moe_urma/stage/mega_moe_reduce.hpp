@@ -527,31 +527,36 @@ public:
     }
 
     // Called immediately when a token passes the readiness probe.
+    // Processes all H column slices of this ready token immediately so later slices
+    // overlap with waiting for remaining Combine CVs instead of running serially at tail.
     __aicore__ inline void SubmitToken(uint32_t token)
     {
         using namespace AscendC;
         constexpr uint32_t kPrefetchSlot = TopK >= 2U ? TopK - 2U : 0U;
-        for (uint32_t topk = 0U; topk < TopK; ++topk) {
-            if (submitted_ - consumed_ == Ub::inputs) ConsumeOne();
-            const uint32_t route = token * TopK + topk;
-            const uint32_t slot = submitted_ % Ub::inputs;
-            const auto event = static_cast<TEventID>(slot);
-            const uint64_t row = static_cast<uint64_t>(inverse_.GetValue(route));
-            routes_.SetValue(slot, route);
-            WaitFlag<HardEvent::V_MTE2>(event);
-            DataCopy(inputs_[slot * Ub::hidden], returned_[row * stride_ + column_], columns_);
-            SetFlag<HardEvent::MTE2_V>(event);
-            if constexpr (FuseShared) {
-                if (topk == kPrefetchSlot) {
-                    // Drain any prior token's final topk so sharedInUb_ is free before prefetching.
-                    while (submitted_ - consumed_ >= TopK - 1U) ConsumeOne();
-                    const auto sharedEv = static_cast<TEventID>(Ub::sharedEvent);
-                    WaitFlag<HardEvent::V_MTE2>(sharedEv);
-                    DataCopy(sharedInUb_, sharedOut_[(firstToken_ + token) * stride_ + column_], columns_);
-                    SetFlag<HardEvent::MTE2_V>(sharedEv);
+        for (uint32_t col = 0U, colIdx = 0U; col < S::kHidden; col += Ub::hidden, ++colIdx) {
+            const uint32_t cols = S::kHidden - col < Ub::hidden ? S::kHidden - col : Ub::hidden;
+            for (uint32_t topk = 0U; topk < TopK; ++topk) {
+                if (submitted_ - consumed_ == Ub::inputs) ConsumeOne();
+                const uint32_t route = token * TopK + topk;
+                const uint32_t slot = submitted_ % Ub::inputs;
+                const auto event = static_cast<TEventID>(slot);
+                const uint64_t row = static_cast<uint64_t>(inverse_.GetValue(route));
+                routes_.SetValue(slot, (colIdx << 16U) | route);
+                WaitFlag<HardEvent::V_MTE2>(event);
+                DataCopy(inputs_[slot * Ub::hidden], returned_[row * stride_ + col], cols);
+                SetFlag<HardEvent::MTE2_V>(event);
+                if constexpr (FuseShared) {
+                    if (topk == kPrefetchSlot) {
+                        // Drain any prior slice's final topk so sharedInUb_ is free before prefetching.
+                        while (submitted_ - consumed_ >= TopK - 1U) ConsumeOne();
+                        const auto sharedEv = static_cast<TEventID>(Ub::sharedEvent);
+                        WaitFlag<HardEvent::V_MTE2>(sharedEv);
+                        DataCopy(sharedInUb_, sharedOut_[(firstToken_ + token) * stride_ + col], cols);
+                        SetFlag<HardEvent::MTE2_V>(sharedEv);
+                    }
                 }
+                ++submitted_;
             }
-            ++submitted_;
         }
     }
 
@@ -560,41 +565,45 @@ public:
         using namespace AscendC;
         const uint32_t slot = consumed_ % Ub::inputs;
         const auto event = static_cast<TEventID>(slot);
-        const uint32_t route = routes_.GetValue(slot);
+        const uint32_t packed = routes_.GetValue(slot);
+        const uint32_t colIdx = packed >> 16U;
+        const uint32_t route = packed & 0xFFFFU;
+        const uint32_t col = colIdx * Ub::hidden;
+        const uint32_t cols = S::kHidden - col < Ub::hidden ? S::kHidden - col : Ub::hidden;
         const uint32_t topk = route % TopK;
         const float weight = applyRouteWeight_ ? weights_.GetValue(route) : 1.0F;
         LocalTensor<Element> input = inputs_[slot * Ub::hidden];
         LocalTensor<float> term = terms_[slot * Ub::hidden];
         WaitFlag<HardEvent::MTE2_V>(event);
-        Cast(term, input, RoundMode::CAST_NONE, columns_);
+        Cast(term, input, RoundMode::CAST_NONE, cols);
         PipeBarrier<PIPE_V>();
         if (topk == 0U) {
-            Muls(accumulator_, term, weight, columns_);
+            Muls(accumulator_, term, weight, cols);
         } else {
-            Muls(term, term, weight, columns_);
+            Muls(term, term, weight, cols);
             PipeBarrier<PIPE_V>();
-            Add(accumulator_, accumulator_, term, columns_);
+            Add(accumulator_, accumulator_, term, cols);
         }
         SetFlag<HardEvent::V_MTE2>(event);
         if (topk == TopK - 1U) {
             const uint32_t outputSlot = (consumed_ / TopK) % Ub::outputs;
             const auto outputEvent = static_cast<TEventID>(outputSlot);
-            const uint64_t outOffset = (firstToken_ + route / TopK) * stride_ + column_;
+            const uint64_t outOffset = (firstToken_ + route / TopK) * stride_ + col;
             LocalTensor<Element> result = outputs_[outputSlot * Ub::hidden];
             if constexpr (FuseShared) {
                 const auto sharedEv = static_cast<TEventID>(Ub::sharedEvent);
                 WaitFlag<HardEvent::MTE2_V>(sharedEv);
-                Cast(sharedFp32Ub_, sharedInUb_, RoundMode::CAST_NONE, columns_);
+                Cast(sharedFp32Ub_, sharedInUb_, RoundMode::CAST_NONE, cols);
                 SetFlag<HardEvent::V_MTE2>(sharedEv);
                 PipeBarrier<PIPE_V>();
-                Add(accumulator_, accumulator_, sharedFp32Ub_, columns_);
+                Add(accumulator_, accumulator_, sharedFp32Ub_, cols);
             }
             WaitFlag<HardEvent::MTE3_V>(outputEvent);
             PipeBarrier<PIPE_V>();
-            Cast(result, accumulator_, RoundMode::CAST_RINT, columns_);
+            Cast(result, accumulator_, RoundMode::CAST_RINT, cols);
             SetFlag<HardEvent::V_MTE3>(outputEvent);
             WaitFlag<HardEvent::V_MTE3>(outputEvent);
-            DataCopy(output_[outOffset], result, columns_);
+            DataCopy(output_[outOffset], result, cols);
             SetFlag<HardEvent::MTE3_V>(outputEvent);
         }
         ++consumed_;
@@ -742,11 +751,11 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
             }
         }
     }
-    pipeline.Finish(column + Ub::hidden >= S::kHidden);
+    pipeline.Finish(true);
     TraceMeta meta;
     meta.row = firstToken;
     meta.rows = owned;
-    meta.bytes = static_cast<uint64_t>(owned) * columns * 2U;
+    meta.bytes = static_cast<uint64_t>(owned) * S::kHidden * 2U;
     timer.TraceEnd(TraceEvent::Reduce, reduceStart, meta);
 }
 
@@ -760,10 +769,8 @@ template <class S, bool FuseShared, class T, class O>
 __aicore__ inline void ReduceGeneric(const Arguments& a, uint32_t worker, uint32_t workers, T& timer, O& observer)
 {
     uint64_t sharedReadyMask = 0U;
-    // The active TopK is part of the binary identity, so the route stride is a
-    // compile-time constant rather than a per-token division.
-    for (uint32_t col = 0; col < S::kHidden; col += GenericReduce::ReduceUbContract::hidden)
-        GenericReduce::ReduceColumns<S, FuseShared>(a, worker, workers, col, timer, observer, sharedReadyMask);
+    // Token-outer, column-inner: each ready token completes all H slices immediately.
+    GenericReduce::ReduceColumns<S, FuseShared>(a, worker, workers, 0U, timer, observer, sharedReadyMask);
 }
 template <class S, class T>
 __aicore__ inline void ReduceGeneric(const Arguments& a, uint32_t worker, uint32_t workers, T& timer)
