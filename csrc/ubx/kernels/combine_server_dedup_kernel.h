@@ -31,16 +31,16 @@ public:
                                 GM_ADDR yOut, uint32_t bs, uint32_t h, uint32_t topK,
                                 uint32_t experts, uint8_t dtype, int64_t magic, bool enableDedup, uint32_t rowLimit)
     {
-        coreNum_ = GetBlockNum();
-        recvCores_ = EpCombineRecvCoreCount(coreNum_);
+        const uint32_t cores = GetBlockNum();
+        recvCores_ = EpCombineRecvCoreCount(cores);
         if (recvCores_ == 0U) {
             Trap();
             return;
         }
         // Task partitions retain physical core ordering.
 
-        core_ = CombineLogicalCore(GetBlockIdx(), coreNum_);
-        sendCores_ = coreNum_ - recvCores_;
+        core_ = CombineLogicalCore(GetBlockIdx(), cores);
+        sendCores_ = cores - recvCores_;
         args_ = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(commArgs);
         enableDedup_ = enableDedup;
         h_ = h;
@@ -104,7 +104,9 @@ public:
     __aicore__ inline void Process()
     {
         const uint32_t tile = tokens_;
-        if (enableDedup_) {
+        // Senders push TERMINAL rows before DIRECT returns. Reducers can plan
+        // and poll their own inbox while these independent writes are in flight.
+        if (enableDedup_ && core_ < sendCores_) {
             if (WholeTable || tile == totalRows_) PushMembers();
             else ForEachTile<RowPhase::Member>(tile);
         }
@@ -210,10 +212,7 @@ private:
     __aicore__ inline void PushMembers()
     {
         SelectRows(int32_t(deep_ep::EpServerDedupTokenType::Terminal));
-        const uint32_t base = uint32_t(selected_) / coreNum_, extra = uint32_t(selected_) % coreNum_;
-        const uint32_t count = base + (core_ < extra);
-        const uint32_t start = core_ * base + (core_ < extra ? core_ : extra);
-        if (!count) return;
+        const auto owned = EpCombineSenderRows(uint32_t(selected_), core_, sendCores_);
         uint64_t mask[2] = {0xffU, 0U};
         for (uint32_t lane = 0; lane < lanes_; ++lane)
             Duplicate<float>(resultUb_[lane * resultStride_].ReinterpretCast<float>()[120U],
@@ -222,9 +221,9 @@ private:
         Sync<HardEvent::V_MTE3>();
         for (uint32_t lane = 0; lane < lanes_; ++lane) SetFlag<HardEvent::MTE3_MTE2>(lane);
         uint32_t cacheBegin = 0U, cacheEnd = 0U;
-        for (uint32_t task = 0; task < count; ++task) {
-            const uint32_t row = uint32_t(packedUb_.GetValue(start + task));
-            CacheTableRows(row, start, task, count, cacheBegin, cacheEnd);
+        for (uint32_t task = 0; task < owned.count; ++task) {
+            const uint32_t row = uint32_t(packedUb_.GetValue(owned.start + task));
+            CacheTableRows(row, owned.start, task, owned.count, cacheBegin, cacheEnd);
             const uint32_t index = (row - cacheBegin) * 3U;
             const uint32_t owner = uint32_t(tableUb_.GetValue(index + 1U));
             const uint32_t slot = uint32_t(tableUb_.GetValue(index + 2U));
@@ -464,7 +463,7 @@ private:
     // 修改此处同步必须联查Partial与SourceAggregate的槽位生命周期，避免提前覆盖发送数据。
     __aicore__ inline void ReturnPartialTokens(uint32_t first)
     {
-        // Finish member PUTs before reusing their scratch for partial reduction.
+        // Retire local pipeline work before reusing the reduction scratch for this tile.
         PipeBarrier<PIPE_ALL>();
         // Seed exactly once, including empty M4. M5 inherits these events.
         for (uint32_t lane = 0; lane < workspace_.outputLanes; ++lane) SetFlag<HardEvent::MTE3_V>(lane);
@@ -488,7 +487,7 @@ private:
     EpCombineM45WorkspaceLayout workspace_{};
     ReturnBatch returnBatch_;
     uint32_t partialTasks_ = 0U;
-    uint32_t coreNum_ = 0, sendCores_ = 0, recvCores_ = 0;
+    uint32_t sendCores_ = 0, recvCores_ = 0;
     TPipe pipe_;
     TBuf<> arena_;
     const __gm__ UbxDispatch::CommArgs* args_ = nullptr;

@@ -110,7 +110,7 @@ int main() {
                     // E=512 permits every tested world; TopK can exceed experts/rank.
                     const auto shape = deepep::ubx::v2_plan(world, tokens, 3584, 8, 512, cores, 16, maxUb);
                     assert(shape.capacityRows == uint64_t(world * tokens * std::min(8, 512 / world)));
-                    assert(shape.remoteFirst == (tokens >= 32));
+                    assert(shape.remoteFirst == (world == 32 && tokens >= 32));
                     const auto peak = UbxCombine::PlanPutRows(shape.capacityRows, tokens, 3584, 8, cores / 2, maxUb);
                     assert(shape.wholeTable == (peak.rows == shape.capacityRows));
                     const auto bytes = deepep::ubx::v2_tiling(world, tokens, 3584, 8, 512, dtype, 256, cores, 16, maxUb);
@@ -152,9 +152,8 @@ int main() {
             while (plan(fit + 1).rows == fit + 1) ++fit;
             const auto spill = plan(fit + 1);
             assert(spill.rows == 2048U && spill.lanes && spill.receive.inputLanes);
-            const auto crowded = UbxCombine::FitPutRows(fit + 1U, 256, h, 8, 28, ub);
-            assert(crowded.lanes > 0U && crowded.lanes < 4U && crowded.receive.inputLanes);
-            assert(spill.lanes >= 4U);
+            assert(UbxCombine::FitPutRows(fit, 256, h, 8, 28, ub).lanes > 0U);
+            assert(UbxCombine::FitPutRows(fit + 1U, 256, h, 8, 28, ub).lanes == 0U);
             const unsigned maximum = deepep::ubx::v2_plan(32, 256, h, 8, 384, 56, 16, ub).capacityRows;
             assert(maximum == 65536U);
             for (unsigned rows = 0; rows <= maximum; ++rows) {
@@ -190,6 +189,19 @@ int main() {
     const auto capacity = deepep::ubx::v2_plan(32, 32, 12800, 4, 512, 16, 16, maxUb).capacityRows;
     const auto reduced = UbxCombine::PlanPutRows(capacity, 32, 12800, 4, 8, maxUb);
     assert(capacity == 4096 && reduced.rows == 1024 && reduced.lanes && reduced.receive.inputLanes);
+    // Only the sender partition owns TERMINAL rows, including partial last tiles.
+    for (unsigned cores : {16U, 28U, 56U, 64U}) {
+        const auto senders = cores - UbxCombine::EpCombineRecvCoreCount(cores);
+        for (unsigned rows : {0U, 1U, senders - 1, senders, senders + 1, 2047U, 2048U, 8193U}) {
+            unsigned next = 0;
+            for (unsigned core = 0; core < senders; ++core) {
+                const auto owned = UbxCombine::EpCombineSenderRows(rows, core, senders);
+                assert(owned.start == next && owned.count == rows / senders + (core < rows % senders));
+                next += owned.count;
+            }
+            assert(next == rows);
+        }
+    }
     // Both orders visit every group exactly once and preserve the relative order
     // of other groups. This includes the interleaved large-world traversal.
     for (unsigned groups : {1U, 2U, 4U, 8U, 16U}) {
@@ -212,7 +224,7 @@ int main() {
     for (int rows : {0, 1, 239, 4096, 65536, 131072}) {
         const auto shape = deepep::ubx::v2_plan(32, 256, 3584, 8, 384, 56, 16, 216*1024, rows);
         assert(shape.capacityRows == unsigned(std::min(rows, 65536)));
-        assert(shape.wholeTable == (rows <= 4096) && shape.remoteFirst);
+        assert(shape.wholeTable == (rows <= 4096));
     }
     int rejected = 0;
     try { deepep::ubx::v2_plan(32, 32, 3584, 8, 384, 56, 16, maxUb, -1); }

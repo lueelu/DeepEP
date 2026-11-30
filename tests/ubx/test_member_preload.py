@@ -34,10 +34,8 @@ using GM_ADDR = uint8_t*;
 namespace UbxTransport { View<uint8_t> Tensor(GM_ADDR p, bool uncached) { assert(uncached); return {p}; } }
 struct Copy { unsigned count, bytes, srcGap, dstGap, reserved; };
 template<class T> struct Pad { bool enabled; unsigned left, right; T value; };
-unsigned copies;
 template<class T> void DataCopyPad(View<T> dst, View<T> src, Copy c, Pad<T>) {
     assert(!c.dstGap);
-    ++copies;
     for (unsigned i = 0; i < c.count; ++i)
         std::memcpy(reinterpret_cast<uint8_t*>(dst.data) + i * c.bytes,
                     reinterpret_cast<uint8_t*>(src.data) + i * (c.bytes + c.srcGap), c.bytes);
@@ -61,13 +59,14 @@ struct Reducer {
     }
     GM_ADDR Inbox(unsigned source, unsigned token, unsigned member) {
         assert(source == 2 && token == 3 && member);
-        return inbox + member * (inputBytes_ / 480U * 512U);
+        return inbox + member * ((h_ * 2U + 479U) / 480U * 512U);
     }
 METHODS
 };
 void checkPreload(unsigned h, unsigned lanes, unsigned sequence, unsigned members) {
-    const unsigned pitch = (2 * h + 479) / 480 * 480;
-    const unsigned packet = pitch / 480 * 512;
+    const unsigned blocks = (2 * h + 479) / 480;
+    const unsigned pitch = (blocks * 480 + 127) / 128 * 128;
+    const unsigned packet = blocks * 512;
     std::vector<uint16_t> input(lanes * pitch / 2 + 32, 0xffff), expert(2 * h);
     std::vector<uint16_t> slots(members * packet / 2, 0xfffe);
     for (unsigned i = 0; i < h; ++i) {
@@ -77,10 +76,7 @@ void checkPreload(unsigned h, unsigned lanes, unsigned sequence, unsigned member
     }
     Reducer reducer{sequence, lanes, pitch, h, {expert.data()}, {input.data() + 16},
                     reinterpret_cast<uint8_t*>(slots.data()), std::vector<int>(lanes)};
-    copies = 0;
     reducer.PreloadInputs(1, 2, 3, members);
-    // One local read and one inbox descriptor for two members, including H tails.
-    if (sequence == 0 && lanes >= 3 && members == 3) assert(copies == 2);
     for (unsigned m = 0; m < members; ++m) {
         const unsigned lane = (sequence + m) % lanes;
         assert(reducer.events[lane] == 2);

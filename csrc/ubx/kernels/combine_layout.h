@@ -34,7 +34,8 @@ inline bool BuildLayout(int64_t p, int64_t b, int64_t h, int64_t k, int64_t e, d
     // Row metadata grows monotonically. If even the maximum legal count keeps
     // the whole table, every route for this shape can omit the tiled loops.
     out.wholeTable = peak.rows == rowLimit;
-    out.remoteFirst = b >= 32;
+    // On two hosts, the other 16-rank group is exactly the RDMA destination.
+    out.remoteFirst = p == 2 * UbxDispatch::kLlPhysicalRanksPerHost && b >= 32;
     return true;
 }
 }  // namespace UbxCombine

@@ -39,6 +39,15 @@ COMBINE_DEDUP_EP_COMBINE_CONSTEXPR uint32_t EpCombineRecvCoreCount(uint32_t core
 {
     return cores / 2U;
 }
+struct SenderRows {
+    uint32_t start, count;
+};
+// Contiguous slices of the compact TERMINAL row list in the current tile.
+COMBINE_DEDUP_EP_COMBINE_CONSTEXPR SenderRows EpCombineSenderRows(uint32_t rows, uint32_t sender, uint32_t senders)
+{
+    const uint32_t base = rows / senders, extra = rows % senders;
+    return {sender * base + (sender < extra ? sender : extra), base + uint32_t(sender < extra)};
+}
 // One SDK workspace per live NIC slot and one independent Quiet scratch.
 COMBINE_DEDUP_EP_COMBINE_CONSTEXPR uint32_t EpCombineRdmaBytes(uint32_t h)
 {
@@ -193,21 +202,14 @@ COMBINE_DEDUP_EP_COMBINE_CONSTEXPR PutRowPlan FitPutRows(uint32_t rows, uint32_t
 }
 
 constexpr uint32_t kPutTileRows = 2048U;
-constexpr uint32_t kPutMinSendLanes = 4U;
 COMBINE_DEDUP_EP_COMBINE_CONSTEXPR PutRowPlan PlanPutRows(uint32_t rows, uint32_t bs, uint32_t h,
                                                           uint32_t k, uint32_t recvCores, uint32_t ubBytes)
 {
-    const auto whole = FitPutRows(rows, bs, h, k, recvCores, ubBytes);
-    if (whole.lanes && (rows <= kPutTileRows || whole.lanes >= kPutMinSendLanes)) return whole;
-
-    for (uint32_t span = rows > kPutTileRows ? kPutTileRows : rows / 2U; span; span /= 2U) {
-        const auto tile = FitPutRows(span, bs, h, k, recvCores, ubBytes);
-        // A fitting table only gives up a full scan if the first tile restores
-        // sender parallelism. An overflowing table must find a legal tile.
-        if (whole.lanes) return tile.lanes >= kPutMinSendLanes ? tile : whole;
-        if (tile.lanes) return tile;
+    for (;;) {
+        const auto plan = FitPutRows(rows, bs, h, k, recvCores, ubBytes);
+        if (plan.lanes || rows <= 1U) return plan;
+        rows = rows > kPutTileRows ? kPutTileRows : rows / 2U;
     }
-    return whole;
 }
 // M5 reuses all space after its own metadata except the retained physical
 // output slots. Each input remembers which M4 sends must retire before overwrite.
