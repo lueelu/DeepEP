@@ -1053,11 +1053,13 @@ template <uint32_t SaveMode, class Epilogue>
 __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::StepSituOddTile(SituEpiState& st, Epilogue& epilogue,
                                                                         AscendC::LocalTensor<int32_t>& savePrefix)
 {
-    // AIV1 half of the SiTU dual-AIV plan. The blocking GateUpCompletion::Wait
-    // below is safe only under the caller's two guards: Dispatch must have
-    // covered st.range.begin.wave (so the AIC publish chain cannot stall
-    // behind this Wait) and the GMM2 completion cursor must be drained (so
-    // the AIC never blocks on an empty Submit credit behind this Wait).
+    // AIV1 half of the SiTU dual-AIV plan. The blocking tile wait below is
+    // safe only under the caller's two guards: Dispatch must have covered
+    // st.range.begin.wave (so the AIC publish chain cannot stall behind this
+    // Wait) and the GMM2 completion cursor must be drained (so the AIC never
+    // blocks on an empty Submit credit behind this Wait). The handshake runs
+    // on CrossCore flags (kSituOddFlag + lane bit) — the intra GateUp bank is
+    // not reachable from this lane, first bring-up hung on it.
     using namespace MegaMoeBF16Impl::Wave;
     using MegaMoeBF16ForwardCatlassImpl::WaveBlockScheduler;
     const uint32_t f = params_.tilingData->n / 2U;
@@ -1093,7 +1095,7 @@ __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::StepSituOddTile(SituEpiS
                     MegaMoeTrainTimerPassiveScope wait(timer_, MegaMoeTrainTimer::AIV_SWIGLU_WAIT, st.slice.expert,
                                                        st.slice.row + m, shape.m(), n, kGmm1Rows, kPairedColumns, k_,
                                                        f);
-                    GateUpCompletion::Wait(st.sequence);
+                    MegaMoeImpl::WaitForCube(kSituOddFlag);
                     epilogue.LoadRawTile(params_.forwardRawGate, params_.forwardRawUp,
                                          RawTileOffset(blockIdx_, st.sequence), shape.m(), shape.n());
                 }
@@ -1118,7 +1120,9 @@ __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::StepSituOddTile(SituEpiS
                     }
                     epilogue.Run({shape.m(), shape.n(), 0, 0}, {static_cast<int64_t>(m) * f + n, 0, 0, 0, 0, 0});
                 }
-                GateUpCompletion::Release(st.sequence);
+                // Credit back to the AIC: slot 1 was fully read in LoadRawTile
+                // (MTE2 drained) and the tile is computed.
+                MegaMoeImpl::NotifyCube(kSituOddFlag);
             }
             ++st.sequence;
             st.task += blockNum_;
@@ -1317,15 +1321,17 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             // enters through SyncFunc(MTE3_MTE2) (retires in-flight row
             // sends before the tile MTE2 overwrite), and Run/SaveRows/
             // LoadRawTile each drain their own MTE2/MTE3 before returning.
-            // GateUpCompletion note: GateUpCompletion::InitConsumer stays
-            // on AIV0 and arms both slot credits for the pair; AIV1 only
-            // Waits/Releases slot 1 (odd sequences). This presumes the
-            // intra-core event bank is pair-scoped, not lane-private.
+            // Odd-tile handshake: CrossCore flags with the lane bit (see
+            // kSituOddFlag in the wave plan) — the intra GateUp bank cannot
+            // be reached from this lane, so AIV0 keeps it exclusively for
+            // the even tiles and arms both of its slot credits as upstream.
             const bool situDual = params_.tilingData->actMode == MegaMoeImpl::MegaMoeActMode::SITU;
             Epilogue situEpilogue;
             SituEpiState situState{};
             AscendC::LocalTensor<int32_t> situSavePrefix{};
             if (situDual) {
+                // Arm the odd-tile credit for the AIC's first odd Acquire.
+                MegaMoeImpl::NotifyCube(kSituOddFlag);
                 situState.range = first;
                 situState.cursor = first.begin;
                 situState.groups = waveGroups_;
@@ -1516,6 +1522,12 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
         }
         if (lag && pending.valid) Gmm2Wave<TransW>(pending, matmul, downStart, issued);
         GateUpCompletion::Drain();
+        if (params_.tilingData->actMode == MegaMoeImpl::MegaMoeActMode::SITU) {
+            // SiTU dual-AIV odd channel: exactly one CrossCore credit is
+            // armed by now (the armed init one, re-armed by AIV1's last
+            // NotifyCube); consume it so no flag outlives the launch.
+            MegaMoeImpl::WaitForVector(kSituOddFlag + kSituOddLaneBit);
+        }
         Gmm2AivCompletion::Drain(GetTPipePtr()->FetchEventID(HardEvent::FIX_S));
     }
     PipeBarrier<PIPE_ALL>();
