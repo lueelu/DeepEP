@@ -32,6 +32,6 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
          std::vector<torch::Tensor>* public_handle = nullptr, bool defer_public_expert_prefix = false,
          void* dispatch_output_control = nullptr, const std::vector<int64_t>& launch_plan = {},
          c10::optional<torch::Tensor> cached_send_head = c10::nullopt, bool allow_omit_topk_output = false,
-         bool layout_inputs_prepared = false);
+         bool layout_inputs_prepared = false, int64_t notify_num_aiv = 0);
 
 }  // namespace ascend_deepep::ops

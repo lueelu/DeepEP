@@ -494,6 +494,7 @@ def parse_profile(
     sample_markers=False,
     require_combine_notify=False,
     all_rank_sync_each_iteration=False,
+    notify_aiv=0,
 ):
     """Fail closed on missing, duplicated or unrecognizable profiler samples."""
     if api not in ("v1", "v2") or iterations <= 0:
@@ -665,9 +666,13 @@ def parse_profile(
                 raise ValueError("nonpositive/nonfinite kernel duration")
             if not Decimal(row["Start Time(us)"].strip()).is_finite():
                 raise ValueError("nonfinite kernel timestamp")
+            if name in ("notify_dispatch_kernel", "cached_dispatch_plan_kernel"):
+                if int(row["Block Num"]) != (notify_aiv or aiv):
+                    raise ValueError("unexpected notify/plan AIV count")
             if (
                 STAGES.get(name) in ("early_submit", "comm", "expand", "aggregate", "reduce", "fused_combine")
-                or name in ("cached_notify_combine_kernel", "dispatch_layout_simt_kernel")
+                or name
+                in ("cached_notify_combine_kernel", "cached_notify_dispatch_kernel", "dispatch_layout_simt_kernel")
             ) and int(row["Block Num"]) != aiv:
                 raise ValueError("unexpected launch AIV count")
             times[STAGES.get(name, "other") + "_us"] += duration

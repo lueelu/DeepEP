@@ -341,8 +341,10 @@ BufferRuntime::FreshDispatchHostResult BufferRuntime::IntranodeDispatchFromTopk(
     int64_t num_aiv, int64_t num_max_nvl_chunked_send_tokens, int64_t num_max_nvl_chunked_recv_tokens,
     c10::optional<int64_t> allocation_stream_id, c10::optional<int64_t> num_max_tokens_per_rank,
     int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit, bool defer_public_expert_prefix,
-    const std::vector<int64_t>& launch_plan, bool simt_layout)
+    const std::vector<int64_t>& launch_plan, bool simt_layout, int64_t notify_num_aiv)
 {
+    TORCH_CHECK(notify_num_aiv >= 0 && notify_num_aiv <= num_device_aiv_,
+                "notify_num_aiv must be zero or within the device AIV core count");
     TORCH_CHECK(num_aiv >= 8 && num_aiv <= num_device_aiv_, "fresh dispatch requires resolved device AIV cores");
     // Same layout kernels and allocation policy as the two-call path. Keep all
     // layout owners alive through notify/dispatch submission without a Python
@@ -358,7 +360,7 @@ BufferRuntime::FreshDispatchHostResult BufferRuntime::IntranodeDispatchFromTopk(
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
         KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
         c10::nullopt, &public_handle, defer_public_expert_prefix, dispatch_output_control_, launch_plan, c10::nullopt,
-        false, true);
+        false, true, notify_num_aiv);
     symmetric_workspace_active_ = true;
     return {result, public_handle, std::get<3>(layout)};
 }
@@ -399,8 +401,10 @@ BufferRuntime::IntranodeDispatchWithPlan(
     int64_t num_max_nvl_chunked_recv_tokens, bool zero_copy, c10::optional<int64_t> allocation_stream_id,
     c10::optional<int64_t> num_max_tokens_per_rank, int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit,
     c10::optional<torch::Tensor> cached_dispatch_plan, const std::vector<int64_t>& launch_plan,
-    c10::optional<torch::Tensor> cached_send_head, bool allow_omit_topk_output)
+    c10::optional<torch::Tensor> cached_send_head, bool allow_omit_topk_output, int64_t notify_num_aiv)
 {
+    TORCH_CHECK(notify_num_aiv >= 0 && notify_num_aiv <= num_device_aiv_,
+                "notify_num_aiv must be zero or within the device AIV core count");
     TORCH_CHECK((num_aiv == 0 || num_aiv >= 8) && num_aiv <= num_device_aiv_,
                 "dispatch communication num_aiv must be zero or >=8 and must not exceed the device AIV core count ",
                 num_device_aiv_, ", got ", num_aiv);
@@ -413,7 +417,7 @@ BufferRuntime::IntranodeDispatchWithPlan(
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
         KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
         cached_dispatch_plan, nullptr, false, dispatch_output_control_, launch_plan, cached_send_head,
-        allow_omit_topk_output);
+        allow_omit_topk_output, false, notify_num_aiv);
     symmetric_workspace_active_ = true;
     return result;
 }
@@ -431,8 +435,10 @@ BufferRuntime::IntranodeDispatchWithHandle(
     int64_t num_max_nvl_chunked_recv_tokens, bool zero_copy, c10::optional<int64_t> allocation_stream_id,
     c10::optional<int64_t> num_max_tokens_per_rank, int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit,
     c10::optional<torch::Tensor> cached_dispatch_plan, bool defer_public_expert_prefix,
-    const std::vector<int64_t>& launch_plan)
+    const std::vector<int64_t>& launch_plan, int64_t notify_num_aiv)
 {
+    TORCH_CHECK(notify_num_aiv >= 0 && notify_num_aiv <= num_device_aiv_,
+                "notify_num_aiv must be zero or within the device AIV core count");
     TORCH_CHECK((num_aiv == 0 || num_aiv >= 8) && num_aiv <= num_device_aiv_,
                 "dispatch communication num_aiv must be zero or >=8 and must not exceed the device AIV core count ",
                 num_device_aiv_, ", got ", num_aiv);
@@ -445,7 +451,8 @@ BufferRuntime::IntranodeDispatchWithHandle(
         static_cast<std::size_t>(num_bytes_ > 0 ? num_bytes_ : kCommMetaBytes), notify_workspace_bytes_,
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
         KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
-        cached_dispatch_plan, &public_handle, defer_public_expert_prefix, dispatch_output_control_, launch_plan);
+        cached_dispatch_plan, &public_handle, defer_public_expert_prefix, dispatch_output_control_, launch_plan,
+        c10::nullopt, false, false, notify_num_aiv);
     symmetric_workspace_active_ = true;
     return {result, public_handle};
 }

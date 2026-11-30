@@ -48,12 +48,61 @@ METADATA = dict(
 )
 
 
+@pytest.mark.parametrize("notify_aiv", [None, 0, 16, 32])
+def test_clos_benchmark_notify_cores_reach_worker(tmp_path, notify_aiv, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "benchmarks/clos"))
+    import bench_v2_bandwidth as bench
+
+    argv = ["--aiv", "8", "--dtypes", "bf16", "--expand", "1"]
+    if notify_aiv is not None:
+        argv += ["--notify-aiv", str(notify_aiv)]
+    args = bench.arguments(argv)
+    expected = 32 if notify_aiv is None else notify_aiv
+    assert args.notify_aiv == expected
+    command = bench.worker_command(args, dict(name="split", aiv=8, dtype="bf16", expand=1), tmp_path)
+    assert command[command.index("--notify-aiv") + 1] == str(expected)
+    assert command[command.index("--aiv") + 1] == "8"
+
+
+def test_clos_golden_channels_are_independent_of_communication_cores():
+    import torch
+    from tests.clos import common as golden
+
+    args = SimpleNamespace(
+        num_aiv=8,
+        num_channels=32,
+        ep_size=4,
+        experts_per_rank=2,
+        num_tokens=17,
+        num_topk=2,
+        seed=42,
+        expert_alignment=1,
+    )
+    membership = torch.ones(17, 4, dtype=torch.bool)
+    inclusive, exclusive, head = golden._channel_metadata(membership, args)
+    assert inclusive.shape == (4, 32)
+    assert inclusive[:, -1].tolist() == [17] * 4
+    assert exclusive[0].tolist() == list(range(17)) + [17] * 15
+    assert torch.equal(head, torch.zeros_like(head))
+    plan32 = golden._dispatch_reference_plan(0, args)
+    assert plan32["recv_channel_prefix"].shape == (4, 32)
+    args.num_channels = 8
+    plan8 = golden._dispatch_reference_plan(0, args)
+    assert plan8["recv_channel_prefix"].shape == (4, 8)
+    # Channel splitting changes prefixes/head but preserves receive ordering.
+    for field in ("recv_src_idx", "recv_topk_idx", "recv_topk_weights", "rank_prefix", "expert_counts"):
+        assert torch.equal(plan32[field], plan8[field]), field
+
+
 @pytest.mark.parametrize("op", ["dispatch", "cached-dispatch", "combine_unweighted", "combine_weighted"])
 @pytest.mark.parametrize("flush", [False, True])
 @pytest.mark.parametrize("barrier", ["_Z24barrier_on_stream_kernelim", "cached_notify_combine_kernel"])
 @pytest.mark.parametrize("simt_layout", [False, True])
 @pytest.mark.parametrize("archived_names", [False, True])
-def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush, barrier, simt_layout, archived_names):
+@pytest.mark.parametrize("comm_aiv", [8, 32])
+def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(
+    tmp_path, op, flush, barrier, simt_layout, archived_names, comm_aiv
+):
     from benchmarks.clos.stage_metrics import L2_FLUSH_RANGE, PROFILE_SAMPLE_RANGE, parse_profile
 
     events, rows = [], []
@@ -93,7 +142,14 @@ def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush
             continue
         linked(f"{PROFILE_SAMPLE_RANGE}{sample}/start", host + 20, device + 20, "EVENT RECORD")
         linked(f"{PROFILE_SAMPLE_RANGE}{sample}/end", host + 80, device + 80, "EVENT RECORD")
-        rows.extend(dict(zip(columns, (name, device + 30 + i * 10, 3, 0, 1, 32))) for i, name in enumerate(names))
+        rows.extend(
+            dict(
+                zip(
+                    columns, (name, device + 30 + i * 10, 3, 0, 1, 32 if name == "notify_dispatch_kernel" else comm_aiv)
+                )
+            )
+            for i, name in enumerate(names)
+        )
     (tmp_path / "profiler_info_0.json").write_text("{}")
 
     def parse():
@@ -105,7 +161,16 @@ def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush
                 dict(row, Name=row["Name"].replace("direct_", "v1_", 1)) if archived_names else row for row in rows
             )
         return parse_profile(
-            tmp_path, op, False, 2, 0, 32, sample_markers=True, flush_l2_cache=flush, all_rank_sync_each_iteration=True
+            tmp_path,
+            op,
+            False,
+            2,
+            0,
+            comm_aiv,
+            sample_markers=True,
+            flush_l2_cache=flush,
+            all_rank_sync_each_iteration=True,
+            notify_aiv=32,
         )
 
     result = parse()
@@ -120,7 +185,7 @@ def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush
         parse()
     rows[-1]["Name"] = barrier
     if barrier == "cached_notify_combine_kernel":
-        rows[-1]["Block Num"] = 32
+        rows[-1]["Block Num"] = comm_aiv
         with pytest.raises(ValueError, match="unassigned kernel"):
             parse()
         rows[-1]["Block Num"] = 1

@@ -58,7 +58,7 @@ struct alignas(8) DispatchTilingData {
     uint32_t num_experts;
     uint32_t num_max_tokens_per_rank;
     uint32_t expert_alignment;
-    uint32_t block_dim;
+    uint32_t block_dim;  // Actual launch AIVs; notify/plan launches use num_channels.
     uint32_t has_topk_weights;
     uint32_t has_x_scales;
     uint32_t cached_mode;

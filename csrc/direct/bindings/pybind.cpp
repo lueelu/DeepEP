@@ -24,6 +24,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.attr("fused_layout_notify_version") = 2;
     m.attr("v2_simt_layout_version") = 1;
     m.attr("dispatch_host_entry_version") = 1;
+    m.attr("dispatch_notify_cores_version") = 1;
     m.attr("fused_notify_pipeline_version") = 1;
     m.def("take_dispatch_device_timing", &ascend_deepep::ops::TakeDispatchDeviceTiming);
     m.def("take_combine_device_timing", &ascend_deepep::ops::TakeCombineDeviceTiming);

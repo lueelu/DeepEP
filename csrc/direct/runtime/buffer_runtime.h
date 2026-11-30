@@ -78,7 +78,8 @@ public:
         int64_t num_worst_tokens, int64_t num_aiv, int64_t num_max_nvl_chunked_send_tokens,
         int64_t num_max_nvl_chunked_recv_tokens, c10::optional<int64_t> allocation_stream_id,
         c10::optional<int64_t> num_max_tokens_per_rank, int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit,
-        bool defer_public_expert_prefix, const std::vector<int64_t>& launch_plan, bool simt_layout);
+        bool defer_public_expert_prefix, const std::vector<int64_t>& launch_plan, bool simt_layout,
+        int64_t notify_num_aiv = 0);
 
     std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>,
                std::vector<int64_t>, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
@@ -107,7 +108,7 @@ public:
         c10::optional<int64_t> num_max_tokens_per_rank = c10::nullopt, int64_t udma_peers_per_worker = 4,
         int64_t udma_wqes_per_visit = 8, c10::optional<torch::Tensor> cached_dispatch_plan = c10::nullopt,
         const std::vector<int64_t>& launch_plan = {}, c10::optional<torch::Tensor> cached_send_head = c10::nullopt,
-        bool allow_omit_topk_output = false);
+        bool allow_omit_topk_output = false, int64_t notify_num_aiv = 0);
 
     std::tuple<std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>,
                           c10::optional<torch::Tensor>, std::vector<int64_t>, torch::Tensor, torch::Tensor,
@@ -125,7 +126,8 @@ public:
                                 c10::optional<int64_t> num_max_tokens_per_rank = c10::nullopt,
                                 int64_t udma_peers_per_worker = 4, int64_t udma_wqes_per_visit = 8,
                                 c10::optional<torch::Tensor> cached_dispatch_plan = c10::nullopt,
-                                bool defer_public_expert_prefix = false, const std::vector<int64_t>& launch_plan = {});
+                                bool defer_public_expert_prefix = false, const std::vector<int64_t>& launch_plan = {},
+                                int64_t notify_num_aiv = 0);
 
     std::tuple<torch::Tensor, c10::optional<torch::Tensor>> IntranodeCombine(
         torch::Tensor x, c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> bias_0,

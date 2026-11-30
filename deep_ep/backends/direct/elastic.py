@@ -75,6 +75,7 @@ class EPHandle:
         self.expert_alignment = expert_alignment
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
         self.num_sms = num_sms
+        self.num_channels = num_sms  # Fresh dispatch records its logical routing layout.
         self.topk_idx = topk_idx
         self.num_recv_tokens = num_recv_tokens
         self.num_expanded_tokens = num_expanded_tokens
@@ -102,8 +103,9 @@ class EPHandle:
 class ElasticBuffer:
     """DeepEP V2 intranode buffer with an API independent from V1 ``Buffer``.
 
-    Fresh dispatch defaults to 32 AIVs. Cached dispatch and combine inherit
-    the EPHandle core count. UDMA automatically tunes peer/rank scheduling.
+    Fresh dispatch defaults to 32 communication AIVs; UDMA peer notify
+    independently defaults to 32 AIVs/channels. Cached dispatch and combine
+    inherit EPHandle communication cores. UDMA tunes peer/rank scheduling.
 
     Dispatch and combine share the direct communication backend. V2 keeps EPHandle,
     optional expert expansion and independently allocated GM outputs. UDMA
@@ -695,8 +697,16 @@ class ElasticBuffer:
         do_expand: bool = False,
         do_zero_padding: bool = False,
         use_tma_aligned_col_major_sf: bool = False,
+        notify_num_sms: Optional[int] = None,
     ) -> Tuple[Any, Optional[Any], Optional[Any], EPHandle, EventOverlap]:
-        """Dispatch through the intranode kernel, optionally expanding rows."""
+        """Dispatch through the intranode kernel, optionally expanding rows.
+
+        num_sms selects communication (and expansion) AIVs. notify_num_sms
+        selects fresh notify AIVs/logical channels (default 32 for UDMA
+        peer dispatch). None inherits cached channels; zero explicitly follows
+        num_sms for fresh calls. Independent counts require UDMA
+        peer scheduling. Cached calls cannot change the routing layout.
+        """
 
         host_timing = None
         timing_flag = os.environ.get("DEEPEP_CLOS_DISPATCH_HOST_TIMING", "0")
@@ -813,6 +823,27 @@ class ElasticBuffer:
                 f"{self.num_bytes}"
             )
         _validate_num_sms(resolved_num_sms, self.num_device_aiv)
+        if notify_num_sms is not None:
+            _validate_nonnegative_int("notify_num_sms", notify_num_sms)
+        handle_channels = getattr(handle, "num_channels", handle.num_sms) if cached_mode else resolved_num_sms
+        peer_udma = self.transport == "udma" and self._udma_schedule == "peer"
+        if cached_mode:
+            resolved_notify_sms = notify_num_sms or handle_channels
+        else:
+            default_notify_sms = 32 if peer_udma else resolved_num_sms
+            resolved_notify_sms = default_notify_sms if notify_num_sms is None else (notify_num_sms or resolved_num_sms)
+        _validate_num_sms(resolved_notify_sms, self.num_device_aiv)
+        if cached_mode and resolved_notify_sms != handle_channels:
+            raise ValueError("cached dispatch notify_num_sms must match EPHandle.num_channels")
+        split_notify = resolved_notify_sms != resolved_num_sms
+        if split_notify:
+            if not peer_udma:
+                raise ValueError("independent notify cores require UDMA peer dispatch")
+            if getattr(load_native_module(), "dispatch_notify_cores_version", 0) != 1:
+                raise RuntimeError("rebuild Host/kernel libraries for independent notify cores")
+        if split_notify and do_expand and self._aggregate_pipeline_chunk_tokens:
+            raise ValueError("independent notify cores do not support aggregate pipeline dispatch")
+        notify_args = (resolved_notify_sms,) if split_notify else ()
         policy = (
             self._udma_auto_policy.for_launch(
                 resolved_num_sms,
@@ -969,13 +1000,13 @@ class ElasticBuffer:
                     os.environ.get(name, "1") == "1"
                     for name in ("DEEPEP_CLOS_CACHED_WEIGHT_PACK", "DEEPEP_CLOS_CACHED_OMIT_TOPK_OUTPUT")
                 )
-                extra = ()
+                extra = (None, False) if split_notify else ()
                 if metadata_options:
                     if getattr(load_native_module(), "dispatch_metadata_output_version", 0) != 2:
                         raise RuntimeError("rebuild host and kernels for cached metadata output experiments")
                     extra = (handle._dispatch_layout[5], not do_expand)
                 result = self._native.intranode_dispatch_with_plan(
-                    *dispatch_args, policy.native_plan() if policy else [], *extra
+                    *dispatch_args, policy.native_plan() if policy else [], *extra, *notify_args
                 )
                 public_handle = None
             elif host_entry:
@@ -997,11 +1028,12 @@ class ElasticBuffer:
                     do_expand,
                     policy.native_plan() if policy else [],
                     simt_layout == "1",
+                    *notify_args,
                 )
             else:
                 # Expand writes the final expert prefix before this API returns.
                 result, public_handle = self._native.intranode_dispatch_with_handle(
-                    *dispatch_args, do_expand, policy.native_plan() if policy else []
+                    *dispatch_args, do_expand, policy.native_plan() if policy else [], *notify_args
                 )
             (
                 recv_x,
@@ -1102,6 +1134,7 @@ class ElasticBuffer:
             handle._buffer_owner = self
             handle._udma_policy = policy
             handle._dispatch_layout = dispatch_layout
+            handle.num_channels = resolved_notify_sms
             handle._dispatch_plan = dispatch_plan
             handle._expand_layout = expand_layout
             handle._single_source_slots = single_source_slots
@@ -1198,7 +1231,11 @@ class ElasticBuffer:
         _validate_num_sms(reduce_sms, self.num_device_aiv, communication=False)
         if self.transport != "udma" and (comm_sms != handle.num_sms or reduce_sms != handle.num_sms):
             raise ValueError("independent combine/reduce core counts require UDMA")
-        if comm_sms != handle.num_sms and handle.do_expand and self._aggregate_pipeline_chunk_tokens:
+        if (
+            comm_sms != getattr(handle, "num_channels", handle.num_sms)
+            and handle.do_expand
+            and self._aggregate_pipeline_chunk_tokens
+        ):
             raise ValueError("aggregate pipeline requires combine cores to match dispatch channels")
         policy = (
             self._udma_auto_policy.for_launch(

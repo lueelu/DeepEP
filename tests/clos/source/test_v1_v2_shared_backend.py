@@ -202,6 +202,8 @@ def run_rank(rank, args):
         assert selection["machine_type"] == "global_clos"
         assert (selection["source"] == "explicit") == args.public_clos
         assert buffer.transport == "udma"
+    # Expected channels follow the API contract, not the returned handle.
+    args.num_channels = 32 if args.api == "v2" and buffer.transport == "udma" else args.num_aiv
     x = golden._make_x(rank, args).to("npu")
     idx_cpu = golden._make_topk_idx(rank, args)
     idx = idx_cpu.to("npu")

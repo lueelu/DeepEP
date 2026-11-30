@@ -90,6 +90,13 @@ def arguments(argv=None, *, description=None):
         nargs="+",
         default=[32],
     )
+    p.add_argument(
+        "--notify-aiv",
+        type=int,
+        choices=[0, *range(8, 65, 2)],
+        default=32,
+        help="V2 fresh notify cores/channels; default 32, 0 inherits --aiv (UDMA peer only)",
+    )
     p.add_argument("--dtypes", choices=("bf16", "fp8"), nargs="+", default=["bf16", "fp8"])
     p.add_argument("--expand", type=int, choices=(0, 1), nargs="+", default=[0, 1])
     for name, default in [
@@ -219,6 +226,8 @@ def worker_command(args, case, path, *, entrypoint=None):
         value = getattr(args, key)
         if value is not None:
             command += ["--" + key.replace("_", "-"), str(value)]
+    if hasattr(args, "notify_aiv"):
+        command += ["--notify-aiv", str(args.notify_aiv)]
     if args.nnodes > 1:
         command += ["--master-addr", args.master_addr, "--run-id", args.run_id]
     if args.huge_pages:
@@ -400,6 +409,7 @@ def worker(args):
     ):
         raise RuntimeError("torchrun local/global rank mapping does not match this node")
     args.num_aiv, args.dtype, expanded = args.aiv[0], args.dtypes[0], bool(args.expand[0])
+    args.num_channels = args.notify_aiv or args.num_aiv
     args.expert_alignment = 1
     args.profile_warmup, args.profile_iters = args.warmup, args.iterations
     args.profile_sample_markers = True
@@ -486,6 +496,7 @@ def worker(args):
                 handle=handle,
                 num_experts=args.ep_size * args.experts_per_rank,
                 num_sms=args.num_aiv,
+                notify_num_sms=args.notify_aiv,
                 do_expand=expanded,
                 expert_alignment=1,
                 async_with_compute_stream=True,
@@ -535,6 +546,10 @@ def worker(args):
             return golden._dequantize_x(expected, torch.bfloat16)
 
         fresh = wait(dispatch(x))
+        if fresh[3].num_channels != (args.notify_aiv or args.num_aiv):
+            raise AssertionError("notify channel count did not reach the handle")
+        if fresh[3].num_sms != args.num_aiv:
+            raise AssertionError("notify cores changed the communication core budget")
         expert_ref = check_dispatch(fresh)
         recv, _, recv_weights, handle, _ = fresh
         owned = golden._dequantize_x(recv, torch.bfloat16).clone()
@@ -654,6 +669,7 @@ def worker(args):
                 sample_markers=True,
                 require_combine_notify=True,
                 all_rank_sync_each_iteration=True,
+                notify_aiv=args.notify_aiv,
             )
             # Independent caller-stream samples; do not subtract from profiler kernel times.
             profile["sampling"]["host_sync_each_iteration"] = True
@@ -892,6 +908,7 @@ def report(root):
                     flush_l2_cache=config.get("flush_l2_cache", False),
                     sample_markers=config.get("profile_sample_markers", False),
                     require_combine_notify=config.get("combine_notify", False),
+                    notify_aiv=config.get("notify_aiv", 0),
                     all_rank_sync_each_iteration=config.get("all_rank_sync_each_iteration", False),
                 )
                 import_size = plan["topk_idx_bytes"]

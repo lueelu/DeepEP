@@ -259,6 +259,7 @@ def test_v2_core_defaults_and_handle_inheritance(operation, requested):
             yield
         for name in ('_validate_dispatch_scope', '_validate_dispatch_tensors', '_validate_combine_tensors'):
             setattr(m, name, lambda *a: None)
+        m.load_native_module = lambda: SimpleNamespace(dispatch_notify_cores_version=1)
         m._get_allocation_stream_id = lambda _: 0
         m._try_record_event = lambda _: None
         m._use_stream_after_event = stop_before_device
@@ -272,7 +273,7 @@ def test_v2_core_defaults_and_handle_inheritance(operation, requested):
             use_fp8_dispatch=False, fused_layout_notify=False, num_max_tokens_per_rank=129, num_ranks=8, hidden=6144, num_topk=8,
             get_buffer_size_hint=lambda *a: 0, group=None, allow_hybrid_mode=True,
             num_bytes=1, num_device_aiv=64, get_theoretical_num_sms=no_estimate,
-            _udma_auto_policy=SimpleNamespace(for_launch=resolve), transport='udma',
+            _udma_auto_policy=SimpleNamespace(for_launch=resolve), transport='udma', _udma_schedule="peer",
             _communication_stream=None, _unpack_bias=lambda _: (None, None),
             _udma_config=SimpleNamespace(udma_peers_per_worker=1, udma_wqes_per_visit=8))
         requested = {requested!r}
@@ -1165,4 +1166,112 @@ def test_shmem_init_timeout_rank_disagreement_rejected_before_uid(endpoint):
             assert 'same workspace' in str(exc)
         else:
             raise AssertionError('timeout rank mismatch accepted')
+    """)
+
+
+@pytest.mark.parametrize("entry", ["composed", "separate", "fused"])
+@pytest.mark.parametrize("expanded", [False, True])
+@pytest.mark.parametrize("notify", [None, 0, 16, 32])
+def test_v2_notify_channels_survive_cached_and_expanded_combine(entry, expanded, notify):
+    run_host(f"""
+        import os
+        from contextlib import nullcontext
+        from deep_ep.backends.direct import elastic as m
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        class Tensor:
+            dtype, device = 'torch.bfloat16', 'cpu'
+            def __init__(self, shape=(17, 2816)): self.shape = shape
+            def size(self, i): return self.shape[i]
+            def element_size(self): return 2
+            def clone(self): return self
+        torch.empty = lambda shape, **kw: Tensor(shape)
+        torch.bool = 'bool'
+        for name in ('_validate_dispatch_tensors', '_validate_combine_tensors'):
+            setattr(m, name, lambda *a: None)
+        m._get_allocation_stream_id = lambda *a: None
+        m._try_record_event = lambda *a: None
+        m._current_npu_stream = lambda: None
+        m._use_stream_after_event = m._use_comm_stream = lambda *a: nullcontext()
+        m._record_recv_outputs_on_current_stream = lambda *a, **kw: None
+        m.load_native_module = lambda: SimpleNamespace(dispatch_notify_cores_version=1,
+            dispatch_host_entry_version=1, v2_simt_layout_version=1,
+            fused_layout_notify_version=2, dispatch_metadata_output_version=2)
+        os.environ['DEEPEP_CLOS_DISPATCH_HOST_ENTRY'] = '0' if {entry!r} == 'separate' else '1'
+        calls, layouts, expands, combines = [], [], [], []
+        expected = 32 if {notify!r} is None else ({notify!r} or 8)
+        x, topk = Tensor(), Tensor((17,8))
+        rp, cp, head = Tensor((8,8)), Tensor((8,expected)), Tensor((17,8))
+        routes, plan = Tensor((17,8)), Tensor((8,expected,8))
+        public = [Tensor() for _ in range(5)]
+        result = (x, None, topk, None, [17]*32, rp, cp, cp, Tensor((17,)), head, plan)
+        def composed(*a):
+            calls.append(('composed', a)); assert a[7] == 8
+            assert (a[-1] if expected != 8 else 8) == expected
+            return result, public, routes
+        def separate(*a):
+            calls.append(('separate', a)); assert a[12] == 8
+            assert (a[-1] if expected != 8 else 8) == expected
+            return result, public
+        def cached(*a):
+            calls.append(('cached', a)); assert a[12] == 8 and a[9] is cp and a[20] is plan
+            assert (a[-1] if expected != 8 else 8) == expected
+            return result
+        def layout(*a):
+            layouts.append(a); assert a[2] == 8
+            return Tensor((8,)), None, Tensor((256,)), routes
+        def expand(*a):
+            expands.append(a); assert a[10] == 8
+            return x, None, None, Tensor(), Tensor(), Tensor()
+        def begin(*a):
+            combines.append(a); assert a[8] == 8 and a[-3] == 48
+            assert a[6] is cp and a[-1] is cp
+            return SimpleNamespace(run=lambda: (x,None))
+        b = object.__new__(m.ElasticBuffer)
+        b._destroyed = False
+        b._native = SimpleNamespace(intranode_dispatch_from_topk=composed,
+            intranode_dispatch_with_handle=separate, intranode_dispatch_with_plan=cached,
+            get_dispatch_layout_v2_simt=layout, expand=expand,
+            aggregate=lambda *a: (x,None), _intranode_combine_begin=begin)
+        b._handle_token = object()
+        b._communication_stream = None
+        b._finish_comm_event = lambda *a, **kw: None
+        b.use_fp8_dispatch, b._fused_layout_notify = False, {entry!r} == 'fused'
+        b.num_max_tokens_per_rank, b.num_ranks, b.hidden, b.num_topk = 17, 8, 2816, 8
+        b.group, b.allow_hybrid_mode = None, True
+        b.num_device_aiv, b.num_bytes = 64, 1 << 40
+        b.transport, b._udma_schedule = 'udma', 'peer'
+        b._udma_auto_policy = resolve_udma_policy(True,8,'udma',None,None,None,None,None)
+        b._udma_config = SimpleNamespace(udma_peers_per_worker=1, udma_wqes_per_visit=32)
+        b._aggregate_pipeline_chunk_tokens = 0
+        b._use_early_single_source_combine = False
+        b._use_single_source_combine = True
+        b.get_buffer_size_hint = lambda *a: 0
+        fresh = b.dispatch(x, topk_idx=topk, num_experts=256, num_sms=8,
+                           notify_num_sms={notify!r}, do_expand={expanded!r})
+        h = fresh[3]
+        assert h.num_sms == 8 and h.num_channels == expected
+        assert h._dispatch_layout[1] is cp
+        if {entry!r} == 'separate': assert len(layouts) == 1
+        if {expanded!r}: assert len(expands) == 1
+        for weighted in (False, True):
+            b.dispatch(x, handle=h, topk_weights=Tensor((17,8)) if weighted else None,
+                       do_expand={expanded!r})
+            assert h.num_channels == expected
+        b.combine(x, h, combine_num_sms=8, reduce_num_sms=48)
+        assert len(combines) == 1
+        for bad in (-2, 3, 66, True, 8.0, '32'):
+            before = len(calls)
+            try: b.dispatch(x, handle=h, notify_num_sms=bad, do_expand={expanded!r})
+            except (TypeError, ValueError): pass
+            else: raise AssertionError(bad)
+            assert len(calls) == before
+        mismatch = 16 if expected != 16 else 32
+        try: b.dispatch(x, handle=h, notify_num_sms=mismatch, do_expand={expanded!r})
+        except ValueError as exc: assert 'num_channels' in str(exc)
+        else: raise AssertionError('cached routing layout changed')
+        if expected != 8 and {expanded!r}:
+            b._aggregate_pipeline_chunk_tokens = 32
+            try: b.combine(x, h, combine_num_sms=8)
+            except ValueError as exc: assert 'pipeline' in str(exc)
+            else: raise AssertionError('pipeline ignored channel/communication mismatch')
     """)
