@@ -351,15 +351,34 @@ uint32_t SelectCv(int64_t world, int64_t bs)
     return world == 16 && bs <= 2560 ? 128U : 256U;
 }
 
-// Local MTE/URMA scratch is transient within one serial kernel execution, so
-// all Plans on the same NPU share one backing allocation by default.
-std::shared_ptr<torch::Tensor> AcquireSharedWorkspace(const torch::Tensor& example, int64_t bytes)
+struct SharedWorkspaceKey {
+    int device_index;
+    uint64_t symmetric_address;
+    bool operator==(const SharedWorkspaceKey& other) const
+    {
+        return device_index == other.device_index && symmetric_address == other.symmetric_address;
+    }
+};
+
+struct SharedWorkspaceKeyHash {
+    std::size_t operator()(const SharedWorkspaceKey& key) const
+    {
+        return std::hash<int>{}(key.device_index) ^ (std::hash<uint64_t>{}(key.symmetric_address) << 1);
+    }
+};
+
+// Local MTE/URMA scratch is transient within one SymmBuffer's serial execution.
+// Plans bound to the same (device, symmetric_address) share one backing buffer,
+// while distinct SymmBuffers keep independent workspaces.
+std::shared_ptr<torch::Tensor> AcquireSharedWorkspace(const torch::Tensor& example, uint64_t symmetric_address,
+                                                      int64_t bytes)
 {
     static std::mutex mutex;
-    static std::unordered_map<int, std::weak_ptr<torch::Tensor>> shared_by_device;
-    const int device_index = static_cast<int>(example.device().index());
+    static std::unordered_map<SharedWorkspaceKey, std::weak_ptr<torch::Tensor>, SharedWorkspaceKeyHash>
+        shared_by_buffer;
+    const SharedWorkspaceKey key{static_cast<int>(example.device().index()), symmetric_address};
     std::lock_guard<std::mutex> lock(mutex);
-    auto& entry = shared_by_device[device_index];
+    auto& entry = shared_by_buffer[key];
     if (auto existing = entry.lock(); existing && existing->defined() && existing->nbytes() >= bytes) {
         return existing;
     }
@@ -455,7 +474,7 @@ struct UrmaWorkspace {
 
         TORCH_CHECK(offset <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
                     "URMA workspace size overflow");
-        backing_owner_ = AcquireSharedWorkspace(example, static_cast<int64_t>(offset));
+        backing_owner_ = AcquireSharedWorkspace(example, symmetric_address, static_cast<int64_t>(offset));
         backing_ = *backing_owner_;
         const uint64_t base = Address(backing_);
         for (const auto& [slot, region_offset] : regions) {
@@ -564,7 +583,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         const int64_t bytes =
             info.workspaceSize + static_cast<int64_t>(platform_.system_workspace) + kReservedWorkspaceBytes;
         TORCH_CHECK(bytes > info.workspaceSize, "MegaMoE workspace size overflow");
-        workspace_owner_ = AcquireSharedWorkspace(example, bytes);
+        workspace_owner_ = AcquireSharedWorkspace(example, symmetric_address, bytes);
         workspace_ = *workspace_owner_;
         context_ = torch::empty({static_cast<int64_t>(sizeof(context))}, workspace_.options());
         ASCEND_DEEPEP_CHECK_ACL(
