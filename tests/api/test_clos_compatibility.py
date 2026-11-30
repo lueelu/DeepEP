@@ -988,9 +988,38 @@ def test_reserved_native_masks_cover_all_supported_launch_owners(tmp_path):
     source.write_text(
         r"""
         #include "common/udma_schedule.h"
+        #include "common/dispatch_channel_metadata.h"
         #include <cassert>
         using namespace ascend_deepep::udma;
         int main() {
+            // Prefix DMA rows must remain disjoint and aligned even for
+            // notify counts such as 10. Metadata begins after the cache;
+            // self-copy may reuse it only after the last prefix reader.
+            for (unsigned ep : {4U,8U,16U,32U,64U,128U,256U})
+              for (unsigned channels=8; channels<=64; channels+=2)
+                for (unsigned capacity : {8U,16U,32U})
+                  for (unsigned qps : {1U,2U}) {
+                    const auto begin=DispatchLiveSendUbBytes(capacity,qps);
+                    const auto stride=DispatchPrefixRowStride(channels);
+                    const auto row=DispatchPrefixRowStride(ep)*sizeof(int32_t);
+                    const auto end=DispatchMetadataScratchOffset(capacity,qps,ep,channels);
+                    assert(begin%32==0 && row%32==0 && stride%8==0);
+                    assert(stride>=channels && stride-channels<8);
+                    for (unsigned p=0; p<capacity; ++p) {
+                      const auto start=begin+row+p*stride*sizeof(int32_t);
+                      assert(start%32==0);
+                      assert(start+channels*sizeof(int32_t)<=end);
+                    }
+                    assert(end==begin+row+capacity*stride*sizeof(int32_t));
+                    // The smaller supported UB budget, with two metadata slots.
+                    const unsigned budget=192U*1024U;
+                    const unsigned descriptors=capacity*4U*sizeof(uint32_t);
+                    assert(end+2*descriptors<budget);
+                    const auto tile=ascend_deepep::SelectChannelMetadataTile(
+                        0,capacity,8,8,true,(budget-end)/2-descriptors);
+                    assert(tile.tokens==128);
+                    assert(end+2*(descriptors+tile.bytes)<=budget);
+                  }
             for (unsigned ep : {4U,8U,16U,32U,64U,128U})
               for (unsigned g : {1U,2U,4U,8U,16U,32U}) {
                 if (g > ep) continue;

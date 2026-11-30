@@ -143,7 +143,8 @@ __aicore__ inline void LoadRemoteMetadataWindow(Resource& resource, Sender& send
 
 template <uint32_t Capacity, class Resource, class Sender, class PostChannel>
 __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sender, GM_ADDR plan,
-                                                 GM_ADDR channel_prefix, const DispatchTilingData& td, uint32_t core,
+                                                 AscendC::LocalTensor<int32_t> prefixes, uint32_t prefix_stride,
+                                                 const DispatchTilingData& td, uint32_t core,
                                                  uint32_t scratch_offset, PostChannel& post_channel)
 {
     if (!sender.Count()) return;
@@ -161,14 +162,11 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
     const auto cached = ExtendMetadataPlanCache(selected, sender.Count(), stride, budget);
     const auto tile = cached.input;
     const uint32_t slot_bytes = descriptor_bytes + tile.bytes;
-    AscendC::GlobalTensor<int32_t> prefixes;
-    prefixes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(channel_prefix));
     for (uint32_t ch = core % td.udma_workers_per_peer; ch < td.num_channels; ch += td.udma_workers_per_peer) {
         uint32_t totals[Capacity]{}, consumed[Capacity]{}, total = 0;
         for (uint32_t p = 0; p < sender.Count(); ++p) {
-            const uint32_t peer = sender.Rank(p);
-            const uint32_t previous = ch ? prefixes.GetValue(peer * td.num_channels + ch - 1U) : 0;
-            totals[p] = prefixes.GetValue(peer * td.num_channels + ch) - previous;
+            const uint32_t previous = ch ? prefixes.GetValue(p * prefix_stride + ch - 1U) : 0;
+            totals[p] = prefixes.GetValue(p * prefix_stride + ch) - previous;
             total += totals[p];
         }
         if (!total) continue;

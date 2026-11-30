@@ -14,14 +14,64 @@ constexpr uint32_t kListsOffset = kDispatchSenderBytes;
 static_assert(kListsOffset + kMaxPeers * kTileTokens * sizeof(int32_t) <= platform::kKernelUbBytes);
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
 
+struct DispatchPrefixCache {
+    AscendC::LocalTensor<int32_t> rank_row;
+    AscendC::LocalTensor<int32_t> channel_rows;
+    uint32_t channel_stride;
+    bool first_rank;
+
+    __aicore__ uint32_t RankBase(uint32_t peer)
+    {
+        return first_rank ? 0U : uint32_t(rank_row.GetValue(peer));
+    }
+    __aicore__ uint32_t First(uint32_t p, uint32_t ch)
+    {
+        return ch ? uint32_t(channel_rows.GetValue(p * channel_stride + ch - 1U)) : 0U;
+    }
+    __aicore__ uint32_t End(uint32_t p, uint32_t ch)
+    {
+        return uint32_t(channel_rows.GetValue(p * channel_stride + ch));
+    }
+};
+
+template <class Resource, class Sender>
+__aicore__ inline DispatchPrefixCache LoadDispatchPrefixes(Resource& resource, Sender& sender,
+    GM_ADDR rank_prefix, GM_ADDR channel_prefix, const DispatchTilingData& td, uint32_t offset)
+{
+    DispatchPrefixCache cache{
+        resource.template GetBufferByByte<int32_t>(offset),
+        resource.template GetBufferByByte<int32_t>(offset + DispatchPrefixRowStride(td.world_size) * sizeof(int32_t)),
+        DispatchPrefixRowStride(td.num_channels), td.rank == 0};
+    if (!sender.Count()) return cache;
+    AscendC::GlobalTensor<int32_t> ranks, channels;
+    ranks.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix));
+    channels.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(channel_prefix));
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+    const AscendC::DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
+    if (td.rank) {
+        AscendC::DataCopyPad(cache.rank_row, ranks[uint64_t(td.rank - 1U) * td.world_size],
+            AscendC::DataCopyExtParams{1, td.world_size * uint32_t(sizeof(int32_t)), 0, 0, 0}, pad);
+    }
+    for (uint32_t p = 0; p < sender.Count(); ++p) {
+        AscendC::DataCopyPad(cache.channel_rows[p * cache.channel_stride],
+            channels[uint64_t(sender.Rank(p)) * td.num_channels],
+            AscendC::DataCopyExtParams{1, td.num_channels * uint32_t(sizeof(int32_t)), 0, 0, 0}, pad);
+    }
+    // One completion fence for all prefix loads. There are no later writers
+    // until metadata finishes; post-submit local work may then reuse this UB.
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+    return cache;
+}
+
 template <class Sender, class Trace>
 struct SubmitDispatchChannelMetadata {
     Sender& sender;
     Trace& trace;
     const DispatchTilingData& td;
     GM_ADDR plan;
-    GM_ADDR rank_prefix;
-    GM_ADDR channel_prefix;
+    DispatchPrefixCache& prefixes;
     GM_ADDR workspace;
     uint32_t plan_stride;
     uint64_t submit_cycles = 0;
@@ -29,14 +79,11 @@ struct SubmitDispatchChannelMetadata {
     __aicore__ void operator()(uint32_t ch)
     {
         const uint64_t started = trace.Now();
-        AscendC::GlobalTensor<int32_t> rank_gm, channel_gm;
-        rank_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix));
-        channel_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(channel_prefix));
         for (uint32_t p = 0; p < sender.Count(); ++p) {
             const uint32_t peer = sender.Rank(p);
-            const uint32_t rank_base = td.rank ? rank_gm.GetValue((td.rank - 1) * td.world_size + peer) : 0;
-            const uint32_t first = ch ? channel_gm.GetValue(peer * td.num_channels + ch - 1) : 0;
-            const uint32_t count = channel_gm.GetValue(peer * td.num_channels + ch) - first;
+            const uint32_t rank_base = prefixes.RankBase(peer);
+            const uint32_t first = prefixes.First(p, ch);
+            const uint32_t count = prefixes.End(p, ch) - first;
             if (!count) continue;
             const uint64_t slot = (uint64_t(peer) * td.num_channels + ch) * plan_stride;
             const uint64_t row = uint64_t(rank_base) + first;
@@ -156,9 +203,8 @@ __aicore__ inline void DispatchRemoteImpl(
     sender.SetTrace(&trace);
     AscendC::GlobalTensor<int32_t> plan_gm;
     plan_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(plan));
-    AscendC::GlobalTensor<int32_t> rank_gm, channel_gm;
-    rank_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix));
-    channel_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(channel_prefix));
+    auto prefixes = LoadDispatchPrefixes(resource, sender, rank_prefix, channel_prefix, td,
+        DispatchLiveSendUbBytes(Capacity, Qps));
     const uint32_t channel_tokens = (td.num_tokens + td.num_channels - 1) / td.num_channels;
     const bool cached_channel = td.cached_mode && !td.has_x_scales && td.cached_channel && td.x_element_bytes == 2;
     trace.Set(DispatchDeviceTrace::PayloadPeers, sender.Count());
@@ -178,10 +224,9 @@ __aicore__ inline void DispatchRemoteImpl(
         for (uint32_t p = 0; p < sender.Count(); ++p) {
             const uint32_t peer = sender.Rank(p);
             plan_base[p] = (uint64_t(peer) * td.num_channels + ch) * plan_stride;
-            const uint32_t previous = ch ? channel_gm.GetValue(peer * td.num_channels + ch - 1) : 0;
-            total[p] = channel_gm.GetValue(peer * td.num_channels + ch) - previous;
-            row[p] = (td.rank ? rank_gm.GetValue((td.rank - 1) * td.world_size + peer) : 0) +
-                     previous;
+            const uint32_t previous = prefixes.First(p, ch);
+            total[p] = prefixes.End(p, ch) - previous;
+            row[p] = prefixes.RankBase(peer) + previous;
         }
         for (uint32_t start = begin; start < end; start += max_tile) {
             const uint32_t size = end - start < max_tile ? end - start : max_tile;
@@ -289,11 +334,11 @@ __aicore__ inline void DispatchRemoteImpl(
             WaitPackedScaleReady(td, core, cores);
         for (uint32_t p = 0; p < sender.Count(); ++p) {
             const uint32_t peer = sender.Rank(p);
-            const uint32_t base = td.rank ? rank_gm.GetValue((td.rank - 1) * td.world_size + peer) : 0;
+            const uint32_t base = prefixes.RankBase(peer);
             for (uint32_t ch = core % td.udma_workers_per_peer; ch < td.num_channels;
                  ch += td.udma_workers_per_peer) {
-                const uint32_t first = ch ? channel_gm.GetValue(peer * td.num_channels + ch - 1) : 0;
-                const uint32_t last = channel_gm.GetValue(peer * td.num_channels + ch);
+                const uint32_t first = prefixes.First(p, ch);
+                const uint32_t last = prefixes.End(p, ch);
                 sender.PutPackedScales(p, first, last - first, base);
             }
         }
@@ -305,9 +350,10 @@ __aicore__ inline void DispatchRemoteImpl(
         sender.Flush();
         const uint64_t pack_started = trace.Now();
         SubmitDispatchChannelMetadata<decltype(sender), Trace> submit{
-            sender, trace, td, plan, rank_prefix, channel_prefix, workspace, plan_stride};
-        ascend_deepep::PackRemoteChannelMetadata<Capacity>(resource, sender, plan, channel_prefix,
-            td, core, DispatchLiveSendUbBytes(Capacity, Qps), submit);
+            sender, trace, td, plan, prefixes, workspace, plan_stride};
+        ascend_deepep::PackRemoteChannelMetadata<Capacity>(resource, sender, plan, prefixes.channel_rows,
+            prefixes.channel_stride, td, core,
+            DispatchMetadataScratchOffset(Capacity, Qps, td.world_size, td.num_channels), submit);
         trace.Accumulate(Trace::TopkCycles, trace.Now() - pack_started - submit.submit_cycles);
     }
     // Submit the short tail before same-core SIMT metadata. Neither this callback
@@ -316,6 +362,8 @@ __aicore__ inline void DispatchRemoteImpl(
     trace.Mark(DispatchDeviceTrace::PayloadQueued);
     constexpr uint32_t self_offset = DispatchLiveSendUbBytes(Capacity, Qps);
     static_assert(self_offset == sender_bytes + Capacity * kTileTokens * sizeof(int32_t));
+    // Prefixes have no remaining readers. Local work can reuse their region
+    // without reducing the existing self-copy tile size.
     post_submit.BeforePublish(self_offset);
     sender.Publish(workspace, td.udma_completion_signal_offset, td.rank, core % td.udma_workers_per_peer);
     trace.Mark(DispatchDeviceTrace::Published);

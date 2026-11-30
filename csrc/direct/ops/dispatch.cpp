@@ -648,8 +648,9 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
             requested_tile = static_cast<uint32_t>(std::atoi(tile_option));
         }
         const uint32_t peer_capacity = ascend_deepep::udma::RankPeerCapacity(udma_launch.peers);
-        const uint32_t packing_ub = ascend_deepep::platform::kKernelUbBytes -
-                                    ascend_deepep::udma::DispatchLiveSendUbBytes(peer_capacity, udma_launch.qps);
+        const uint32_t packing_ub =
+            ascend_deepep::platform::kKernelUbBytes - ascend_deepep::udma::DispatchMetadataScratchOffset(
+                                                          peer_capacity, udma_launch.qps, world_size, num_channels);
         const uint32_t descriptor_bytes =
             AlignUpInt64(peer_capacity * ascend_deepep::kChannelMetadataDescriptorWords * sizeof(uint32_t), 32);
         const auto metadata_tile = ascend_deepep::SelectChannelMetadataTile(
