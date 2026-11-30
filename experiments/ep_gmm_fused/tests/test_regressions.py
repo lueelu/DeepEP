@@ -3,6 +3,7 @@
 
 """CPU regressions for tiling compatibility, resource budgets and Tensor contracts."""
 
+from collections import Counter
 import importlib.util
 from pathlib import Path
 import shutil
@@ -12,6 +13,183 @@ import sys
 import pytest
 
 COMPONENT = Path(__file__).resolve().parents[1]
+
+
+def test_qmma_plan_and_replay(tmp_path):
+    import json
+
+    from .framework.cases import load_cases
+    from .run import main
+
+    base = ["accuracy", "--operator", "quant_matmul_alltoall", "--dry-run", "--output", str(tmp_path)]
+    assert main([*base, "--run-id", "full", "--ep-size", "4"]) == 0
+    manifest = tmp_path / "full" / "cases.json"
+    cases = load_cases(manifest)
+    assert len(cases) == 50
+    sample = next(case for case in cases if case.format == 2 and case.m == 17)
+    assert (sample.m, sample.n, sample.k, sample.ep_size) == (17, 12288, 4096, 4)
+    assert sample.case_id == "bf16-k4096-small-m17"
+
+    assert main([*base, "--run-id", "replay", "--cases", str(manifest), "--case-id", sample.case_id]) == 0
+    run = tmp_path / "replay"
+    assert load_cases(run / "cases.json") == [sample]
+    plan = json.loads((run / "plan.json").read_text())
+    assert len(plan["selections"]) == len(plan["commands"]) == 1
+    assert plan["selections"][0]["world_size"] == 4
+    assert "--nproc_per_node=4" in plan["commands"][0]
+
+
+@pytest.mark.parametrize(
+    ("world_size", "ranks_per_node", "case_id", "category"),
+    [
+        (8, 4, "bf16-k4096-small-m17", "qmma_bf16_small_m"),
+        (16, 8, "bf16-k4096-small-m17", "qmma_bf16_small_m"),
+        (32, 16, "mxfp8-m10000", "qmma_mxfp8"),
+        (32, 16, "bf16-k4096-small-m17", "qmma_bf16_small_m"),
+    ],
+)
+def test_qmma_cross_node_plan(tmp_path, world_size, ranks_per_node, case_id, category):
+    import json
+
+    from .run import main
+
+    common = [
+        "accuracy",
+        "--operator",
+        "quant_matmul_alltoall",
+        "--suite",
+        "qmma",
+        "--ep-size",
+        str(world_size),
+        "--nnodes",
+        "2",
+        "--nproc-per-node",
+        str(ranks_per_node),
+        "--case-id",
+        case_id,
+        "--master-addr",
+        "192.0.2.10",
+        "--dry-run",
+        "--output",
+        str(tmp_path),
+        "--run-id",
+        "dual-node",
+    ]
+    assert main([*common, "--node-rank", "0"]) == 0
+    plan = json.loads((tmp_path / "dual-node" / "plan.json").read_text())
+    assert plan["selections"] == [
+        {
+            "case_id": case_id,
+            "world_size": world_size,
+            "node_count": 2,
+            "ranks_per_node": ranks_per_node,
+            "category": category,
+            "scenario": {"category": category},
+        }
+    ]
+    command = plan["commands"][0]
+    assert "--nnodes=2" in command
+    assert "--node_rank=0" in command
+    assert f"--nproc_per_node={ranks_per_node}" in command
+
+
+def test_qmma_ep32_uses_aligned_cases_for_all_formats():
+    from .framework.qmma_cases import qmma_cases
+
+    cases = qmma_cases(seed=1, ep_size=32)
+    assert Counter(case.format for case in cases) == {0: 10, 1: 10, 2: 30}
+    for case in cases:
+        tile_n = 128 if case.format == 2 else 256
+        assert case.n % (tile_n * case.ep_size) == 0
+
+
+def test_qmma_ep32_bf16_heap_accounts_for_256_row_tile():
+    from .framework.qmma_cases import QmmaCase, required_symmetric_bytes
+
+    case = QmmaCase(format=2, m=17, n=12288, k=4096, ep_size=32)
+    # One round with 256 TX rows, 17 output rows, and 32 peers' control data.
+    data_bytes = (256 + 17) * 12288 * 2
+    ready_bytes = (2 * 32 + 2) * 64
+    producer_bytes = 32 * 64 * 64
+    assert required_symmetric_bytes(case) == (data_bytes + ready_bytes + producer_bytes + 4095) // 4096 * 4096
+
+
+@pytest.mark.parametrize("doorbell_mode", [0, 1])
+@pytest.mark.parametrize("group_size,timer", [(None, None), ("4", "OFF"), ("8", "ON"), ("16", "ON"), ("32", "OFF")])
+def test_qmma_build_options_and_sdk_settings(tmp_path, doorbell_mode, group_size, timer):
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        pytest.skip("CMake required for QMMA SDK configuration validation")
+    script = tmp_path / "qmma-sdk.cmake"
+    script.write_text(
+        f"""cmake_minimum_required(VERSION 3.19)
+set(DEEPEP_SHMEM_HNS_1825_PI_ON_CHIP {doorbell_mode})
+function(add_sources flags)
+    foreach(required IN ITEMS
+            -DCATCCOS_SHMEM_WITH_QP=1
+            -DCATCCOS_HIERARCHICAL_GROUP_SIZE={group_size or '16'}
+            -DACLSHMEMI_RDMA_K_BACKEND_HNS_1825=1
+            -DACLSHMEMI_HNS_1825_PI_ON_CHIP={doorbell_mode})
+        if(NOT required IN_LIST COMPILE_OPTIONS)
+            message(FATAL_ERROR "Missing SDK compile option: ${{required}}")
+        endif()
+    endforeach()
+    if({timer or 'OFF'})
+        if(NOT "-DENABLE_TIMER" IN_LIST COMPILE_OPTIONS)
+            message(FATAL_ERROR "Missing QMMA timer instrumentation")
+        endif()
+    elseif("-DENABLE_TIMER" IN_LIST COMPILE_OPTIONS)
+        message(FATAL_ERROR "QMMA timer enabled in an OFF build")
+    endif()
+endfunction()
+include("{(COMPONENT / 'csrc/quant_matmul_alltoall/ascend950/CMakeLists.txt').as_posix()}")
+""",
+        encoding="utf-8",
+    )
+    arguments = [cmake]
+    if group_size is not None:
+        arguments.append(f"-DCATCCOS_HIERARCHICAL_GROUP_SIZE={group_size}")
+    if timer is not None:
+        arguments.append(f"-DENABLE_TIMER={timer}")
+    result = subprocess.run([*arguments, "-P", str(script)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("group_size", ["0", "33", "-1", "8;16", "invalid"])
+def test_qmma_rejects_invalid_build_group_size(tmp_path, group_size):
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        pytest.skip("CMake required for QMMA configuration validation")
+    script = tmp_path / "qmma-invalid-group.cmake"
+    script.write_text(
+        f"""cmake_minimum_required(VERSION 3.19)
+function(add_sources flags)
+endfunction()
+include("{(COMPONENT / 'csrc/quant_matmul_alltoall/ascend950/CMakeLists.txt').as_posix()}")
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [cmake, f"-DCATCCOS_HIERARCHICAL_GROUP_SIZE={group_size}", "-P", str(script)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode != 0
+    assert "CATCCOS_HIERARCHICAL_GROUP_SIZE must be in [1, 32]" in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "ep_size,nnodes,nproc,match",
+    [
+        (16, 2, 4, "one EP group"),
+        (32, 1, 32, "at most 16 ranks per node"),
+        (32, 3, 8, "at most 2 nodes"),
+    ],
+)
+def test_qmma_rejects_unsupported_topologies(ep_size, nnodes, nproc, match):
+    from .framework.qmma_cases import validate_qmma_topology
+
+    with pytest.raises(ValueError, match=match):
+        validate_qmma_topology(ep_size=ep_size, nnodes=nnodes, nproc_per_node=nproc)
 
 
 @pytest.fixture(scope="module")
