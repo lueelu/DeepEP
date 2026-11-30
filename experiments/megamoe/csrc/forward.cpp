@@ -27,42 +27,34 @@
 #include "kernels/mega_moe_common/mc2_common/mc2_moe_context.hpp"
 
 namespace deepep::megamoe {
-namespace {
 
-// Raw launches allocate the kernel-visible WorkspaceInfo regions,
-// the AscendC system workspace, and a 50 MiB reserve.
-constexpr int64_t kReservedWorkspaceBytes = 50LL * 1024LL * 1024LL;
-
-template <typename T>
-T CeilDiv(T value, T divisor)
-{
-    return (value + divisor - 1) / divisor;
-}
-
-template <typename T>
-T AlignUp(T value, T alignment)
-{
-    return CeilDiv(value, alignment) * alignment;
-}
-
-uint32_t DispatchCopyBytes(const MegaMoeTilingData& t)
+static uint32_t DispatchCopyBytes(const MegaMoeTilingData& t)
 {
     const uint32_t token = AlignUp(t.h, uint32_t{256});
     const uint32_t scale = AlignUp(CeilDiv(t.h, uint32_t{32}), uint32_t{32});
     return token + scale + (t.topkWeightsPrefetch ? AlignUp(t.topK * 4U, 32U) : 0U);
 }
 
-MegaMoeDispatchBufferConfig DispatchConfig(const MegaMoeTilingData& t, uint32_t ub)
+MegaMoeDispatchBufferConfig DispatchConfig(uint32_t max_tokens, uint32_t world, uint32_t local_experts,
+                                          uint32_t copy_bytes, uint32_t ub, uint32_t min_route_items)
 {
     MegaMoeDispatchBufferConfig c{};
     // Compact-route receive stores at most one local-expert index per source
     // token.  The old mask route used numMaxTokens * topK here.
-    const uint64_t total = static_cast<uint64_t>(t.numMaxTokensPerRank);
+    const uint64_t total = max_tokens;
     const uint64_t aligned = AlignUp(total, uint64_t{256});
-    c.copyBufferBytes = DispatchCopyBytes(t);
+    c.copyBufferBytes = copy_bytes;
     const uint32_t fixed =
-        AlignUp(t.epWorldSize * t.moeExpertPerRank * 4U, 32U) + AlignUp(t.moeExpertPerRank * 4U, 32U);
+        AlignUp(world * local_experts * 4U, 32U) + AlignUp(local_experts * 4U, 32U);
     c.routeItemsPerBatch = static_cast<int32_t>(std::min<uint64_t>(aligned, BASE_RECV_ROUTE_ITEMS_PER_BATCH));
+    if (min_route_items != 0U) {
+        // EP32 keeps a block-aligned index window for each local source.
+        const uint32_t minimum = fixed + MIN_DISPATCH_BUFFER_COUNT * (copy_bytes + 32U);
+        TORCH_CHECK(ub >= minimum + 32U, "Not enough Dispatch UB for a token, metadata and an index window");
+        const uint32_t available = (ub - minimum) / 32U * (32U / sizeof(int32_t));
+        c.routeItemsPerBatch =
+            std::min(std::max(static_cast<uint32_t>(c.routeItemsPerBatch), min_route_items), available);
+    }
     c.routeBatchCount = static_cast<int32_t>(CeilDiv(total, static_cast<uint64_t>(c.routeItemsPerBatch)));
     const uint32_t route = static_cast<uint32_t>(c.routeItemsPerBatch);
     const uint32_t without_slots = fixed + route * sizeof(int32_t);
@@ -83,22 +75,30 @@ MegaMoeDispatchBufferConfig DispatchConfig(const MegaMoeTilingData& t, uint32_t 
     return c;
 }
 
-MegaMoeSendMaskBufferConfig SendMaskConfig(const MegaMoeTilingData& t, uint32_t fixed, uint32_t owned_experts,
-                                           uint32_t ub)
+uint32_t RouteSlotBytes(uint32_t route_items, uint32_t topk)
+{
+    // A batch can begin in the middle of a token's top-k segment.  Reserve
+    // one matched index per covered token, including both boundary tokens.
+    const uint64_t matched = CeilDiv<uint64_t>(static_cast<uint64_t>(route_items) + topk - 1U, topk);
+    const uint64_t valid_index_bytes = AlignUp<uint64_t>(matched * sizeof(int32_t), 32U);
+    return static_cast<uint32_t>(route_items / 8U + valid_index_bytes);
+}
+
+MegaMoeSendMaskBufferConfig SendMaskConfig(uint32_t max_tokens, uint32_t topk, uint32_t fixed, uint32_t owned_experts,
+                                          uint32_t ub, bool packetized)
 {
     MegaMoeSendMaskBufferConfig c{};
-    const uint64_t total = static_cast<uint64_t>(t.numMaxTokensPerRank) * t.topK;
-    const uint64_t aligned = AlignUp(total, uint64_t{256});
-    c.routeItemsPerBatch = static_cast<int32_t>(std::min<uint64_t>(aligned, BASE_SEND_ROUTE_ITEMS_PER_BATCH));
-    c.routeBatchCount = static_cast<int32_t>(CeilDiv(total, static_cast<uint64_t>(c.routeItemsPerBatch)));
-    auto route_slot_bytes = [&](uint32_t route_items) {
-        // A batch can begin in the middle of a token's top-k segment.  Reserve
-        // one matched index per covered token, including both boundary tokens.
-        const uint64_t matched = CeilDiv<uint64_t>(static_cast<uint64_t>(route_items) + t.topK - 1U, t.topK);
-        const uint64_t valid_index_bytes = AlignUp<uint64_t>(matched * sizeof(int32_t), 32U);
-        return static_cast<uint32_t>(route_items / 8U + valid_index_bytes);
+    const uint64_t total = static_cast<uint64_t>(max_tokens) * topk;
+    const uint64_t storage = packetized
+        ? CeilDiv<uint64_t>(total, MegaMoeImpl::RAIL_PACKET_DATA_WORDS) * MegaMoeImpl::RAIL_PACKET_WORDS
+        : total;
+    const uint64_t aligned = AlignUp(storage, uint64_t{256});
+    const auto payload_capacity = [packetized](uint64_t slots) {
+        return packetized ? slots / MegaMoeImpl::RAIL_PACKET_WORDS * MegaMoeImpl::RAIL_PACKET_DATA_WORDS : slots;
     };
-    c.bufferBytes = route_slot_bytes(static_cast<uint32_t>(c.routeItemsPerBatch));
+    c.routeItemsPerBatch = static_cast<int32_t>(std::min<uint64_t>(aligned, BASE_SEND_ROUTE_ITEMS_PER_BATCH));
+    c.routeBatchCount = static_cast<int32_t>(CeilDiv(total, payload_capacity(c.routeItemsPerBatch)));
+    c.bufferBytes = RouteSlotBytes(c.routeItemsPerBatch, topk);
     const uint32_t route_bytes = static_cast<uint32_t>(c.routeItemsPerBatch) * 4U;
     const uint32_t without_masks = fixed + 2U * route_bytes;
     const uint32_t budget = ub > without_masks ? ub - without_masks : 0U;
@@ -108,26 +108,26 @@ MegaMoeSendMaskBufferConfig SendMaskConfig(const MegaMoeTilingData& t, uint32_t 
         c.bufferCount = static_cast<int32_t>(pushes);
     }
     c.bufferCount = std::max(c.bufferCount, MIN_SEND_MASK_BUFFER_COUNT);
-    if (static_cast<uint64_t>(c.routeItemsPerBatch) < total) {
+    if (payload_capacity(c.routeItemsPerBatch) < total) {
         const uint64_t fixed_with_padding =
             static_cast<uint64_t>(fixed) + static_cast<uint64_t>(c.bufferCount) * (32U + 2U * sizeof(int32_t));
         const uint64_t route_budget = ub > fixed_with_padding ? ub - fixed_with_padding : 0U;
         const uint64_t ring_bits =
             static_cast<uint64_t>(c.bufferCount) +
-            CeilDiv<uint64_t>(static_cast<uint64_t>(c.bufferCount) * sizeof(int32_t) * 8U, t.topK);
+            CeilDiv<uint64_t>(static_cast<uint64_t>(c.bufferCount) * sizeof(int32_t) * 8U, topk);
         uint64_t expanded = route_budget * 8U / (2U * sizeof(int32_t) * 8U + ring_bits);
         expanded = expanded / 256U * 256U;
         expanded = std::min<uint64_t>(expanded, aligned);
         if (expanded > static_cast<uint64_t>(c.routeItemsPerBatch)) {
             c.routeItemsPerBatch = static_cast<int32_t>(expanded);
-            c.routeBatchCount = static_cast<int32_t>(CeilDiv(total, static_cast<uint64_t>(expanded)));
-            c.bufferBytes = route_slot_bytes(static_cast<uint32_t>(expanded));
+            c.routeBatchCount = static_cast<int32_t>(CeilDiv(total, payload_capacity(expanded)));
+            c.bufferBytes = RouteSlotBytes(static_cast<uint32_t>(expanded), topk);
         }
     }
     return c;
 }
 
-uint64_t HostFlagElements(const MegaMoeTilingData& t)
+static uint64_t HostFlagElements(const MegaMoeTilingData& t)
 {
     const uint64_t waves = CeilDiv<uint64_t>(t.maxOutputSize, 256U);
     const uint64_t wave_slots = waves * MegaMoeImpl::INT_CACHELINE;
@@ -158,7 +158,7 @@ uint64_t HostFlagElements(const MegaMoeTilingData& t)
     return count;
 }
 
-void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
+static void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
 {
     const uint32_t reset_per_core =
         static_cast<uint32_t>(CeilDiv(HostFlagElements(t), static_cast<uint64_t>(t.blockAivNum)));
@@ -176,23 +176,25 @@ void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
     const uint32_t base = experts / route_cores;
     t.sendMaskCoreCountWithExtraExpert = experts % route_cores;
     const bool rail = MegaMoeImpl::UseDecodeRailRouting(&t);
-    t.sendMaskConfigForCoreWithExtraExpert = SendMaskConfig(t, fixed, rail ? max_experts : base + 1U, ub);
-    t.sendMaskConfigForCoreWithoutExtraExpert = SendMaskConfig(t, fixed, rail ? max_experts : base, ub);
+    t.sendMaskConfigForCoreWithExtraExpert =
+        SendMaskConfig(t.numMaxTokensPerRank, t.topK, fixed, rail ? max_experts : base + 1U, ub);
+    t.sendMaskConfigForCoreWithoutExtraExpert =
+        SendMaskConfig(t.numMaxTokensPerRank, t.topK, fixed, rail ? max_experts : base, ub);
 }
 
-MegaMoeUnpermuteBufferConfig UnpermuteConfig(const MegaMoeTilingData& t, uint32_t core_tokens, uint32_t ub)
+MegaMoeUnpermuteBufferConfig UnpermuteConfig(uint32_t h, uint32_t topk, uint32_t core_tokens, uint32_t ub)
 {
     MegaMoeUnpermuteBufferConfig c{};
     if (core_tokens == 0) return c;
-    const uint32_t bf16_bytes = AlignUp(t.h * 2U, 32U);
-    const uint32_t fp32_bytes = AlignUp(t.h * 4U, 32U);
+    const uint32_t bf16_bytes = AlignUp(h * 2U, 32U);
+    const uint32_t fp32_bytes = AlignUp(h * 4U, 32U);
     const uint32_t slot_bytes = bf16_bytes + fp32_bytes;
     c.bf16SlotElementCount = bf16_bytes / 2U;
     c.fp32SlotElementCount = fp32_bytes / 4U;
-    const uint32_t base_tokens = UNPERMUTE_WEIGHT_ITEMS_PER_BATCH / t.topK;
+    const uint32_t base_tokens = UNPERMUTE_WEIGHT_ITEMS_PER_BATCH / topk;
     c.tokensPerBatch = static_cast<int32_t>(std::min(base_tokens, core_tokens));
     auto set_weight_bytes = [&]() {
-        c.topKWeightsBufferBytes = AlignUp(static_cast<uint32_t>(c.tokensPerBatch) * t.topK * 4U, 32U);
+        c.topKWeightsBufferBytes = AlignUp(static_cast<uint32_t>(c.tokensPerBatch) * topk * 4U, 32U);
         c.topKWeightsConversionBufferBytes = 0U;
     };
     set_weight_bytes();
@@ -200,31 +202,20 @@ MegaMoeUnpermuteBufferConfig UnpermuteConfig(const MegaMoeTilingData& t, uint32_
     const uint32_t input_budget = ub > before_inputs ? ub - before_inputs : 0U;
     c.inputBufferCount = std::clamp(static_cast<int32_t>(input_budget / slot_bytes), MIN_UNPERMUTE_INPUT_BUFFER_COUNT,
                                     MAX_UNPERMUTE_INPUT_BUFFER_COUNT);
-    c.inputBufferCount = std::min(c.inputBufferCount, c.tokensPerBatch * static_cast<int32_t>(t.topK));
+    c.inputBufferCount = std::min(c.inputBufferCount, c.tokensPerBatch * static_cast<int32_t>(topk));
     c.inputBufferCount = std::max(c.inputBufferCount, MIN_UNPERMUTE_INPUT_BUFFER_COUNT);
     if (base_tokens < core_tokens) {
         const uint32_t fixed = (static_cast<uint32_t>(c.inputBufferCount) + 1U) * slot_bytes;
         const uint32_t weight_budget = ub > fixed + UNPERMUTE_WEIGHT_ALIGNMENT_RESERVE_BYTES
                                            ? ub - fixed - UNPERMUTE_WEIGHT_ALIGNMENT_RESERVE_BYTES
                                            : 0U;
-        const uint32_t expanded = std::min(weight_budget / (t.topK * 4U), core_tokens);
+        const uint32_t expanded = std::min(weight_budget / (topk * 4U), core_tokens);
         if (expanded > static_cast<uint32_t>(c.tokensPerBatch)) {
             c.tokensPerBatch = static_cast<int32_t>(expanded);
             set_weight_bytes();
         }
     }
     return c;
-}
-
-void SetUnpermuteConfigs(MegaMoeTilingData& t, uint32_t ub)
-{
-    const uint32_t full = CeilDiv(t.bs, t.blockAivNum);
-    const uint32_t active = CeilDiv(t.bs, full);
-    const uint32_t tail = t.bs - (active - 1U) * full;
-    const bool tail_full = tail == full;
-    t.unpermuteFullTokenChunkCoreCount = tail_full ? active : active - 1U;
-    t.unpermuteConfigForFullTokenChunk = UnpermuteConfig(t, full, ub);
-    t.unpermuteConfigForTailTokenChunk = tail_full ? MegaMoeUnpermuteBufferConfig{} : UnpermuteConfig(t, tail, ub);
 }
 
 PlatformInfo GetPlatformInfo()
@@ -240,9 +231,24 @@ PlatformInfo GetPlatformInfo()
             platform->GetLibApiWorkSpaceSize()};
 }
 
-MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t topk, int64_t local_experts,
-                             int64_t world, int64_t max_tokens, int64_t max_recv, bool is_a8w4, int64_t shared_experts,
-                             const PlatformInfo& p, int64_t topk_weights_type)
+uint32_t DefaultWaveGroups(uint32_t bs, uint32_t hidden_dim, uint32_t h, uint32_t aic, bool is_a8w4)
+{
+    // 按本次每卡 BS 选择，不用预分配容量；小 batch 缩短 wave，较早释放 GMM2。
+    if (is_a8w4 && bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
+        const uint64_t gmm1_tasks_per_m_group =
+            CeilDiv<uint64_t>(hidden_dim / MegaMoeImpl::ACTIVATION_N_HALF, MegaMoeImpl::GMM1_FUSED_TILE_N);
+        return static_cast<uint32_t>(CeilDiv<uint64_t>(static_cast<uint64_t>(aic) * 2U, gmm1_tasks_per_m_group));
+    }
+    // 大 batch 和 A8W8 的预算包括 GMM2 的最低任务量约束。
+    const uint64_t gmm1_tiles = CeilDiv<uint64_t>(hidden_dim, 256U);
+    const uint64_t gmm2_tiles = CeilDiv<uint64_t>(h, 256U);
+    return static_cast<uint32_t>(std::max(
+        CeilDiv<uint64_t>(static_cast<uint64_t>(aic) * 4U, gmm1_tiles), CeilDiv<uint64_t>(aic, gmm2_tiles)));
+}
+
+static MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t topk, int64_t local_experts,
+                                    int64_t world, int64_t max_tokens, int64_t max_recv, bool is_a8w4,
+                                    int64_t shared_experts, const PlatformInfo& p, int64_t topk_weights_type)
 {
     MegaMoeTilingData t{};
     t.moeExpertPerRank = static_cast<uint32_t>(local_experts);
@@ -274,23 +280,12 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
     t.actSubMode = static_cast<uint8_t>(MegaMoeImpl::MegaMoeActSubMode::DEFAULT);
     t.activationAlpha = 1.0F;
     t.activationBeta = 1.0F;
-    // 按本次每卡 BS 选择，不用预分配容量；小 batch 缩短 wave，较早释放 GMM2。
-    if (is_a8w4 && t.bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
-        const uint64_t gmm1_tasks_per_m_group =
-            CeilDiv<uint64_t>(t.hiddenDim / MegaMoeImpl::ACTIVATION_N_HALF, MegaMoeImpl::GMM1_FUSED_TILE_N);
-        t.mGroupsPerWave =
-            static_cast<uint32_t>(CeilDiv<uint64_t>(static_cast<uint64_t>(p.aic) * 2U, gmm1_tasks_per_m_group));
-    } else {
-        // 大 batch 和 A8W8 的预算包括 GMM2 的最低任务量约束。
-        const uint64_t gmm1_tiles = CeilDiv<uint64_t>(t.hiddenDim, 256U);
-        const uint64_t gmm2_tiles = CeilDiv<uint64_t>(t.h, 256U);
-        t.mGroupsPerWave = static_cast<uint32_t>(std::max(
-            CeilDiv<uint64_t>(static_cast<uint64_t>(p.aic) * 4U, gmm1_tiles), CeilDiv<uint64_t>(p.aic, gmm2_tiles)));
-    }
+    t.mGroupsPerWave = DefaultWaveGroups(t.bs, t.hiddenDim, t.h, p.aic, is_a8w4);
     t.isPerExpertWeightTensor = false;
-    t.dispatchBufferConfig = DispatchConfig(t, p.ub);
+    t.dispatchBufferConfig = DispatchConfig(t.numMaxTokensPerRank, t.epWorldSize, t.moeExpertPerRank,
+                                            DispatchCopyBytes(t), p.ub);
     SetSendMaskConfigs(t, p.ub);
-    SetUnpermuteConfigs(t, p.ub);
+    SetUnpermuteConfigs(t, t.blockAivNum, p.ub);
     return t;
 }
 
@@ -301,6 +296,7 @@ void CheckTensor(const torch::Tensor& t, int64_t dims, const char* name)
     TORCH_CHECK(t.dim() == dims, name, " must be ", dims, "D");
 }
 
+namespace {
 using MegaMoeUrma::Config;
 constexpr uint64_t kAlignment = 512;
 uint64_t Align(uint64_t value, uint64_t alignment = kAlignment)
@@ -517,7 +513,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, const std::string& backend, int64_t topk_weights_type,
            int64_t private_offset, uint32_t domain, Plan* base_plan)
-    : backend_(backend == "mte" ? Backend::Mte : Backend::Urma),
+    : backend_(backend == "urma" ? Backend::Urma : Backend::Mte),
       topk_weights_type_(topk_weights_type),
       ffts_(ffts),
       example_(example),
@@ -532,16 +528,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
       symmetric_address_(symmetric_address),
       symmetric_bytes_(symmetric_bytes)
 {
-    if (backend == "ep32") {
-        TORCH_CHECK(world == 32 && ranks_per_node == 16 && max_tokens <= 256 && is_a8w4 && topk_weights_type == 0,
-                    "Invalid hierarchical EP32 plan");
-        ep32_ = std::make_unique<megamoe_ep32::Plan>(example, intermediate, topk, experts, world, max_tokens,
-            is_a8w4, shared_experts, ranks_per_node, ffts, symmetric_address, symmetric_bytes, private_offset, domain,
-            base_plan ? base_plan->ep32_.get() : nullptr);
-        return;
-    }
     TORCH_CHECK(topk_weights_type == 0 || topk_weights_type == 1, "topk_weights_type must be 0 or 1");
-    TORCH_CHECK(backend == "mte" || backend == "urma", "MegaMoE backend must be mte or urma");
+    TORCH_CHECK(backend == "mte" || backend == "urma" || backend == "ep32", "Unknown MegaMoE backend");
     CheckTensor(example, 2, "plan input");
     TORCH_CHECK(example.size(0) > 0 && example.size(0) <= max_tokens, "BS outside allocated capacity");
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && world % ranks_per_node == 0),
@@ -556,6 +544,14 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                     "Plan intermediate_hidden must be divisible by 128, in [256,4096]");
         TORCH_CHECK(shared_experts >= 0 && shared_experts <= 8 && (is_a8w4 || shared_experts == 0),
                     "Plan shared experts require W4A8, with count in [0,8]");
+    }
+    if (backend == "ep32") {
+        TORCH_CHECK(world == 32 && ranks_per_node == 16 && max_tokens <= 256 && is_a8w4 && topk_weights_type == 0,
+                    "Invalid hierarchical EP32 plan");
+        ep32_ = std::make_unique<megamoe_ep32::Plan>(example, intermediate, topk, experts, world, max_tokens,
+            shared_experts, ranks_per_node, symmetric_address, symmetric_bytes, private_offset, domain,
+            base_plan ? base_plan->ep32_.get() : nullptr);
+        return;
     }
     const auto required = buffer_size(world, experts, max_tokens, topk, example.size(1), backend, topk_weights_type);
     TORCH_CHECK(symmetric_address != 0 && symmetric_bytes >= required, "MegaMoE symmetric buffer needs ", required,
@@ -628,11 +624,6 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, int64_t generation, float activation_clamp,
     c10::optional<torch::Tensor> routed_table, c10::optional<torch::Tensor> shared_table)
 {
-    if (ep32_) return ep32_->forward(x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1,
-        weight_scales2, timer, shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2,
-        routed_table, shared_table, activation_clamp, generation, out);
-    TORCH_CHECK(!routed_table && !shared_table, "Expert address tables require the hierarchical EP32 backend");
-    const bool urma = backend_ == Backend::Urma;
     CheckTensor(x, 2, "x");
     CheckTensor(topk_ids, 2, "topk_ids");
     CheckTensor(topk_weights, 2, "topk_weights");
@@ -640,6 +631,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     CheckTensor(weight2, 3, "weight2");
     CheckTensor(weight_scales1, 4, "weight_scales1");
     CheckTensor(weight_scales2, 4, "weight_scales2");
+    TORCH_CHECK(ep32_ || (!routed_table && !shared_table), "Expert address tables require the hierarchical EP32 backend");
+    const bool urma = backend_ == Backend::Urma;
     const int64_t bs = x.size(0), h = x.size(1), hidden = 2 * intermediate_;
     TORCH_CHECK(x.device() == example_.device() && bs > 0 && bs <= max_tokens_ && h == example_.size(1),
                 "Input shape/device exceeds prepared plan capacity");
@@ -654,7 +647,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     TORCH_CHECK(x.scalar_type() == (prequantized ? c10::ScalarType::Float8_e4m3fn : torch::kBFloat16),
                 "x must be BF16, or FP8 E4M3 with E8M0 scales");
     if (prequantized) {
-        if (x_scales->dim() == 2 && x_scales->scalar_type() == torch::kInt16) {
+        if (!ep32_ && x_scales->dim() == 2 && x_scales->scalar_type() == torch::kInt16) {
             CheckTensor(*x_scales, 2, "x_scales");
             TORCH_CHECK(x_scales->sizes() == torch::IntArrayRef({bs, CeilDiv(h, int64_t{64})}),
                         "x_scales int16 must be [BS,H/64]");
@@ -672,13 +665,14 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const auto weight_type = is_a8w4_ ? torch::kUInt8 : c10::ScalarType::Float8_e4m3fn;
     TORCH_CHECK(weight1.scalar_type() == weight_type && weight2.scalar_type() == weight_type,
                 "Weights differ from prepared matrix mode");
-    TORCH_CHECK(weight1.sizes() == torch::IntArrayRef({experts_, hidden, is_a8w4_ ? h / 2 : h}) &&
-                    weight2.sizes() == torch::IntArrayRef({experts_, h, is_a8w4_ ? intermediate_ / 2 : intermediate_}),
+    const int64_t stored = routed_table ? 1 : experts_;
+    TORCH_CHECK(weight1.sizes() == torch::IntArrayRef({stored, hidden, is_a8w4_ ? h / 2 : h}) &&
+                    weight2.sizes() == torch::IntArrayRef({stored, h, is_a8w4_ ? intermediate_ / 2 : intermediate_}),
                 "Routed weight shape differs from plan");
     TORCH_CHECK(weight_scales1.scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
                     weight_scales2.scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
-                    weight_scales1.sizes() == torch::IntArrayRef({experts_, hidden, CeilDiv(h, int64_t{64}), 2}) &&
-                    weight_scales2.sizes() == torch::IntArrayRef({experts_, h, CeilDiv(intermediate_, int64_t{64}), 2}),
+                    weight_scales1.sizes() == torch::IntArrayRef({stored, hidden, CeilDiv(h, int64_t{64}), 2}) &&
+                    weight_scales2.sizes() == torch::IntArrayRef({stored, h, CeilDiv(intermediate_, int64_t{64}), 2}),
                 "Invalid routed weight scales");
     for (const auto* tensor : {&topk_ids, &topk_weights, &weight1, &weight2, &weight_scales1, &weight_scales2})
         TORCH_CHECK(tensor->device() == x.device(), "MegaMoE tensors must be on the same NPU");
@@ -691,6 +685,9 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     TORCH_CHECK(shared_weight2.has_value() == has_shared && shared_weight_scales1.has_value() == has_shared &&
                     shared_weight_scales2.has_value() == has_shared && has_shared == (shared_experts_ > 0),
                 "All shared weight/scale tensors must match the configured shared expert count");
+    TORCH_CHECK(!shared_table || has_shared, "Shared address table requires shared weights");
+    const bool shared_fp8 =
+        urma || (ep32_ && has_shared && shared_weight1->scalar_type() == c10::ScalarType::Float8_e4m3fn);
     int64_t shared_i = intermediate_;
     if (has_shared) {
         CheckTensor(*shared_weight1, 3, "shared_weight1");
@@ -701,18 +698,19 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         shared_i = shared_weight1->size(1) / 2;
         TORCH_CHECK(urma ? (shared_i >= 256 && shared_i <= 16384 && shared_i % 256 == 0) : shared_i == intermediate_,
                     "Shared intermediate is unsupported for the selected backend");
-        const auto shared_type = urma ? c10::ScalarType::Float8_e4m3fn : torch::kUInt8;
+        const auto shared_type = shared_fp8 ? c10::ScalarType::Float8_e4m3fn : torch::kUInt8;
+        const int64_t stored_shared = shared_table ? 1 : shared_experts_;
         TORCH_CHECK(
             is_a8w4_ && shared_weight1->scalar_type() == shared_type && shared_weight2->scalar_type() == shared_type &&
-                shared_weight1->sizes() == torch::IntArrayRef({shared_experts_, 2 * shared_i, urma ? h : h / 2}) &&
-                shared_weight2->sizes() == torch::IntArrayRef({shared_experts_, h, urma ? shared_i : shared_i / 2}),
+                shared_weight1->sizes() == torch::IntArrayRef({stored_shared, 2 * shared_i, shared_fp8 ? h : h / 2}) &&
+                shared_weight2->sizes() == torch::IntArrayRef({stored_shared, h, shared_fp8 ? shared_i : shared_i / 2}),
             "Shared weights have invalid dtype or shape for the selected backend");
         TORCH_CHECK(shared_weight_scales1->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
                         shared_weight_scales2->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
                         shared_weight_scales1->sizes() ==
-                            torch::IntArrayRef({shared_experts_, 2 * shared_i, CeilDiv(h, int64_t{64}), 2}) &&
+                            torch::IntArrayRef({stored_shared, 2 * shared_i, CeilDiv(h, int64_t{64}), 2}) &&
                         shared_weight_scales2->sizes() ==
-                            torch::IntArrayRef({shared_experts_, h, CeilDiv(shared_i, int64_t{64}), 2}),
+                            torch::IntArrayRef({stored_shared, h, CeilDiv(shared_i, int64_t{64}), 2}),
                     "Invalid shared weight scales");
     }
     uint64_t trace_capacity = 0;
@@ -732,8 +730,10 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                             trace_elements <= (int64_t{MegaMoeUrma::kTraceMaxCapacity} + 1) * row_elements,
                         "Invalid URMA fine trace allocation");
             trace_capacity = trace_elements / row_elements - 1;
-        } else
-            TORCH_CHECK(timer->numel() == AscendTimer::TOTAL_BUFFER_SIZE, "Invalid MTE timer allocation");
+        } else {
+            const auto elements = ep32_ ? megamoe_ep32::timer_elements() : AscendTimer::TOTAL_BUFFER_SIZE;
+            TORCH_CHECK(timer->numel() == elements, "Invalid MTE timer allocation: expected ", elements, " int64 values");
+        }
     }
     torch::Tensor y = out ? *out : torch::empty(x.sizes(), x.options().dtype(torch::kBFloat16));
     CheckTensor(y, 2, "out");
@@ -762,8 +762,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
             ASCEND_DEEPEP_CHECK_ACL(
                 aclrtMemsetAsync(timer->data_ptr(), timer->nbytes(), 0, timer->nbytes(), stream.stream()));
         }
-    }
-    if (!urma) {
+    } else if (!ep32_) {
         if (topk_ids.scalar_type() == torch::kInt64) {
             topk_ids = topk_ids.to(torch::kInt32);
         }
@@ -808,7 +807,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         urma_args = &args;
     } else {
         mte = {is_a8w4_,
-               ptr(context_),
+               ep32_ ? nullptr : ptr(context_),
                ptr(x),
                opt(x_scales),
                ptr(topk_ids),
@@ -823,27 +822,32 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                opt(shared_weight_scales2),
                ptr(y),
                ptr(expert_tokens),
-               ptr(workspace_),
+               ep32_ ? nullptr : ptr(workspace_),
                opt(timer),
                reinterpret_cast<const uint8_t*>(&tiling_),
                ffts_};
     }
-    launch_kernel(backend_, platform_.block_dim, platform_.ub, stream.stream(), mte, urma_args);
-    if (urma) last_generation_ = generation;
-    // Shared lifetime handling for both backends. Input scopes and output ABI do
-    // not depend on which private device parameter block was dispatched.
+    if (ep32_) {
+        ep32_->launch(mte, x, stream, routed_table, shared_table, shared_fp8,
+                      topk_ids.scalar_type() == torch::kInt64, activation_clamp, generation);
+    } else {
+        launch_kernel(backend_, platform_.block_dim, platform_.ub, stream.stream(), mte, urma_args);
+        if (urma) last_generation_ = generation;
+    }
+    // Keep all tensors referenced by the asynchronous device launch alive on this stream.
     auto record = [&](const torch::Tensor& t) {
         if (t.defined()) c10_npu::NPUCachingAllocator::recordStream(t.storage().data_ptr(), stream);
     };
-    for (const auto& t :
-         {x, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2, y, expert_tokens})
-        record(t);
     for (const auto* t :
-         {&x_scales, &timer, &shared_weight1, &shared_weight2, &shared_weight_scales1, &shared_weight_scales2})
+         {&x, &topk_ids, &topk_weights, &weight1, &weight2, &weight_scales1, &weight_scales2, &y, &expert_tokens})
+        record(*t);
+    for (const auto* t :
+         {&x_scales, &timer, &shared_weight1, &shared_weight2, &shared_weight_scales1, &shared_weight_scales2,
+          &routed_table, &shared_table})
         if (t->has_value()) record(t->value());
     if (urma)
         urma_->for_each_tensor(record);
-    else {
+    else if (!ep32_) {
         record(workspace_);
         record(context_);
     }
@@ -857,7 +861,7 @@ torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend)
 #endif
     CheckTensor(example, 2, "timer example");
     TORCH_CHECK(backend == "mte" || backend == "urma" || backend == "ep32", "Unknown MegaMoE timer backend");
-    int64_t elements = AscendTimer::TOTAL_BUFFER_SIZE;
+    int64_t elements = backend == "ep32" ? megamoe_ep32::timer_elements() : AscendTimer::TOTAL_BUFFER_SIZE;
     if (backend == "urma") {
         elements = int64_t{MegaMoeUrma::kTimerCores} *
                        (MegaMoeUrma::kTraceHeaderElements +
@@ -872,7 +876,7 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
 {
     if (backend == "ep32") return megamoe_ep32::layout(experts, tokens, topk, hidden)[0];
     TORCH_CHECK(topk_weights_type == 0 || topk_weights_type == 1, "topk_weights_type must be 0 or 1");
-    TORCH_CHECK(backend == "mte" || backend == "urma", "MegaMoE backend must be mte or urma");
+    TORCH_CHECK(backend == "mte" || backend == "urma" || backend == "ep32", "Unknown MegaMoE backend");
     if (backend == "urma") {
         TORCH_CHECK((world == 4 || world == 8 || world == 16) && tokens >= 1 &&
                         tokens <= MegaMoeUrma::kMaxTokensPerRank && topk >= 1 && topk <= 8,

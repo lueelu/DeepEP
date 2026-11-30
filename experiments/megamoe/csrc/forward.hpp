@@ -10,19 +10,11 @@
 #include <limits>
 #include "kernel_launch.hpp"
 #include <torch/extension.h>
-#include "kernels/mega_moe_common/mega_moe_tiling.hpp"
+#include "host_plan.hpp"
 
 namespace deepep::megamoe_ep32 { class Plan; }
 
 namespace deepep::megamoe {
-
-struct PlatformInfo {
-    uint32_t aic;
-    uint32_t aiv;
-    uint32_t ub;
-    uint32_t block_dim;
-    uint32_t system_workspace;
-};
 
 struct UrmaWorkspace;
 
