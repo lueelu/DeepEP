@@ -289,7 +289,7 @@ __aicore__ inline void Expand(const Arguments& args, uint32_t worker)
 
 namespace MegaMoeUrma {
 
-constexpr uint32_t kPackStartupRounds = 2U;
+constexpr uint32_t kPackStartupRounds = 1U;
 
 __aicore__ inline __gm__ int32_t* PackReadyFlag(const Arguments& args, uint32_t peer, uint32_t cv)
 {

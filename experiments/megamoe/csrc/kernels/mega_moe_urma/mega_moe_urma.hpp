@@ -191,13 +191,7 @@ __aicore__ inline void ProcessShared(Arguments& a)
     } else if (GetSubBlockIdx() == 0) {
         RunAiv0RouteSummary<S>(a, block, timer);
         WaitRouteSummary(a, timer);
-        timer.CoarseBegin(CoarsePhase::Pack);
-        PackBatch<S> startup(a, timer);
-        for (uint32_t round = 0; round < kPackStartupRounds; ++round)
-            PackOneRound<S>(a, round, LocalWorkerIndex(block, 0U), S::kVectorCores, startup);
-        startup.Close();
         MarkPackWorkerComplete(a);
-        timer.CoarseEnd(CoarsePhase::Pack);
         // AIC may still be in shared GMM1 while this AIV0 finishes Pack.
         // Do not initialize the routed W4 B ring until its L1 owner releases it.
         WaitComputeFlag(a.localFlags, kLocalFlagSharedL1Released + block, 1);
@@ -219,16 +213,18 @@ __aicore__ inline void ProcessShared(Arguments& a)
     } else {
         if (block < comm) {
             PublishPeerStart<S>(a, block, timer);
-            // Reclaim previous invocation's completed CQEs while Pack is warming up,
-            // avoiding a blocking tail Quiet() after Reduce.
+            // Overlap PeerStart RDMA round-trip with CQE reclamation from previous epoch;
+            // non-comm AIV1s finish Pack round 0 concurrently in ~3.5 us.
             if (a.config.epoch > 1U) Quiet(PeerForOwner(a.config.rank, block));
+        } else {
+            timer.CoarseBegin(CoarsePhase::Pack);
+            PackBatch<S> pack(a, timer);
+            const uint32_t packWorkers = S::kCubeCores - comm;
+            for (uint32_t round = 0; round < kPackStartupRounds; ++round)
+                PackOneRound<S>(a, round, block - comm, packWorkers, pack);
+            pack.Close();
+            timer.CoarseEnd(CoarsePhase::Pack);
         }
-        timer.CoarseBegin(CoarsePhase::Pack);
-        PackBatch<S> pack(a, timer);
-        for (uint32_t round = 0; round < kPackStartupRounds; ++round)
-            PackOneRound<S>(a, round, LocalWorkerIndex(block, 1U), S::kVectorCores, pack);
-        pack.Close();
-        timer.CoarseEnd(CoarsePhase::Pack);
         SharedIncoming<S> incoming{a, block};
         RunCooperativeAiv1<S>(a, block, timer, incoming);
         PipeBarrier<PIPE_ALL>();
