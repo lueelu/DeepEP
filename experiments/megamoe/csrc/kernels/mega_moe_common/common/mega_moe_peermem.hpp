@@ -35,7 +35,7 @@
 #include "kernels/mega_moe_common/mega_moe_tiling.hpp"
 #include "kernels/mega_moe_common/common/mega_moe_constants.hpp"
 #ifdef DEEPEP_MEGAMOE_ROCE
-#include "../../../../../../csrc/common/megamoe_combine_config.hpp"
+#include "kernels/mega_moe_ep32/common/megamoe_combine_config.hpp"
 #endif
 
 namespace DEEPEP_MEGAMOE_IMPL_NAMESPACE {

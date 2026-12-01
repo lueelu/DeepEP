@@ -13,10 +13,46 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 from build_shmem import cann_version, prepare  # noqa: E402
+
+
+def prepare_shmem(root, rebuild, env):
+    requested = env.get("DEEPEP_HNS_1825_PI_ON_CHIP")
+    if requested is None:
+        return prepare(root, rebuild=rebuild, if_needed=True)
+    if requested not in ("0", "1"):
+        raise ValueError("DEEPEP_HNS_1825_PI_ON_CHIP must be 0 or 1")
+    # Pass the firmware override only to SHMEM's configure invocation. Keep
+    # upstream's source checks, SDK reuse checks and any caller toolchain.
+    source = root / "third-party/shmem"
+    cmake = shlex.quote(shutil.which("cmake", path=env.get("PATH")))
+    with tempfile.TemporaryDirectory(prefix="ep32-shmem-") as tools:
+        wrapper = Path(tools) / "cmake"
+        wrapper.write_text(
+            f'#!/bin/sh\nif [ "$PWD" = {shlex.quote(str(source / "build"))} ] && [ "$1" != "--build" ]; then\n'
+            f'  exec {cmake} -DACLSHMEMI_HNS_1825_PI_ON_CHIP={requested} "$@"\nfi\nexec {cmake} "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        command = [sys.executable, str(root / "scripts/build_shmem.py"), "--if-needed"]
+        if rebuild:
+            command.append("--rebuild")
+        subprocess.run(command, cwd=root, env=dict(env, PATH=tools + os.pathsep + env["PATH"]), check=True)
+
+
+def check_ep32_wheel(wheel):
+    with zipfile.ZipFile(wheel) as archive:
+        names = set(archive.namelist())
+    kernels = "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe_ep32/"
+    required = {"deep_ep_experimental/megamoe/weights.py", kernels + "common/megamoe_combine_config.hpp",
+                kernels + "stage/mega_moe_hierarchical_dispatch.hpp"}
+    if missing := required - names:
+        raise RuntimeError(f"Incomplete EP32 wheel: {sorted(missing)}")
+    if any(name.endswith("libmegamoe_ep32_kernel.so") or "/_ep32_C." in name for name in names):
+        raise RuntimeError("Stale EP32 shared library in the unified MegaMoE wheel")
 
 
 def build(root=ROOT, *, rebuild_shmem=False, rdma_backend=None):
@@ -80,24 +116,30 @@ def build(root=ROOT, *, rebuild_shmem=False, rdma_backend=None):
         submodule("shmem", lock["shmem"]["revision"])
     run([sys.executable, "-m", "pip", "install", "-r", str(root / "requirements-build.txt")])
     if "SHMEM_ROOT" not in env:
-        prepare(root, rebuild=rebuild_shmem, if_needed=True)
+        prepare_shmem(root, rebuild_shmem, env)
         env["SHMEM_ROOT"] = str(root / "third-party/shmem/install/shmem")
     env["LD_LIBRARY_PATH"] = str(Path(env["SHMEM_ROOT"]) / "lib") + ":" + env.get("LD_LIBRARY_PATH", "")
     # 复用与外部 SDK 同样走原有完整预检，主构建仍只有一个 CMake/wheel 路径。
     sys.path.insert(0, str(ROOT))
     from build_support import build_configuration
 
-    build_configuration(env)
+    configuration = build_configuration(env)
+    requested = env.get("DEEPEP_HNS_1825_PI_ON_CHIP")
+    if requested is not None and str(configuration["shmem"]["build"].get("hns_1825_pi_on_chip")) != requested:
+        raise RuntimeError("SHMEM doorbell mode differs from DEEPEP_HNS_1825_PI_ON_CHIP; rebuild the SDK")
     (root / "dist").mkdir(exist_ok=True)
     wheel_dir = Path(tempfile.mkdtemp(prefix="build-", dir=root / "dist"))
     run([sys.executable, "-m", "pip", "wheel", ".", "--no-build-isolation", "--no-deps", "-w", str(wheel_dir)])
     wheels = list(wheel_dir.glob("ascend_deepep-*.whl"))
     if len(wheels) != 1:
         raise RuntimeError(f"Expected exactly one ascend-deepep wheel in {wheel_dir}, found {len(wheels)}")
+    if beta == "ON":
+        check_ep32_wheel(wheels[0])
     run([sys.executable, "-m", "pip", "install", "--force-reinstall", "--no-deps", str(wheels[0])])
     probe = "from deep_ep._native import require_native; require_native('build smoke')"
     if beta == "ON":
-        probe += "; import torch, torch_npu; import deep_ep_experimental.megamoe._C"
+        probe += ("; import torch, torch_npu; from deep_ep_experimental.megamoe.api import _extension, _ep32_transport; "
+                  "_ep32_transport(_extension())")
     # -I 不从源码目录/PYTHONPATH 导入；这里只加载扩展，不分配 NPU 或启动通信。
     run([sys.executable, "-I", "-c", probe], cwd=wheel_dir)
     print(f"[BUILD] Installed: {wheels[0]}", flush=True)

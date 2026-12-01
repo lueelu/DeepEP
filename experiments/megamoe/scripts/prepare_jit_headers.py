@@ -16,6 +16,9 @@ angle brackets; they are resolved through the installed include roots.
 """
 
 import argparse
+import hashlib
+import json
+import os
 import re
 from pathlib import Path
 import shutil
@@ -72,8 +75,6 @@ def resolve(name, source, csrc, backend, external_roots):
         candidate = base / name
         if candidate.is_file():
             resolved = candidate.resolve()
-            if resolved == csrc.parents[2] / "csrc/common/megamoe_combine_config.hpp":
-                return "kernels/megamoe_combine_config.hpp"
             if not resolved.is_relative_to(csrc):
                 return name
             # Candidates below csrc always live under the kernels/ include root.
@@ -108,6 +109,29 @@ def prepare(csrc, output, catlass, shmem):
     if not headers:
         raise RuntimeError(f"no device headers under {kernels}")
     output = output.resolve()
+    sgid = os.environ.get("DEEPEP_HNS_1825_SGID_INDEX", "1")
+    if not re.fullmatch(r"0|[1-9][0-9]{0,2}", sgid) or int(sgid) > 127:
+        raise ValueError("DEEPEP_HNS_1825_SGID_INDEX must be an integer in [0, 127]")
+    if sgid != "1":
+        # Only the EP32 JIT defines DEEPEP_EP32_SGID. All other consumers of
+        # the wheel's SDK headers see the original HNS doorbell index.
+        relative = "src/device/gm2gm/engine/rdma_backends/rdma_device_backend_hns_1825.hpp"
+        if shmem is None:
+            raise ValueError("EP32 SGID override requires the verified HNS_1825 SDK")
+        sdk = json.loads((shmem / "deepep-sdk.json").read_text())
+        staged = (output.parent / "shmem" / relative).resolve()
+        if not staged.is_relative_to(output.parent) or staged.is_relative_to(shmem):
+            raise ValueError("EP32 SGID override requires a separate staged SDK header")
+        data = (shmem / relative).read_bytes()
+        if (sdk["build"]["rdma_backend"] != "HNS_1825"
+                or hashlib.sha256(data).hexdigest() != sdk["sha256"].get(relative)):
+            raise ValueError("EP32 SGID override requires a manifest-verified HNS_1825 header")
+        declaration = b"constexpr uint32_t ACLSHMEMI_HNS_1825_SQ_DB_SGID_IDX = 1;"
+        if data.count(declaration) != 1:
+            raise ValueError("Unrecognized HNS SGID declaration")
+        override = declaration.replace(b"= 1", b"= DEEPEP_EP32_SGID")
+        staged.write_bytes(data.replace(declaration, b"#ifdef DEEPEP_MEGAMOE_ROCE\n" + override +
+                                        b"\n#else\n" + declaration + b"\n#endif"))
     for view, backend in BACKENDS:
         view_root = output / view / "kernels"
         if view_root.parent.exists() and not view_root.parent.is_dir():
@@ -120,9 +144,6 @@ def prepare(csrc, output, catlass, shmem):
             target.parent.mkdir(parents=True, exist_ok=True)
             text = path.read_text(encoding="utf-8")
             target.write_text(normalize_file(text, path, csrc, backend, external_roots), encoding="utf-8", newline="\n")
-        protocol = csrc.parents[2] / "csrc/common/megamoe_combine_config.hpp"
-        if protocol.is_file():
-            shutil.copyfile(protocol, view_root / "megamoe_combine_config.hpp")
         verify(view_root)
     print(f"Prepared device header views for {len(headers)} headers under {output}")
 

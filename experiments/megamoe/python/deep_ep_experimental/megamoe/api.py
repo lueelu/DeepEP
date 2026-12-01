@@ -8,6 +8,8 @@ from __future__ import annotations
 from contextlib import ExitStack
 from functools import lru_cache
 import importlib
+import json
+from pathlib import Path
 import threading
 from typing import TYPE_CHECKING
 
@@ -34,12 +36,11 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 19:
+    if getattr(extension, "api_protocol", None) != 11 or getattr(extension, "ep32_api_protocol", None) != 19:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     # Device code is compiled on demand from the sources bundled in the core
     # wheel, so bind the runtime compiler to that installation exactly once.
     import os
-    from pathlib import Path
 
     import deep_ep
 
@@ -47,6 +48,19 @@ def _extension():
         str(Path(deep_ep.__file__).resolve().parent), os.environ.get("ASCEND_HOME_PATH", "")
     )
     return extension
+
+
+@lru_cache(maxsize=1)
+def _ep32_transport(ext):
+    import deep_ep
+
+    info = json.loads(Path(deep_ep.__file__).with_name("_build_info.json").read_text())
+    sdk = info["shmem"]["build"]
+    if (sdk["rdma_backend"] != "HNS_1825" or sdk["hns_1825_pi_on_chip"] != ext.ep32_pi_on_chip
+            or info["source_sha256"] != ext.source_sha256):
+        raise RuntimeError("EP32 requires matching core and MegaMoE builds with HNS_1825 SHMEM")
+    return (ext.combine_reduce_version, ext.combine_qps, ext.dispatch_qps, ext.dispatch_workers,
+            ext.ep32_sgid, ext.ep32_pi_on_chip)
 
 
 def _pair(value, name):
@@ -185,12 +199,10 @@ class SymmBuffer:
         self.topk_weights_type = topk_weights_type
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
         error = None
+        transport = ()
         try:
             if self._backend_name == "ep32":
-                core = require_native("MegaMoE")
-                for field in ("combine_reduce_version", "combine_qps", "dispatch_qps", "dispatch_workers"):
-                    if getattr(ext, field) != getattr(core, "megamoe_" + field):
-                        raise RuntimeError("Incompatible EP32 transport protocol; reinstall the complete wheel")
+                transport = _ep32_transport(ext)
                 _, controls, payload = ext._ep32_layout(num_experts // size, num_max_tokens_per_rank, num_topk, hidden)
                 # All views launch serially on the runtime stream. Each gets its own control records.
                 self._arena = base._arena if base is not None else {}
@@ -214,7 +226,7 @@ class SymmBuffer:
         except Exception as failure:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
-        collective_check(group, "input allocation", error, tuple(self._plan_options.items()))
+        collective_check(group, "input allocation", error, (transport, tuple(self._plan_options.items())))
         if base is None:
             self._runtime = _MegaRuntime(group, capacity, _DEFAULT_TIMEOUT, backend=self._backend_name)
         else:

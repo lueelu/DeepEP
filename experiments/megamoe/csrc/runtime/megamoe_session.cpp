@@ -3,7 +3,7 @@
 
 #include "runtime/megamoe_session.hpp"
 
-#include "common/megamoe_combine_config.hpp"
+#include "kernels/mega_moe_ep32/common/megamoe_combine_config.hpp"
 #include <cstdlib>
 #include <stdexcept>
 
