@@ -4,6 +4,7 @@
 #include "forward.hpp"
 #include "csrc_ep32/forward.hpp"
 #include "kernel_launch.hpp"
+#include "jit/mega_moe_jit.hpp"
 #include "urma_workspace.hpp"
 
 #include <algorithm>
@@ -33,8 +34,9 @@ namespace deepep::megamoe {
 
 static uint32_t DispatchCopyBytes(const MegaMoeTilingData& t)
 {
-    return static_cast<uint32_t>(MegaMoeImpl::CalcQuantTokenScaleBytes(
-        t.h, t.topK, t.topkWeightsPrefetch != 0));
+    const uint32_t token = AlignUp(t.h, uint32_t{256});
+    const uint32_t scale = AlignUp(CeilDiv(t.h, uint32_t{32}), uint32_t{32});
+    return token + scale + (t.topkWeightsPrefetch ? AlignUp(t.topK * 4U, 32U) : 0U);
 }
 
 MegaMoeDispatchBufferConfig DispatchConfig(uint32_t max_tokens, uint32_t world, uint32_t local_experts,
@@ -426,7 +428,7 @@ std::vector<uint32_t> BuildGeluLookupTable(const torch::Tensor& example, uint32_
     constexpr int64_t keys = MegaMoeImpl::MTE_GELU_LUT_KEY_COUNT;
     auto scratch = torch::empty({keys}, example.options().dtype(torch::kInt32));
     const auto stream = c10_npu::getCurrentNPUStream();
-    megamoe_init_gelu_factors(stream.stream(), static_cast<uint8_t*>(scratch.data_ptr()), blocks);
+    launch_mega_moe_gelu_lut_jit(stream.stream(), static_cast<uint8_t*>(scratch.data_ptr()), blocks);
     ASCEND_DEEPEP_CHECK_ACL(aclrtSynchronizeStream(stream.stream()));
     std::vector<uint32_t> factors(keys);
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(factors.data(), factors.size() * sizeof(uint32_t), scratch.data_ptr(),
@@ -463,6 +465,7 @@ struct UrmaWorkspace {
         args_.symmetric = symmetric_address;
         args_.ffts = ffts;
         const uint64_t expanded_rows = static_cast<uint64_t>(max_tokens) * topk;
+        const int64_t max_recv_rows = world * max_tokens * topk;
         const uint64_t groups = MegaMoeUrma::RouteGroupCapacity(max_recv_rows, config.localExperts);
         const uint64_t chunks = uint64_t(world) * config.maxPeerChunks;
 
@@ -857,7 +860,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                                                     activation_, windowed_, timeout_seconds_, !is_a8w4_);
             shared_intermediate_ = shared_i;
         }
-        urma_->reconfigure(bs, world_, intermediate_, topk_, SelectCv(world_, bs), max_tokens_, aclshmem_my_pe(),
+        urma_->reconfigure(bs, world_, intermediate_, topk_, UrmaCvRows(world_, bs), max_tokens_, aclshmem_my_pe(),
                            shared_experts_, shared_i, world_ * experts_, topk_weights_type_);
         // Invocation flags are reset by AIV workers before the first route join.
         if (timer) {
@@ -871,7 +874,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         // Workspace/context capacity was prepared for max_tokens_. Recompute
         // only BS-dependent scheduling fields on the host for this launch.
         tiling_ = MakeTiling(bs, h, hidden, topk_, experts_, world_, max_tokens_, 0, is_a8w4_, shared_experts_,
-                             platform_, topk_weights_type_);
+                             platform_, topk_weights_type_, activation_);
         tiling_.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node_);
     }
     tiling_.clampLimit = std::min(activation_clamp, std::numeric_limits<float>::max());
@@ -1071,6 +1074,7 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
                                                 experts,
                                                 world,
                                                 2,
+                                                1,
                                                 topk_weights_type == 1,
                                                 false,
                                                 MegaMoeImpl::TOPO_TYPE_MTE,

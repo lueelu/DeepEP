@@ -4,23 +4,13 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include "host_platform.hpp"
 #include "kernels/mega_moe_common/mega_moe_tiling.hpp"
 
 namespace at { class Tensor; }
 
 namespace deepep::megamoe {
-
-struct PlatformInfo {
-    uint32_t aic;
-    uint32_t aiv;
-    uint32_t ub;
-    uint32_t block_dim;
-    uint32_t system_workspace;
-};
-
-// Raw launches allocate the kernel-visible WorkspaceInfo regions,
-// the AscendC system workspace, and a 50 MiB reserve.
-constexpr int64_t kReservedWorkspaceBytes = 50LL * 1024LL * 1024LL;
 
 template <typename T>
 T CeilDiv(T value, T divisor)
@@ -34,9 +24,8 @@ T AlignUp(T value, T alignment)
     return CeilDiv(value, alignment) * alignment;
 }
 
-PlatformInfo GetPlatformInfo();
-void CheckTensor(const at::Tensor& tensor, int64_t dims, const char* name);
-uint32_t DefaultWaveGroups(uint32_t bs, uint32_t hidden_dim, uint32_t h, uint32_t aic, bool is_a8w4);
+uint32_t DefaultWaveGroups(uint32_t bs, uint32_t hidden_dim, uint32_t h, uint32_t aic, bool is_a8w4,
+                           const std::string& activation = "swiglu");
 MegaMoeDispatchBufferConfig DispatchConfig(uint32_t max_tokens, uint32_t world, uint32_t local_experts,
                                           uint32_t copy_bytes, uint32_t ub, uint32_t min_route_items = 0);
 uint32_t RouteSlotBytes(uint32_t items, uint32_t topk);

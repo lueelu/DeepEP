@@ -8,7 +8,6 @@
 #include <memory>
 #include <string>
 #include <limits>
-#include "host_platform.hpp"
 #include "kernel_launch.hpp"
 #include "timer.hpp"
 #include <torch/extension.h>

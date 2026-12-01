@@ -639,10 +639,6 @@ class CMakeBuild(build_ext):
         checked_run(arguments)
         checked_run([cmake, "--build", directory, "--parallel", jobs])
         checked_run([cmake, "--install", directory, "--prefix", destination])
-        if megamoe.get("mte_roce"):
-            library = destination.parent / "deep_ep_experimental/megamoe/libmegamoe_mte_roce_kernel.so"
-            if not library.is_file():
-                raise RuntimeError(f"Missing installed MegaMoE MTE+RoCE device library: {library}")
         # A reused setuptools build_lib may still contain the former library.
         (destination / "libdeepep_notify.so").unlink(missing_ok=True)
         # Elastic implementation/layout modules now live under buffers/.

@@ -167,7 +167,7 @@ void EnsureMegaJit()
 }
 
 std::shared_ptr<Kernel> CompiledKernel(const std::string& key, const std::string& source, bool urma,
-                                       bool ep32 = false, bool wide_ids = false)
+                                       bool ep32 = false, bool wide_ids = false, bool mte_roce = false)
 {
     // The generated source and the compiler options are part of DeepJIT's
     // content identity, so its own memory/disk caches distinguish every
@@ -181,6 +181,11 @@ std::shared_ptr<Kernel> CompiledKernel(const std::string& key, const std::string
         flags.emplace_back("-DACLSHMEMI_RDMA_K_BACKEND_HNS_1825=1");
         flags.emplace_back("-DDEEPEP_EP32_SGID=" + std::to_string(DEEPEP_EP32_SGID));
         if (wide_ids) flags.emplace_back("-DDEEPEP_EP32_INT64_IDS=1");
+    } else if (mte_roce) {
+        auto& flags = options.extra_bisheng_flags;
+        flags.emplace_back("-DDEEPEP_MEGAMOE_MTE_ROCE=1");
+        flags.emplace_back("-DDEEPEP_MEGAMOE_ROCE=1");
+        flags.emplace_back("-DACLSHMEMI_RDMA_K_BACKEND_HNS_1825=1");
     }
     return (urma ? urma_jit : mte_jit)->compile(key, source, options);
 }
@@ -305,9 +310,13 @@ void launch_mega_moe_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, co
     bool fuse_gate_up = false;
     bool early_weights = false;
     std::string variant;
+    // GELU 是单投影，没有 gate/up 可融合，不能用小 batch 融合调度变体。
+    const bool gelu = tiling.actMode == static_cast<uint8_t>(MegaMoeImpl::MegaMoeActMode::GELU);
+    const bool small_batch_w4 = args.is_a8w4 && !gelu &&
+                                tiling.bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS;
     if (tiling.topkWeightsPrefetch) {
         early_weights = true;
-        if (args.is_a8w4 && tiling.bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
+        if (small_batch_w4) {
             fuse_gate_up = true;
             variant = "mega_moe_pf_w4_small";
         } else if (args.is_a8w4) {
@@ -315,7 +324,7 @@ void launch_mega_moe_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, co
         } else {
             variant = "mega_moe_pf_w8";
         }
-    } else if (args.is_a8w4 && tiling.bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
+    } else if (small_batch_w4) {
         fuse_gate_up = true;
         variant = "mega_moe_w4_small";
     } else if (args.is_a8w4) {
@@ -325,6 +334,66 @@ void launch_mega_moe_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, co
     }
     auto kernel = CompiledKernel(variant, MteSource(args.is_a8w4, fuse_gate_up, early_weights), false);
     LaunchMte(kernel, block_dim, ub_bytes, stream, args, tiling);
+}
+
+void launch_mega_moe_gelu_lut_jit(void* stream, uint8_t* output, uint32_t blocks)
+{
+    EnsureMegaJit();
+    if (output == nullptr || blocks == 0)
+        throw std::invalid_argument("MegaMoE GELU lookup calibration requires an output buffer and block count");
+    auto kernel = CompiledKernel("mega_moe_gelu_lut", "#include <kernels/mega_moe/gelu_lut_init.hpp>\n", false);
+    LaunchOptions options;
+    options.stream = static_cast<aclrtStream>(stream);
+    options.num_blocks = static_cast<int>(blocks);
+    options.num_ubuf_bytes = 0;
+    mte_jit->launch(kernel, options, output);
+}
+
+std::string HierarchicalSource(uint32_t grouped_mode, bool early, bool fuse)
+{
+    const std::string mode = std::to_string(grouped_mode) + ", " + (early ? "true" : "false") + ", " +
+                             (fuse ? "true" : "false");
+    std::string source =
+        "#include <kernels/mega_moe_hierarchical/mega_moe_hierarchical_entry.hpp>\n\n"
+        "extern \"C\" __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_hier_jit("
+        "__gm__ uint8_t* context, __gm__ uint8_t* x, __gm__ uint8_t* xScales, "
+        "__gm__ uint8_t* topkIds, __gm__ uint8_t* topkWeights, __gm__ uint8_t* weight1, __gm__ uint8_t* weight2,\n"
+        "    __gm__ uint8_t* weightScales1, __gm__ uint8_t* weightScales2, __gm__ uint8_t* sharedWeight1, "
+        "__gm__ uint8_t* sharedWeight2,\n"
+        "    __gm__ uint8_t* sharedWeightScales1, __gm__ uint8_t* sharedWeightScales2, __gm__ uint8_t* output, "
+        "__gm__ uint8_t* expertTokenNums,\n"
+        "    __gm__ uint8_t* workspace, __gm__ uint8_t* timer, HierarchicalMegaMoeTilingData tiling, uint64_t ffts)\n"
+        "{\n"
+        "    mega_moe_hierarchical_kernel<" + mode +
+        ">(context, x, xScales, topkIds, topkWeights, weight1, weight2, weightScales1, weightScales2,\n"
+        "        sharedWeight1, sharedWeight2, sharedWeightScales1, sharedWeightScales2, output, expertTokenNums,\n"
+        "        workspace, timer, tiling, ffts);\n"
+        "}\n";
+    return source;
+}
+
+void launch_mega_moe_hierarchical_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, uint32_t grouped_mode,
+                                      bool early_weights, bool fuse_gate_up, uint8_t* context, uint8_t* x,
+                                      uint8_t* x_scales, uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1,
+                                      uint8_t* weight2, uint8_t* weight_scales1, uint8_t* weight_scales2,
+                                      uint8_t* shared_weight1, uint8_t* shared_weight2,
+                                      uint8_t* shared_weight_scales1, uint8_t* shared_weight_scales2, uint8_t* y,
+                                      uint8_t* expert_token_nums, uint8_t* workspace, uint8_t* timer,
+                                      const uint8_t* tiling_host, uint64_t ffts_addr)
+{
+    EnsureMegaJit();
+    if (tiling_host == nullptr) throw std::invalid_argument("MTE+RoCE launch requires its tiling data");
+    // 376-byte hierarchical tiling, passed by value like the retired offline entry.
+    std::array<uint64_t, 47> tiling;
+    std::memcpy(tiling.data(), tiling_host, sizeof(tiling));
+    const std::string key = "mega_moe_hier_" + std::to_string(grouped_mode) + (early_weights ? "_pf" : "") +
+                            (fuse_gate_up ? "_fuse" : "");
+    auto kernel = CompiledKernel(key, HierarchicalSource(grouped_mode, early_weights, fuse_gate_up), false, false,
+                                 false, true);
+    mte_jit->launch(kernel, MegaLaunchOptions(block_dim, ub_bytes, stream), context, x, x_scales, topk_ids,
+                    topk_weights, weight1, weight2, weight_scales1, weight_scales2, shared_weight1, shared_weight2,
+                    shared_weight_scales1, shared_weight_scales2, y, expert_token_nums, workspace, timer, tiling,
+                    ffts_addr);
 }
 
 void launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& args,

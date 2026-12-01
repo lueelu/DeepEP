@@ -3,7 +3,7 @@
 
 #include "roce_forward.hpp"
 #include "timer.hpp"
-#include "kernels/mega_moe_hierarchical/kernel_launch.hpp"
+#include "jit/mega_moe_jit.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -212,8 +212,11 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     }
     auto ptr = [](const torch::Tensor& tensor) { return static_cast<uint8_t*>(tensor.data_ptr()); };
     auto opt = [&](const c10::optional<torch::Tensor>& tensor) { return tensor ? ptr(*tensor) : nullptr; };
-    mega_moe_hierarchical_kernel_do(
-        platform_.block_dim, platform_.ub, stream.stream(), mma_mode == GROUPED_MATMUL_MODE_A8W4,
+    // GELU 单投影没有 gate/up 可融合，与 MTE 变体选择保持一致。
+    const bool gelu = tiling_.actMode == static_cast<uint8_t>(HierarchicalMegaMoeImpl::MegaMoeActMode::GELU);
+    const bool fuse_gate_up = mma_mode == GROUPED_MATMUL_MODE_A8W4 && !gelu;
+    deepep::megamoe::launch_mega_moe_hierarchical_jit(
+        platform_.block_dim, platform_.ub, stream.stream(), mma_mode, tiling_.topkWeightsPrefetch != 0, fuse_gate_up,
         ptr(context_), ptr(x), opt(x_scales),
         ptr(topk_ids), ptr(topk_weights), ptr(weight1), ptr(weight2), ptr(weight_scales1), ptr(weight_scales2),
         opt(shared_weight1), opt(shared_weight2), opt(shared_weight_scales1), opt(shared_weight_scales2),
