@@ -16,6 +16,7 @@ Modified by Joyce_An 2026
 | `clos/` | CLOS V1/V2 基础精度与事件验证、共享 CPU Golden；机型识别使用 `scripts/check_machine.py` |
 | `elastic/test_dispatch.py` | HT Notify 元数据、BF16/FP8 payload、权重、fresh/cached 和路由 |
 | `elastic/test_combine.py` | HT dispatch → 专家输出 → BF16 combine、独立权重回传、重复调用及输出生命周期 |
+| `test_moe_overlap*.py` | 单层 MoE 基准的配置、调度依赖、参考计算、trace 和统计逻辑。离线回归可运行 `python -m pytest -q tests/test_moe_overlap*.py`，设备运行见[基准使用说明](../benchmarks/moe_overlap/README.md)。 |
 | `elastic/test_ep_low_latency.py` | LL 返回、精度、重复 combine，以及 profiler kernel 耗时 |
 | `elastic/test_low_latency_host.py`、`elastic/test_ll_st_contract.py` | LL Host 分支、计数通信、启动参数、测试参考及统计 |
 | `integration/` | CPU/NPU 测试适配器、安装检查和结果校验 |

@@ -112,6 +112,8 @@ python -m pytest tests/elastic/test_dispatch.py tests/elastic/test_combine.py -q
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and the [test guide](tests/README.md) for NPU test commands.
 
+The [MoE communication and compute overlap benchmark](benchmarks/moe_overlap/README.md) includes four-rank and sixteen-rank examples for comparing serial and overlapping schedules within one MoE layer.
+
 ### Installation
 
 ```bash
