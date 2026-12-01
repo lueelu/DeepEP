@@ -274,10 +274,11 @@ python -m experiments.ep_gmm_fused.tests.run profile --ep-size 2 --operator allt
 可用参数以当前环境的 `msopprof --help` 或 `msprof op --help` 输出为准。
 部署版本的 UDMA replay、进程退出和采集文件结构仍需实机验收。
 
-## EP64 / EP128 的 8 个匹配 shape
+## 多机聚合路径调优
 
 在每台参测节点的仓库根目录运行。各节点使用不同的 `NODE_RANK`，共用 master、输出根目录和本轮唯一的 `RUN_ID`。
-`NNODES * LOCAL_NPUS` 须等于 64 或 128。同一组使用同型号卡，`PEAK` 填该型号单卡 BF16 稠密峰值，单位为 TFLOPS。
+默认测量原有 8 个匹配 shape，可使用 EP16、EP32、EP64 或 EP128。
+同一组使用同型号卡，`PEAK` 填该型号单卡 BF16 稠密峰值，单位为 TFLOPS。
 例如，本轮使用的 32 核型号填 432，对应的 36 核型号填 486。
 
 ```bash
@@ -295,6 +296,16 @@ python -m experiments.ep_gmm_fused.tests.run bench \
 
 Event 调优结果见 `comparison.txt`，正式 msprof 结果见对应该 run 的 `summary.json`。
 同一份 `selected-cases.json` 也可交给 `accuracy` 模式复测选中配置的 BF16 数值。
+
+EP16 的四个 GLM shape 已保存为 `experiments/ep_gmm_fused/tests/cases/glm_ep16.json`。
+在上面的 torchrun 调优命令末尾加上以下参数，即可测量这四项：
+
+```bash
+--cases experiments/ep_gmm_fused/tests/cases/glm_ep16.json
+```
+
+`--cases` 也接受自己生成的 case JSON；文件内 EP 大小须与本轮进程组一致。
+新增 M/K/N 或专家数无需修改优化路径的 shape 白名单。搜索按本轮实际 K/N、工作区和物理核数筛选合法 tiling。
 
 ## 64 卡多个 EP4 域与重放
 

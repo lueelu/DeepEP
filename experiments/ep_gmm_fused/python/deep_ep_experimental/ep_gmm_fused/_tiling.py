@@ -213,16 +213,15 @@ def validate_tiling(
     return result
 
 
-def _matched_large_ep(case):
-    world = case["world_size"]
-    shape = case["shape"]
+def _uses_aggregate_path(case):
+    # Older saved search specs record the workspace but not the node layout.
+    striped = case.get("ranks_per_node", case.get("workspace_bytes", WORKSPACE_BYTES) == LARGE_EP_WORKSPACE_BYTES)
     return (
-        world in (64, 128)
-        and case.get("workspace_bytes", WORKSPACE_BYTES) == LARGE_EP_WORKSPACE_BYTES
-        and case["expert_num"] in (7 * world, 14 * world)
+        case["world_size"] > 8
+        and striped > 0
         and not case.get("output_all_to_allv", False)
-        and ((case["operator"] == ALL_TO_ALLV and shape["m"] == 65536 and shape["k"] == 3584 and shape["n"] in (3072, 6144))
-             or (case["operator"] == GROUPED_MATMUL and shape["n"] == 3584 and shape["k"] in (3072, 6144)))
+        and (case["operator"] == ALL_TO_ALLV
+             or (case["operator"] == GROUPED_MATMUL and case.get("pipeline_chunks", -1) != 0))
     )
 
 
@@ -234,11 +233,24 @@ def default_tiling(case, *, aic_cores=None):
         _integer("aic_cores", aic_cores)
     business = case["world_size"] == 8 and case["expert_num"] == 256
     export = case.get("output_all_to_allv", False)
-    if _matched_large_ep(case):
+    if _uses_aggregate_path(case):
         values = ([256, 256, 256, 64, 256, 2, 4, 1, 0, 1] if operator == ALL_TO_ALLV
                   else [256, 256, 256, 1, 4, 256, 2, 1])
-        return dict(zip(TILING_FIELDS[operator], values))
-    if operator == ALL_TO_ALLV:
+        if operator == ALL_TO_ALLV and case["world_size"] == 16 and case["expert_num"] == 288 and m == 65664 and n == 4096:
+            # Same EP16 GLM Event winners as the native launcher; other shapes use the aggregate fallback.
+            if k == 2048:
+                values = [256, 256, 256, 64, 1024, 2, 16, 1, 0, 1]
+            elif k == 4096:
+                values = [256, 256, 256, 128, 512, 2, 8, 1, 0, 2]
+        columns = _aligned(k, 256) if operator == ALL_TO_ALLV else n
+        capacity = case.get("workspace_bytes", WORKSPACE_BYTES) // (4 * case["world_size"] * columns)
+        if capacity < values[0]:
+            values[0] = 128
+        stage_index = 4 if operator == ALL_TO_ALLV else 5
+        values[stage_index] = min(values[stage_index], capacity) // values[0] * values[0]
+        if values[stage_index] == 0:
+            raise ValueError("symmetric workspace cannot hold one M0 tile per EP rank")
+    elif operator == ALL_TO_ALLV:
         values = [128, 256, 256, 64, 1280, 2, 32, 1, 0, 1]
         if case["world_size"] > 8:
             capacity = case.get("workspace_bytes", WORKSPACE_BYTES) // 2 // values[5] // case["world_size"] // _aligned(k, 256)
@@ -290,11 +302,12 @@ def default_tiling(case, *, aic_cores=None):
         elif case["world_size"] == 64 and case["expert_num"] == 896 and n == 3584 and k in (3072, 6144):
             # Same performance-selected EP64 profiles as the native launcher.
             values = [128, 256, 256, 1, 1 if k == 3072 else 16, 256, 3, 1]
+    else:
+        raise ValueError("unsupported operator: {}".format(operator))
+    if operator == GROUPED_MATMUL:
         # Native fallback caps the requested copy rows to the compiled UB size.
         capacity = (UB_BYTES - UDMA_SCRATCH_BYTES) // (4 * _aligned(n, 16))
         values[4] = min(values[4], capacity)
-    else:
-        raise ValueError("unsupported operator: {}".format(operator))
     profile = dict(zip(TILING_FIELDS[operator], values))
     if aic_cores is not None:
         world = case["world_size"]
@@ -324,15 +337,14 @@ def default_search_space(case, *, aic_cores=None):
     if operator not in TILING_FIELDS:
         raise ValueError("unsupported operator: {}".format(operator))
     result = {"mmad": [list(shape) for shape in MMAD_SHAPES[operator]]}
-    if _matched_large_ep(case):
-        # Both directions stage 3584 BF16 columns. Physical rows must be a
-        # multiple of the selected MMAD M tile; validate_tiling filters the grid.
-        max_rows = case["workspace_bytes"] // (4 * case["world_size"] * 3584)
-        result.update(stage_rows=list(range(128, max_rows + 1, 128)), workspace_stages=[2], self_copy_cores=[1])
+    if _uses_aggregate_path(case):
+        columns = _aligned(case["shape"]["k"], 256) if operator == ALL_TO_ALLV else case["shape"]["n"]
+        max_rows = case.get("workspace_bytes", WORKSPACE_BYTES) // (4 * case["world_size"] * columns)
+        result.update(stage_rows=list(range(128, max_rows + 1, 128)), workspace_stages=[2], self_copy_cores=[1, 2, 4, 8])
         if operator == ALL_TO_ALLV:
-            result.update(comm_block_m=[32, 64, 128], local_copy_tile_rows=[2, 4], m_split=[1], export_core_count=[0])
+            result.update(comm_block_m=[32, 64, 128], local_copy_tile_rows=[2, 4, 8, 16], m_split=[1], export_core_count=[0])
         else:
-            result.update(comm_interval=[1], local_copy_tile_rows=[2, 4, 8])
+            result.update(comm_interval=[1], local_copy_tile_rows=[1, 2, 4, 8])
         return result
     if operator == ALL_TO_ALLV:
         export = case.get("output_all_to_allv", False)

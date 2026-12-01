@@ -57,6 +57,12 @@ struct TilingProfile {
 };
 
 constexpr TilingProfile kDefaultTiling{KernelVariant::kM0_128, 128, 256, 256, 10, 64, 64, 1, 16, 0, 2, 32, 1};
+// The EP16 GLM Event search retained this default for both K2048 and K4096 / N4096.
+// It also serves new multi-node shapes; selection never depends on rank-local M.
+constexpr TilingProfile kAggregateTiling{
+    KernelVariant::kM0_256N0_256, 256, 256, 256, 1, 8, 64, 1, 16, 256, 2, 4, 1};
+constexpr TilingProfile kAggregateSmallTiling{
+    KernelVariant::kM0_128, 128, 256, 256, 1, 8, 64, 1, 16, 128, 2, 4, 1};
 // 2026-09-09 Ascend950DT_9582 search winners, with commTileM = 2 * local copy rows.
 // K1024: f1d10672a756a4a9; K512: fdfb758ae9b102f9.
 constexpr TilingProfile kK1024N2048Tiling{KernelVariant::kM0_128, 128, 256, 256, 10, 8, 64, 4, 4, 0, 2, 4, 1};
@@ -77,12 +83,17 @@ constexpr TilingProfile kEp4K6144N3584Tiling{
 constexpr TilingProfile kEp64K3072N3584Tiling{KernelVariant::kM0_128, 128, 256, 256, 1, 2, 64, 1, 16, 256, 3, 1, 1};
 constexpr TilingProfile kEp64K6144N3584Tiling{KernelVariant::kM0_128, 128, 256, 256, 1, 32, 64, 1, 16, 256, 3, 16, 1};
 
-TilingProfile SelectTiling(uint32_t k, uint32_t n, uint32_t worldSize, uint32_t expertNum)
+TilingProfile SelectTiling(uint32_t k, uint32_t n, uint32_t worldSize, uint32_t expertNum,
+                           bool aggregate, uint64_t dataBytes)
 {
     // The local GMM input rows equal sum(global_tokens) and may differ across
     // ranks under imbalanced routing. UDMA peers must nevertheless use the same
     // M0 and communication schedule, so selection may only depend on topology
     // and K/N, which are rank-invariant for one collective launch.
+    if (aggregate) {
+        const bool fitsM256 = 2ULL * kAggregateTiling.m0 * worldSize * n * sizeof(uint16_t) <= dataBytes;
+        return fitsM256 ? kAggregateTiling : kAggregateSmallTiling;
+    }
     if (worldSize == 64 && expertNum == 896 && n == 3584) {
         if (k == 3072) {
             return kEp64K3072N3584Tiling;
@@ -217,11 +228,9 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
     const uint32_t k = static_cast<uint32_t>(k64);
     const uint32_t n = static_cast<uint32_t>(n64);
     const uint32_t ranksPerNode = runtime.RanksPerNode();
-    const bool highEp = (worldSize == 64 || worldSize == 128) && ranksPerNode > 0;
-    const bool matchedHighEp = highEp && (localExpertNum == 7 || localExpertNum == 14) &&
-                               (k == 3072 || k == 6144) && n == 3584;
-    uint32_t pipelineChunks = matchedHighEp ? 2U : 0U;
-    if (highEp && runtime.PipelineChunks() >= 0) {
+    const bool multiNode = worldSize > 8 && ranksPerNode > 0;
+    uint32_t pipelineChunks = multiNode ? 2U : 0U;
+    if (multiNode && runtime.PipelineChunks() >= 0) {
         pipelineChunks = static_cast<uint32_t>(runtime.PipelineChunks());
     } else if (worldSize == 16) {
         const char* setting = std::getenv("DEEPEP_LARGE_EP_PIPELINE_CHUNKS");
@@ -233,19 +242,16 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
         }
     }
     // Choose using collective-wide dimensions. The routed input row count may differ on each rank.
-    auto defaultTiling = SelectTiling(k, n, static_cast<uint32_t>(worldSize), static_cast<uint32_t>(expertNum));
-    if (highEp && pipelineChunks != 0) {
-        const bool fitsM256 = 2ULL * 256 * worldSize * n * sizeof(uint16_t) <= runtime.SymmetricDataBytes();
-        defaultTiling = {fitsM256 ? KernelVariant::kM0_256N0_256 : KernelVariant::kM0_128,
-                         fitsM256 ? 256U : 128U, 256, 256, 1, 8, 64, 1, 16, fitsM256 ? 256U : 128U, 2, 4, 1};
-    }
+    auto defaultTiling = SelectTiling(k, n, static_cast<uint32_t>(worldSize), static_cast<uint32_t>(expertNum),
+                                      multiNode && pipelineChunks != 0, runtime.SymmetricDataBytes());
     const uint32_t selfWorkers = TilingValidation::MaxSelfCopyCores(static_cast<uint32_t>(worldSize), blockDim);
     defaultTiling.selfCopyCores = std::min(defaultTiling.selfCopyCores, selfWorkers);
     const TilingProfile tiling = ResolveTiling(defaultTiling, tilingValues);
-    const bool highEpPipeline = highEp && pipelineChunks != 0 && tiling.workspaceStages == 2;
-    const bool useLargeEpPipeline = highEpPipeline || (worldSize == 16 && pipelineChunks != 0);
-    TORCH_CHECK(inputRows64 > 0 || highEpPipeline, "input rows must be positive for the selected kernel");
-    const uint64_t dataBytes = highEpPipeline ? runtime.SymmetricDataBytes() :
+    const bool aggregatePipeline = multiNode && pipelineChunks != 0 && tiling.workspaceStages == 2;
+    const bool legacyEp16Pipeline = worldSize == 16 && !multiNode && pipelineChunks != 0;
+    const bool useLargeEpPipeline = aggregatePipeline || legacyEp16Pipeline;
+    TORCH_CHECK(inputRows64 > 0 || aggregatePipeline, "input rows must be positive for the selected kernel");
+    const uint64_t dataBytes = aggregatePipeline ? runtime.SymmetricDataBytes() :
                                                 GroupedMatMulAllToAllVUdmaDefaultConfig::kSymmetricDataBytes;
     uint64_t ubBytes = 0;
     platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubBytes);
@@ -316,7 +322,7 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
     Catlass::MatrixCoord commBlockShape{tiling.commBlockM, static_cast<uint32_t>(n64)};
     Catlass::MatrixCoord commTileShape{localCopyRows, localCopyColumns};
     const uint64_t fftsAddress = runtime.FftsAddress();
-    TORCH_CHECK(worldSize != 16 || !useLargeEpPipeline ||
+    TORCH_CHECK(!legacyEp16Pipeline ||
                     (localExpertNum == 32 && m == 9216 && k == 1024 && n == 384 && tiling.m0 == 256 &&
                      tiling.n0 == 128 && tiling.k0 == 256 && tiling.workspaceStages == 2 &&
                      tiling.selfCopyCores <= 16 && (stageRows == 8192 || stageRows == 2816)),
@@ -330,7 +336,7 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
         TORCH_CHECK(rounds * maxSignals <= std::numeric_limits<int32_t>::max(),
                     "high-EP pipeline signal sequence exceeds int32 range");
     }
-    const bool wholeRound = worldSize == 16 && useLargeEpPipeline && stageRows == 2816 && pipelineChunks == 1;
+    const bool wholeRound = legacyEp16Pipeline && stageRows == 2816 && pipelineChunks == 1;
     auto launchWithConfig = [&](auto configTag) {
         using SelectedConfig = typename decltype(configTag)::type;
         using SelectedDeviceOp = typename SelectedConfig::Device;
@@ -363,7 +369,7 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
         const Catlass::Status initializeStatus = deviceOp.Initialize(arguments);
         TORCH_CHECK(initializeStatus == Catlass::Status::kSuccess, "failed to initialize the CatCCOS device operator");
         typename SelectedDeviceOp::Params params = deviceOp.params();
-        if (highEpPipeline) {
+        if (aggregatePipeline) {
             // The pipeline uses only the first control region, after the actual symmetric data capacity.
             params.syncMmadFinish = runtime.Workspace() + dataBytes;
         }
@@ -387,7 +393,7 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
             if constexpr (std::is_same_v<SelectedConfig, GroupedMatMulAllToAllVUdmaDefaultConfig> ||
                           std::is_same_v<SelectedConfig, LargeEpN128Config> ||
                           std::is_same_v<SelectedConfig, GroupedMatMulAllToAllVUdmaM0_256N0_256Config>) {
-                if (highEpPipeline) {
+                if (aggregatePipeline) {
                     LaunchLargeEp(LargeEpParams<SelectedConfig>{params, pipelineChunks, ranksPerNode},
                                   blockDim, stream, fftsAddress);
                     return 0;

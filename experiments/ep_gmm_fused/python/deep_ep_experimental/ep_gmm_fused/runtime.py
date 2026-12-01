@@ -69,7 +69,7 @@ def _resolve_master_addr(host: str) -> str:
 
 def _node_width(rank, world_size, members):
     """Infer a contiguous torchrun world, or use the explicit group-local layout."""
-    if world_size not in (64, 128):
+    if world_size <= 8:
         return 0
     override = os.environ.get("DEEPEP_UDMA_RANKS_PER_NODE")
     if override is not None:

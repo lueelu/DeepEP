@@ -73,6 +73,11 @@ struct TilingProfile {
 constexpr TilingProfile kDefaultTiling{KernelVariant::kM0_128, 128, 256, 256, 10, 64, 64, 1, 16, 1280, 2, 32, 1, 0, 1};
 constexpr TilingProfile kLargeEpAggregateTiling{
     KernelVariant::kM0_256N0_256, 256, 256, 256, 1, 64, 64, 1, 16, 256, 2, 4, 1, 0, 1};
+// EP16 / 288 experts, 2026-12-01 NPU Event search. Full BF16 validation is pending.
+constexpr TilingProfile kM65664K2048N4096Tiling{
+    KernelVariant::kM0_256N0_256, 256, 256, 256, 4, 64, 64, 1, 16, 1024, 2, 16, 1, 0, 1};
+constexpr TilingProfile kM65664K4096N4096Tiling{
+    KernelVariant::kM0_256N0_256, 256, 256, 256, 2, 64, 128, 1, 16, 512, 2, 8, 1, 0, 2};
 constexpr TilingProfile kM131072K2048N1024NonExportTiling{
     KernelVariant::kM0_128, 128, 256, 256, 12, 128, 128, 4, 4, 1536, 2, 64, 1, 0, 1};
 constexpr TilingProfile kM131072K2048N1024ExportTiling{
@@ -136,12 +141,23 @@ TilingProfile SelectTiling(uint32_t m, uint32_t k, uint32_t n, uint32_t worldSiz
     if (isEightRank256ExpertCase && m == 131072 && k == 2048 && n == 512) {
         return outputAllToAllV ? kM131072K2048N512ExportTiling : kM131072K2048N512NonExportTiling;
     }
-    if (ranksPerNode != 0 && !outputAllToAllV && (worldSize == 64 || worldSize == 128) &&
-        (expertNum == 7 * worldSize || expertNum == 14 * worldSize) && m == 65536 && k == 3584 &&
-        (n == 3072 || n == 6144)) {
-        return kLargeEpAggregateTiling;
-    }
     TilingProfile result = kDefaultTiling;
+    if (worldSize > 8 && ranksPerNode != 0 && !outputAllToAllV) {
+        // Topology selects aggregation; measured shapes only specialize its tiling.
+        result = kLargeEpAggregateTiling;
+        if (worldSize == 16 && expertNum == 288 && m == 65664 && n == 4096) {
+            if (k == 2048) {
+                result = kM65664K2048N4096Tiling;
+            } else if (k == 4096) {
+                result = kM65664K4096N4096Tiling;
+            }
+        }
+        const uint64_t alignedK = TilingValidation::CeilDiv(k, 256) * 256;
+        if (2ULL * result.m0 * worldSize * alignedK * sizeof(uint16_t) > dataBytes) {
+            result.kernelVariant = KernelVariant::kM0_128;
+            result.m0 = 128;
+        }
+    }
     if (worldSize > 8) {
         const uint32_t alignedK = static_cast<uint32_t>(TilingValidation::CeilDiv(k, 256) * 256);
         result.stageRows = TilingValidation::DefaultStageRows(alignedK, worldSize, result.m0, result.stageRows,

@@ -22,7 +22,8 @@ ep_gmm_fused/
 ```
 
 SHMEM 的初始化、内部对称工作区和销毁复用根 `csrc/runtime/session.hpp/.cpp` 的可选 UDMA 入口。
-本模块借用固定 `400 MiB + 4 KiB` 工作区，负责算子布局和实际执行流同步。产品包不依赖测试目录。
+本模块使用 `400 MiB + 4 KiB` 工作区，多机聚合域使用 `512 MiB + 4 KiB`，负责算子布局和实际执行流同步。
+产品包不依赖测试目录。
 
 ## 构建
 
@@ -103,13 +104,36 @@ CPU 构建回归位于 `tests/runtime/test_ep_gmm_fused_build.py`，由根目录
 同一 EP 组使用同型号 NPU。两个算子按本卡实际的 AIC 数分配 GEMM 和通信任务。
 例如，EP128 的 32 核卡按 32 核启动，36 核卡按 36 核启动。
 
-在 EP64/EP128 上，`torchrun` 的完整 WORLD 组会按每台机器连续分配的 rank 启用双 QP。
+EP 大于 8 时，`torchrun` 的完整 WORLD 组会按每台机器连续分配的 rank 识别多机拓扑并启用双 QP，
+包括 EP16、EP32、EP64 和 EP128。单机 EP8 的路径和已有 tiling 保持原有行为。
 其他启动器可用 `DEEPEP_UDMA_RANKS_PER_NODE` 显式指定每个节点的连续 rank 数，设为 0 可恢复原路径。
 所有 rank 应使用同一设置。启用后每个 rank 的对称工作区包含 512 MiB 数据和 4 KiB 控制区。
 正向非导出路径按专家聚合来自不同 rank 的行，跨机连续行通过两个 QP 按 3:1 PUT。
-反向在每 rank 有 7 或 14 个专家、K 为 3072 或 6144、N 为 3584 时默认使用双阶段聚合流水，
-跨机 GET 同样按 3:1 分段。每个 peer 的两条队列均完成后，内核才发布完成通知。
+反向默认使用双阶段聚合流水，跨机 GET 同样按 3:1 分段。路径选择不限定 M/K/N 或具体专家数；
+数据类型、专家容量、对称工作区、UB 和编译 tile 等必要约束仍由原有校验负责。
+`DEEPEP_LARGE_EP_PIPELINE_CHUNKS=0` 可关闭反向聚合流水，1、2、4 可选择流水分块数。
+每个 peer 的两条队列均完成后，内核才发布完成通知。
 正反向都按整行切分，不能被 4 整除的余数归 QP0。同机 peer 沿用原传输路径。
+
+### 多机默认 tiling
+
+与 EP8 一样，实测 shape 使用内置 profile，其余 shape 使用通用聚合 profile。
+EP16、288 个专家的 GLM 用例采用以下 2026-12-01 Event 调优结果；四项均为
+M=65664、N=4096，M0/N0/K0=256/256/256、workspace_stages=2。
+
+| 算子 | K | stage_rows | local_copy_tile_rows | self_copy_cores | 通信参数 |
+|---|---:|---:|---:|---:|---|
+| alltoallv_gmm | 2048 | 1024 | 16 | 1 | comm_block_m=64 |
+| alltoallv_gmm | 4096 | 512 | 8 | 2 | comm_block_m=128 |
+| gmm_alltoallv | 2048 / 4096 | 256 | 4 | 1 | comm_interval=1 |
+
+反向两项沿用通用聚合 profile。此前 G=7/14、正向 K3584/N3072或6144、
+反向 K3072或6144/N3584 的八个用例也使用该通用路径，不需要单独打开 shape 开关。
+这些 GLM 参数已做性能测量，完整 BF16 数值验收仍待执行。
+
+新增 shape 可直接使用通用 profile 或传入 `tiling=`。要固化新的测量结果，在对应 Host 的
+`SelectTiling` 增加命名 profile，并同步 Python `_tiling.py`，无需更改运行时入口。
+反向的输入行数随路由和 rank 改变，不可用它选择影响全组通信的 tiling。
 
 安装包含 EP_GMM_FUSED 的 wheel 后，准备按全局专家排列的 BF16 输入、每卡专家权重和路由计数。
 以下片段在 EP4 域内依次调用两个算子，每卡 2 个专家；返回结果保持源 rank 的专家分组顺序，

@@ -1,4 +1,4 @@
-"""Torchrun entry point for the eight matched EP64/128 cases. Timings use NPU Events."""
+"""Torchrun NPU Event tuning for multi-node cases, with eight matched shapes by default."""
 
 import argparse
 from dataclasses import replace
@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from statistics import median
 
-from .framework.cases import CaseSpec, save_cases
+from .framework.cases import CaseSpec, load_cases, save_cases
 
 
 def matched_cases(world):
@@ -50,7 +50,8 @@ def run_case(case, args, package, tiles, config, torch, npu, dist, aic_cores):
     shape = dict(m=case.m, n=case.n, k=case.k)
     op = tiles.ALL_TO_ALLV if case.operator == "alltoallv_gmm" else tiles.GROUPED_MATMUL
     spec = dict(operator=op, shape=shape, expert_num=case.local_experts * case.ep_size, world_size=case.ep_size,
-                output_all_to_allv=False, workspace_bytes=config.workspace_data_bytes)
+                output_all_to_allv=False, workspace_bytes=config.workspace_data_bytes,
+                ranks_per_node=config.ranks_per_node, pipeline_chunks=config.pipeline_chunks)
     universe = tiles.candidates_for_case(spec, strategy="exhaustive", max_candidates=None, aic_cores=aic_cores)
     if not universe or universe[0] != tiles.default_tiling(spec, aic_cores=aic_cores):
         raise RuntimeError(f"invalid default tiling for {spec}")
@@ -108,6 +109,7 @@ def run_case(case, args, package, tiles, config, torch, npu, dist, aic_cores):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="fresh shared output directory")
+    parser.add_argument("--cases", type=Path, help="case JSON; defaults to the eight matched shapes")
     parser.add_argument("--peak-tflops", type=float, required=True,
                         help="per-card dense BF16 peak in TFLOPS (432 for the 32-core card, 486 for the 36-core card)")
     parser.add_argument("--candidates", type=int, default=512, help="quick-screen budget, including the fallback")
@@ -125,8 +127,11 @@ def main():
     import torch_npu
 
     world, local = int(os.environ["WORLD_SIZE"]), int(os.environ["LOCAL_RANK"])
-    if world not in (64, 128):
-        parser.error("launch on 64 or 128 ranks with torchrun")
+    if not 8 < world <= 128:
+        parser.error("multi-node tuning requires 8 < world_size <= 128")
+    cases = load_cases(args.cases) if args.cases else list(matched_cases(world))
+    if any(case.ep_size != world or case.operator == "composition" or case.export for case in cases):
+        parser.error("cases must match the launched EP size and use one fused operator without export")
     npu = torch_npu.npu
     npu.set_device(local)
     dist.init_process_group("gloo", timeout=timedelta(minutes=30))
@@ -147,7 +152,7 @@ def main():
                 raise RuntimeError("the matched multi-node tune requires an active striped UDMA domain")
             if os.environ.get("DEEPEP_LARGE_EP_PIPELINE_CHUNKS") == "0":
                 raise RuntimeError("DEEPEP_LARGE_EP_PIPELINE_CHUNKS=0 disables the reverse pipeline for this tune")
-            for case in matched_cases(world):
+            for case in cases:
                 row, picked = run_case(case, args, package, tiles, config, torch, npu, dist, aic_cores)
                 measured.append(row)
                 selected.append(picked)
@@ -170,7 +175,7 @@ def main():
             text = "\n".join(lines)
             (args.output / "comparison.txt").write_text(text + "\n")
             print(text, flush=True)
-            print(f"8 cases complete. {args.output}/tuning-summary.json", flush=True)
+            print(f"{len(measured)} cases complete. {args.output}/tuning-summary.json", flush=True)
     finally:
         dist.destroy_process_group()
 
