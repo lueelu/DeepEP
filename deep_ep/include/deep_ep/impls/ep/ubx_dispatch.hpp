@@ -5,6 +5,7 @@
 #include <deep_ep/layout/ep/ubx_dispatch.hpp>
 #include <deep_ep/impls/ep/ubx_dispatch_io.hpp>
 #include <deep_ep/comm/rdma.hpp>
+#include <deep_ep/comm/rdma_batch_encode.hpp>
 namespace deep_ep::ubx_dispatch {
 constexpr uint32_t kMaskOffset=u::kFullRouteBytes;
 constexpr uint32_t kTaskOffset=kMaskOffset+u::kVectorPlanBytes;
@@ -116,7 +117,7 @@ __aicore__ inline bool SendPayload(const DispatchContext& ctx,const ubx::BankLay
     uint32_t batch=0U;
     for(uint32_t task=owned.first;task<owned.first+owned.count;++task) {
         const uint32_t token=records.GetValue(task*2U),n=records.GetValue(task*2U+1U);
-        const uint32_t body=n*u::kPayloadBytes,bytes=body+32U;
+        const uint32_t body=n*u::kPayloadBytes;
         const auto packet=w[kPackOffset];
         u::Sync<AscendC::HardEvent::V_MTE2>();
         CopyInGm(uint64_t(ctx.x)+uint64_t(token)*u::kHiddenBytes,packet,n*u::kHiddenBytes);
@@ -137,14 +138,15 @@ __aicore__ inline bool SendPayload(const DispatchContext& ctx,const ubx::BankLay
         // Reusing the packet UB requires completion; registered staging remains
         // untouched until Quiet after local receive, even across batch publishes.
         u::Sync<AscendC::HardEvent::MTE3_S>();
-        const rdma::Sge sges[4]={{offset,n*u::kHiddenBytes,0},
-            {offset+kStageScales,n*u::kPaddedScaleBytes,0},
-            {offset+kStageWeights,n*u::kWeightBytes,0},{offset+kStageFlag,32U,0}};
         const bool commit=batch==1U || task+1U==owned.first+owned.count;
-        rdma::encode_write(queue.queue,io,batch*128U,queue.state.sq_head+batch*2U,
-            queue.state.wr_head+batch,mem.Landing(ctx.view.rank,token),sges,4U,bytes,commit);
         ++batch;
         if(commit) {
+            u::Sync<AscendC::HardEvent::S_V>();
+            rdma::encode_four_sge_batch(queue.queue,queue.state,scratch,records,
+                task+1U-batch,batch,(task+1U-batch-owned.first)*kStageStride,kStageStride,
+                mem.Landing(ctx.view.rank),u::kRelaySlotBytes,u::kHiddenBytes,
+                u::kPaddedScaleBytes,u::kWeightBytes,kStageScales,kStageWeights,kStageFlag);
+            u::Sync<AscendC::HardEvent::V_MTE3>();
             CheckRdma(rdma::post_send_batch(queue.queue,queue.state,io,0,batch,batch*2U));
             rdma::detail::save_state(queue.state_address,queue.state);
             batch=0U;

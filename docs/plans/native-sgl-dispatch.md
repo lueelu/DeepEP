@@ -40,3 +40,28 @@ writes, one conversion after GlobalReady, and repeated calls do not duplicate it
 Device MTE visibility, actual output equivalence and performance still require
 EP32 verification. Compare to2609f15 with the same fixed inputs and graph clock
 configuration; do not infer a gain from host tests.
+
+## O3 whole-list register encoding experiment
+
+This candidate starts directly at O1 `807f934`. It keeps the four-SGE source
+bands, existing two-WR batches, SQ publish order, Pending accounting, batch-tail
+CQEs and Quiet placement. Packet preparation still uses the original scalar task
+values, but WQE encoding gathers task token/count fields into registers and
+encodes the entire one/two-WR (128/256 byte) list together. It does not write an
+intermediate scalar SGE descriptor array or encode one WQE per task. All four
+SGE addresses/lengths, 64-bit address carries, SSN/owner and endian conversion
+are formed with `AscendC::Reg`; the odd-tail task gather/store masks exclude the
+nonexistent second WR. Fixed native packet bounds keep token/staging offsets
+within 32 bits; the helper is not an arbitrary variable-SGE transport API.
+
+The field-mask and vector byte-swap approach is adapted from TileXR
+`src/ep/kernels/ep_ubx_rdma_send.h::Encode` at
+`48ab0bbf69672ef7faa673c4a6bbfad90f375b31`; its wire layout is not copied. Native
+DeepEP's scalar `rdma::encode_write` remains the byte-reference implementation.
+
+`rdma_o3_wire_equivalence` executes the production vector helper against lane
+arithmetic/mask/gather host doubles, comparing all output bytes with that scalar
+encoder across one/two WRs, mixed packet sizes, odd tails, owner/SSN/WR wrap and
+64-bit address carry. This is CPU semantic evidence only. CANN 9.3 compilation,
+actual pipeline visibility and EP32 B32/M32 correctness/performance vs O1 remain
+required before any hardware acceptance or speedup claim.

@@ -13,6 +13,13 @@ endif()
 enable_testing()
 add_test(NAME rdma_queue_protocol COMMAND rdma_queue_test)
 
+# Lane-exact host doubles execute the production RegTensor batch encoder.
+add_executable(rdma_o3_encode_test o3_encode_test.cpp)
+target_include_directories(rdma_o3_encode_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/o3_stubs" "${DEEPEP_SOURCE_DIR}/deep_ep/include")
+target_compile_options(rdma_o3_encode_test PRIVATE -Wall -Wextra -Werror -UNDEBUG -fno-strict-aliasing)
+add_test(NAME rdma_o3_wire_equivalence COMMAND rdma_o3_encode_test)
+
 option(DEEPEP_BUILD_RDMA_PROBE "Build the Ascend950 real-device SGL probe" OFF)
 if(DEEPEP_BUILD_RDMA_PROBE)
     include("${DEEPEP_SOURCE_DIR}/cmake/Dependencies.cmake")
