@@ -103,13 +103,18 @@ private:
     __aicore__ inline bool NextWaveSlice(MegaMoeBF16Impl::Wave::Cursor& cursor, uint32_t& groups, WaveSlice& slice);
     __aicore__ inline bool NextDownCompletion(MegaMoeBF16Impl::Wave::Cursor& cursor, uint32_t& groups,
                                               uint32_t& startBlock, WaveSlice& slice);
+    // Whether StepSituOddTile may block on the odd tile it is about to wait for.
+    __aicore__ inline bool SituTileWaitSafe(const SituEpiState& state, const WaveRange& dispatch) const;
     // Consume exactly one SiTU tile from this core's Gate/Up stream, taking
     // only the odd sequence numbers (AIV0's SwigluWave skips them). Returns
     // false once every Wave tile has been visited; true otherwise (including
     // the even tiles this lane does not own, which only advance the cursor).
+    // advanced stays false when the odd tile is deferred (SituTileWaitSafe): the
+    // cursor already points at that tile and the next call resumes there.
     template <uint32_t SaveMode, class Epilogue>
     __aicore__ inline bool StepSituOddTile(SituEpiState& state, Epilogue& epilogue,
-                                           AscendC::LocalTensor<int32_t>& savePrefix);
+                                           AscendC::LocalTensor<int32_t>& savePrefix, const WaveRange& dispatch,
+                                           bool& advanced);
     __aicore__ inline bool PollDownCompletion();
     __aicore__ inline void CombineSlice(const WaveSlice& slice, uint64_t scratchRow);
     template <uint32_t SaveMode, bool TransW>
@@ -1049,17 +1054,50 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::SwigluWave(const WaveRan
 }
 
 template <typename TopkWeightT>
+__aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::SituTileWaitSafe(const SituEpiState& st,
+                                                                         const WaveRange& dispatch) const
+{
+    // Guard 3 for the blocking odd-tile wait. AIV1 owes two duties that gate
+    // the AIC's publish of the tile and cannot progress while this lane is
+    // blocked inside WaitForCube:
+    //  (a) Dispatch of the tile's Wave. GMM1 waits for every AIV1's share of a
+    //      Wave (dispatchReady == cores), and a Wave that reuses a scratch slot
+    //      is admitted only after every AIV1 has sent Wave w-kWaveScratchSlots
+    //      (staged schedule: after that Wave's inputs are consumed). Guard 2
+    //      dispatches only while the slot is already free; a lane that arrives
+    //      earlier must keep looping (Combine / poll / retry) instead of
+    //      blocking with its own share of the Wave undispatched.
+    //  (b) Acknowledgements of the GMM2 completions the AIC queued before this
+    //      Wave's tiles: through Wave w-2 with the Gmm2 lag (Gmm2(w-2) runs
+    //      between Gmm1(w-1) and Gmm1(w)), through Wave w-1 without it. Every
+    //      Submit needs the previous Acknowledge, so with two owned slices in
+    //      one Wave the second Submit would wait for an ack a blocked lane can
+    //      never give. The staged schedule runs no GMM2 before the last GMM1.
+    // Both only bind once the scratch rings (8 * rowsPerWave < capacity); a
+    // dense scratch admitted every Wave unconditionally and hid this.
+    using namespace MegaMoeBF16Impl::Wave;
+    const uint32_t wave = st.range.begin.wave;
+    if (dispatch.valid && dispatch.begin.wave <= wave) return false;
+    if (params_.tilingData->forwardSchedule == 1U) return true;
+    const uint32_t lagWaves = UseGmm2Lag(m_) ? 2U : 1U;
+    return !waveCompletion_.pending || wave < lagWaves || waveCompletion_.cursor.wave > wave - lagWaves;
+}
+
+template <typename TopkWeightT>
 template <uint32_t SaveMode, class Epilogue>
-__aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::StepSituOddTile(SituEpiState& st, Epilogue& epilogue,
-                                                                        AscendC::LocalTensor<int32_t>& savePrefix)
+__aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::StepSituOddTile(
+    SituEpiState& st, Epilogue& epilogue, AscendC::LocalTensor<int32_t>& savePrefix, const WaveRange& dispatch,
+    bool& advanced)
 {
     // AIV1 half of the SiTU dual-AIV plan. The blocking tile wait below is
-    // safe only under the caller's two guards: Dispatch must have covered
+    // safe only under the caller's guards: Dispatch must have covered
     // st.range.begin.wave (so the AIC publish chain cannot stall behind this
     // Wait) and the GMM2 completion cursor must be drained (so the AIC never
-    // blocks on an empty Submit credit behind this Wait). The handshake runs
-    // on CrossCore flags (kSituOddFlag + lane bit) — the intra GateUp bank is
-    // not reachable from this lane, first bring-up hung on it.
+    // blocks on an empty Submit credit behind this Wait); SituTileWaitSafe
+    // re-checks both against the scratch ring and defers the wait otherwise.
+    // The handshake runs on CrossCore flags (kSituOddFlag + lane bit) — the
+    // intra GateUp bank is not reachable from this lane, first bring-up hung
+    // on it.
     using namespace MegaMoeBF16Impl::Wave;
     using MegaMoeBF16ForwardCatlassImpl::WaveBlockScheduler;
     const uint32_t f = params_.tilingData->n / 2U;
@@ -1091,6 +1129,10 @@ __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::StepSituOddTile(SituEpiS
             const auto shape = scheduler.GetActualBlockShape(coord);
             const uint32_t m = coord.m() * kGmm1Rows, n = coord.n() * kPairedColumns;
             if ((st.sequence & 1U) != 0U) {
+                if (!SituTileWaitSafe(st, dispatch)) {
+                    advanced = false;
+                    return true;
+                }
                 {
                     MegaMoeTrainTimerPassiveScope wait(timer_, MegaMoeTrainTimer::AIV_SWIGLU_WAIT, st.slice.expert,
                                                        st.slice.row + m, shape.m(), n, kGmm1Rows, kPairedColumns, k_,
@@ -1126,6 +1168,7 @@ __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::StepSituOddTile(SituEpiS
             }
             ++st.sequence;
             st.task += blockNum_;
+            advanced = true;
             return true;
         }
         st.startBlock = MegaMoeImpl::GetGmmNextStartBlock(st.startBlock, st.tasks, blockNum_);
@@ -1415,7 +1458,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                     // Wave before entering the blocking Wait, so the AIC's
                     // GateUp publish chain cannot stall for lack of input.
                     // Slot backpressure is honoured exactly like the main
-                    // dispatch decision above.
+                    // dispatch decision above; a Wave still waiting for its
+                    // scratch slot leaves StepSituOddTile deferring (Guard 3,
+                    // SituTileWaitSafe) until this loop has dispatched it.
                     const uint32_t tileWave = situState.range.begin.wave;
                     while (dispatch.valid && dispatch.begin.wave <= tileWave) {
                         const auto wave = dispatch.begin.wave;
@@ -1425,8 +1470,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                         DispatchWave(dispatch);
                         dispatch = NextWaveRange(dispatch.end);
                     }
-                    if (StepSituOddTile<SaveMode>(situState, situEpilogue, situSavePrefix)) {
-                        progressed = true;
+                    bool advanced = false;
+                    if (StepSituOddTile<SaveMode>(situState, situEpilogue, situSavePrefix, dispatch, advanced)) {
+                        if (advanced) progressed = true;
                     } else {
                         epiActive = false;
                         if (scratch_.slotRows && params_.tilingData->forwardSchedule == 1U) {
