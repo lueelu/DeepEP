@@ -12,6 +12,10 @@ from ._build_versions import (
 from ._version import __version__ as __version__
 
 _EXPORTS = {
+    "_alltoall_matmul": [
+        "AllToAllMatmulConfig", "alltoall_matmul", "init_alltoall_matmul",
+        "destroy_alltoall_matmul", "alltoall_matmul_group",
+    ],
     "ops": [
         "alltoallv_gmm",
         "gmm_alltoallv",

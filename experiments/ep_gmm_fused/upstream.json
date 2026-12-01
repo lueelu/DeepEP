@@ -37,6 +37,14 @@
     "experiments/comm_gmm/tests/native/tiling_validation_test.cpp": "47bd59a46c691d7ff93f0bcbf208b862ef83caa4ebb7395d127ca030de71b456"
   },
   "sha256_normalization": "Original source text encoded as UTF-8 with LF line endings; independent of checkout autocrlf.",
+  "alltoall_matmul": {
+    "repository": "https://gitcode.com/cann/catccos",
+    "pull_request": 258,
+    "commit": "6331f052b5dcce22080cafc7b82e207fadd23440",
+    "kernel": "include/catccos/dgemm/kernel/ascend950_alltoall_matmul_fused.hpp",
+    "configuration": "examples/ascend950_alltoall_matmul_fused/ascend950_alltoall_matmul_fused_device.h",
+    "integration": "Direct header reuse through the pinned CatCCOS dependency; no copied kernel implementation."
+  },
   "performance_sync": {
     "commit": "3ab6b8bba2cbdaf3751596c3e4b0488e1991df5f",
     "scope": "Inverse physical staging, workspace depth, parallel self copy and EP4/28-expert defaults for both operators; existing local correctness and runtime changes retained.",

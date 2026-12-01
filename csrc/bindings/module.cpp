@@ -78,6 +78,9 @@ PYBIND11_MODULE(_C, module)
     module.def("megamoe_workspace_address", &deepep::Session::workspace_address);
 #endif
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED
+    module.def("create_alltoall_matmul_runtime", &deepep::Session::create_alltoall_matmul,
+               py::arg("rank"), py::arg("size"), py::arg("group_size"), py::arg("heap_bytes"),
+               py::arg("workspace_bytes"), py::arg("endpoint"), py::call_guard<py::gil_scoped_release>());
     module.def("create_udma_runtime", &deepep::Session::create_udma, py::arg("rank"), py::arg("size"),
                py::arg("heap_bytes"), py::arg("workspace_bytes"), py::arg("endpoint"), py::arg("uid_bytes"),
                py::call_guard<py::gil_scoped_release>());

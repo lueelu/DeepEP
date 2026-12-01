@@ -2,8 +2,8 @@
 # Modified by zhu-mingzhe71 2026
 """Pinned source revisions used to build this binary package."""
 
-CATCCOS_COMMIT = "878c2e0a504be8c49c03b5e1157a7c714a628e29"
+CATCCOS_COMMIT = "6331f052b5dcce22080cafc7b82e207fadd23440"
 # The external SDK and device headers share the repository's dependency lock.
-SHMEM_VERSION = "1.7.0"
-SHMEM_REF = "2057780fe2b8a9d7cd97d5d60b3230493b235cfa"
+SHMEM_VERSION = "1.8.0"
+SHMEM_REF = "b41a8fa560b03ddfd9001052cd6002c6a28de809"
 SHMEM_COMMIT = SHMEM_REF

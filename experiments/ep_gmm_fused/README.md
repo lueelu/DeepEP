@@ -8,6 +8,10 @@ Modified by Joyce_An 2026
 Ascend950 上的两个 BF16 通算融合算子：`alltoallv_gmm`（AllToAllV → GMM）和
 `gmm_alltoallv`（GMM → AllToAllV）。
 
+另外提供 BF16/MXFP8 的固定形状 `alltoall_matmul`（AllToAll → MatMul），直接接收
+PyTorch NPU Tensor。构建、`group_size` 通信分组和调用示例见
+[AllToAll MatMul](ALLTOALL_MATMUL.md)。
+
 本目录包含内核、Host、Python API 和设备验证工具。根构建按 `DEEPEP_BUILD_EP_GMM_FUSED`
 选择完整实验单元。Linux/CANN 原生构建、
 Ascend950 精度、性能和流水采集仍需实机验收。核心 `deep_ep` 的 V2 expanded dispatch/combine
@@ -15,7 +19,7 @@ Ascend950 精度、性能和流水采集仍需实机验收。核心 `deep_ep` �
 
 ```text
 ep_gmm_fused/
-├── csrc/                    # 两个算子的 Host/Device、工作区、CatCCOS overlay
+├── csrc/                    # 算子的 Host/Device、工作区、CatCCOS overlay
 ├── python/deep_ep_experimental/ep_gmm_fused/
 ├── tests/                   # 精度泛化、性能、采集
 └── CMakeLists.txt           # 根 CMake 的可选子单元
@@ -62,7 +66,7 @@ fi
 `python -m pip show ascend-deepep` 与 `python -I -m pip show ascend-deepep`；
 后者忽略当前目录、`PYTHONPATH` 和用户级包目录，不作为日常必需参数。
 
-根构建固定 CatCCOS `878c2e0a504be8c49c03b5e1157a7c714a628e29`、其 CATLASS gitlink，
+根构建固定 CatCCOS `6331f052b5dcce22080cafc7b82e207fadd23440`、其 CATLASS gitlink，
 SHMEM 沿用主线 [dependencies.lock.json](../../dependencies.lock.json) 固定的提交。
 `SHMEM_SOURCE_PATH` 为同一提交的干净源码，提供 device 私有头；`SHMEM_ROOT` 为已记录身份的外部 SDK。
 `CATCCOS_SOURCE_PATH` 可显式指定；提交不匹配、源码脏或子模块不匹配时停止。
