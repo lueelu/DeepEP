@@ -72,6 +72,29 @@ correction before symbolizing, not a guessed fixed offset.
 
 ## Validation
 
+After rebuilding/installing the kernels, explicitly run the negative smoke test
+on one idle NPU (no `torchrun`, Buffer, SHMEM initialization or training required):
+
+```bash
+python tools/test_notify_address_check.py --device 0 --output /tmp/notify-check-test-logs
+```
+
+Use a new output directory. Three separate processes each launch one AIV using
+the same `Guard::CopyPad` implementation as notify: a valid 128-byte round trip,
+then GM and UB rejection cases. All physical buffers hold 128 bytes; the negative
+cases declare only 96 bytes to the guard. The rejected copy is never issued.
+Normal Buffer operations never call this explicit diagnostic kernel entry.
+
+The negative processes intentionally trap. The parent accepts each case only
+if it sees the expected device exception **and** exactly one address-error line
+plus one copy-detail line, with the correct reason, source line, addresses and
+128/96-byte span/capacity. It retains each process's combined stdout/stderr.
+An exception alone or missing printf output is a failed smoke test, not proof
+of logging. SDKs that route printf elsewhere need their device/plog output
+collected separately; do not mark this test passed from an exit code alone.
+This verifies the notify guard, not remote communication or the original fault.
+Real CANN compilation and NPU execution remain pending in the local environment.
+
 CPU tests exercise the actual range/transfer guard with Host doubles: legal
 tails, multi-block strides, padding, arithmetic overflow, GM/UB overrun, PE0,
 null/inconsistent translation and disabled mode. They check that rejected

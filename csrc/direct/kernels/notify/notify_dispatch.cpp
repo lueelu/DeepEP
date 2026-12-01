@@ -626,6 +626,46 @@ extern "C" ASCEND_DEEPEP_EXPORT void notify_dispatch_checked_kernel_do(
         dispatch_plan, send_head, *td, ffts_addr, *static_cast<const ascend_deepep::notify_check::Config*>(checks_host));
 }
 
+// Explicit diagnostic test entry only; never called by a Buffer operation.
+// Both GM allocations and the UB tile hold 128 bytes. Modes 1/2 shrink ONLY
+// the guard's GM/UB capacity to 96 bytes, rejecting a valid 128-byte copy
+// before MTE is issued. One AIV owns the tile/output; no SHMEM or collective.
+extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void notify_address_check_test_kernel(
+    GM_ADDR input, GM_ADDR output, uint32_t mode)
+{
+    if ASCEND_IS_AIC { return; }
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> buffer;
+    pipe.InitBuffer(buffer, 128);
+    auto tile = buffer.Get<uint8_t>();
+    AscendC::GlobalTensor<uint8_t> source, target;
+    source.SetGlobalBuffer(input, 128);
+    target.SetGlobalBuffer(output, 128);
+    ascend_deepep::notify_check::Config config{};
+    config.enabled = 1;
+    config.world = 1;
+    config.call = 1;
+    config.regions[ascend_deepep::notify_check::RankCounts] = {
+        reinterpret_cast<uint64_t>(input), mode == 1 ? 96ULL : 128ULL};
+    config.regions[ascend_deepep::notify_check::RankPrefix] = {reinterpret_cast<uint64_t>(output), 128};
+    ascend_deepep::notify_check::Guard check(
+        config, reinterpret_cast<uint64_t>(tile.GetPhyAddr()), mode == 2 ? 96 : 128);
+    AscendC::DataCopyExtParams copy(1, 128, 0, 0, 0);
+    AscendC::DataCopyPadExtParams<uint8_t> pad(false, 0, 0, 0);
+    check.CopyPad(DEEPEP_NOTIFY_SITE, tile, source, copy, pad);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+    check.CopyPad(DEEPEP_NOTIFY_SITE, target, tile, copy);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+}
+
+extern "C" ASCEND_DEEPEP_EXPORT void notify_address_check_test_kernel_do(
+    void* stream, uint8_t* input, uint8_t* output, uint32_t mode)
+{
+    notify_address_check_test_kernel<<<1, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(128), stream>>>(input, output, mode);
+}
+
 extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void cached_notify_dispatch_kernel(
     uint64_t ffts_addr, uint32_t instance_id)
 {

@@ -125,3 +125,39 @@ int main(int argc,char** argv){
                                   "padding", "disabled", "empty", "null_mapping", "bad_translation", "remote", "remote_oob"])
 def test_guard_before_transfer(guard_program, case):
     subprocess.run([str(guard_program), case], check=True)
+
+
+@pytest.fixture(scope="module")
+def smoke_verdict():
+    spec = importlib.util.spec_from_file_location("notify_check_smoke", ROOT / "tools/test_notify_address_check.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.check_result
+
+
+@pytest.mark.parametrize("case", ["gm", "ub"])
+def test_device_smoke_requires_address_and_copy_evidence(smoke_verdict, case):
+    # Parser test only: these strings do not claim device printf was observed.
+    address = "0x300000" if case == "gm" else "0x0"
+    log = (
+        f"DEEPEP_NOTIFY_ADDRESS_ERROR rank=0 instance=0 call=1 core=0 "
+        f"site=notify_dispatch.cpp:501 reason={case}_range peer=4294967295 "
+        f"address={address} bytes=128 base={address} capacity=96\n"
+        "DEEPEP_NOTIFY_COPY src=0x300000 dst=0x0 blockLen=128 blockCount=1 "
+        "srcStride=0 dstStride=0 mapping_peer=4294967295\n"
+        "NOTIFY_CHECK_EXPECTED_DEVICE_ERROR trap\n"
+    )
+    assert smoke_verdict(case, 86, log)
+    assert not smoke_verdict(case, 0, log)
+    assert not smoke_verdict(case, 86, "NOTIFY_CHECK_EXPECTED_DEVICE_ERROR trap\n")
+    assert not smoke_verdict(case, 86, log.replace("capacity=96", "capacity=128"))
+    assert not smoke_verdict(case, 86, log.replace(f"reason={case}_range", "reason=other"))
+    assert not smoke_verdict(case, 86, log.replace("src=0x300000 dst=0x0", "src=0x400000 dst=0x20"))
+    assert not smoke_verdict(case, 86, log + log)
+
+
+def test_device_smoke_positive_control(smoke_verdict):
+    assert smoke_verdict("valid", 0, "NOTIFY_CHECK_VALID_OK\n")
+    assert not smoke_verdict("valid", 0, "")
+    assert not smoke_verdict("valid", 86, "NOTIFY_CHECK_VALID_OK\n")
+    assert not smoke_verdict("valid", 0, "NOTIFY_CHECK_VALID_OK\nDEEPEP_NOTIFY_ADDRESS_ERROR\n")
