@@ -71,6 +71,29 @@ int main(int argc,char** argv){
    assert(!Contains({0x1000,128},0x1080,1));
    assert(!Contains({UINT64_MAX-7,16},UINT64_MAX-7,1));
    assert(!Add(UINT64_MAX,1,size)); assert(!Mul(UINT64_MAX,2,size));
+   // Independent division-based Host oracle. Test both operand orders, upper
+   // limbs, carry-only overflow and preservation of the output on rejection.
+   const uint64_t edges[]={0,1,2,31,32,UINT32_MAX-1,UINT32_MAX,
+       uint64_t(UINT32_MAX)+1,uint64_t(UINT32_MAX)+2,
+       UINT64_MAX/2,UINT64_MAX/2+1,UINT64_MAX-1,UINT64_MAX};
+   auto verify_mul=[](uint64_t a,uint64_t b){
+     const bool expected=a==0 || b<=UINT64_MAX/a;
+     uint64_t actual=0x123456789abcdef0ULL;
+     assert(Mul(a,b,actual)==expected);
+     assert(actual==(expected ? a*b : 0x123456789abcdef0ULL));
+   };
+   for(auto a:edges) for(auto b:edges) verify_mul(a,b);
+   uint64_t state=0x63c5a724c89b154eULL;
+   auto next=[&](){state^=state<<13;state^=state>>7;state^=state<<17;return state;};
+   for(unsigned i=0;i<20000;++i){
+     const auto a=next(),b=next();
+     verify_mul(a,b); verify_mul(a,static_cast<uint32_t>(b));
+     verify_mul(static_cast<uint32_t>(a),b);
+     verify_mul(static_cast<uint32_t>(a),static_cast<uint32_t>(b));
+     const uint64_t small=(b&255)+1,limit=UINT64_MAX/small;
+     verify_mul(limit,small);
+     if(limit<UINT64_MAX) verify_mul(limit+1,small);
+   }
    assert(Extent(36,2,1,false,0,size) && size==73);
    assert(Extent(36,2,1,true,0,size) && size==160);
    assert(Extent(32,1,0,true,4,size) && size==64);
