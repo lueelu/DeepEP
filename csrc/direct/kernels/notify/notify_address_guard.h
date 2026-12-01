@@ -11,7 +11,9 @@ public:
         : config_(config), ub_{ub_base, ub_bytes} {}
     __aicore__ bool Enabled() const { return config_.enabled != 0; }
 
-    __aicore__ bool Fail(const char* file, uint32_t line, const char* reason, uint64_t address,
+    // CANN device string literals (including __FILE__) live in GM. Preserve
+    // that address space through every forwarding helper, not a pointer cast.
+    __aicore__ bool Fail(const __gm__ char* file, uint32_t line, const __gm__ char* reason, uint64_t address,
                         uint64_t bytes, Range allowed, uint32_t peer = UINT32_MAX) const {
         AscendC::printf("DEEPEP_NOTIFY_ADDRESS_ERROR rank=%u instance=%u call=%llu core=%u "
                        "site=%s:%u reason=%s peer=%u address=0x%llx bytes=%llu base=0x%llx capacity=%llu\n",
@@ -31,7 +33,7 @@ public:
 
     // Validate both whole-allocation and interior translations before using the
     // returned peer pointer. This does not query hardware registration/health.
-    __aicore__ __gm__ void* Remote(const char* file, uint32_t line, __gm__ void* local, uint32_t peer) {
+    __aicore__ __gm__ void* Remote(const __gm__ char* file, uint32_t line, __gm__ void* local, uint32_t peer) {
         if (!Enabled()) return aclshmem_ptr(local, peer);
         if (peer >= config_.world || reinterpret_cast<uint64_t>(local) != config_.regions[Workspace].base) {
             Fail(file, line, "remote_input", reinterpret_cast<uint64_t>(local), 0,
@@ -56,7 +58,7 @@ public:
     }
 
     template <typename T>
-    __aicore__ bool Endpoint(const char* file, uint32_t line, const AscendC::GlobalTensor<T>& tensor,
+    __aicore__ bool Endpoint(const __gm__ char* file, uint32_t line, const AscendC::GlobalTensor<T>& tensor,
                             uint64_t bytes) const {
         if (!Enabled() || !bytes) return true;
         const uint64_t address = reinterpret_cast<uint64_t>(tensor.GetPhyAddr());
@@ -72,7 +74,7 @@ public:
         return Fail(file, line, "gm_range", address, bytes, nearest, peer);
     }
     template <typename T>
-    __aicore__ bool Endpoint(const char* file, uint32_t line, const AscendC::LocalTensor<T>& tensor,
+    __aicore__ bool Endpoint(const __gm__ char* file, uint32_t line, const AscendC::LocalTensor<T>& tensor,
                             uint64_t bytes) const {
         const uint64_t address = reinterpret_cast<uint64_t>(tensor.GetPhyAddr());
         return !Enabled() || !bytes || Contains(ub_, address, bytes) || Fail(file, line, "ub_range", address, bytes, ub_);
@@ -81,7 +83,7 @@ public:
     template <typename T> __aicore__ static bool IsUb(const AscendC::GlobalTensor<T>&) { return false; }
 
     template <typename D, typename S>
-    __aicore__ bool CopyCheck(const char* file, uint32_t line, const D& dst, const S& src,
+    __aicore__ bool CopyCheck(const __gm__ char* file, uint32_t line, const D& dst, const S& src,
                              const AscendC::DataCopyExtParams& params, uint64_t padding = 0) const {
         if (!Enabled()) return true;
         if (!params.blockCount || !params.blockLen)
@@ -99,12 +101,12 @@ public:
         return valid;
     }
     template <typename D, typename S>
-    __aicore__ void CopyPad(const char* file, uint32_t line, const D& dst, const S& src,
+    __aicore__ void CopyPad(const __gm__ char* file, uint32_t line, const D& dst, const S& src,
                            const AscendC::DataCopyExtParams& params) const {
         if (CopyCheck(file, line, dst, src, params)) AscendC::DataCopyPad(dst, src, params);
     }
     template <typename D, typename S, typename T>
-    __aicore__ void CopyPad(const char* file, uint32_t line, const D& dst, const S& src,
+    __aicore__ void CopyPad(const __gm__ char* file, uint32_t line, const D& dst, const S& src,
                            const AscendC::DataCopyExtParams& params, const AscendC::DataCopyPadExtParams<T>& pad) const {
         const uint64_t padding = (uint64_t(pad.leftPadding) + pad.rightPadding) * sizeof(T);
         if (CopyCheck(file, line, dst, src, params, padding)) AscendC::DataCopyPad(dst, src, params, pad);
