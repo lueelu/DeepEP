@@ -341,7 +341,11 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
     UbRoutedActivation activation;
     activation.template Init<S>(a);
     const uint32_t comm = CommunicationWorkers<S>(), helpers = S::kCubeCores - comm;
-    uint32_t nextPack = kPackStartupRounds;
+    // In S1 (shared expert) mode, offload all steady-state Pack rounds from comm AIV1s
+    // onto the non-comm AIV1 helpers so comm cores stay free for Dispatch/Combine and
+    // paired AIC UB mailbox consumption without requiring Gmm2 load shedding.
+    const bool offloadCommPack = (a.sharedExperts != 0U) && (helpers > 0U);
+    uint32_t nextPack = (offloadCommPack && peer.Active()) ? a.config.packRoundCount : kPackStartupRounds;
     uint32_t nextGather = peer.Active() ? UINT32_MAX : core - comm;
     bool ready = false, packDone = false;
     DirectReorderWork<S> directReorder{a, pack, core, activation};
@@ -349,7 +353,10 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
         bool progress = false;
         // A bounded Pack quantum each turn, never a Pack-until-empty loop.
         if (!packDone && nextPack < a.config.packRoundCount) {
-            PackOneRound<S>(a, nextPack++, core, S::kCubeCores, pack);
+            if (offloadCommPack)
+                PackOneRound<S>(a, nextPack++, core - comm, helpers, pack);
+            else
+                PackOneRound<S>(a, nextPack++, core, S::kCubeCores, pack);
             progress = true;
         }
         if (!packDone && nextPack >= a.config.packRoundCount) {
