@@ -148,11 +148,15 @@ __aicore__ inline void ProcessRouted(Arguments& args)
 }
 
 template <class S, class T>
-__aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T& timer, Timer& routeTimer)
+__aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T& timer, Timer& routeTimer,
+                                                bool decoupledBf16 = false)
 {
-    if constexpr (g_coreType == AIC) WaitRouteSummary(a, routeTimer);
-    RunSharedGmm<S, true>(a, block, timer);
     if constexpr (g_coreType == AIC) {
+        if (!decoupledBf16) WaitRouteSummary(a, routeTimer);
+    }
+    RunSharedGmm<S, true>(a, block, timer, false, 0U, decoupledBf16);
+    if constexpr (g_coreType == AIC) {
+        if (decoupledBf16) WaitAivResetDone<S>(a);
         // SharedMxGmm (including its destructor) no longer owns L1/events.
         WriteGmByPassDCache(LocalCompletionFlag(a, kLocalFlagSharedL1Released + block), 1);
         // RunSharedGmm has drained this core's shared GMM1 output and retired
@@ -160,6 +164,13 @@ __aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T&
         // Do not wait for routed compute/shared GMM2: that would create a cycle
         // with the remaining Dispatch data needed by the routed experts.
         if (a.config.bs < 4096U) AtomicAdd(LocalCompletionFlag(a, kLocalFlagSharedGmm1Done), 1);
+        if (decoupledBf16) {
+            WaitRouteSummary(a, routeTimer);
+            if (a.config.inputIsBf16 != 0U) {
+                a.x = a.quantX;
+                a.xScale = a.quantXScale;
+            }
+        }
     }
     RunCubeAndPrologue<S>(a, block, timer);
     if constexpr (g_coreType == AIC) MarkCubeComplete(a);  // routed self-return is ready before Shared GMM2
@@ -178,15 +189,24 @@ __aicore__ inline void ProcessShared(Arguments& a)
     const uint32_t block = GetBlockIdx() / GetTaskRation(), comm = CommunicationWorkers<S>();
     const int64_t overflow = GetCtrlSpr<UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL, UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL>();
     SetCtrlSpr<UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL, UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL>(0);
-    // S1 overlaps shared GMM1 with RouteSummary, routed work and communication by engine role.
-    PrepareDeviceRoutes<S>(a, timer);
+    // S1 BF16+BF16_in: decouple AIC SharedGmm1 from AIV PrepareDeviceRoutes (zero SyncAll stall).
+    const bool decoupledBf16 = S::kSharedBf16 && (a.config.inputIsBf16 != 0U);
+    if (decoupledBf16) {
+        if constexpr (g_coreType == AIV) {
+            PrepareDeviceRoutesAivOnly<S>(a, timer);
+        } else {
+            InvalidateRouteSummary(a);
+        }
+    } else {
+        PrepareDeviceRoutes<S>(a, timer);
+    }
     if constexpr (g_coreType == AIC) {
         timer.CoarseBegin(CoarsePhase::Gmm);
         if (a.coarseTrace || (!a.trace && !a.timer)) {
             NoopTimer t;
-            RunSharedComputeSequence<S>(a, block, t, timer);
+            RunSharedComputeSequence<S>(a, block, t, timer, decoupledBf16);
         } else
-            RunSharedComputeSequence<S>(a, block, timer, timer);
+            RunSharedComputeSequence<S>(a, block, timer, timer, decoupledBf16);
         timer.CoarseEnd(CoarsePhase::Gmm);
     } else if (GetSubBlockIdx() == 0) {
         RunAiv0RouteSummary<S>(a, block, timer);
@@ -236,6 +256,16 @@ __aicore__ inline void ProcessShared(Arguments& a)
                 const auto t = GetSystemCycle();
                 while (GetSystemCycle() - t < 200U) {
                 }
+            }
+        }
+    }
+    if (decoupledBf16) {
+        if constexpr (g_coreType == AIV) {
+            if (block == 0U && GetSubBlockIdx() == 0U) {
+                AscendC::WriteGmByPassDCache(
+                    reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync1 * kFlagBytes), 0);
+                AscendC::WriteGmByPassDCache(
+                    reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync2 * kFlagBytes), 0);
             }
         }
     }

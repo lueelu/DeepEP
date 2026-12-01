@@ -134,8 +134,11 @@ __aicore__ inline void ResetInvocationFlags(const Arguments& a, uint32_t worker)
     ResetFlagRegion<S>(a.activationDone, groupBytes, worker);
     ResetFlagRegion<S>(a.gmm2Done, groupBytes, worker);
     ResetFlagRegion<S>(a.gmmIssued, S::kCubeCores * kFlagBytes, worker);
-    ResetFlagRegion<S>(a.localFlags, (a.sharedExperts ? SharedLocalFlagCount(S::kCubeCores) : 16U) * kFlagBytes,
-                       worker);
+    ResetFlagRegion<S>(a.localFlags, 9U * kFlagBytes, worker);
+    if (a.sharedExperts) {
+        ResetFlagRegion<S>(a.localFlags + kLocalFlagSharedL1Released * kFlagBytes,
+                           (SharedLocalFlagCount(S::kCubeCores) - kLocalFlagSharedL1Released) * kFlagBytes, worker);
+    }
     ResetFlagRegion<S>(a.packReady, chunks * kFlagBytes, worker);
     if (a.sharedExperts) {
         const uint64_t maxTokens = S::kSourceRowCapacity / S::kTopK;
@@ -436,6 +439,62 @@ __aicore__ inline void RouteLocalConfig(Arguments& a)
     a.config.selfRecvRow = uint64_t(a.config.rank) * S::kSourceRowCapacity;
     a.config.fragmentCount = a.config.recvChunkCount = a.config.computeTaskCount = 0U;
     a.config.receiveRows = a.config.gmm1Tiles = a.config.gmm2Tiles = 0U;
+}
+
+template <class S>
+__aicore__ inline void WaitAivResetDone(const Arguments& a)
+{
+    auto* f = reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync1 * kFlagBytes);
+    while (AscendC::ReadGmByPassDCache(f) < static_cast<int32_t>(S::kVectorCores)) {
+        const uint64_t tick = AscendC::GetSystemCycle();
+        while (AscendC::GetSystemCycle() - tick < 64U) {
+        }
+    }
+}
+
+// AIV-only route preparation used when S1 BF16 SharedGmm1 runs concurrently on AIC
+// from t=0 without a cross-core SyncAll stall.
+template <class S>
+__aicore__ inline void PrepareDeviceRoutesAivOnly(Arguments& a, Timer& timer)
+{
+    timer.CoarseBegin(CoarsePhase::Route);
+    const uint64_t start = timer.TraceBegin();
+    const uint32_t block = GetBlockIdx() / GetTaskRation();
+    const uint32_t worker = LocalWorkerIndex(block, GetSubBlockIdx());
+    InvalidateRouteSummary(a);
+    ResetInvocationFlags<S>(a, worker);
+    if (a.config.inputIsBf16 != 0U) {
+        QuantizeInputBf16ToMxfp8<S>(a, worker);
+    } else if constexpr (S::kSharedBf16) {
+        DequantizeInputMxfp8ToBf16<S>(a, worker);
+    }
+    RouteOwnedExperts<S>(a, worker);
+    // AIV-only barrier #1: all flag resets, input quant/dequant, and route counts complete.
+    AscendC::PipeBarrier<PIPE_ALL>();
+    auto* sync1 = reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync1 * kFlagBytes);
+    AscendC::AtomicAdd(sync1, 1);
+    WaitAivResetDone<S>(a);
+    if (a.config.inputIsBf16 != 0U) {
+        a.x = a.quantX;
+        a.xScale = a.quantXScale;
+    }
+    auto* sync2 = reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync2 * kFlagBytes);
+    if (block == 0U && GetSubBlockIdx() == 0U) {
+        RouteExpertPrefix<S>(a);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::WriteGmByPassDCache(sync2, 1);
+    } else {
+        while (AscendC::ReadGmByPassDCache(sync2) == 0) {
+            const uint64_t tick = AscendC::GetSystemCycle();
+            while (AscendC::GetSystemCycle() - tick < 64U) {
+            }
+        }
+    }
+    RouteExchange<S>(a, worker);
+    RouteLocalConfig<S>(a);
+    AscendC::PipeBarrier<PIPE_ALL>();
+    timer.TraceEnd(TraceEvent::RoutePrepare, start);
+    timer.CoarseEnd(CoarsePhase::Route);
 }
 
 struct NoPreSyncHook {

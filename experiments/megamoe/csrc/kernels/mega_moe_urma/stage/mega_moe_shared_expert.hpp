@@ -277,6 +277,8 @@ template <class T, bool First>
 struct SharedOutputBackend {
     const Arguments& a;
     T& timer;
+    uint32_t waitVectorCores = 0U;
+    bool resetSeen = false;
     __aicore__ inline void Arm()
     {
         SetFlag<HardEvent::FIX_S>(EVENT_ID1);
@@ -287,6 +289,15 @@ struct SharedOutputBackend {
         WaitFlag<HardEvent::FIX_S>(EVENT_ID1);
         timer.TraceEnd(First ? TraceEvent::SharedGmm1Drain : TraceEvent::SharedGmm2Drain, start, m);
         if constexpr (First) {
+            if (waitVectorCores != 0U && !resetSeen) {
+                auto* f = reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync1 * kFlagBytes);
+                while (ReadGmByPassDCache(f) < static_cast<int32_t>(waitVectorCores)) {
+                    const uint64_t tick = GetSystemCycle();
+                    while (GetSystemCycle() - tick < 64U) {
+                    }
+                }
+                resetSeen = true;
+            }
             WriteGmByPassDCache(ComputeFlag(a.sharedGmm1Done, tile), 1);
         } else {
             // Publish per-group SharedGmm2 completion into the head of sharedRoutedOutput
@@ -344,7 +355,7 @@ __aicore__ inline bool RunSharedGmm1PreSync(const Arguments& a, uint32_t core, u
 
 template <class S, bool First, class T>
 __aicore__ inline void RunSharedGmm(const Arguments& a, uint32_t core, T& timer, bool hasPreSync = false,
-                                    uint64_t preSyncTile = 0U)
+                                    uint64_t preSyncTile = 0U, bool waitAivReset = false)
 {
     auto v = SharedView(a);
     using GmmType = std::conditional_t<S::kSharedBf16, SharedBf16Gmm<First>, SharedMxGmm<First>>;
@@ -354,7 +365,7 @@ __aicore__ inline void RunSharedGmm(const Arguments& a, uint32_t core, T& timer,
         }
     }
     GmmType gmm;
-    SharedOutputBackend<T, First> backend{a, timer};
+    SharedOutputBackend<T, First> backend{a, timer, waitAivReset ? S::kVectorCores : 0U, false};
     TileCompletion<SharedOutputBackend<T, First>> pending(backend);
     bool active = false;
     bool skipNext = First && hasPreSync;
