@@ -67,7 +67,7 @@ struct RoutedCompletionItem {
 
 // Production ownership iterator, independent of storage access. Tests compare
 // this cursor against a naive complete-task enumeration, including idle cores.
-template <class Plan, uint32_t CubeCores = kAic>
+template <class Plan, uint32_t CubeCores = kAic, uint32_t CommCores = 0U>
 class OwnedTileSequence {
 public:
     URMA_CURSOR_INLINE OwnedTileSequence(const Plan& p, uint32_t core) : plan_(p), core_(core) {}
@@ -79,25 +79,33 @@ public:
                 const auto batch = plan_.Batch(task.batchIndex);
                 gmm1_ = task.stage == ComputeBatchStage::Gmm1;
                 begin_ = batch.fragmentBegin;
+                end_ = begin_ + batch.fragmentCount;
                 tiles_ = plan_.Tiles(gmm1_);
-                limit_ = uint64_t(batch.fragmentCount) * tiles_;
-                if (limit_ == 0U) {
+                if (begin_ == end_ || tiles_ == 0U) {
                     ++step_;
                     continue;
                 }
                 const auto first = plan_.Group(begin_);
-                const uint64_t base = gmm1_ ? first.gmm1TileBegin : first.gmm2TileBegin;
-                next_ = FirstOwnedComputeTile(base, RoutedOwnerResidue(gmm1_, core_), CubeCores);
+                base_ = gmm1_ ? first.gmm1TileBegin : first.gmm2TileBegin;
+                group_ = begin_;
+                tile_ = FirstOwnedGroupTile(base_, group_, gmm1_, core_, CubeCores, CommCores, tiles_);
                 active_ = true;
             }
-            if (next_ < limit_) {
-                item.gmm1 = gmm1_;
-                item.group = begin_ + static_cast<uint32_t>(next_ / tiles_);
-                item.tile = static_cast<uint32_t>(next_ % tiles_);
-                item.fragment = plan_.Group(item.group);
-                item.logicalTile = (gmm1_ ? item.fragment.gmm1TileBegin : item.fragment.gmm2TileBegin) + item.tile;
-                next_ += CubeCores;
-                return true;
+            while (group_ < end_) {
+                if (tile_ < tiles_) {
+                    item.gmm1 = gmm1_;
+                    item.group = group_;
+                    item.tile = tile_;
+                    item.fragment = plan_.Group(group_);
+                    item.logicalTile = (gmm1_ ? item.fragment.gmm1TileBegin : item.fragment.gmm2TileBegin) + tile_;
+                    tile_ += CubeCores;
+                    return true;
+                }
+                ++group_;
+                if (group_ < end_) {
+                    const uint64_t groupTileBegin = base_ + static_cast<uint64_t>(group_ - begin_) * tiles_;
+                    tile_ = FirstOwnedGroupTile(groupTileBegin, group_, gmm1_, core_, CubeCores, CommCores, tiles_);
+                }
             }
             active_ = false;
             ++step_;
@@ -107,8 +115,8 @@ public:
 
 private:
     const Plan& plan_;
-    uint32_t core_, step_ = 0U, begin_ = 0U, tiles_ = 0U;
-    uint64_t next_ = 0U, limit_ = 0U;
+    uint32_t core_, step_ = 0U, begin_ = 0U, end_ = 0U, group_ = 0U, tile_ = 0U, tiles_ = 0U;
+    uint64_t base_ = 0U;
     bool active_ = false, gmm1_ = false;
 };
 }  // namespace MegaMoeUrma
@@ -247,7 +255,7 @@ public:
 
 private:
     DeviceRoutePlanView<S> plan_;
-    OwnedTileSequence<DeviceRoutePlanView<S>, S::kCubeCores> sequence_;
+    OwnedTileSequence<DeviceRoutePlanView<S>, S::kCubeCores, CommunicationWorkers<S>()> sequence_;
 };
 __aicore__ inline __gm__ int32_t* RoutedIssued(const Arguments& a, uint32_t core)
 {
@@ -376,14 +384,16 @@ URMA_COMPLETION_INLINE uint32_t ConsumeIssuedReorders(Consumer& completion, Work
         RoutedCompletionItem item;
         completion.CompleteIssuedOne(item, timer);  // real hardware wait; retain UB ownership
         ++count;
-        if (item.gmm1)
+        if (item.gmm1) {
             work.Activate(item, timer);
-        else
-            work.Reorder(item, timer);
-        // Single RX mailbox stays owned through all V/MTE3 reads, including
-        // GM-backed GMM1 activation, which also uses this low-UB workspace.
+            completion.ReleaseCompleted();
+            break;
+        }
+        const uint32_t slot = work.ReorderAsync(item, timer);
+        // PIPE_MTE3 arrival is ordered after DataCopyPad; release UB mailbox
+        // to AIC before draining the previous tile's MTE3->GM completion.
         completion.ReleaseCompleted();
-        if (item.gmm1) break;
+        work.CommitPrevAndTrack(item.group, slot);
     }
     return count;
 }
