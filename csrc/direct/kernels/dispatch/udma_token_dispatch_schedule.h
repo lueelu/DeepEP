@@ -1,5 +1,4 @@
 #pragma once
-#include "kernels/common/fault_trace.h"
 
 #include "kernels/dispatch/udma_dispatch_sender.h"
 #include "common/platform.h"
@@ -17,8 +16,6 @@ __aicore__ inline void DispatchTokenRemote(
     Resource& resource, GM_ADDR x, GM_ADDR scales, GM_ADDR plan, GM_ADDR rank_prefix, GM_ADDR channel_prefix,
     GM_ADDR workspace, const DispatchTilingData& td, uint32_t core, uint32_t cores)
 {
-    deepep::fault::DeviceTrace fault(td.fault_trace);
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     auto wq = resource.template GetBufferByByte<uint8_t>(0);
     auto lists = resource.template GetBufferByByte<int32_t>(kTokenListsOffset);
     const uint32_t workers = TokenWorkers(cores);
@@ -42,10 +39,10 @@ __aicore__ inline void DispatchTokenRemote(
                 uint32_t row[kMaxPeers]{}, consumed[kMaxPeers]{}, total[kMaxPeers]{};
                 for (uint32_t p = 0; p < sender.Count(); ++p) {
                     const uint32_t peer = sender.Rank(p);
-                    const uint32_t previous = ch ? fault.Read(DEEPEP_FAULT_SITE, channel_gm, peer * td.num_channels + ch - 1) : 0;
-                    total[p] = fault.Read(DEEPEP_FAULT_SITE, channel_gm, peer * td.num_channels + ch) - previous;
+                    const uint32_t previous = ch ? channel_gm.GetValue(peer * td.num_channels + ch - 1) : 0;
+                    total[p] = channel_gm.GetValue(peer * td.num_channels + ch) - previous;
                     row[p] = (td.rank ? rank_gm.GetValue((td.rank - 1) * td.world_size + peer) : 0) +
-                             (ch ? fault.Read(DEEPEP_FAULT_SITE, channel_gm, peer * td.num_channels + ch - 1) : 0);
+                             (ch ? channel_gm.GetValue(peer * td.num_channels + ch - 1) : 0);
                 }
                 for (uint32_t start = begin; start < end; start += max_tile) {
                     const uint32_t size = end - start < max_tile ? end - start : max_tile;
@@ -53,11 +50,7 @@ __aicore__ inline void DispatchTokenRemote(
                     // Keep the original input-token tile and peer visit boundaries.
                     // A sorted list can contribute at most `size` hits to this tile.
                     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                    {
-                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-                        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-                    }
+                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
                     for (uint32_t p = 0; p < sender.Count(); ++p) {
                         const uint32_t left = total[p] - consumed[p];
                         const uint32_t load = left < size ? left : size;
@@ -65,20 +58,16 @@ __aicore__ inline void DispatchTokenRemote(
                             continue;
                         const uint64_t base = (uint64_t(sender.Rank(p)) * td.num_channels + ch) * plan_stride;
                         AscendC::DataCopyExtParams copy{1, load * uint32_t(sizeof(int32_t)), 0, 0, 0};
-                        fault.CopyPad(DEEPEP_FAULT_SITE,
+                        AscendC::DataCopyPad(
                             lists[p * kTileTokens], plan_gm[base + consumed[p]], copy,
                             AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                     }
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-                    {
-                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-                    }
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
                     for (uint32_t p = 0; p < sender.Count(); ++p) {
                         const uint32_t left = total[p] - consumed[p];
                         const uint32_t load = left < size ? left : size;
-                        while (counts[p] < load && uint32_t(fault.Read(DEEPEP_FAULT_SITE, lists, p * kTileTokens + counts[p])) < start + size)
+                        while (counts[p] < load && uint32_t(lists.GetValue(p * kTileTokens + counts[p])) < start + size)
                             ++counts[p];
                         remaining += counts[p];
                         consumed[p] += counts[p];
@@ -111,13 +100,7 @@ __aicore__ inline void DispatchTokenRemote(
         }
     WaitIncoming<true>(workspace, td, core, cores, workers);
     // Also includes the parallel SIMT metadata writers on every rank.
-    {
-        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::CollectiveEnter);
-        aclshmemx_sync_vec_all();
-        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::CollectiveReturned);
-    }
-
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
+    aclshmemx_sync_vec_all();
 }
 #endif
 } // namespace ascend_deepep::udma

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include "../../runtime/fault_trace_abi.h"
 
 #if defined(__GNUC__)
 #define ASCEND_DEEPEP_EXPORT __attribute__((visibility("default")))
@@ -53,6 +52,24 @@ ASCEND_DEEPEP_EXPORT void notify_dispatch_plan_kernel_do(
     uint8_t* send_head,
     uint8_t* tiling_host,
     uint64_t ffts_addr);
+
+// Diagnostic-only entry: fails symbol resolution with an older device library.
+ASCEND_DEEPEP_EXPORT void notify_dispatch_checked_kernel_do(
+    uint32_t block_dim,
+    void* stream,
+    uint8_t* num_tokens_per_rank,
+    uint8_t* num_tokens_per_expert,
+    uint8_t* is_token_in_rank,
+    uint8_t* symmetric_buffer,
+    uint8_t* rank_prefix_matrix,
+    uint8_t* channel_prefix_matrix,
+    uint8_t* recv_channel_prefix_matrix,
+    uint8_t* num_recv_tokens,
+    uint8_t* num_recv_tokens_per_expert,
+    uint8_t* dispatch_plan,
+    uint8_t* send_head,
+    uint8_t* tiling_host,
+    uint64_t ffts_addr, const void* checks_host);
 
 ASCEND_DEEPEP_EXPORT void cached_dispatch_plan_kernel_do(
     uint32_t block_dim, void* stream, uint8_t* routes, uint8_t* plan,
@@ -298,5 +315,3 @@ ASCEND_DEEPEP_EXPORT void aggregate_kernel_do(
     uint64_t ffts_addr);
 
 }  // extern "C"
-
-extern "C" ASCEND_DEEPEP_EXPORT void cached_notify_combine_trace_kernel_do(uint32_t block_dim, void* stream, uint64_t ffts_addr, uint32_t instance_id, deepep::fault::Config trace);

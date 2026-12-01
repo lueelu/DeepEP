@@ -1,5 +1,4 @@
 #pragma once
-#include "kernels/common/fault_trace.h"
 
 #include "kernels/common/udma_shared_sender.h"
 #include "common/platform.h"
@@ -225,7 +224,7 @@ public:
         : Base(
               td.rank, td.world_size, core, peer_start == UINT32_MAX ? td.udma_peers_per_worker : kMaxPeers, scratch,
               workspace, peer_start, rotation, td.udma_peer_order, td.udma_ranks_per_group,
-              peer_start == UINT32_MAX ? td.udma_workers_per_peer : 1U, td.fault_trace),
+              peer_start == UINT32_MAX ? td.udma_workers_per_peer : 1U),
           td_(td),
           x_(reinterpret_cast<uint64_t>(x)),
           weights_(reinterpret_cast<uint64_t>(weights)),
@@ -233,17 +232,13 @@ public:
           index_step_(index_step ? index_step : row_step),
           fields_(td.has_topk_weights && send_weights ? 2U : 1U)
     {
-    deepep::fault::DeviceTrace fault(td.fault_trace);
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
         auto* bases = reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kCombineBasesOffset);
         for (uint32_t lane = 0; lane < Qps; ++lane)
             for (uint32_t i = 0; i < count_; ++i) {
                 const uint32_t p = lane * Capacity + i;
                 bases[p] = peers_[p].remote_base;
             }
-
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
-}
+    }
 
     // Returns the WQEs admitted, which can end in the middle of an x/weight pair.
     // The caller retains the remainder of this peer's visit budget across tiles.

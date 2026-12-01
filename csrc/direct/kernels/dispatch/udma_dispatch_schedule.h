@@ -1,5 +1,4 @@
 #pragma once
-#include "kernels/common/fault_trace.h"
 
 #include "kernels/dispatch/dispatch_device_trace.h"
 
@@ -39,8 +38,6 @@ template <class Resource, class Sender>
 __aicore__ inline DispatchPrefixCache LoadDispatchPrefixes(Resource& resource, Sender& sender,
     GM_ADDR rank_prefix, GM_ADDR channel_prefix, const DispatchTilingData& td, uint32_t offset)
 {
-    deepep::fault::DeviceTrace fault(td.fault_trace);
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     DispatchPrefixCache cache{
         resource.template GetBufferByByte<int32_t>(offset),
         resource.template GetBufferByByte<int32_t>(offset + DispatchPrefixRowStride(td.world_size) * sizeof(int32_t)),
@@ -50,29 +47,21 @@ __aicore__ inline DispatchPrefixCache LoadDispatchPrefixes(Resource& resource, S
     ranks.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix));
     channels.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(channel_prefix));
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-    {
-        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-    }
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
     const AscendC::DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
     if (td.rank) {
-        fault.CopyPad(DEEPEP_FAULT_SITE, cache.rank_row, ranks[uint64_t(td.rank - 1U) * td.world_size],
+        AscendC::DataCopyPad(cache.rank_row, ranks[uint64_t(td.rank - 1U) * td.world_size],
             AscendC::DataCopyExtParams{1, td.world_size * uint32_t(sizeof(int32_t)), 0, 0, 0}, pad);
     }
     for (uint32_t p = 0; p < sender.Count(); ++p) {
-        fault.CopyPad(DEEPEP_FAULT_SITE, cache.channel_rows[p * cache.channel_stride],
+        AscendC::DataCopyPad(cache.channel_rows[p * cache.channel_stride],
             channels[uint64_t(sender.Rank(p)) * td.num_channels],
             AscendC::DataCopyExtParams{1, td.num_channels * uint32_t(sizeof(int32_t)), 0, 0, 0}, pad);
     }
     // One completion fence for all prefix loads. There are no later writers
     // until metadata finishes; post-submit local work may then reuse this UB.
     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-    {
-        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-    }
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
     return cache;
 }
 
@@ -135,34 +124,20 @@ template <class Resource>
 __aicore__ inline void StorePackedScaleReady(Resource& resource, const DispatchTilingData& td,
     uint32_t core, uint64_t value)
 {
-    deepep::fault::DeviceTrace fault(td.fault_trace);
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     auto scratch = resource.template GetBufferByByte<uint64_t>(0);
     scratch.SetValue(0, value);
     AscendC::GlobalTensor<uint64_t> flag;
     flag.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(td.packed_scale_ready + uint64_t(core) * 512U));
     AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID4);
-    {
-        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID4);
-        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-    }
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID4);
     AscendC::DataCopyExtParams copy{1, 8U, 0, 0, 0};
-    fault.CopyPad(DEEPEP_FAULT_SITE, flag, scratch, copy);
+    AscendC::DataCopyPad(flag, scratch, copy);
     AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
-    {
-        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
-        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-    }
-
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
 }
 
 __aicore__ inline void WaitPackedScaleReady(const DispatchTilingData& td, uint32_t core, uint32_t cores)
 {
-    deepep::fault::DeviceTrace fault(td.fault_trace);
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     const uint32_t first = MetadataFirst(td.world_size, td.udma_peers_per_worker, cores,
         td.udma_peer_order, td.udma_ranks_per_group, td.udma_workers_per_peer);
     const uint64_t started = static_cast<uint64_t>(AscendC::GetSystemCycle());
@@ -172,7 +147,7 @@ __aicore__ inline void WaitPackedScaleReady(const DispatchTilingData& td, uint32
         flag.SetGlobalBuffer(address);
         while (true) {
             dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(address));
-            const uint64_t value = fault.Read(DEEPEP_FAULT_SITE, flag, 0);
+            const uint64_t value = flag.GetValue(0);
             if (value == 1U) break;
             const uint64_t elapsed = static_cast<uint64_t>(AscendC::GetSystemCycle()) - started;
             if (elapsed >= td.npu_timeout_cycles) {
@@ -187,8 +162,6 @@ __aicore__ inline void WaitPackedScaleReady(const DispatchTilingData& td, uint32
             }
         }
     }
-
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 
 struct NoDispatchOverlapWork {
@@ -222,8 +195,6 @@ __aicore__ inline void DispatchRemoteImpl(
     Resource& resource, GM_ADDR x, GM_ADDR scales, GM_ADDR plan, GM_ADDR rank_prefix, GM_ADDR channel_prefix,
     GM_ADDR workspace, const DispatchTilingData& td, uint32_t core, uint32_t cores, Trace& trace, PostSubmit post_submit = PostSubmit())
 {
-    deepep::fault::DeviceTrace fault(td.fault_trace);
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     constexpr uint32_t sender_bytes = kHeadersOffset + Capacity * Qps * (2U * kWqeBytes + kOutputRecordBytes) + 32 + kDispatchSavedIndexBytes;
     static_assert(sender_bytes + Capacity * kTileTokens * sizeof(int32_t) <= platform::kKernelUbBytes);
     auto wq = resource.template GetBufferByByte<uint8_t>(0);
@@ -276,7 +247,7 @@ __aicore__ inline void DispatchRemoteImpl(
                 bool refill[Capacity]{}, any_refill = false;
                 for (uint32_t p = 0; p < sender.Count(); ++p) {
                     const uint32_t available = loaded_first[p] + loaded_count[p] - consumed[p];
-                    const uint32_t last = available ? uint32_t(fault.Read(DEEPEP_FAULT_SITE, lists, p * kTileTokens + loaded_count[p] - 1U)) : 0U;
+                    const uint32_t last = available ? uint32_t(lists.GetValue(p * kTileTokens + loaded_count[p] - 1U)) : 0U;
                     refill[p] = !ReuseDispatchIndexWindow(available, total[p] - consumed[p], size, last, start + size);
                     any_refill |= refill[p];
                 }
@@ -285,16 +256,12 @@ __aicore__ inline void DispatchRemoteImpl(
                     // built batches completed their UB->SQ read in SubmitBatch.
                     sender.PreserveIndices();
                     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                    {
-                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-                        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-                    }
+                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
                     for (uint32_t p = 0; p < sender.Count(); ++p) {
                         if (!refill[p]) continue;
                         const uint32_t left = total[p] - consumed[p];
                         const uint32_t load = left < size ? left : size;
-                        fault.CopyPad(DEEPEP_FAULT_SITE,
+                        AscendC::DataCopyPad(
                             lists[p * kTileTokens], plan_gm[plan_base[p] + consumed[p]],
                             AscendC::DataCopyExtParams{1, load * uint32_t(sizeof(int32_t)), 0, 0, 0},
                             AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
@@ -302,11 +269,7 @@ __aicore__ inline void DispatchRemoteImpl(
                         loaded_count[p] = load;
                     }
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-                    {
-                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-                    }
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
                 }
                 for (uint32_t p = 0; p < sender.Count(); ++p) {
                     const uint32_t offset = consumed[p] - loaded_first[p];
@@ -333,23 +296,15 @@ __aicore__ inline void DispatchRemoteImpl(
                                 // flush before MTE2 overwrites the index window.
                                 sender.PreserveIndices();
                                 AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                                {
-                                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-                                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-                                }
+                                AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
                                 const uint32_t left = total[p] - ordinal;
                                 const uint32_t load = left < kTileTokens ? left : kTileTokens;
-                                fault.CopyPad(DEEPEP_FAULT_SITE,
+                                AscendC::DataCopyPad(
                                     lists[p * kTileTokens], plan_gm[plan_base[p] + ordinal],
                                     AscendC::DataCopyExtParams{1, load * uint32_t(sizeof(int32_t)), 0, 0, 0},
                                     AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                                 AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-                                {
-                                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-                                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-                                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-                                }
+                                AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
                                 loaded_first[p] = ordinal;
                                 loaded_count[p] = load;
                                 trace.Add(DispatchDeviceTrace::ListCycles, list_started);
@@ -421,22 +376,14 @@ __aicore__ inline void DispatchRemoteImpl(
     // Default SO markers cover payload only; channel_metadata also covers the
     // UDMA metadata above. Keep the collective for default SIMT metadata and
     // for self-copy on every path before outputs or workspace are consumed.
-    {
-        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::CollectiveEnter);
-        aclshmemx_sync_vec_all();
-        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::CollectiveReturned);
-    }
+    aclshmemx_sync_vec_all();
     trace.Mark(DispatchDeviceTrace::SyncDone);
-
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 template <class Resource, class Trace, class PostSubmit = NoDispatchOverlapWork>
 __aicore__ inline void DispatchRemote(
     Resource& r, GM_ADDR x, GM_ADDR scales, GM_ADDR plan, GM_ADDR rp, GM_ADDR cp,
     GM_ADDR workspace, const DispatchTilingData& td, uint32_t core, uint32_t cores, Trace& trace, PostSubmit post_submit = PostSubmit())
 {
-    deepep::fault::DeviceTrace fault(td.fault_trace);
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     if (td.udma_qps_per_worker == 2) {
         if (td.udma_peers_per_worker > kMidRankPeers)
             DispatchRemoteImpl<kMaxRankPeers, 2>(r, x, scales, plan, rp, cp, workspace, td, core, cores, trace, post_submit);
@@ -450,8 +397,6 @@ __aicore__ inline void DispatchRemote(
         DispatchRemoteImpl<kMidRankPeers, 1>(r, x, scales, plan, rp, cp, workspace, td, core, cores, trace, post_submit);
     else
         DispatchRemoteImpl<kMaxPeers, 1>(r, x, scales, plan, rp, cp, workspace, td, core, cores, trace, post_submit);
-
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 #endif
 } // namespace ascend_deepep::udma

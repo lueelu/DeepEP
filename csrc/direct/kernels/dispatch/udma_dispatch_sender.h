@@ -1,5 +1,4 @@
 #pragma once
-#include "kernels/common/fault_trace.h"
 
 #include "kernels/common/udma_shared_sender.h"
 #include "common/types.h"
@@ -90,13 +89,11 @@ public:
         : Base(td.rank, td.world_size, core,
               peer_start == UINT32_MAX ? td.udma_peers_per_worker : kMaxPeers,
               reinterpret_cast<__ubuf__ uint8_t*>(scratch.GetPhyAddr()), workspace, peer_start, rotation, td.udma_peer_order, td.udma_ranks_per_group,
-              peer_start == UINT32_MAX ? td.udma_workers_per_peer : 1U, td.fault_trace),
+              peer_start == UINT32_MAX ? td.udma_workers_per_peer : 1U),
           td_(td),
           x_(reinterpret_cast<uint64_t>(x)),
           scales_(reinterpret_cast<uint64_t>(scales))
     {
-    deepep::fault::DeviceTrace fault(td.fault_trace);
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
         auto* bases = reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kDispatchBasesOffset);
         if (!td.udma_output_control) {
             // Internal staging baseline. Native UDMA calls require the
@@ -115,28 +112,20 @@ public:
         AscendC::GlobalTensor<uint8_t> control;
         control.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(td.udma_output_control));
         AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-        {
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-            AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-        }
-        fault.CopyPad(DEEPEP_FAULT_SITE, scratch[kDispatchEpochOffset], control,
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+        AscendC::DataCopyPad(scratch[kDispatchEpochOffset], control,
             AscendC::DataCopyExtParams{1, 32, 0, 0, 0},
             AscendC::DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
         for (uint32_t lane = 0; lane < Qps; ++lane)
             for (uint32_t i = 0; i < count_; ++i) {
                 const uint32_t p = lane * Capacity + i;
-                fault.CopyPad(DEEPEP_FAULT_SITE, scratch[kDispatchBasesOffset + p * kOutputRecordBytes],
+                AscendC::DataCopyPad(scratch[kDispatchBasesOffset + p * kOutputRecordBytes],
                     control[OutputRecordOffset(peers_[p].peer)],
                     AscendC::DataCopyExtParams{1, kOutputRecordBytes, 0, 0, 0},
                     AscendC::DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
             }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-        {
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
         const uint64_t epoch = *reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kDispatchEpochOffset);
         const uint64_t x_bytes = uint64_t(td.hidden) * td.x_element_bytes;
         const uint64_t scale_bytes = td.has_x_scales ? uint64_t(td.num_scales) * td.scale_element_bytes : 0;
@@ -158,9 +147,7 @@ public:
                     trap();
                 }
             }
-
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
-}
+    }
 
     __aicore__ uint32_t PutRows(uint32_t p, const __gm__ int32_t* indices, uint32_t row, uint32_t field, uint32_t count)
     {

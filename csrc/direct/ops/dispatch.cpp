@@ -839,7 +839,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         LaunchNotifyDispatchKernel(*num_tokens_per_rank, *num_tokens_per_expert, is_token_in_rank, rank_prefix_matrix,
                                    channel_prefix_matrix, recv_channel_prefix_matrix, notify_num_recv_tokens,
                                    notify_num_recv_tokens_per_expert, dispatch_plan, send_head, notify_tiling,
-                                   symmetric_buffer, shmem.FftsAddr());
+                                   symmetric_buffer, shmem.FftsAddr(), symmetric_buffer_bytes);
     }
     host_timing.Mark(NotifySubmitted);
     // Notify never reads dst_slots. Allocate owned payload metadata while its

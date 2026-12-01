@@ -1,5 +1,4 @@
 #pragma once
-#include "kernels/common/fault_trace.h"
 
 #include "kernels/dispatch/dispatch_device_trace.h"
 #include "kernels/common/v2_handle.h"
@@ -17,8 +16,6 @@ template <class Resource>
 __aicore__ inline void CopySelfChannelMetadata(Resource& resource, GM_ADDR plan, GM_ADDR workspace,
     const DispatchTilingData& td, uint32_t channel, uint32_t row, uint32_t count, uint32_t stride, uint32_t scratch_offset = 0)
 {
-    deepep::fault::DeviceTrace fault(td.fault_trace);
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     if (!count) return;
     if (row > td.num_output_tokens || count > td.num_output_tokens - row) {
         trap(); return;
@@ -35,8 +32,6 @@ __aicore__ inline void CopySelfChannelMetadata(Resource& resource, GM_ADDR plan,
             uint64_t(row) * td.num_topk * sizeof(topk_idx_t),
         td.has_topk_weights ? weights + uint64_t(row) * td.num_topk * sizeof(float) : 0,
         td.cached_mode ? 0 : src + uint64_t(row) * sizeof(int32_t), scratch_offset);
-
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 
 // Notify already chose the stable ordinal. Metadata workers only publish it.
@@ -126,8 +121,6 @@ template <class Resource>
 __aicore__ inline void InitializeDispatchTopk(
     Resource& resource, GM_ADDR workspace, const DispatchTilingData& td, uint32_t rows, uint32_t core, uint32_t cores)
 {
-    deepep::fault::DeviceTrace fault(td.fault_trace);
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     const uint32_t extra = rows % cores;
     const uint32_t count = rows / cores + uint32_t(core < extra);
     const uint32_t begin = core * (rows / cores) + (core < extra ? core : extra);
@@ -149,34 +142,20 @@ __aicore__ inline void InitializeDispatchTopk(
         const uint64_t offset = uint64_t(begin) * row_bytes;
         AscendC::Duplicate(fill_int32, int32_t(field == 0 ? -1 : 0), fill_bytes / sizeof(int32_t));
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
-        {
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-        }
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
         const uint64_t bytes = uint64_t(count) * row_bytes;
         for (uint64_t copied = 0; copied < bytes; copied += fill_bytes) {
             const uint32_t chunk = bytes - copied < fill_bytes ? uint32_t(bytes - copied) : fill_bytes;
             AscendC::DataCopyExtParams copy{1, chunk, 0, 0, 0};
-            fault.CopyPad(DEEPEP_FAULT_SITE, local[offset + copied], fill, copy);
+            AscendC::DataCopyPad(local[offset + copied], fill, copy);
         }
         // MTE3 readers must finish before V changes -1 bytes to zero weights,
         // or Begin reuses the same UB for marker reset.
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
-        {
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
     }
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-    {
-        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-    }
-
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
+    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
 }
 
 // The payload owner/QP mapping is unchanged. Spare AIVs own whole logical
@@ -190,8 +169,6 @@ __aicore__ inline void DispatchMetadata(
     uint32_t core, uint32_t cores, uint32_t stage_bytes, GM_ADDR recv_x, GM_ADDR recv_scales, Trace& trace,
     bool copy_self = true, bool publish_metadata = true, uint32_t scratch_offset = 0)
 {
-    deepep::fault::DeviceTrace fault(td.fault_trace);
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     const uint32_t first =
         td.udma_token_schedule ? TokenWorkers(cores) : MetadataFirst(td.world_size, td.udma_peers_per_worker, cores, td.udma_peer_order, td.udma_ranks_per_group, td.udma_workers_per_peer);
     if (core < first)
@@ -242,11 +219,7 @@ __aicore__ inline void DispatchMetadata(
                     workspace, td.src_idx_buffer_offset, td.rank, world, td.num_channels, ch, plan_stride, td.instance_id);
             }
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-            {
-                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-            }
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
             trace.Add(DispatchDeviceTrace::SrcCycles, started);
         }
         if (publish_metadata && td.num_topk && experts_per_rank && !td.channel_metadata) {
@@ -269,11 +242,7 @@ __aicore__ inline void DispatchMetadata(
                     td.num_topk * uint32_t(sizeof(float)), td.has_topk_weights, td.instance_id);
             }
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-            {
-                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-            }
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
             trace.Add(DispatchDeviceTrace::TopkCycles, started);
         }
 
@@ -282,87 +251,53 @@ __aicore__ inline void DispatchMetadata(
         // Metadata stores are issued before self-copy. Keep self rows in list
         // order and drain BOTH ping-pong slots before the next channel.
         uint32_t row = (td.rank ? ranks.GetValue((td.rank - 1) * world + td.rank) : 0) +
-                       (ch ? fault.Read(DEEPEP_FAULT_SITE, channels, td.rank * td.num_channels + ch - 1) : 0);
+                       (ch ? channels.GetValue(td.rank * td.num_channels + ch - 1) : 0);
         uint32_t slot = 0;
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
-        const uint32_t previous = ch ? fault.Read(DEEPEP_FAULT_SITE, channels, td.rank * td.num_channels + ch - 1) : 0;
-        const uint32_t count = fault.Read(DEEPEP_FAULT_SITE, channels, td.rank * td.num_channels + ch) - previous;
+        const uint32_t previous = ch ? channels.GetValue(td.rank * td.num_channels + ch - 1) : 0;
+        const uint32_t count = channels.GetValue(td.rank * td.num_channels + ch) - previous;
         if (td.udma_output_control && (row > td.num_output_tokens || count > td.num_output_tokens - row))
             trap();
         if (td.channel_metadata)
             CopySelfChannelMetadata(resource, plan, workspace, td, ch, row, count, plan_stride, scratch_offset);
         const uint64_t list_base = (uint64_t(td.rank) * td.num_channels + ch) * plan_stride;
         for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t token = fault.Read(DEEPEP_FAULT_SITE, plan_gm, list_base + i);
+            const uint32_t token = plan_gm.GetValue(list_base + i);
             const auto x_event = slot == 0 ? EVENT_ID0 : EVENT_ID1;
             auto staging = staging_ub[slot * stride];
             AscendC::DataCopyExtParams copy{1, x_bytes, 0, 0, 0};
-            {
-                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(x_event);
-                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-            }
-            fault.CopyPad(DEEPEP_FAULT_SITE, staging, x_gm[uint64_t(token) * x_bytes], copy, pad);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(x_event);
+            AscendC::DataCopyPad(staging, x_gm[uint64_t(token) * x_bytes], copy, pad);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(x_event);
-            {
-                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(x_event);
-                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-            }
-            fault.CopyPad(DEEPEP_FAULT_SITE, output_x[uint64_t(row) * x_bytes], staging, copy);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(x_event);
+            AscendC::DataCopyPad(output_x[uint64_t(row) * x_bytes], staging, copy);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(x_event);
             slot = (slot + 1) & slot_mask;
             if (td.has_x_scales && scale_bytes) {
                 const auto event = slot == 0 ? EVENT_ID0 : EVENT_ID1;
                 staging = staging_ub[slot * stride];
                 AscendC::DataCopyExtParams scale_copy{1, scale_bytes, 0, 0, 0};
-                {
-                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event);
-                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-                }
-                fault.CopyPad(DEEPEP_FAULT_SITE, staging, scales_gm[uint64_t(token) * scale_bytes], scale_copy, pad);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event);
+                AscendC::DataCopyPad(staging, scales_gm[uint64_t(token) * scale_bytes], scale_copy, pad);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(event);
-                {
-                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(event);
-                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-                }
-                fault.CopyPad(DEEPEP_FAULT_SITE,
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(event);
+                AscendC::DataCopyPad(
                     output_scales[uint64_t(row) * scale_bytes], staging, scale_copy);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(event);
                 slot = (slot + 1) & slot_mask;
             }
             ++row;
         }
-        {
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-        }
-        {
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
         // Drain MTE3 readers before any later V writer reuses staging UB.
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
-        {
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-        {
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
-        }
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
         trace.SelfDone(self_started);
     }
-
-    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 // Prefer private UB after submission; once final WQEs release staging, a large
 // row may reuse full UB. GM payload sources stay immutable until Quiet.

@@ -1,4 +1,3 @@
-#include "runtime/fault_trace.hpp"
 #include "shmem_instance.h"
 #include "runtime/instances.hpp"
 #include "runtime/instance_endpoint.hpp"
@@ -304,7 +303,6 @@ void ShmemInstance::Init()
 
         deepep_instance_barrier(instance_id_, ffts_addr_);
         initialized_ = true;
-        deepep_fault_lifecycle(instance_id_, rank_, "construct_success", WorkspacePtr(), workspace_size_);
     } catch (...) {
         DestroyNoThrow();
         throw;
@@ -444,7 +442,6 @@ void ShmemInstance::InitRuntime()
            << ":qp_plans=" << qp_plan_spec_;
     const bool first = !deepep_has_instances();
     instance_id_ = deepep_reserve_instance(config.str().c_str());
-    deepep_fault_lifecycle(instance_id_, rank_, "construct_begin", nullptr, workspace_size_);
     bool runtime_started = false;
     try {
         if (first) {
@@ -575,7 +572,6 @@ void ShmemInstance::Destroy()
 
 void ShmemInstance::DestroyImpl(bool synchronize)
 {
-    deepep_fault_lifecycle(instance_id_, rank_, "destroy_begin", workspace_ptr_, workspace_allocation_size_);
     if (!initialized_ && !acquired_global_runtime_ && workspace_source_ptr_ == nullptr &&
         workspace_handle_ == nullptr) {
         return;
@@ -598,10 +594,6 @@ void ShmemInstance::DestroyImpl(bool synchronize)
 
     deepep::InstanceLock lock(deepep::instance_mutex());
     if (acquired_global_runtime_) {
-        if (std::getenv("DEEPEP_FAULT_TRACE_DIR")) {
-            ASCEND_DEEPEP_CHECK_ACL(aclrtSynchronizeDevice());
-            deepep_fault_release(instance_id_);
-        }
         ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_finalize(instance_id_));
         ReleaseHugePageWorkspace();
         bootstrap_keys.erase(instance_id_);
@@ -611,7 +603,6 @@ void ShmemInstance::DestroyImpl(bool synchronize)
     initialized_ = false;
     ffts_addr_ = 0;
     ReleaseHugePageWorkspace();
-    deepep_fault_lifecycle(instance_id_, rank_, "destroy_end", nullptr, 0);
 }
 
 void ShmemInstance::DestroyNoThrow() noexcept
@@ -693,8 +684,6 @@ void* ShmemInstance::PrepareNotifyHostCounts(std::size_t count)
     auto* slots = static_cast<uint32_t*>(notify_host_counts_);
     for (std::size_t i = 0; i < count; ++i) __atomic_store_n(slots + i, 0U, __ATOMIC_RELEASE);
     notify_host_pending_ = true;
-    deepep_fault_lifecycle(instance_id_, rank_, "host_counts_prepare", notify_host_counts_, count * sizeof(uint32_t));
-    deepep_fault_lifecycle(instance_id_, rank_, "device_counts_mapping", notify_device_counts_, count * sizeof(uint32_t));
     return notify_device_counts_;
 }
 
@@ -716,13 +705,6 @@ std::vector<int32_t> ShmemInstance::WaitNotifyHostCounts(std::size_t count, int6
                              "count_slot=%zu count_slots=%zu observed=%u elapsed_us=%lld timeout_s=%u\n",
                              rank_, instance_id_, i, count, value, static_cast<long long>(elapsed_us),
                              notify_host_timeout_seconds_);
-                if (std::getenv("DEEPEP_FAULT_TRACE_DIR")) {
-                    std::fprintf(stderr, "[DEEPEP_FAULT_COUNTS] host=%p device=%p capacity=%zu values=",
-                                 notify_host_counts_, notify_device_counts_, notify_count_capacity_);
-                    for (std::size_t slot = 0; slot < count; ++slot)
-                        std::fprintf(stderr, "%u,", __atomic_load_n(slots + slot, __ATOMIC_ACQUIRE));
-                    std::fprintf(stderr, "\n");
-                }
                 std::fflush(stderr);
                 TORCH_CHECK(false, "timed out waiting for Notify host counts on rank ", rank_, " at slot ", i,
                             " after ", notify_host_timeout_seconds_, " seconds");
