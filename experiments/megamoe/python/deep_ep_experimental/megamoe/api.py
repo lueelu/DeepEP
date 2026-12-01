@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from functools import lru_cache
 import importlib
+import math
+import numbers
 import threading
 from typing import TYPE_CHECKING
 
@@ -31,7 +33,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 5:
+    if getattr(extension, "api_protocol", None) != 6:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -74,11 +76,22 @@ def _check_fp4_weight_format(weight, name):
         )
 
 
+def _check_shared_fp8_weight_format(weight, name):
+    import torch_npu
+
+    actual = torch_npu.get_npu_format(weight)
+    if actual not in (29, 51):
+        raise ValueError(
+            f"{name}: shared FP8 weights require NZ format 29 or 51 (NZ_C0_32), got format={actual}; "
+            "call transform_weights_for_mega_moe(..., shared=True) on raw ND weights once"
+        )
+
+
 class SymmBuffer:
     """Collective resource owner. All ranks construct/call/destroy in the same order.
 
     num_experts is global; intermediate_hidden is the post-SwiGLU width.
-    This Beta supports nonempty, same-BS calls and one device operation at a time per buffer.
+    Calls use nonempty batches and serialize on one device stream per buffer.
     Differentiable BF16 forwards retain independent states for their backwards.
     """
 
@@ -101,6 +114,8 @@ class SymmBuffer:
         max_recv_tokens: int | None = None,
         debug_collectives: bool = False,
         save_dispatched_x: bool = True,
+        route_weight_before_quant: bool = False,
+        variable_token_counts: bool = False,
     ):
         import torch
         import torch.distributed as dist
@@ -127,6 +142,12 @@ class SymmBuffer:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
             if mma_type != "fp8xfp4" and num_shared_experts:
                 raise ValueError("Shared experts currently require FP8xFP4 weights")
+            if type(route_weight_before_quant) is not bool or type(variable_token_counts) is not bool:
+                raise TypeError("route_weight_before_quant and variable_token_counts must be bool")
+            if variable_token_counts and mma_type != "fp8xfp4":
+                raise ValueError("Variable token counts require FP8xFP4")
+            if route_weight_before_quant and (mma_type != "fp8xfp4" or num_topk > 8):
+                raise ValueError("Pre-quantization route weighting requires FP8xFP4 with TopK <= 8")
             if num_experts % size or num_experts // size > (32 if bf16 else 128):
                 raise ValueError(f"Experts must divide EP, with at most {32 if bf16 else 128} local experts")
             if (
@@ -166,6 +187,8 @@ class SymmBuffer:
             max_recv_tokens,
             debug_collectives,
             save_dispatched_x,
+            route_weight_before_quant,
+            variable_token_counts,
         )
         collective_check(group, "configuration", error, config)
         ext = _extension()
@@ -195,12 +218,15 @@ class SymmBuffer:
         self.num_max_tokens_per_rank, self.num_topk = num_max_tokens_per_rank, num_topk
         self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
         self.num_shared_experts, self.mma_type = num_shared_experts, mma_type
+        self.route_weight_before_quant = route_weight_before_quant
+        self.variable_token_counts = variable_token_counts
         self.ranks_per_node = ranks_per_node
         self.save_dispatched_x = save_dispatched_x
         self.dispatch_rebuilder = None
         self.need_grad, self.gmm1_save_type = need_grad, gmm1_save_type
         self.max_recv_tokens = max_recv_tokens
         self._plan_key = None
+        self._graph_plans = {}
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
         error = None
         try:
@@ -246,10 +272,15 @@ class SymmBuffer:
 
             validate_buffer_inputs(self, bs)
             return prepare_plan(self, bs, limit, save_type)
+        capturing = self._stream_is_capturing()
         if self._plan_bs == bs:
+            if capturing:
+                self._graph_plans[bs] = self._plan
             return
-        # 只保留当前 BS 的计划，不让不同 BS 的最坏容量 workspace 累积占满 HBM。
-        self._plan = self._plan_bs = None
+        if bs in self._graph_plans:
+            self._plan, self._plan_bs = self._graph_plans[bs], bs
+            return
+        workspace_hint = getattr(self._plan, "workspace_tensor", None)
         runtime = self._runtime
         address = require_native("MegaMoE").megamoe_workspace_address(runtime.native)
         ext = _extension()
@@ -266,8 +297,14 @@ class SymmBuffer:
             ext.ffts_config(),
             address,
             runtime.native.capacity,
+            -1,
+            self.route_weight_before_quant,
+            self.variable_token_counts,
+            workspace_hint,
         )
         self._plan_bs = bs
+        if capturing:
+            self._graph_plans[bs] = self._plan
 
     def prepare(self, bs: int) -> SymmBuffer:
         """Collectively prepare/reuse one BS before timing; all ranks must call together."""
@@ -278,7 +315,7 @@ class SymmBuffer:
                 integer("BS", bs, 1, self.num_max_tokens_per_rank)
             except Exception as failure:
                 error = str(failure)
-            collective_check(self.group, "prepare", error, bs)
+            collective_check(self.group, "prepare", error, None if self.variable_token_counts else bs)
             try:
                 runtime = self._runtime
                 if self.mma_type == "bf16xbf16":
@@ -290,8 +327,29 @@ class SymmBuffer:
                         self._prepare(bs)
             except Exception as failure:
                 error = str(failure)
-            collective_check(self.group, f"prepare BS={bs}", error)
+            stage = "prepare complete" if self.variable_token_counts else f"prepare BS={bs}"
+            collective_check(self.group, stage, error)
         return self
+
+    @staticmethod
+    def _stream_is_capturing():
+        return bool(getattr(npu_api(), "is_current_stream_capturing", lambda: False)())
+
+    def retain_prepared_plan(self):
+        """Keep a prepared quantized plan alive for graph replay on its work stream."""
+        with self._lock:
+            self._runtime.ensure_alive()
+            if self.mma_type == "bf16xbf16" or self._plan is None:
+                raise RuntimeError("Prepare a quantized MegaMoE plan before retaining it")
+            self._graph_plans[self._plan_bs] = self._plan
+
+    def enable_compute_replay(self):
+        """Replay local expert compute using a priming forward's dispatch data."""
+        with self._lock:
+            self._runtime.ensure_alive()
+            if self.mma_type == "bf16xbf16" or self._plan is None:
+                raise RuntimeError("Compute replay requires a quantized plan and a priming forward")
+            self._plan.enable_compute_replay()
 
     @property
     def workspace_bytes(self) -> int:
@@ -370,10 +428,13 @@ class SymmBuffer:
                 self.topk_weights[:bs].cpu().tolist(),
                 self.num_experts,
                 self.num_topk,
+                allow_invalid=self.variable_token_counts,
             )
         except Exception as failure:
             error = str(failure)
-        collective_check(self.group, "input preflight", error, (bs, x is not None))
+        collective_check(
+            self.group, "input preflight", error, (None if self.variable_token_counts else bs, x is not None)
+        )
 
     def _check_ready(self):
         self._runtime.ensure_alive()
@@ -382,6 +443,7 @@ class SymmBuffer:
         with self._lock:
             self._runtime.close()
             self._plan = self._plan_bs = self._plan_key = None
+            self._graph_plans.clear()
             self.x = self.x_sf = self.topk_idx = self.topk_weights = None
 
     def __del__(self):
@@ -400,37 +462,101 @@ def _interleave_gate_up_128(tensor):
 
 
 class _RoutedWeightPair(tuple):
-    """Tuple-compatible immutable prepared weights; both layouts are built off the hot path."""
+    """Tag a single prepared weight/scale layout without retaining raw tensors."""
 
-    def __new__(cls, fused, planar):
-        value = super().__new__(cls, fused)
+    def __new__(cls, standard, planar=None, *, tiled=False, fused=True):
+        value = super().__new__(cls, standard)
         value._planar = planar
-        value._versions = tuple(t._version for t in (*fused, *planar))
+        value.tiled = tiled
+        value.fused = fused
+        value._versions = tuple(t._version for t in value.tensors())
         return value
 
+    def tensors(self):
+        return (*self, *(self._planar or ()))
+
     def select(self, fused):
-        if tuple(t._version for t in (*self, *self._planar)) != self._versions:
-            raise ValueError("Prepared GMM1 weights/scales were modified in-place; transform raw ND weights again")
-        return tuple(self) if fused else self._planar
+        if tuple(t._version for t in self.tensors()) != self._versions:
+            raise ValueError("Prepared routed weights/scales were modified in-place; transform raw ND weights again")
+        if self.fused is None or fused == self.fused:
+            return tuple(self)
+        if not fused and self._planar is not None:
+            return self._planar
+        if self.tiled:
+            return tuple(self)
+        raise ValueError("Prepare the legacy routed GMM1 layout for the actual BS")
+
+
+def _cast_fp4_nz(weight):
+    import torch
+    import torch_npu
+
+    return torch_npu.npu_format_cast(
+        weight, 29, customize_dtype=torch.float8_e4m3fn, input_dtype=torch_npu.float4_e2m1fn_x2
+    )
+
+
+def _pack_weight_scale_blocks(scale):
+    """Reorder E8M0 scale pairs within each N256 block."""
+    import torch
+
+    experts, columns, pairs, two = scale.shape
+    if columns % 256 or two != 2:
+        raise ValueError("Blocked FP4 scales require N divisible by 256 and two E8M0 values per pair")
+    raw = scale.view(torch.uint8).reshape((experts, columns // 256, 256, pairs, 2))
+    return raw.transpose(2, 3).contiguous().reshape(scale.shape).view(torch.float8_e8m0fnu)
+
+
+def _tilepack_fp4_for_nz_cast(weight):
+    """Invert the NZ cast's transpose to materialize K512/N256 tiles, including K tails."""
+    import torch
+
+    experts, columns, half_k = weight.shape
+    if columns % 256 or half_k % 32:
+        raise ValueError("FP4 tile-packing requires N divisible by 256 and K divisible by 64")
+    source = weight.reshape((experts, columns // 256, 2, 128, half_k))
+    blocks = []
+    for begin in range(0, half_k, 256):
+        width = min(256, half_k - begin)
+        tile = source[..., begin : begin + width].reshape((experts, columns // 256, 2, 128, width // 16, 16))
+        blocks.append(tile.permute(0, 1, 2, 4, 3, 5).contiguous().reshape((experts, columns // 256, 256 * width)))
+    physical = torch.cat(blocks, dim=2)
+    return physical.reshape((experts, half_k // 16, columns, 16)).permute(0, 2, 1, 3).contiguous().reshape(weight.shape)
 
 
 def transform_weights_for_mega_moe(
-    l1_weights: WeightPair, l2_weights: WeightPair, activation: str = "swiglu", *, shared: bool = False
+    l1_weights: WeightPair,
+    l2_weights: WeightPair,
+    activation: str = "swiglu",
+    *,
+    shared: bool = False,
+    keep_planar: bool = True,
+    layout: str = "auto",
+    legacy_batch_size: int = 256,
 ) -> tuple[WeightPair, WeightPair]:
-    """Convert raw Ascend packed weights to NZ once, without quantizing again.
+    """Prepare raw ND weights and retain the planar GMM1 layout by default.
 
-    Raw inputs use [gate | up]. Routed FP4 GMM1 prepares both planar Prefill and
-    [gate128, up128] Decode layouts. Keep the returned l1 pair intact and immutable;
-    the API selects its layout by actual BS without a timed conversion. Pass shared=True for
-    shared experts, whose GMM1 remains planar. FP8 and GMM2 keep their layout.
-    This is not the CUDA UTCCP transform. Old prepared FP4 routed weights must
-    be regenerated from raw ND inputs; do not transform prepared NZ twice.
+    Routed FP4 uses the GitCode tiled NZ layout for supported dimensions at every
+    batch size. For the upstream compatibility kernel, request layout="legacy"
+    and pass its actual BS to select the GMM1 layout. When preparing fused GMM1
+    weights, keep_planar retains the planar alternative. Set keep_planar=False
+    to retain only the selected layout.
     """
     import torch
     import torch_npu
 
     if activation != "swiglu":
         raise NotImplementedError("Only SwiGLU is supported")
+    if layout not in ("auto", "tiled", "legacy") or type(keep_planar) is not bool:
+        raise ValueError("layout must be auto, tiled or legacy and keep_planar must be bool")
+    integer("legacy_batch_size", legacy_batch_size, 1, 65536)
+    raw_weights = (_pair(l1_weights, "l1_weights")[0], _pair(l2_weights, "l2_weights")[0])
+    tile_supported = all(w.ndim == 3 and w.shape[1] % 256 == 0 for w in raw_weights)
+    tiled = not shared and layout != "legacy" and tile_supported
+    if layout == "tiled" and not tiled:
+        raise ValueError("Tiled layout requires routed weights with N divisible by 256")
+    legacy_fused = legacy_batch_size <= 256
+
     transformed = []
     for name, value in (("l1_weights", l1_weights), ("l2_weights", l2_weights)):
         weight, scale = _pair(value, name)
@@ -441,7 +567,7 @@ def transform_weights_for_mega_moe(
         if weight.dtype in {torch.int8, torch.uint8} and torch_npu.get_npu_format(weight) in (29, 50):
             raise ValueError(f"{name}: prepare from raw ND weights, not already converted NZ weights")
         if weight.dtype == torch.int8:
-            weight = weight.view(torch.uint8)  # 重解释 FP4 的位模式，不能做数值类型转换。
+            weight = weight.view(torch.uint8)
         if weight.dtype not in {torch.uint8, torch.float8_e4m3fn}:
             raise TypeError("Weights must be packed FP4 int8/uint8 or FP8 E4M3")
         k = weight.shape[-1] * (2 if weight.dtype == torch.uint8 else 1)
@@ -449,39 +575,48 @@ def transform_weights_for_mega_moe(
         if k % 64:
             raise ValueError(f"{name}: K must be divisible by 64")
         if scale.dtype == torch.int32 and tuple(scale.shape) == (*weight.shape[:2], k // 128) and k % 128 == 0:
-            # 仅接受逻辑行优先、尚未做 CUDA UTCCP 重排的 packed E8M0。
             scale = scale.contiguous().view(torch.uint8).view(torch.float8_e8m0fnu).reshape(expected)
         if scale.dtype != torch.float8_e8m0fnu or tuple(scale.shape) != expected:
             raise ValueError(f"{name}: expected E8M0 scales {expected} or raw packed int32 [E,N,K/128]")
         scale = scale.contiguous()
         if weight.dtype == torch.uint8:
-            if name == "l1_weights" and not shared:
-                if weight.shape[1] % 256:
+            if not shared:
+                is_gmm1 = name == "l1_weights"
+                fused = tiled or legacy_fused
+                if is_gmm1 and weight.shape[1] % 256:
                     raise ValueError("Routed FP4 GMM1 requires gate/up widths divisible by 128")
-                # 两种布局一次准备；独立存储并启用版本计数，禁止原地修改后两份权重失配。
                 with torch.inference_mode(False):
-                    planar_weight = torch_npu.npu_format_cast(
-                        weight, 29, customize_dtype=torch.float8_e4m3fn, input_dtype=torch_npu.float4_e2m1fn_x2
-                    )
-                    planar_scale = scale.view(torch.uint8).clone().view(torch.float8_e8m0fnu)
-                    weight = _interleave_gate_up_128(weight)
-                    scale = _interleave_gate_up_128(scale.view(torch.uint8)).view(torch.float8_e8m0fnu)
-                    weight = torch_npu.npu_format_cast(
-                        weight, 29, customize_dtype=torch.float8_e4m3fn, input_dtype=torch_npu.float4_e2m1fn_x2
-                    )
-                    _check_fp4_weight_format(planar_weight, name)
+                    alternate = None
+                    if is_gmm1 and keep_planar and fused:
+                        planar_weight = _cast_fp4_nz(_tilepack_fp4_for_nz_cast(weight) if tiled else weight)
+                        planar_scale = scale.view(torch.uint8).clone().view(torch.float8_e8m0fnu)
+                        _check_fp4_weight_format(planar_weight, name)
+                        alternate = (planar_weight, planar_scale)
+                    if is_gmm1 and fused:
+                        weight = _interleave_gate_up_128(weight)
+                        scale = _interleave_gate_up_128(scale.view(torch.uint8)).view(torch.float8_e8m0fnu)
+                    if tiled:
+                        scale = _pack_weight_scale_blocks(scale)
+                        weight = _cast_fp4_nz(_tilepack_fp4_for_nz_cast(weight))
+                    else:
+                        weight = _cast_fp4_nz(weight)
+                        if not is_gmm1 or not fused:
+                            scale = scale.view(torch.uint8).clone().view(torch.float8_e8m0fnu)
                     _check_fp4_weight_format(weight, name)
-                    transformed.append(_RoutedWeightPair((weight, scale), (planar_weight, planar_scale)))
+                    transformed.append(
+                        _RoutedWeightPair((weight, scale), alternate, tiled=tiled, fused=fused if is_gmm1 else None)
+                    )
                 continue
-            # uint8 只是两个 FP4 的存储载体；FP8 布局参数不能代替输入的 FP4 类型声明。
-            weight = torch_npu.npu_format_cast(
-                weight,
-                29,
-                customize_dtype=torch.float8_e4m3fn,
-                input_dtype=torch_npu.float4_e2m1fn_x2,
-            )
+            weight = _cast_fp4_nz(weight)
             _check_fp4_weight_format(weight, name)
+        elif shared:
+            if torch_npu.get_npu_format(weight) != 2:
+                raise ValueError(f"{name}: prepare shared FP8 from raw ND weights")
+            weight = torch_npu.npu_format_cast(weight, 29)
+            _check_shared_fp8_weight_format(weight, name)
         transformed.append((weight, scale))
+    if shared and transformed[0][0].dtype != transformed[1][0].dtype:
+        raise TypeError("Shared L1 and L2 weights must use the same dtype")
     return tuple(transformed)
 
 
@@ -497,6 +632,7 @@ def mega_moe(
     shared_l2_weights=None,
     out=None,
     timer=None,
+    activation_clamp=None,
 ):
     """Explicit-input convenience API; prefer fp8_fp4_mega_moe for DeepGEMM-style use.
 
@@ -516,6 +652,7 @@ def mega_moe(
         shared_l2_weights=shared_l2_weights,
         out=out,
         timer=timer,
+        activation_clamp=activation_clamp,
     )
 
 
@@ -532,11 +669,21 @@ def _run(
     out=None,
     timer=None,
     cumulative_stats=None,
+    activation_clamp=None,
 ):
     import torch
 
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
+    if activation_clamp is not None:
+        if (
+            isinstance(activation_clamp, bool)
+            or not isinstance(activation_clamp, numbers.Real)
+            or not math.isfinite(activation_clamp)
+            or not 0 < activation_clamp <= 3.4028234663852886e38
+        ):
+            raise ValueError("activation_clamp must be None or finite positive FP32")
+        activation_clamp = float(activation_clamp)
     data, scales = _pair(x, "x") if isinstance(x, tuple) else (x, None)
     w1, s1 = _pair(l1_weights, "l1_weights")
     w2, s2 = _pair(l2_weights, "l2_weights")
@@ -561,16 +708,23 @@ def _run(
     if w1.dtype != expected_dtype:
         raise TypeError("Weight dtype differs from buffer mma_type")
     prepared_inputs = ()
+    tiled = False
     if w1.dtype == torch.uint8:
+        tiled = isinstance(l1_weights, _RoutedWeightPair) and l1_weights.tiled
+        if tiled != (isinstance(l2_weights, _RoutedWeightPair) and l2_weights.tiled):
+            raise ValueError("Prepare both routed FP4 projections with the same layout")
         fused = data.shape[0] <= _extension().small_batch_max_tokens
         if isinstance(l1_weights, _RoutedWeightPair):
-            prepared_inputs = (*l1_weights, *l1_weights._planar)
-            w1, s1 = l1_weights.select(fused)
+            prepared_inputs = l1_weights.tensors()
+            w1, s1 = l1_weights.select(tiled or fused)
         elif not fused:
             raise ValueError(
-                "Prefill requires both prepared GMM1 layouts; call transform_weights_for_mega_moe "
+                "Prefill requires a tagged GMM1 layout; call transform_weights_for_mega_moe "
                 "on raw ND weights and keep its returned l1 pair intact"
             )
+        if isinstance(l2_weights, _RoutedWeightPair):
+            prepared_inputs += l2_weights.tensors()
+            w2, s2 = l2_weights.select(True)
     if any(t is not None and t.requires_grad for t in (data, scales, topk_weights, w1, s1, w2, s2, out, *shared)):
         raise NotImplementedError("MegaMoE Beta is inference-only")
     if out is not None and any(
@@ -582,14 +736,15 @@ def _run(
     if topk_idx.dtype != torch.int32:
         raise TypeError("topk_idx must be int32; convert explicitly before timing")
     if w1.dtype == torch.uint8:
-        for name, weight in (
-            ("l1_weights", w1),
-            ("l2_weights", w2),
-            ("shared_l1_weights", shared[0]),
-            ("shared_l2_weights", shared[1]),
-        ):
-            if weight is not None:
-                _check_fp4_weight_format(weight, name)
+        _check_fp4_weight_format(w1, "l1_weights")
+        _check_fp4_weight_format(w2, "l2_weights")
+    if shared[0] is not None:
+        sw1, sw2 = shared[:2]
+        if sw1.dtype != sw2.dtype or sw1.dtype not in (torch.uint8, torch.float8_e4m3fn):
+            raise TypeError("Shared L1 and L2 weights must use the same dtype, packed FP4 or FP8 E4M3")
+        check_format = _check_fp4_weight_format if sw1.dtype == torch.uint8 else _check_shared_fp8_weight_format
+        check_format(sw1, "shared_l1_weights")
+        check_format(sw2, "shared_l2_weights")
     if cumulative_stats is not None:
         stats = cumulative_stats
         if (
@@ -609,14 +764,33 @@ def _run(
     with b._lock:
         runtime.ensure_alive()
         caller = npu_api().current_stream(runtime.device)
+        capturing = b._stream_is_capturing()
         runtime.stream.wait_stream(caller)
         # 同一 owner 的调用串行进入专属流，禁止不同流覆盖仍在使用的对称空间。
         with npu_api().stream(runtime.stream):
             b._prepare(data.shape[0])
-            result = b._plan.forward(data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out)
+            native_args = ()
+            optimized = getattr(b._plan, "optimized_available", False)
+            if tiled:
+                if not optimized:
+                    raise ValueError("Tiled routed weights require a plan that supports the GitCode kernel")
+                if (
+                    shared[0] is not None
+                    and shared[0].dtype == torch.uint8
+                    and not getattr(_extension(), "optimized_shared_fp4", False)
+                ):
+                    raise ValueError('Packed FP4 shared weights require routed weights prepared with layout="legacy"')
+            use_optimized = optimized and (tiled or w1.dtype == torch.float8_e4m3fn)
+            if use_optimized or activation_clamp is not None:
+                native_args = (use_optimized, activation_clamp)
+            result = b._plan.forward(
+                data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out, *native_args
+            )
             if cumulative_stats is not None:
                 cumulative_stats.add_(result[1])
                 cumulative_stats.record_stream(runtime.stream)
+        if capturing:
+            b._graph_plans[data.shape[0]] = b._plan
         caller.wait_stream(runtime.stream)
         for tensor in result:
             tensor.record_stream(caller)
@@ -646,8 +820,8 @@ def fp8_fp4_mega_moe(
     timer is a fresh buffer.allocate_timer() for a separate diagnostic call.
     Routed weights are applied after GMM2; see README numerical compatibility.
     """
-    if recipe != (1, 1, 32) or activation != "swiglu" or activation_clamp is not None or fast_math is not True:
-        raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU, no clamp, default math only")
+    if recipe != (1, 1, 32) or activation != "swiglu" or fast_math is not True:
+        raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU and default math only")
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
     import torch
@@ -670,6 +844,7 @@ def fp8_fp4_mega_moe(
         out=y,
         timer=timer,
         cumulative_stats=cumulative_local_expert_recv_stats,
+        activation_clamp=activation_clamp,
     )
 
 

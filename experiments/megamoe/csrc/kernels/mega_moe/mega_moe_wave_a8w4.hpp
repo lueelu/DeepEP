@@ -16,16 +16,17 @@ namespace MegaMoeImpl {
 
 #define TemplateMegaMoeA8W4WaveTypeClass                                                                    \
     typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode, \
-        int32_t CombineQuantMode, bool TopkWeightsPrefetch, bool FuseGateUp
-#define TemplateMegaMoeA8W4WaveTypeFunc \
-    XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode, TopkWeightsPrefetch, FuseGateUp
+        int32_t CombineQuantMode, bool TopkWeightsPrefetch, bool FuseGateUp, typename SharedWeightType
+#define TemplateMegaMoeA8W4WaveTypeFunc                                                                            \
+    XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode, TopkWeightsPrefetch, FuseGateUp, \
+        SharedWeightType
 
-template <TemplateMegaMoeA8W4WaveTypeClass>
+template <TemplateMegaMoeA8W4WaveTypeClass = Weight1Type>
 class MegaMoeA8W4Wave : public MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode,
-                                       TopkWeightsPrefetch> {
+                                       TopkWeightsPrefetch, SharedWeightType> {
 private:
-    using MegaMoeBase =
-        MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode, TopkWeightsPrefetch>;
+    using MegaMoeBase = MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode,
+                                TopkWeightsPrefetch, SharedWeightType>;
     friend MegaMoeBase;
 
 public:

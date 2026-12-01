@@ -55,7 +55,7 @@ def test_fp4_and_packed_e8m0_are_reinterpreted_without_numeric_cast(backend, dty
     sf[0, :, 2:] = np.array([129, 140], dtype=np.uint8)
     pair = Tensor(raw.view(DTYPES[dtype]), dtype), Tensor(sf.view(np.int32), "int32")
     order = np.array([*range(128), *range(256, 384), *range(128, 256), *range(384, 512)])
-    prepared = api.transform_weights_for_mega_moe(pair, pair)
+    prepared = api.transform_weights_for_mega_moe(pair, pair, layout="legacy", keep_planar=True)
     for idx, (weight, scale) in enumerate(prepared):
         rows = order if idx == 0 else np.arange(512)
         np.testing.assert_array_equal(weight.data, raw[:, rows])
@@ -77,6 +77,51 @@ def test_shared_fp4_preparation_retains_planar_weights_and_scales(backend):
         np.testing.assert_array_equal(scale.data, sf)
 
 
+@pytest.mark.parametrize("dtype", ["uint8", "float8_e4m3fn"])
+def test_shared_weight_formats_keep_routed_fp4_and_launch(backend, dtype):
+    b = backend.buffer
+    b.num_shared_experts = 1
+    inputs = []
+    for n, k in ((2 * b.intermediate_hidden, b.hidden), (b.hidden, b.intermediate_hidden)):
+        width = k // 2 if dtype == "uint8" else k
+        raw = np.broadcast_to(np.arange(n, dtype=np.uint8)[None, :, None], (1, n, width)).copy()
+        inputs.append((Tensor(raw, dtype), Tensor(np.full((1, n, k // 64, 2), 127), "float8_e8m0fnu")))
+    shared_w1, shared_w2 = api.transform_weights_for_mega_moe(*inputs, shared=True)
+    y = Tensor(np.zeros((17, b.hidden)), "bfloat16")
+    api.fp8_fp4_mega_moe(y, *weights(), b, shared_l1_weights=shared_w1, shared_l2_weights=shared_w2)
+    launch = [e[1] for e in backend.events if isinstance(e, tuple) and e[0] == "launch"][-1]
+    assert launch[4].dtype == "uint8"
+    for prepared, raw in zip((shared_w1, shared_w2), inputs, strict=True):
+        assert prepared[0].npu_format == (50 if dtype == "uint8" else 51)
+        np.testing.assert_array_equal(prepared[0].data, raw[0].data)
+        np.testing.assert_array_equal(prepared[1].data, raw[1].data)
+    assert launch[9] is shared_w1[0] and launch[10] is shared_w2[0]
+
+    if dtype == "float8_e4m3fn":
+        shared_w2[0].npu_format = 50
+        with pytest.raises(ValueError, match="FP8 weights require NZ"):
+            api.fp8_fp4_mega_moe(y, *weights(), b, shared_l1_weights=shared_w1, shared_l2_weights=shared_w2)
+
+
+def test_mixed_shared_weight_formats_are_rejected_before_launch(backend):
+    b = backend.buffer
+    b.num_shared_experts = 1
+    w1 = Tensor(np.zeros((1, 512, 512)), "uint8")
+    w2 = Tensor(np.zeros((1, 1024, 256)), "float8_e4m3fn")
+    w1.npu_format, w2.npu_format = 50, 51
+    scale1 = Tensor(np.full((1, 512, 16, 2), 127), "float8_e8m0fnu")
+    scale2 = Tensor(np.full((1, 1024, 4, 2), 127), "float8_e8m0fnu")
+    with pytest.raises(TypeError, match="same dtype"):
+        api.fp8_fp4_mega_moe(
+            Tensor(np.zeros((17, b.hidden)), "bfloat16"),
+            *weights(),
+            b,
+            shared_l1_weights=(w1, scale1),
+            shared_l2_weights=(w2, scale2),
+        )
+    assert not any(isinstance(event, tuple) and event[0] == "launch" for event in backend.events)
+
+
 @pytest.mark.parametrize("bf16", [False, True])
 def test_routed_layout_switches_with_actual_bs_without_hot_path_cast(backend, bf16):
     b = backend.buffer
@@ -89,7 +134,7 @@ def test_routed_layout_switches_with_actual_bs_without_hot_path_cast(backend, bf
     for weight, _ in raw:
         weight.npu_format = 2
     raw[0][0].data[:, :, 0] = np.arange(512, dtype=np.uint16) % 251
-    w1, w2 = api.transform_weights_for_mega_moe(*raw)
+    w1, w2 = api.transform_weights_for_mega_moe(*raw, layout="legacy", keep_planar=True)
     # Preparing weights must not share writable storage with the caller's raw scales.
     assert w1.select(False)[1].untyped_storage().data_ptr() != raw[0][1].untyped_storage().data_ptr()
     casts = sum(isinstance(e, tuple) and e[0] == "format_cast" for e in backend.events)
@@ -106,13 +151,40 @@ def test_routed_layout_switches_with_actual_bs_without_hot_path_cast(backend, bf
         api.fp8_fp4_mega_moe(Tensor(np.zeros((257, 1024)), "bfloat16"), tuple(w1), w2, b)
 
 
+@pytest.mark.parametrize(("options", "gmm1_tensors", "casts"), [({}, 4, 3), ({"keep_planar": False}, 2, 2)])
+def test_optimized_launch_uses_both_tiled_weight_pairs(backend, monkeypatch, options, gmm1_tensors, casts):
+    plan = backend.ext.Plan
+    original_forward = plan.forward
+    calls = []
+
+    def forward_with_optimized_flag(self, *args):
+        calls.append(args)
+        return original_forward(self, *args[:-2])
+
+    monkeypatch.setattr(plan, "optimized_available", True, raising=False)
+    monkeypatch.setattr(plan, "forward", forward_with_optimized_flag)
+    raw = weights()
+    for weight, _ in raw:
+        weight.npu_format = 2
+    w1, w2 = api.transform_weights_for_mega_moe(*raw, **options)
+    output = Tensor(np.zeros((17, 1024)), "bfloat16")
+
+    api.fp8_fp4_mega_moe(output, w1, w2, backend.buffer)
+
+    assert calls[-1][4:8] == (w1[0], w2[0], w1[1], w2[1])
+    assert calls[-1][-2:] == (True, None)
+    assert len(w1.tensors()) == gmm1_tensors
+    assert len(w2.tensors()) == 2
+    assert sum(isinstance(e, tuple) and e[0] == "format_cast" for e in backend.events) == casts
+
+
 @pytest.mark.parametrize("layout", [True, False])
 @pytest.mark.parametrize("index", [0, 1])
 def test_prepared_layout_mutation_is_not_silently_cached(backend, layout, index):
     raw = weights()
     for weight, _ in raw:
         weight.npu_format = 2
-    w1, _ = api.transform_weights_for_mega_moe(*raw)
+    w1, _ = api.transform_weights_for_mega_moe(*raw, layout="legacy", keep_planar=True)
     tensor = w1.select(layout)[index]
     tensor.add_(Tensor(np.ones(tensor.shape), tensor.dtype))
     # Even requesting the other layout must fail rather than using an out-of-date copy.

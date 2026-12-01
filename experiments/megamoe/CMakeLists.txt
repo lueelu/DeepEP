@@ -91,6 +91,13 @@ add_custom_command(OUTPUT "${object}"
     DEPENDS "${entry_source}" ${megamoe_headers} VERBATIM)
 list(APPEND megamoe_objects "${object}")
 
+set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe.cpp")
+set(optimized_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_quantized.o")
+add_custom_command(OUTPUT "${optimized_object}"
+    COMMAND "${BISHENG}" ${megamoe_device_flags} -c "${optimized_entry}" -o "${optimized_object}"
+    DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
+list(APPEND megamoe_objects "${optimized_object}")
+
 set(kernel_library "${CMAKE_CURRENT_BINARY_DIR}/libmegamoe_kernel.so")
 add_custom_command(OUTPUT "${kernel_library}"
     COMMAND "${BISHENG}" -shared --cce-fatobj-link ${megamoe_objects}
@@ -103,7 +110,7 @@ add_custom_target(megamoe_device DEPENDS "${kernel_library}")
 add_library(megamoe_kernel SHARED IMPORTED)
 set_target_properties(megamoe_kernel PROPERTIES IMPORTED_LOCATION "${kernel_library}")
 
-pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/plan_quantized.cpp csrc/plan_bf16.cpp
+pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/plan_quantized.cpp csrc/plan_optimized.cpp csrc/plan_bf16.cpp
     csrc/forward.cpp csrc/backward.cpp)
 set_target_properties(megamoe_ext PROPERTIES OUTPUT_NAME _C
     INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
