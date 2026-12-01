@@ -101,6 +101,8 @@ python -m pytest tests/elastic/test_dispatch.py tests/elastic/test_combine.py -q
 
 贡献要求见 [CONTRIBUTING.md](CONTRIBUTING.md)，NPU 测试命令见[测试说明](tests/README.md)。
 
+[MoE 通信与计算重叠基准](benchmarks/moe_overlap/README.md)提供四卡和十六卡示例，可比较同一 MoE 层在串行与双流调度下的耗时。
+
 ### 安装
 
 ```bash
