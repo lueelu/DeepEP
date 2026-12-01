@@ -18,6 +18,7 @@
 #define MEGA_MOE_ARCH35_ACTIVATION_COMMON_H
 
 #if defined(__DAV_C310__)
+#include "adv_api/math/erf.h"
 #if ASC_DEVKIT_MAJOR >= 9
 #include "kernels/mega_moe_common/implementation_namespace.hpp"
 #include "basic_api/kernel_basic_intf.h"
@@ -54,6 +55,7 @@ struct GatedActivationTileContext {
     __ubuf__ InputType* up;
     __ubuf__ bfloat16_t* output;
     __ubuf__ float* topkWeights;
+    uint32_t topkWeightIndex;
 
     __ubuf__ InputType* gateTail;
     __ubuf__ InputType* upTail;
@@ -74,6 +76,130 @@ struct GatedActivationTileContext {
     uint32_t tailStoreMaskElementCount;
     uint32_t additionalPaddingStoreMaskElementCount;
 };
+
+// The pinned CANN 9.2 arch35 aclnnErf uses this register implementation of
+// SUBSECTION_POLYNOMIAL_APPROXIMATION. Keep the weighted result in FP32 until
+// the BF16 conversion ahead of MX quantization.
+__simd_callee__ inline void ComputeGeluFactor(AscendC::Reg::RegTensor<float>& factor,
+                                              AscendC::Reg::RegTensor<float>& input, AscendC::Reg::MaskReg& mask)
+{
+    AscendC::Reg::RegTensor<float> scaled;
+    // CANN aclnnDivs uses the rounded reciprocal for contiguous FP32 scalar division.
+    AscendC::Reg::Muls(scaled, input, 0.7071067811865475244F, mask);
+    AscendC::ErfAPI::ErfSubsectionCompute(factor, scaled, mask);
+    AscendC::Reg::Adds(factor, factor, 1.0F, mask);
+}
+
+template <bool FuseTopkWeight>
+__simd_callee__ inline void ApplyGeluFactor(AscendC::Reg::RegTensor<float>& output, AscendC::Reg::RegTensor<float>& input,
+                                            AscendC::Reg::RegTensor<float>& factor, AscendC::Reg::RegTensor<float>& weight,
+                                            AscendC::Reg::MaskReg& mask)
+{
+    AscendC::Reg::Muls(output, input, 0.5F, mask);
+    AscendC::Reg::Mul(output, output, factor, mask);
+    if constexpr (FuseTopkWeight) {
+        AscendC::Reg::Mul(output, output, weight, mask);
+    }
+}
+
+template <bool FuseTopkWeight>
+__simd_callee__ inline void WeightedGelu(AscendC::Reg::RegTensor<float>& output, AscendC::Reg::RegTensor<float>& input,
+                                        AscendC::Reg::RegTensor<float>& weight, AscendC::Reg::MaskReg& mask)
+{
+    AscendC::Reg::RegTensor<float> factor;
+    ComputeGeluFactor(factor, input, mask);
+    ApplyGeluFactor<FuseTopkWeight>(output, input, factor, weight, mask);
+}
+
+template <typename InputType, bool FuseTopkWeight, bool UseTable>
+__simd_callee__ inline void WeightedGeluVector(AscendC::Reg::RegTensor<float>& output,
+                                               AscendC::Reg::RegTensor<float>& input,
+                                               AscendC::Reg::RegTensor<InputType>& raw,
+                                               AscendC::Reg::RegTensor<float>& weight, __ubuf__ uint32_t* table,
+                                               AscendC::Reg::MaskReg& mask)
+{
+    if constexpr (UseTable) {
+        // DIST_UNPACK_B16 places each raw BF16 in the low half of one 32-bit lane.
+        auto& bits = reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(raw);
+        AscendC::Reg::RegTensor<uint32_t> page, base, lane, laneMask, pos;
+        AscendC::Reg::RegTensor<float> factor;
+        AscendC::Reg::Duplicate(laneMask, MTE_GELU_LUT_PAGE_SIZE - 1U, mask);
+        AscendC::Reg::ShiftRights(page, bits, int16_t{MTE_GELU_LUT_PAGE_SHIFT}, mask);
+        AscendC::Reg::And(lane, bits, laneMask, mask);
+        AscendC::Reg::Gather(base, table, page, mask);
+        AscendC::Reg::Add(pos, base, lane, mask);
+        AscendC::Reg::Gather(factor, reinterpret_cast<__ubuf__ float*>(table), pos, mask);
+        ApplyGeluFactor<FuseTopkWeight>(output, input, factor, weight, mask);
+    } else {
+        WeightedGelu<FuseTopkWeight>(output, input, weight, mask);
+    }
+}
+
+template <typename InputType, bool FuseTopkWeight, bool UseTable = false>
+__aicore__ inline void RunGELU(const GatedActivationTileContext<InputType>& context, __ubuf__ uint32_t* table = nullptr)
+{
+    bfloat16_t zeroValue = 0;
+    const uint16_t rowLoopCount = context.rowLoopCount;
+    const uint16_t fullVectorLoopCount = context.fullVectorLoopCount;
+    const uint16_t needTailVectorCompute = context.needTailVectorCompute;
+    const uint16_t needAdditionalPaddingStore = context.needAdditionalPaddingStore;
+    uint32_t tailComputeMaskElementCount = context.tailComputeMaskElementCount;
+    uint32_t tailStoreMaskElementCount = context.tailStoreMaskElementCount;
+    uint32_t additionalPaddingStoreMaskElementCount = context.additionalPaddingStoreMaskElementCount;
+
+    __VEC_SCOPE__
+    {
+        AscendC::Reg::RegTensor<InputType> inputStorageReg;
+        AscendC::Reg::RegTensor<float> inputReg, outputReg, weightReg;
+        AscendC::Reg::RegTensor<bfloat16_t> outputBf16Reg, zeroReg;
+        AscendC::Reg::MaskReg fullMask = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
+        AscendC::Reg::MaskReg tailComputeMask = AscendC::Reg::UpdateMask<float>(tailComputeMaskElementCount);
+        AscendC::Reg::MaskReg tailStoreMask = AscendC::Reg::UpdateMask<float>(tailStoreMaskElementCount);
+        AscendC::Reg::MaskReg additionalPaddingStoreMask =
+            AscendC::Reg::UpdateMask<bfloat16_t>(additionalPaddingStoreMaskElementCount);
+
+        for (uint16_t rowIndex = 0; rowIndex < rowLoopCount; ++rowIndex) {
+            if constexpr (FuseTopkWeight) {
+                AscendC::Reg::DataCopy<float, AscendC::Reg::LoadDist::DIST_BRC_B32>(
+                    weightReg, context.topkWeights + rowIndex * INT32_PER_256B + context.topkWeightIndex);
+            }
+            for (uint16_t vectorIndex = 0; vectorIndex < fullVectorLoopCount; ++vectorIndex) {
+                AscendC::Reg::AddrReg inputOffset = AscendC::Reg::CreateAddrReg<InputType>(
+                    rowIndex, context.inputRowStrideElements, vectorIndex, VECTOR_LENGTH_FP32);
+                AscendC::Reg::DataCopy<InputType, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(inputStorageReg, context.gate,
+                                                                                           inputOffset);
+                AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(inputReg, inputStorageReg, fullMask);
+                WeightedGeluVector<InputType, FuseTopkWeight, UseTable>(
+                    outputReg, inputReg, inputStorageReg, weightReg, table, fullMask);
+                AscendC::Reg::Cast<bfloat16_t, float, CAST_FP32_TO_BF16>(outputBf16Reg, outputReg, fullMask);
+                AscendC::Reg::AddrReg outputOffset = AscendC::Reg::CreateAddrReg<bfloat16_t>(
+                    rowIndex, context.outputRowStrideElements, vectorIndex, VECTOR_LENGTH_FP32);
+                AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(context.output, outputBf16Reg,
+                                                                                           outputOffset, fullMask);
+            }
+            AscendC::Reg::AddrReg tailInputOffset =
+                AscendC::Reg::CreateAddrReg<InputType>(rowIndex, context.inputRowStrideElements);
+            AscendC::Reg::AddrReg tailOutputOffset =
+                AscendC::Reg::CreateAddrReg<bfloat16_t>(rowIndex, context.outputRowStrideElements);
+            for (uint16_t tailIndex = 0; tailIndex < needTailVectorCompute; ++tailIndex) {
+                AscendC::Reg::DataCopy<InputType, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(inputStorageReg,
+                                                                                           context.gateTail,
+                                                                                           tailInputOffset);
+                AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(inputReg, inputStorageReg, tailComputeMask);
+                WeightedGeluVector<InputType, FuseTopkWeight, UseTable>(
+                    outputReg, inputReg, inputStorageReg, weightReg, table, tailComputeMask);
+                AscendC::Reg::Cast<bfloat16_t, float, CAST_FP32_TO_BF16>(outputBf16Reg, outputReg, tailComputeMask);
+                AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
+                    context.outputTail, outputBf16Reg, tailOutputOffset, tailStoreMask);
+            }
+            for (uint16_t paddingIndex = 0; paddingIndex < needAdditionalPaddingStore; ++paddingIndex) {
+                AscendC::Reg::Duplicate(zeroReg, zeroValue);
+                AscendC::Reg::DataCopy<bfloat16_t>(context.additionalPaddingOutput, zeroReg, tailOutputOffset,
+                                                   additionalPaddingStoreMask);
+            }
+        }
+    }
+}
 
 }  // namespace Activation
 }  // namespace DEEPEP_MEGAMOE_IMPL_NAMESPACE

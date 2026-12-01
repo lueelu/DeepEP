@@ -28,8 +28,8 @@
 #include "kernels/mega_moe_common/common/mega_moe_gmm_common.hpp"
 #include "kernels/mega_moe_common/common/mega_moe_utils.hpp"
 #include "../common/mega_moe_mxfp8_utils.hpp"
-#include "../mc2_common/mc2_kernel_utils.hpp"
-#include "../mc2_common/quantize_functions.hpp"
+#include "kernels/mega_moe_common/mc2_common/mc2_kernel_utils.hpp"
+#include "kernels/mega_moe_common/mc2_common/quantize_functions.hpp"
 
 namespace MegaMoeImpl {
 
@@ -226,7 +226,6 @@ __aicore__ inline void CombineTokenGroup(uint32_t tokenStart, uint32_t tokenCoun
 
 }  // namespace CombineImpl
 
-constexpr uint32_t META_INFO_TENSOR_ADDR = 200U * 1024U;
 constexpr int32_t MAX_AICORE_NUM = 36;
 
 struct QuantTokenBufferConfig {
@@ -251,12 +250,6 @@ struct WaveCombineScratch {
 
 constexpr uint32_t WAVE_COMBINE_MIN_ROW_BUFFER_COUNT = 2U;
 constexpr uint32_t WAVE_COMBINE_STEADY_ROW_BUFFER_COUNT = 1U;
-constexpr uint32_t WAVE_COMBINE_MAX_ROW_BUFFER_COUNT = 6U;
-constexpr uint32_t WAVE_COMBINE_UB_BASE = 64U * 1024U;
-// [64 KiB, 184 KiB) is dedicated to the Combine row ring and quant scratch.
-// The ready scan starts at 184 KiB, so adaptive row buffers must stay below it.
-constexpr uint32_t WAVE_COMBINE_UB_LIMIT = 184U * 1024U;
-constexpr uint32_t WAVE_COMBINE_META_INFO_TOKEN_CAPACITY = 1536U;
 
 // 非 layered 路径统一使用的 Combine 行环。常规 Wave 只有 AIV1 建立并使用这些 UB 视图；
 // 最后一轮不再与 GMM1/SwiGLU 并行时，调用方才为 AIV0 补充初始化。
@@ -577,6 +570,8 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
             workSet.gmScaleB.Slice(Te::MakeCoord(0, nLoc), Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
         auto gmBlockC = workSet.gmC.Slice(Te::MakeCoord(mLoc, nLoc),
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
+        AscendTimerTileScope tileTimer(NotifyCombineTileReady && !IsShared ? gmmAddrInfo.timer : nullptr,
+                                      AscendTimer::AIC_GMM2, mLoc, nLoc, Get<M_VALUE>(actualShape));
         blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, workSet.gmBias, gmBlockC, singleShape);
         if constexpr (NotifyCombineTileReady && !IsShared) {
             // GMM2 tile 与配对 AIV1 的 Combine tile 一对一通知。
@@ -950,22 +945,23 @@ __aicore__ inline void UpdateMoeExpertGmm2GlobalBuffer(const GmmExecutionConfig&
                                                        uint32_t rowOffsetInExpert = 0U)
 {
     constexpr uint32_t weightElementsPerByte = PackedElementTraits<WeightType>::ELEMENTS_PER_BYTE;
-    constexpr uint32_t activationOutputElementsPerByte = PackedElementTraits<ActivationOutType>::ELEMENTS_PER_BYTE;
     uint64_t gmm1OutputDim = static_cast<uint64_t>(Get<N_VALUE>(state.problemShape));
     uint64_t tokenHiddenDim = static_cast<uint64_t>(Get<K_VALUE>(state.problemShape));
-    uint64_t globalTokenStartIndex = static_cast<uint64_t>(state.globalTokenStartIndex) + rowOffsetInExpert;
+    uint64_t storageTokenStartIndex = ExpertStorageRow(state, rowOffsetInExpert);
     uint32_t expertMGroupOffset = rowOffsetInExpert / L1_TILE_M_256;
-    uint64_t activationOutputWidth = gmm1OutputDim / ACTIVATION_N_HALF;
+    const uint64_t activationFactor = Get<ACTIVATION_FACTOR_VALUE>(state.problemShape) == ACTIVATION_N_SINGLE
+                                          ? ACTIVATION_N_SINGLE
+                                          : ACTIVATION_N_HALF;
+    uint64_t activationOutputWidth = gmm1OutputDim / activationFactor;
     uint64_t activationScaleWidth =
         Ops::Base::CeilDiv(activationOutputWidth, static_cast<uint64_t>(MXFP_DIVISOR_SIZE)) * MXFP_MULTI_BASE_SIZE;
 
-    gmmAddrInfo.gmm2OutGlobal = workspace.gmm2MmadResPtr + globalTokenStartIndex * tokenHiddenDim * sizeof(bfloat16_t);
-    gmmAddrInfo.metaInfoGlobal = workspace.metaInfoPtr + globalTokenStartIndex * META_INFO_SIZE * sizeof(int32_t);
-    gmmAddrInfo.aGlobal = workspace.activationQuantDataPtr + globalTokenStartIndex * activationOutputWidth /
-                                                                 activationOutputElementsPerByte *
-                                                                 sizeof(ActivationOutType);
+    gmmAddrInfo.gmm2OutGlobal = workspace.gmm2MmadResPtr + storageTokenStartIndex * tokenHiddenDim * sizeof(bfloat16_t);
+    gmmAddrInfo.metaInfoGlobal = workspace.metaInfoPtr + storageTokenStartIndex * META_INFO_SIZE * sizeof(int32_t);
+    gmmAddrInfo.aGlobal =
+        workspace.activationQuantDataPtr + storageTokenStartIndex * activationOutputWidth * sizeof(ActivationOutType);
     gmmAddrInfo.aScaleGlobal =
-        workspace.activationQuantScalePtr + globalTokenStartIndex * activationScaleWidth * sizeof(QuantScaleType);
+        workspace.activationQuantScalePtr + storageTokenStartIndex * activationScaleWidth * sizeof(QuantScaleType);
     gmmAddrInfo.bGlobal = GetExpertWeightAddr<WeightType>(
         weights.weight2, gmmConfig.isPerExpertWeightTensor, state.expertIdx,
         static_cast<uint64_t>(state.expertIdx) * tokenHiddenDim * activationOutputWidth / weightElementsPerByte);
@@ -987,8 +983,8 @@ __aicore__ inline void UpdateMoeExpertCombineGlobalBuffer(const WorkspaceInfo& w
                                                           const ExpertLoopState& state)
 {
     uint64_t tokenHiddenDim = static_cast<uint64_t>(Get<K_VALUE>(state.problemShape));
-    uint64_t globalTokenStartIndex = static_cast<uint64_t>(state.globalTokenStartIndex);
-    gmmAddrInfo.gmm2OutGlobal = workspace.gmm2MmadResPtr + globalTokenStartIndex * tokenHiddenDim * sizeof(bfloat16_t);
+    uint64_t storageTokenStartIndex = ExpertStorageRow(state, 0U);
+    gmmAddrInfo.gmm2OutGlobal = workspace.gmm2MmadResPtr + storageTokenStartIndex * tokenHiddenDim * sizeof(bfloat16_t);
 }
 
 template <typename ActivationType, typename WeightType, typename QuantScaleType, uint32_t Gmm1TileM>
@@ -998,11 +994,10 @@ __aicore__ inline void UpdateSharedExpertGmm2GlobalBuffer(const MoeStageCommonCo
                                                           const ExpertWeightTensorListAddrs& weights,
                                                           GMMAddrInfo& gmmAddrInfo, uint32_t sharedExpertIdx)
 {
-    constexpr uint32_t activationElementsPerByte = PackedElementTraits<ActivationType>::ELEMENTS_PER_BYTE;
     constexpr uint32_t weightElementsPerByte = PackedElementTraits<WeightType>::ELEMENTS_PER_BYTE;
     uint64_t tokenNum = commonConfig.tokenNum;
     uint64_t tokenHiddenDim = commonConfig.tokenHiddenDim;
-    uint64_t activationOutputWidth = commonConfig.gmm1OutputDim / ACTIVATION_N_HALF;
+    uint64_t activationOutputWidth = commonConfig.gmm1OutputDim / commonConfig.activationFactor;
     uint64_t activationScaleWidth =
         Ops::Base::CeilDiv(activationOutputWidth, static_cast<uint64_t>(MXFP_DIVISOR_SIZE)) * MXFP_MULTI_BASE_SIZE;
     uint64_t sharedExpertTokenStartIndex = static_cast<uint64_t>(sharedExpertIdx) * tokenNum;
@@ -1011,7 +1006,7 @@ __aicore__ inline void UpdateSharedExpertGmm2GlobalBuffer(const MoeStageCommonCo
         workspace.sharedExpertResultPtr + sharedExpertTokenStartIndex * tokenHiddenDim * sizeof(bfloat16_t);
     gmmAddrInfo.aGlobal =
         workspace.sharedExpertActivationDataPtr +
-        sharedExpertTokenStartIndex * activationOutputWidth / activationElementsPerByte * sizeof(ActivationType);
+        sharedExpertTokenStartIndex * activationOutputWidth * sizeof(ActivationType);
     gmmAddrInfo.aScaleGlobal = workspace.sharedExpertActivationScalePtr +
                                sharedExpertTokenStartIndex * activationScaleWidth * sizeof(QuantScaleType);
     gmmAddrInfo.bGlobal = GetExpertWeightAddr<WeightType>(
@@ -1029,7 +1024,7 @@ __aicore__ inline void UpdateSharedExpertGmm2GlobalBuffer(const MoeStageCommonCo
 // 供普通模板、Wave 模板和共享专家的 GMM2 阶段复用。
 // 使用调用方传入的 block 任务执行 GMM2，并保持所选同步约定不变。
 template <uint8_t CombineMode, typename GenericElementA, typename A8W4ElementA, typename WeightType,
-          typename QuantScaleType, bool EnableA8W4, bool EnableA4W4, uint32_t Gmm1TileM, bool TopkWeightsPrefetch,
+          typename QuantScaleType, bool EnableA8W4, uint32_t Gmm1TileM, bool TopkWeightsPrefetch,
           bool IsShared, bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false,
           bool NotifyCombineTileReady = false>
 __aicore__ inline void RunGmm2ByMode(const GmmExecutionConfig& gmmConfig, const GMMAddrInfo& gmmAddrInfo,
@@ -1038,13 +1033,12 @@ __aicore__ inline void RunGmm2ByMode(const GmmExecutionConfig& gmmConfig, const 
                                      uint32_t rowOffsetInExpert = 0U, const Params* params = nullptr,
                                      int32_t* gmTileSequence = nullptr)
 {
-    if constexpr (EnableA8W4 || EnableA4W4) {
+    if constexpr (EnableA8W4) {
         RunGmm2A8W4<A8W4ElementA, WeightType, bfloat16_t, QuantScaleType, QuantScaleType, Gmm1TileM,
                     TopkWeightsPrefetch, IsShared, false, IsWaveFlagGrained, NotifyCombineTileReady>(
             problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob,
             static_cast<uint32_t>(Get<M_VALUE>(problemShape)), 0U, params, gmTileSequence);
-    } else if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ ||
-               gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ) {
+    } else if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ) {
         RunGmm2Generic<CombineMode, GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, true,
                        false, Gmm1TileM, TopkWeightsPrefetch, IsShared, IsGmm1Interleaved, IsWaveFlagGrained,
                        NotifyCombineTileReady>(problemShape, gmmAddrInfo, runtimeState.startBlockIdx,
@@ -1138,9 +1132,8 @@ __aicore__ inline void RunWaveCombineStage(const MoeStageCommonConfig& common, c
                                      ? remainingTokenNum
                                      : WAVE_COMBINE_META_INFO_TOKEN_CAPACITY;
         PreloadWaveCombineMetaInfo(
-            params, scratch,
-            static_cast<uint64_t>(state.globalTokenStartIndex) + currentCoreTokenRange.start + processedTokenNum,
-            chunkTokenNum, 0U);
+            params, scratch, ExpertStorageRow(state, currentCoreTokenRange.start + processedTokenNum), chunkTokenNum,
+            0U);
         CombineWaveTokenRange<CombineMode>(common, bufferConfig, scratch, params, gmmAddrInfo.gmm2OutGlobal,
                                            currentCoreTokenRange.start + processedTokenNum, chunkTokenNum, 0U,
                                            rowSequence);
@@ -1195,17 +1188,18 @@ __aicore__ inline void RunTokenCombineSlice(const MoeStageCommonConfig& common, 
         return;
     }
     uint64_t globalRowStart = static_cast<uint64_t>(state.globalTokenStartIndex) + rowStart;
+    uint64_t storageRowStart = ExpertStorageRow(state, rowStart);
     WorkRange owned = GetWaveCombineOwnedRange(job, rowCount, globalRowStart);
     if (owned.count == 0U) {
         return;
     }
-    // 按实际单卡 BS 选择，不能用专家 slice 行数：Prefill 恢复两槽以限制并发搬运，Decode 保留六槽。
-    // AIV1 任务不抢占；Dispatch/Combine 均排空后才交还 UB 和事件 0..5。
-    auto buffers = common.tokenNum <= W4A8_SMALL_BATCH_MAX_TOKENS
+    // The linear GELU path can use six rows below the persistent LUT. Both
+    // Dispatch and Combine drain before yielding their UB and events 0..5.
+    auto buffers = MteTokenCombineRowBufferCount(*params.tilingData, InputReadyChecked) == WAVE_COMBINE_MAX_ROW_BUFFER_COUNT
                        ? InitWaveCombineBuffers<COMBINE_NO_QUANT>(common, scratch)
-                       : InitWaveCombineBuffers<COMBINE_NO_QUANT, false, 2U>(common, scratch);
+                       : InitWaveCombineBuffers<COMBINE_NO_QUANT, false, WAVE_COMBINE_PREFILL_ROW_BUFFER_COUNT>(common, scratch);
     GM_ADDR sliceOutput =
-        params.workspaceInfo.gmm2MmadResPtr + globalRowStart * common.tokenHiddenDim * sizeof(bfloat16_t);
+        params.workspaceInfo.gmm2MmadResPtr + storageRowStart * common.tokenHiddenDim * sizeof(bfloat16_t);
     uint32_t rowSequence = 0U;
     timer.SetSlice(state.expertIdx, rowStart, rowCount);
     for (uint32_t done = 0U; done < owned.count;) {
@@ -1220,7 +1214,7 @@ __aicore__ inline void RunTokenCombineSlice(const MoeStageCommonConfig& common, 
                                        static_cast<int32_t>(GetTokenCombineProducerCount(common, job, rowCount)));
             }
         }
-        PreloadWaveCombineMetaInfo(params, scratch, globalRowStart + owned.start + done, count, 0U);
+        PreloadWaveCombineMetaInfo(params, scratch, storageRowStart + owned.start + done, count, 0U);
         CombineWaveTokenRange<COMBINE_NO_QUANT>(common, buffers, scratch, params, sliceOutput, owned.start + done,
                                                 count, 0U, rowSequence);
         // 发送完成才结束计时和复用 metadata/UB；不增加全核或全卡同步。

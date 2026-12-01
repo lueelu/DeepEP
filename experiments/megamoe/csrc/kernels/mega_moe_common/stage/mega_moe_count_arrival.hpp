@@ -3,9 +3,10 @@
 #ifndef MEGA_MOE_COUNT_ARRIVAL_H
 #define MEGA_MOE_COUNT_ARRIVAL_H
 
+#include "kernels/mega_moe_common/implementation_namespace.hpp"
 #include "kernel_operator.h"
 
-namespace MegaMoeImpl {
+namespace DEEPEP_MEGAMOE_IMPL_NAMESPACE {
 
 // Gather the source-major wire table into the expert-major prefix input.
 // Every count includes its own epoch; padded experts must never participate.
@@ -52,5 +53,5 @@ __simd_vf__ inline void CheckTransposeExpertCountsVF(__ubuf__ uint32_t* sourceCo
     AscendC::Reg::StoreUnAlignPost(staleCount, statusStore, 0);
 }
 
-}  // namespace MegaMoeImpl
+}  // namespace DEEPEP_MEGAMOE_IMPL_NAMESPACE
 #endif

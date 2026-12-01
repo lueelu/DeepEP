@@ -4,6 +4,7 @@
 #ifndef MEGA_MOE_PEER_ROWS_H
 #define MEGA_MOE_PEER_ROWS_H
 
+#include "kernels/mega_moe_common/implementation_namespace.hpp"
 #include <cstdint>
 
 // Prefill 独立副本默认启用。改为 0 并重编 kernel 可对照原来的逐 slice 扫描路径。
@@ -12,7 +13,7 @@
 #define MEGAMOE_PREFILL_PEER_FAST_PATH 1
 #endif
 
-namespace MegaMoeImpl {
+namespace DEEPEP_MEGAMOE_IMPL_NAMESPACE {
 
 // 按卡内序号交错不同机器，先远端后本机；完整 peer 段仍连续落位，不新增 owner/ready 协议。
 // 同一专家的所有 slice 必须使用同一排列，否则 cut 余数会导致源行重复或遗漏。
@@ -199,6 +200,6 @@ __aicore__ inline uint32_t TakePeerRowPrefix(uint32_t count, PeerRowCut& cut)
     return rows;
 }
 
-}  // namespace MegaMoeImpl
+}  // namespace DEEPEP_MEGAMOE_IMPL_NAMESPACE
 
 #endif  // MEGA_MOE_PEER_ROWS_H

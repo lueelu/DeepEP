@@ -7,8 +7,10 @@ Finite test data only. BF16/GMM output rounding and MXFP8 intermediate rounding
 are modeled; this is not a bitwise emulator of Cube accumulation or exp.
 """
 
+import math
+
 import numpy as np
-from .numerics import normalize_clamp
+from .numerics import normalize_clamp, validate_mma_type
 
 FP4 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=np.float32)
 _code = np.arange(127)
@@ -42,6 +44,15 @@ def fp8_encode(x):
     return code | (np.signbit(x).astype(np.uint8) << 7)
 
 
+def gelu(x):
+    """FP32 standard GELU using erf, never the tanh GELU approximation."""
+    x = np.asarray(x, dtype=np.float32)
+    erf = np.fromiter(
+        (math.erf(float(value) / math.sqrt(2.0)) for value in x.flat), dtype=np.float64, count=x.size
+    ).reshape(x.shape)
+    return (0.5 * x * (1.0 + erf)).astype(np.float32)
+
+
 def quantize_input(x):
     """ComputeMaxExp/ComputeScale: floor(log2(block_amax))-8, block size 32."""
     x = bf16(x)
@@ -60,50 +71,93 @@ def dequantize_input(codes, scales):
     return fp8_decode(codes) * np.repeat(scale, 32, axis=-1)
 
 
-def unpack_weight(pair):
-    packed, scales = pair
-    packed = np.asarray(packed, dtype=np.uint8)
-    values = np.empty((*packed.shape[:-1], packed.shape[-1] * 2), dtype=np.float32)
-    values[..., ::2], values[..., 1::2] = FP4[packed & 15], FP4[packed >> 4]
+def quantize_activation(x, mma_type="fp8xfp4"):
+    """Quantize logical values to the public activation's MX32/E8M0 storage pair."""
+    validate_mma_type(mma_type)
+    return quantize_input(x)
+
+
+def dequantize_activation(codes, scales, mma_type="fp8xfp4"):
+    validate_mma_type(mma_type)
+    return dequantize_input(codes, scales)
+
+
+def unpack_weight(pair, mma_type="fp8xfp4"):
+    validate_mma_type(mma_type)
+    data, scales = pair
+    data = np.asarray(data, dtype=np.uint8)
+    if mma_type == "fp8xfp8":
+        values = fp8_decode(data)
+    else:
+        values = np.empty((*data.shape[:-1], data.shape[-1] * 2), dtype=np.float32)
+        values[..., ::2], values[..., 1::2] = FP4[data & 15], FP4[data >> 4]
     shape = (*values.shape[:-1], values.shape[-1] // 32)
     scale = np.exp2(np.asarray(scales, dtype=np.int16).reshape(shape) - 127).astype(np.float32)
     return values * np.repeat(scale, 32, axis=-1)
 
 
-def make_weights(experts, hidden, intermediate, seed):
-    """Generate packed FP4 and non-uniform E8M0 scales; never quantize weights on the hot path."""
+def make_weights(experts, hidden, intermediate, seed, activation="swiglu", mma_type="fp8xfp4"):
+    """Generate finite E4M3 or packed E2M1 weights with non-uniform E8M0 scales."""
+    if activation not in ("swiglu", "gelu"):
+        raise ValueError("activation must be 'swiglu' or 'gelu'")
+    validate_mma_type(mma_type)
+    fp8_weights = mma_type == "fp8xfp8"
     rng = np.random.default_rng(seed)
     result = []
-    for n, k in ((2 * intermediate, hidden), (hidden, intermediate)):
-        packed = rng.integers(0, 256, (experts, n, k // 2), dtype=np.uint8)
-        exponent = int(np.floor(-0.5 * np.log2(k))) - 2
+    for n, k in (((2 if activation == "swiglu" else 1) * intermediate, hidden), (hidden, intermediate)):
+        data = rng.integers(0, 256, (experts, n, k if fp8_weights else k // 2), dtype=np.uint8)
+        if fp8_weights:
+            # Replace the two E4M3 NaN codes with signed finite maxima. Work
+            # one expert at a time to bound the mask's memory at large E.
+            for expert in data:
+                expert[(expert & 127) == 127] ^= 1
+        # Match the fixture's approximate weight RMS between E2M1 and E4M3.
+        exponent = int(np.floor(-0.5 * np.log2(k))) - (7 if fp8_weights else 2)
         scales = rng.integers(127 + exponent - 1, 127 + exponent + 2, (experts, n, k // 64, 2), dtype=np.uint8)
-        result.append((packed, scales))
+        result.append((data, scales))
     return tuple(result)
 
 
-def expert_forward(x, w1, w2, activation_clamp=None, route_weights=None):
+def expert_forward(x, w1, w2, activation_clamp=None, route_weights=None, activation="swiglu", mma_type="fp8xfp4"):
     first = bf16(x @ w1.T)
-    gate, up = np.split(first, 2, axis=-1)
-    limit = normalize_clamp(activation_clamp)
-    gate = np.minimum(gate, limit)
-    up = np.clip(up, -limit, limit)
-    activated = gate / (1 + np.exp(np.clip(-gate, -80, 80))) * up
+    if activation == "gelu":
+        if activation_clamp is not None:
+            raise ValueError("activation_clamp is only defined for SwiGLU")
+        activated = gelu(first)
+    elif activation == "swiglu":
+        gate, up = np.split(first, 2, axis=-1)
+        limit = normalize_clamp(activation_clamp)
+        gate = np.minimum(gate, limit)
+        up = np.clip(up, -limit, limit)
+        activated = gate / (1 + np.exp(np.clip(-gate, -80, 80))) * up
+    else:
+        raise ValueError("activation must be 'swiglu' or 'gelu'")
     if route_weights is not None:
         activated = activated * np.asarray(route_weights, dtype=np.float32)[:, None]
     activated = bf16(activated)
-    quantized = dequantize_input(*quantize_input(activated))
+    quantized = dequantize_activation(*quantize_activation(activated, mma_type), mma_type)
     return bf16(quantized @ w2.T)
 
 
-def local_reference(x, indices, weights, l1, l2, first_expert):
+def local_reference(x, indices, weights, l1, l2, first_expert, activation="swiglu", mma_type="fp8xfp4", topk_weights_type=0):
     """One rank's contribution to one source rank. l1/l2 contain local experts only."""
+    validate_mma_type(mma_type)
     result = np.zeros_like(x, dtype=np.float32)
+    early_weights = topk_weights_type == 1
     for local in range(len(l1)):
         token, slot = np.where(indices == first_expert + local)
         if token.size:
-            contribution = expert_forward(x[token], l1[local], l2[local])
-            np.add.at(result, token, contribution * weights[token, slot, None])
+            contribution = expert_forward(
+                x[token],
+                l1[local],
+                l2[local],
+                route_weights=weights[token, slot] if early_weights else None,
+                activation=activation,
+                mma_type=mma_type,
+            )
+            if not early_weights:
+                contribution = contribution * weights[token, slot, None]
+            np.add.at(result, token, contribution)
     return result
 
 

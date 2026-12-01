@@ -1,0 +1,69 @@
+{
+  "_comments": {
+    "启动命令": "在B05的仓库根目录运行 python3 experiments/megamoe/scripts/run_megamoe.py --run-config experiments/megamoe/scripts/configs/950pod_target.json",
+    "plan": "可在 JSON 外层加 plan: true，仅打印执行计划。正式启动时设为 false 或删除该字段。",
+    "可选值": {
+      "machine": ["950pod"],
+      "backend": ["mte"],
+      "mode": ["accuracy", "perf"],
+      "precision": ["a8w4", "a8w8", "all"],
+      "ep_size": [8, 16, 32],
+      "config.model.activation": ["gelu", "swiglu"],
+      "routing": ["balanced", "skewed", "random", "random-balanced"],
+      "config.model.topk_weights_type": [0, 1],
+      "按 ep_size 选择 node_rank": {
+        "8": [0],
+        "16": [0, 1],
+        "32": [0, 1, 2, 3]
+      }
+    },
+    "schema_version / config.schema_version": "运行配置和内嵌模型配置的格式版本，均为 1。",
+    "machine / ep_size / node_rank": "950POD 默认在 B05 使用 8 卡。EP16 或 EP32 分别使用 2 台或 4 台，每台 8 卡，node_rank 从 0 开始。多机填写相同的 master_addr 和 output_dir。",
+    "backend": "950POD 使用 MTE，省略时采用 mte。",
+    "mode": "accuracy 执行精度测试。多机可先在各节点设 golden_only: true，全部准备完后改为 skip_golden: true 再同时启动。perf 直接运行计时与 profiler。",
+    "precision / config.model.mma_type": "a8w4 为 FP8 激活配 FP4 权重，a8w8 为 FP8 激活配 FP8 权重。all 枚举本轮支持的精度。脚本根据外层 precision 设置每轮的 mma_type。",
+    "master_addr / master_port / shmem_port": "B05 主地址、torchrun 端口和 SHMEM 引导端口。两个端口应不同。",
+    "python / cann_env": "安装了 MegaMoE wheel 的 Python 路径和加载 CANN 环境的脚本路径，预设指向 B05 环境。",
+    "config.bs_values": "每卡 token 数，填一个值，例如 [39280]。",
+    "config.model.hidden / intermediate_hidden": "输入和输出隐藏维度、激活后的专家中间维度。GMM2 K/N 为 intermediate_hidden/hidden。",
+    "config.model.num_experts / num_topk / num_shared_experts": "全局路由专家数、每个 token 选择的专家数、共享专家数。路由专家数应能被 EP 整除，TopK 范围为 1–32。",
+    "config.model.activation / topk_weights_type": "950POD 默认使用 gelu 和 1，在激活后、量化前乘路由权重。也可设 swiglu 和 0，在 Finalize 加权，此时 GMM1 输出宽度为两倍 intermediate_hidden。",
+    "config.warmup / iters / seed": "预热次数、测量迭代次数和数据生成随机种子。",
+    "config.alignment": "性能采集时用于起跑对齐的 Exp 前缀。rows 和 cols 控制矩阵尺寸，repeats 控制执行次数。",
+    "routing": "生成路由索引的分布。支持 balanced、skewed、random、random-balanced。",
+    "check_tokens / golden_workers / dual_reference": "精度测试使用的每卡抽样 token 数（0 为全量）、CPU Golden 并行进程数，以及是否增加 NPU 级联参考比对。"
+  },
+  "schema_version": 1,
+  "machine": "950pod",
+  "mode": "accuracy",
+  "precision": "a8w4",
+  "ep_size": 8,
+  "node_rank": 0,
+  "master_addr": "177.22.21.1",
+  "master_port": 29181,
+  "shmem_port": 29180,
+  "python": "/opt/miniconda3/envs/lsx/bin/python",
+  "cann_env": "/home/cann/b112/cann-9.2.0/set_env.sh",
+  "config": {
+    "schema_version": 1,
+    "model": {
+      "hidden": 4096,
+      "intermediate_hidden": 1536,
+      "num_experts": 800,
+      "num_topk": 25,
+      "num_shared_experts": 0,
+      "activation": "gelu",
+      "mma_type": "fp8xfp4",
+      "topk_weights_type": 1
+    },
+    "bs_values": [39280],
+    "alignment": {"rows": 1024, "cols": 1024, "repeats": 1},
+    "warmup": 1,
+    "iters": 3,
+    "seed": 1234
+  },
+  "routing": "balanced",
+  "check_tokens": 0,
+  "golden_workers": 2,
+  "dual_reference": false
+}

@@ -14,6 +14,8 @@
 #include "mega_moe_wave_a8w4.hpp"
 #endif
 
+#include "gelu_lut_init.hpp"
+
 using namespace AscendC;
 
 // Explicit types replace asc_opc dtype/format/tiling-key specialisation.
@@ -52,7 +54,7 @@ __schedmode__(1) __global__
 #endif
 }
 
-extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
+extern "C" __attribute__((visibility("default"))) void mega_moe_fp8_input_kernel_do(
     uint32_t block_dim, uint32_t ub_bytes, void* stream, bool is_a8w4, uint8_t* context, uint8_t* x, uint8_t* x_scales,
     uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1, uint8_t* weight2, uint8_t* weight_scales1,
     uint8_t* weight_scales2, uint8_t* shared_weight1, uint8_t* shared_weight2, uint8_t* shared_weight_scales1,
@@ -63,7 +65,8 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
     static_assert(sizeof(MegaMoeTilingData) == 224, "MegaMoE tiling ABI changed");
     if (tiling.topkWeightsPrefetch) {
     // 按本次实际 BS 编译期特化；不改变 wave 预算、Dispatch/Combine 或共享专家策略。
-    if (is_a8w4 && tiling.bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
+    if (is_a8w4 && tiling.actMode != static_cast<uint8_t>(MegaMoeImpl::MegaMoeActMode::GELU) &&
+        tiling.bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
         mega_moe_kernel<true, true, true><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
@@ -81,7 +84,8 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
     }
     } else {
     // 按本次实际 BS 编译期特化；不改变 wave 预算、Dispatch/Combine 或共享专家策略。
-    if (is_a8w4 && tiling.bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
+    if (is_a8w4 && tiling.actMode != static_cast<uint8_t>(MegaMoeImpl::MegaMoeActMode::GELU) &&
+        tiling.bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
         mega_moe_kernel<true, true><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,

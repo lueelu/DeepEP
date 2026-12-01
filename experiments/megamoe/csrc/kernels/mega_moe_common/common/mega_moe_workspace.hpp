@@ -12,15 +12,111 @@
 // peermem 窗口的布局与尺寸（含 HOST_DEVICE / GM_ADDR 宏与基础 include）。
 #include "kernels/mega_moe_common/implementation_namespace.hpp"
 #include "kernels/mega_moe_common/common/mega_moe_peermem.hpp"
+#include "kernels/mega_moe_common/common/mega_moe_wave_window.hpp"
 
 namespace DEEPEP_MEGAMOE_IMPL_NAMESPACE {
+
+HOST_DEVICE bool MteA8W4LinearStorageEligible(const MegaMoeTilingData& tilingData)
+{
+    if (tilingData.topoType != TOPO_TYPE_MTE || tilingData.epWorldSize != 32U || tilingData.topK > 8U ||
+        tilingData.groupedMatmulMode != GROUPED_MATMUL_MODE_A8W4 ||
+        tilingData.combineQuantMode != COMBINE_NO_QUANT || tilingData.topkWeightsPrefetch != 0U ||
+        tilingData.actMode != static_cast<uint8_t>(MegaMoeActMode::SWIGLU)) {
+        return false;
+    }
+
+    // Original EP32 SwiGLU keeps logical rows resident so AIV1 can run
+    // Dispatch, activation and Combine independently. Bound the per-row
+    // allocation and retain the three-slot layout for high-fan-out workloads.
+    constexpr uint64_t linearStorageBudgetBytes = 32ULL << 30;
+    const uint64_t input = tilingData.h;
+    const uint64_t activation = tilingData.hiddenDim / ACTIVATION_N_HALF;
+    const uint64_t scale = (input + activation) / MXFP_SCALE_GROUP_NUM;
+    const uint64_t bytesPerRow = input + activation + scale + 32U + 2U * (tilingData.hiddenDim + input);
+    return static_cast<uint64_t>(tilingData.maxOutputSize) * bytesPerRow <= linearStorageBudgetBytes;
+}
+
+HOST_DEVICE uint32_t MteWorkspaceWindowSlots(const MegaMoeTilingData& tilingData)
+{
+    const bool unsupported = tilingData.topoType != TOPO_TYPE_MTE || tilingData.combineQuantMode != COMBINE_NO_QUANT;
+    return WaveWindowSlotCount(!unsupported && !MteA8W4LinearStorageEligible(tilingData),
+                               tilingData.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4);
+}
+
+HOST_DEVICE bool MteGeluLinearWindowEligible(const MegaMoeTilingData& tilingData)
+{
+    const bool supportedWindow = (tilingData.epWorldSize == 32U && tilingData.bs <= 2048U) ||
+        (tilingData.epWorldSize == 16U && tilingData.bs <= W4A8_SMALL_BATCH_MAX_TOKENS);
+    return supportedWindow && tilingData.topoType == TOPO_TYPE_MTE &&
+        tilingData.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && tilingData.combineQuantMode == COMBINE_NO_QUANT &&
+        tilingData.sharedExpertNum == 0U && tilingData.topkWeightsPrefetch == 1U &&
+        tilingData.actMode == static_cast<uint8_t>(MegaMoeActMode::GELU);
+}
+
+HOST_DEVICE uint64_t MteWorkspaceRowCapacity(const MegaMoeTilingData& tilingData)
+{
+    const auto ringRows = WaveWindowRowCapacity(tilingData.maxOutputSize, tilingData.mGroupsPerWave,
+                                                MteWorkspaceWindowSlots(tilingData));
+    // Balanced GELU windows can use linear storage and independent AIV1 scheduling.
+    // The actual receive count still selects the original ring under skew.
+    if (!MteGeluLinearWindowEligible(tilingData)) {
+        return ringRows;
+    }
+    const auto balancedRows = static_cast<uint64_t>(tilingData.bs) * tilingData.topK;
+    const auto linearRows = balancedRows < tilingData.maxOutputSize ? balancedRows : tilingData.maxOutputSize;
+    return linearRows > ringRows ? linearRows : ringRows;
+}
+
+HOST_DEVICE bool MteWorkspaceWindowed(const MegaMoeTilingData& tilingData)
+{
+    return MteWorkspaceRowCapacity(tilingData) < tilingData.maxOutputSize;
+}
+
+HOST_DEVICE WaveRowMapping MteWaveRowMapping(const MegaMoeTilingData& tilingData, uint64_t waveId,
+                                                    uint64_t logicalStart)
+{
+    return MakeWaveRowMapping(tilingData.maxOutputSize, MteWorkspaceRowCapacity(tilingData),
+                              tilingData.mGroupsPerWave, MteWorkspaceWindowSlots(tilingData), waveId, logicalStart);
+}
 
 constexpr int64_t EXCEPTION_DUMP_REGION_SIZE = 60 * 1024LL;  // 异常dump区
 constexpr int64_t SIZE_INT_8 = 1U;
 constexpr int64_t SIZE_INT_32 = 4U;
 constexpr int64_t SIZE_BF_16 = 2U;
 
+HOST_DEVICE uint32_t MteTokenCombineRowBufferCount(const MegaMoeTilingData& t, bool linear)
+{
+    if (t.bs <= W4A8_SMALL_BATCH_MAX_TOKENS) {
+        return WAVE_COMBINE_MAX_ROW_BUFFER_COUNT;
+    }
+    const auto rowBytes = Ops::Base::CeilAlign(uint64_t{t.h} * 2U, uint64_t{32});
+    const auto ringEnd = WAVE_COMBINE_UB_BASE + WAVE_COMBINE_MAX_ROW_BUFFER_COUNT * rowBytes;
+    return linear && MteGeluLinearWindowEligible(t) && ringEnd <= MTE_GELU_LUT_UB_BEGIN
+        ? WAVE_COMBINE_MAX_ROW_BUFFER_COUNT : WAVE_COMBINE_PREFILL_ROW_BUFFER_COUNT;
+}
+
+// The table is loaded after quant/route/reset, and expires before Unpermute. Only the
+// Dispatch rings, no-quant Combine and the M128 GELU epilogue reuse AIV1 UB in its lifetime.
+HOST_DEVICE bool MteGeluLutFits(const MegaMoeTilingData& t, uint32_t ubBytes)
+{
+    if (t.topoType != TOPO_TYPE_MTE || t.groupedMatmulMode != GROUPED_MATMUL_MODE_A8W4 ||
+        t.combineQuantMode != COMBINE_NO_QUANT || t.sharedExpertNum != 0 || t.topkWeightsPrefetch != 1 ||
+        t.actMode != static_cast<uint8_t>(MegaMoeActMode::GELU)) return false;
+    const auto& d = t.dispatchBufferConfig;
+    const uint64_t prefix = Ops::Base::CeilAlign(uint64_t{t.epWorldSize} * t.moeExpertPerRank * 4, uint64_t{32});
+    const uint64_t indices = Ops::Base::CeilAlign(static_cast<uint64_t>(d.routeItemsPerBatch) * 4, uint64_t{32});
+    const uint64_t counts = Ops::Base::CeilAlign(uint64_t{t.moeExpertPerRank} * 4, uint64_t{32});
+    const uint64_t dispatchEnd = prefix + indices + counts + static_cast<uint64_t>(d.bufferCount) *
+        (static_cast<uint64_t>(d.copyBufferBytes) + INT32_PER_256B * sizeof(int32_t));
+    const uint32_t slots = MteTokenCombineRowBufferCount(t, true);
+    const uint64_t combineEnd = WAVE_COMBINE_UB_BASE + slots * Ops::Base::CeilAlign(uint64_t{t.h} * 2, uint64_t{32});
+    constexpr uint64_t metadataEnd = META_INFO_TENSOR_ADDR + WAVE_COMBINE_META_INFO_TOKEN_CAPACITY *
+                                      META_INFO_SIZE * sizeof(int32_t);
+    return dispatchEnd <= MTE_GELU_LUT_UB_BEGIN && combineEnd <= MTE_GELU_LUT_UB_BEGIN && metadataEnd <= ubBytes;
+}
+
 struct WorkspaceInfo {
+    GM_ADDR geluLutPtr{nullptr};
     GM_ADDR dispatchRevDataPtr;
     GM_ADDR dispatchRevScalePtr;
     GM_ADDR dispatchRevWeightsPtr{nullptr};
@@ -72,16 +168,19 @@ struct WorkspaceInfo {
 private:
     HOST_DEVICE void InitializeWorkspaceLayout(GM_ADDR base, const MegaMoeTilingData* tilingData, uint32_t serverNum)
     {
-        workspaceSize = 0;
-        dispatchRevDataPtr = base;
-        workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->maxOutputSize * tilingData->h, ALIGN_512);
+        geluLutPtr = tilingData->geluLutWords ? base : nullptr;
+        workspaceSize = Ops::Base::CeilAlign(static_cast<int64_t>(tilingData->geluLutWords) * SIZE_INT_32, ALIGN_512);
+        const int64_t rowCapacity = static_cast<int64_t>(MteWorkspaceRowCapacity(*tilingData));
+        dispatchRevDataPtr = base + workspaceSize;
+        workspaceSize += Ops::Base::CeilAlign(
+            SIZE_INT_8 * rowCapacity * tilingData->h, ALIGN_512);
         dispatchRevScalePtr = base + workspaceSize;
 
         int64_t dispatchScaleElementsPerToken =
             Ops::Base::CeilDiv(static_cast<int64_t>(tilingData->h), static_cast<int64_t>(MXFP_DIVISOR_SIZE)) *
             MXFP_MULTI_BASE_SIZE;
         workspaceSize +=
-            Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->maxOutputSize * dispatchScaleElementsPerToken, ALIGN_512);
+            Ops::Base::CeilAlign(SIZE_INT_8 * rowCapacity * dispatchScaleElementsPerToken, ALIGN_512);
 
         if (tilingData->topkWeightsPrefetch == 1 && tilingData->topoType == TOPO_TYPE_URMA) {
             dispatchRevWeightsPtr = base + workspaceSize;
@@ -92,12 +191,13 @@ private:
         }
 
         activationQuantDataPtr = base + workspaceSize;
-        workspaceSize += Ops::Base::CeilAlign(
-            SIZE_INT_8 * tilingData->maxOutputSize * tilingData->hiddenDim / ACTIVATION_N_HALF, ALIGN_512);
+        workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * rowCapacity * tilingData->hiddenDim /
+                                                  ActivationFactor(tilingData->actMode),
+                                              ALIGN_512);
 
         activationQuantScalePtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(
-            SIZE_INT_8 * tilingData->maxOutputSize * tilingData->hiddenDim / ACTIVATION_N_HALF / MXFP_SCALE_GROUP_NUM,
+            SIZE_INT_8 * rowCapacity * tilingData->hiddenDim / ActivationFactor(tilingData->actMode) / MXFP_SCALE_GROUP_NUM,
             ALIGN_512);
 
         expertRevTokenNumsPtr = base + workspaceSize;
@@ -112,7 +212,7 @@ private:
         workspaceSize += Ops::Base::CeilAlign(expertCountWorkspaceBytes, ALIGN_512);
 
         metaInfoPtr = base + workspaceSize;
-        workspaceSize += Ops::Base::CeilAlign(tilingData->maxOutputSize * ALIGN_32, ALIGN_512);
+        workspaceSize += Ops::Base::CeilAlign(rowCapacity * ALIGN_32, ALIGN_512);
 
         // 以下三组 flag 仅由 MoE 专家使用；共享专家路径不使用这些 flag。
         const bool useMteWaveCombine = tilingData->topoType == TOPO_TYPE_MTE;
@@ -139,9 +239,7 @@ private:
         // 每个 AIC 的就绪序列与前面的 flag 连续存放，使 ResetFlagList 能用同一次 MTE reset 清理；
         // 每个序列独占一个 64B cache line。
         // W4 GMM1 activation 始终使用该序号；采用 tile Combine 的非量化路径也复用它。
-        bool isW4Mode = tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 ||
-                        tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ||
-                        tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ;
+        const bool isW4Mode = tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4;
         if (isW4Mode || (tilingData->topoType == TOPO_TYPE_MTE && tilingData->combineQuantMode == COMBINE_NO_QUANT)) {
             flagGmmToEpiloguePtr = base + workspaceSize;
             workspaceSize += static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE * SIZE_INT_32;
@@ -191,18 +289,14 @@ private:
         flagResetElementCount = (workspaceSize - flagRegionBeginOffset) / SIZE_INT_32;
 
         // A8W4 / Combine 量化路径的条件 workspace 分配。
-        // 以下条件分配与 mega_moe.h 编译期守卫 (ENABLE_A8W4 / ENABLE_A4W4 / CombineQuantMode) 一致，
+        // 以下条件分配与 mega_moe.h 编译期守卫 (ENABLE_A8W4 / CombineQuantMode) 一致，
         // 由 TilingKey 保证同步。
         // W4 Wave-ahead Dispatch 与 layered A8W4 都会跨 Activation 保留 cumsum；Activation 会覆盖对应 UB，
         // 因此需要逐物理 block 的 GM 备份。A8W8 的 cumsum 常驻 AIV1 UB 并按 wave 连续推进，不需要该备份。
         cumsumInfoPtr = nullptr;
         gmm1MmadResPtr = nullptr;
         gmm2MmadResPtr = nullptr;
-        bool activationOverwritesDispatchCumsum =
-            tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 ||
-            (tilingData->topoType == TOPO_TYPE_MTE && (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ||
-                                                       tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ));
-        if (activationOverwritesDispatchCumsum) {
+        if (isW4Mode) {
             // cumsumInfo：逐核备份 cumsum 状态，每核 moeExpertPerRank × epWorldSize 个 int32。
             cumsumInfoPtr = base + workspaceSize;
             workspaceSize += Ops::Base::CeilAlign(static_cast<int64_t>(SIZE_INT_32 * tilingData->moeExpertPerRank *
@@ -211,26 +305,22 @@ private:
                              tilingData->aicNum;
         }
         if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 || tilingData->topkWeightsPrefetch == 1) {
-            // gmm1MmadRes：GMM1 matmul 输出，布局为 maxOutputSize × hiddenDim 个 BF16。
+            // gmm1MmadRes：GMM1 matmul 输出，布局为 rowCapacity × hiddenDim 个 BF16。
             gmm1MmadResPtr = base + workspaceSize;
-            workspaceSize += SIZE_BF_16 * tilingData->maxOutputSize * tilingData->hiddenDim;
+            workspaceSize += SIZE_BF_16 * rowCapacity * tilingData->hiddenDim;
         }
-        // gmm2MmadRes：GMM2 matmul 输出，布局为 maxOutputSize × h 个 BF16；
-        // A8W4 GMM1、A4W4 混合路径、A4W4_NZ 和 Combine 量化路径需要该区域。
+        // gmm2MmadRes：GMM2 matmul 输出，布局为 rowCapacity × h 个 BF16；
+        // A8W4 GMM1 和 Combine 量化路径需要该区域。
         if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 ||
-            tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ||
-            tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ ||
             tilingData->combineQuantMode != COMBINE_NO_QUANT || tilingData->topoType == TOPO_TYPE_URMA ||
             useMteWaveCombine) {
             if (useMteWaveCombine) {
                 workspaceSize = Ops::Base::CeilAlign(workspaceSize, static_cast<int64_t>(ALIGN_512));
             }
             gmm2MmadResPtr = base + workspaceSize;
-            // MTE wave 路径为每个 MoE token 行分配独立的 [H] BF16
-            // 区域，生命周期覆盖整个 kernel。它不是 batch 或 ring slot，
-            // 因此 AIC 推进游标前不需要等待 consumer ACK。
-            int64_t gmm2OutputBytes = static_cast<int64_t>(SIZE_BF_16) *
-                                      static_cast<int64_t>(tilingData->maxOutputSize) *
+            // MTE wave 路径只保留在途 wave；复用前由全角色 wave 屏障保证
+            // 上一个同槽 wave 的 GMM2/Combine 已排空。
+            int64_t gmm2OutputBytes = static_cast<int64_t>(SIZE_BF_16) * rowCapacity *
                                       static_cast<int64_t>(tilingData->h);
             workspaceSize += useMteWaveCombine ? Ops::Base::CeilAlign(gmm2OutputBytes, static_cast<int64_t>(ALIGN_512))
                                                : gmm2OutputBytes;
@@ -301,12 +391,12 @@ private:
             // sharedExpertActivationData：SwiGLU 量化输出 [sharedExpertNum × bs × hiddenDim / 2] FP8。
             sharedExpertActivationDataPtr = base + workspaceSize;
             workspaceSize += Ops::Base::CeilAlign(
-                SIZE_INT_8 * tilingData->bs * tilingData->sharedExpertNum * tilingData->hiddenDim / ACTIVATION_N_HALF,
+                SIZE_INT_8 * tilingData->bs * tilingData->sharedExpertNum * tilingData->hiddenDim / ActivationFactor(tilingData->actMode),
                 ALIGN_512);
             // sharedExpertActivationScale：SwiGLU scale [sharedExpertNum × bs × hiddenDim / 2 / 32]。
             sharedExpertActivationScalePtr = base + workspaceSize;
             workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->bs * tilingData->sharedExpertNum *
-                                                      tilingData->hiddenDim / ACTIVATION_N_HALF / MXFP_SCALE_GROUP_NUM,
+                                                      tilingData->hiddenDim / ActivationFactor(tilingData->actMode) / MXFP_SCALE_GROUP_NUM,
                                                   ALIGN_512);
         }
     }
