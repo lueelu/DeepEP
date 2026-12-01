@@ -367,6 +367,7 @@ def transform_weights_for_mega_moe(
     Scales accept packed int16 [..., N, K/64], E8M0 [..., N, K/64, 2], or packed
     int32 [..., N, K/128].
     """
+    import torch
     from .weights import _expert_group, prepare_weights_for_mega_moe
 
     if activation != "swiglu":
