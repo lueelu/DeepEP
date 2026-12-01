@@ -4,9 +4,10 @@
 #ifndef MEGA_MOE_ROUTE_COMPACT_H
 #define MEGA_MOE_ROUTE_COMPACT_H
 
+#include "kernels/mega_moe_common/implementation_namespace.hpp"
 #include "kernel_operator.h"
 
-namespace MegaMoeImpl {
+namespace DEEPEP_MEGAMOE_IMPL_NAMESPACE {
 
 // One VF builds every owned expert's stable compact route. The caller supplies
 // a separate, 32B-aligned route slice per expert and enough capacity for one
@@ -65,6 +66,6 @@ __simd_vf__ inline void RelayCompactRoutesVF(__ubuf__ int32_t* topkIds, __ubuf__
     }
 }
 
-}  // namespace MegaMoeImpl
+}  // namespace DEEPEP_MEGAMOE_IMPL_NAMESPACE
 
 #endif  // MEGA_MOE_ROUTE_COMPACT_H

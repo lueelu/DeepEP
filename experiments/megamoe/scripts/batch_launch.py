@@ -4,30 +4,36 @@
 """Launch MegaMoE on explicitly configured hosts sharing one checkout."""
 
 import argparse
-from datetime import datetime
 import getpass
 import ipaddress
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import signal
 import subprocess
 import sys
 import time
-import uuid
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from run_directory import create_run_directory  # noqa: E402
+
+sys.path.pop(0)
+
+PRECISIONS = {"fp8xfp4": "a8w4", "fp8xfp8": "a8w8"}
 
 
-def select_hosts(config, ep, master=None):
+def select_hosts(config, ep, master=None, ranks_per_node=8):
     hosts = config["hosts"]
     if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
         raise ValueError("hosts must be a list of IPv4 addresses")
-    if len(hosts) != ep // 8 or len(set(hosts)) != len(hosts):
-        raise ValueError(f"EP{ep} requires exactly {ep // 8} distinct hosts")
+    if ranks_per_node not in (8, 16) or ep % ranks_per_node:
+        raise ValueError("ranks_per_node must be 8 or 16 and divide EP size")
+    if len(hosts) != ep // ranks_per_node or len(set(hosts)) != len(hosts):
+        raise ValueError(f"EP{ep} requires exactly {ep // ranks_per_node} distinct hosts")
     for host in hosts:
         ipaddress.IPv4Address(host)
     master = master or config.get("master") or hosts[0]
@@ -38,15 +44,17 @@ def select_hosts(config, ep, master=None):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ep-size", type=int, choices=(32, 64, 128), default=64)
+    parser.add_argument("--ep-size", type=int, choices=(8, 16, 32, 64, 128), default=64)
+    parser.add_argument("--ranks-per-node", type=int, choices=(8, 16), default=8)
     parser.add_argument("--hosts-file", type=Path, required=True, help="User-owned JSON with hosts and optional master")
     parser.add_argument("--master-ip")
     parser.add_argument("--shared-code", type=Path, default=Path(os.environ.get("SHARED_CODE", ROOT)))
     parser.add_argument("--config", default="deepseek_v4_pro")
     parser.add_argument("--bs-values", default=os.environ.get("BS_VALUES"))
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
-    parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
+    parser.add_argument("--routing", choices=("balanced", "random", "random-balanced", "skewed"), default="balanced")
     parser.add_argument("--mode", choices=("perf", "accuracy"), default="perf")
+    parser.add_argument("--check-tokens", type=int, default=0, help="CPU Golden tokens per rank, 0 checks all")
     parser.add_argument("--no-timer", action="store_true", help="Disable timer collection and parsing")
     timer_parse = parser.add_mutually_exclusive_group()
     timer_parse.add_argument(
@@ -80,6 +88,9 @@ def make_plan(args):
     if not config_path.is_file():
         config_path = root / "experiments/megamoe/python/deep_ep_experimental/megamoe/configs" / (args.config + ".json")
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    mma_type = config["model"].get("mma_type", "fp8xfp4")
+    if mma_type not in PRECISIONS:
+        raise ValueError(f"Unsupported model.mma_type {mma_type!r}; choose fp8xfp4 or fp8xfp8")
     if args.bs_values is not None:
         config["bs_values"] = [int(value) for value in args.bs_values.split(",")]
     batches = config["bs_values"]
@@ -96,30 +107,34 @@ def make_plan(args):
         or args.master_port == args.shmem_port
     ):
         raise ValueError("Master/SHMEM ports must be distinct unprivileged TCP ports")
-    if args.timeout <= 0 or (args.parse_timer and args.no_timer):
-        raise ValueError("Invalid timeout or --parse-timer with --no-timer")
+    if args.timeout <= 0 or args.check_tokens < 0 or (args.parse_timer and args.no_timer):
+        raise ValueError("Invalid timeout, check-tokens or --parse-timer with --no-timer")
     user, auth = os.environ.get("REMOTE_USER", getpass.getuser()), os.environ.get("SSH_AUTH", "key")
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", user) or auth not in {"key", "password"}:
         raise ValueError("Invalid REMOTE_USER or SSH_AUTH (key/password)")
     ssh_port = int(os.environ.get("SSH_PORT", "22"))
     if not 1 <= ssh_port <= 65535:
         raise ValueError("Invalid SSH_PORT")
-    hosts = select_hosts(json.loads(args.hosts_file.read_text(encoding="utf-8")), args.ep_size, args.master_ip)
+    hosts = select_hosts(json.loads(args.hosts_file.read_text(encoding="utf-8")), args.ep_size, args.master_ip, args.ranks_per_node)
     environment = {name: os.environ.get(name, "") for name in ("CONDA_BASE", "CONDA_ENV", "ASCEND_ENV")}
     missing = [name for name, value in environment.items() if not value.strip()]
     if missing:
         raise ValueError("Set remote environment explicitly: " + ", ".join(missing))
     for name in ("CONDA_BASE", "ASCEND_ENV"):
-        if not Path(environment[name]).is_absolute():
+        if not PurePosixPath(environment[name]).is_absolute():
             raise ValueError(f"{name} must be an absolute path on each remote host")
     wheel = str(args.wheel.resolve(strict=True)) if args.wheel else None
     return dict(
         root=str(root),
         hosts=hosts,
+        ranks_per_node=args.ranks_per_node,
+        ep_size=args.ep_size,
+        check_tokens=args.check_tokens,
         config=config,
         input=args.input,
         routing=args.routing,
         mode=args.mode,
+        prepare_only=args.prepare_only,
         timer=not args.no_timer,
         parse_timer=not args.no_timer and args.parse_timer is not False,
         wheel=wheel,
@@ -134,6 +149,16 @@ def make_plan(args):
         conda_env=environment["CONDA_ENV"],
         ascend_env=environment["ASCEND_ENV"],
     )
+
+
+def batch_run_label(plan):
+    model = plan["config"]["model"]
+    precision = PRECISIONS[model.get("mma_type", "fp8xfp4")]
+    mode = "prepare" if plan["prepare_only"] else plan["mode"]
+    activation = model.get("activation", "swiglu")
+    batches = plan["config"]["bs_values"]
+    batch = f"bs{batches[0]}" if len(batches) == 1 else f"bs{min(batches)}-{max(batches)}-n{len(batches)}"
+    return f"batch-ep{plan['ep_size']}-{precision}-{mode}-{activation}-k{model['num_topk']:d}-{batch}"
 
 
 def remote_script(plan, run_dir, rank, stage, bs=None):
@@ -246,11 +271,17 @@ def summarize(run_dir, batches, world):
     lines = []
     for bs in batches:
         path = run_dir / f"bs_{bs}/rank_0/bs_{bs}/profiling.json"
+        urma_path = path.with_name("performance.json")
+        urma = not path.exists() and urma_path.exists()
+        if urma:
+            path = urma_path
         report = json.loads(path.read_text(encoding="utf-8"))
-        mean = report["mean_us"]
+        mean = report["rank_min_mean_us"] if urma else report["mean_us"]
+        metric = "mega_moe_urma_kernel_device_duration_us" if urma else "megamoe_kernel_duration_us"
+        aggregation = "mean_of_per_round_cross_rank_extrema" if urma else "mean_of_per_round_min_rank"
         if (
-            report.get("aggregation") != "mean_of_per_round_min_rank"
-            or report.get("metric") != "megamoe_kernel_duration_us"
+            report.get("aggregation") != aggregation
+            or report.get("metric") != metric
             or not math.isfinite(mean)
             or mean <= 0
             or len(report["per_rank_rounds_us"]) != world
@@ -259,11 +290,13 @@ def summarize(run_dir, batches, world):
         samples = report["per_rank_rounds_us"]
         rounds = report["rounds"]
         recorded_rounds = report.get("recorded_rounds", 0)
+        first_selected = 0 if urma else recorded_rounds // 2
+        selection = "all_formal_rounds" if urma else "tail_half_ceil"
         if (
-            report.get("iteration_selection") != "tail_half_ceil"
+            report.get("iteration_selection") != selection
             or recorded_rounds < 1
-            or rounds != (recorded_rounds + 1) // 2
-            or report.get("first_selected_iteration") != recorded_rounds // 2
+            or rounds != recorded_rounds - first_selected
+            or report.get("first_selected_iteration") != first_selected
         ):
             raise ValueError(f"Invalid performance round selection: {path}")
         if (
@@ -274,11 +307,13 @@ def summarize(run_dir, batches, world):
         ):
             raise ValueError(f"Incomplete/invalid performance rounds: {path}")
         lines.append(
-            f"[PERF] EP={world} BS={bs} MegaMoe E2E={mean:.3f}us "
+            f"[PERF] EP={world} BS={bs} MegaMoe kernel sum={mean:.3f}us "
             f"rank-max-mean={report['rank_max_mean_us']:.3f}us "
-            f"rounds={rounds}/{recorded_rounds} (last ceil(iters/2)) "
+            f"windows={report.get('windows_per_forward', 1)} rounds={rounds}/{recorded_rounds} ({selection}) "
             f"kernel-Duration rank-min-mean timer=off"
         )
+        if "host_e2e" in report:
+            lines.append(f"Host forward through device synchronization: rank-max-mean={report['host_e2e']['rank_max_mean_us']:.3f}us")
         breakdown = run_dir / f"bs_{bs}/bs_{bs}/timer/timer_breakdown.txt"
         if breakdown.exists():
             lines.append(breakdown.read_text(encoding="utf-8").rstrip())
@@ -290,7 +325,7 @@ def summarize(run_dir, batches, world):
 def summarize_accuracy(run_dir, batches, world, *, launch_ok=True):
     """Summarize collected CPU checks; missing reports never count as PASS."""
     lines = [
-        f"[ACCURACY SUMMARY] EP={world} launch={'OK' if launch_ok else 'FAILED'}",
+        f"[CPU-ONLY ACCURACY SUMMARY] EP={world} launch={'OK' if launch_ok else 'FAILED'}",
         "  CPU mixed-error limits: bad elements <=5% per rank (error>0.01), max error <=0.1",
     ]
     if not launch_ok:
@@ -375,7 +410,7 @@ def summarize_accuracy(run_dir, batches, world, *, launch_ok=True):
             lines.append(f"  rank={rank} FAIL: {reason}")
         lines.append(f"  report={path}")
     # 数值通过不代表作业正常退出；timer/清理失败也必须在总状态中体现。
-    lines.append(f"[ACCURACY OVERALL] {'PASS' if all_passed else 'NOT PASSED'}")
+    lines.append(f"[CPU-ONLY ACCURACY OVERALL] {'PASS' if all_passed else 'NOT PASSED'}")
     text = "\n".join(lines) + "\n"
     (run_dir / "summary.txt").write_text(text, encoding="utf-8")
     print(text, end="", flush=True)
@@ -415,10 +450,9 @@ def main(argv=None):
     # 共享 checkout 只允许本入口的一项部署/测试，避免并行安装和编译互相覆盖。
     with (runs / ".batch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        tag = f"ep{len(plan['hosts']) * 8}_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
-        run_dir = runs / tag
-        (run_dir / "logs").mkdir(parents=True)
-        plan["run_id"] = tag
+        run_dir = create_run_directory(runs, batch_run_label(plan), mode=0o777, unique_id=True)
+        (run_dir / "logs").mkdir()
+        plan["run_id"] = run_dir.name
         (run_dir / "launch.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
         (run_dir / "case.json").write_text(json.dumps(plan["config"], indent=2), encoding="utf-8")
         password = None
@@ -447,12 +481,12 @@ def main(argv=None):
                     call("run", bs=bs)
                 except (Exception, KeyboardInterrupt):
                     if plan["mode"] == "accuracy":
-                        summarize_accuracy(run_dir, completed + [bs], len(plan["hosts"]) * 8, launch_ok=False)
+                        summarize_accuracy(run_dir, completed + [bs], plan["ep_size"], launch_ok=False)
                     raise
                 completed.append(bs)
                 if plan["mode"] == "perf":
-                    summarize(run_dir, completed, len(plan["hosts"]) * 8)
-                elif not summarize_accuracy(run_dir, completed, len(plan["hosts"]) * 8):
+                    summarize(run_dir, completed, plan["ep_size"])
+                elif not summarize_accuracy(run_dir, completed, plan["ep_size"]):
                     raise RuntimeError("Accuracy checks incomplete/failed; see summary.txt")
             if plan["parse_timer"]:
                 print("[TIMER] Parsing master ranks 0-7 automatically; per-rank JSON only, no global merge", flush=True)

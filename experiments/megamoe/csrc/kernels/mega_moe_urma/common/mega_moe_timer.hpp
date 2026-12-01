@@ -27,6 +27,7 @@ struct NoopTimer {
         return 0U;
     }
     __aicore__ inline void TraceEnd(TraceEvent, uint64_t, const TraceMeta& = TraceMeta{}) {}
+    __aicore__ inline void WriteTrace(TraceEvent, uint64_t, uint64_t, const TraceMeta&) {}
     __aicore__ inline void Begin(Phase) {}
     __aicore__ inline void End(Phase, uint64_t = 0U) {}
 };
@@ -60,11 +61,10 @@ public:
     __aicore__ inline void RecordDispatchReceive(uint32_t peer, uint32_t cv, uint32_t rows, uint64_t bytes)
     {
         if (!DiagnosticEnabled()) return;
-        dispatchTick_ = AscendC::GetSystemCycle();
-        dispatchPeer_ = peer;
-        dispatchCv_ = cv;
-        dispatchRows_ = rows;
-        dispatchBytes_ = bytes;
+        // An EP32 communication owner may observe two independent peers.
+        // Each observer calls once even for an empty edge.
+        dispatchObservations_[dispatchCount_++] = {static_cast<uint64_t>(AscendC::GetSystemCycle()), bytes, peer,
+                                                  cv, rows};
     }
 
     __aicore__ inline void SharedMode()
@@ -155,16 +155,23 @@ public:
     // An unfinished kernel leaves a zero header and is rejected by the reader.
     __aicore__ inline void FinishTrace()
     {
-        if (dispatchTick_ != 0U && address_ != 0U) {
+        if (dispatchCount_ != 0U && address_ != 0U) {
             auto* record = reinterpret_cast<__gm__ uint64_t*>(address_) +
                            (static_cast<uint64_t>(core_) * kTimerPhases + Phase::Dispatch) * kTimerRecordElements;
             // Timing kind2: outgoing first PUT -> incoming last Dispatch.
             // Empty receive edges have no end tick but remain explicitly known.
             record[5] = 2U;
             record[6] = kProtocol;
-            record[7] = dispatchRows_ ? dispatchTick_ : 0U;
-            record[8] = dispatchBytes_;
-            record[9] = dispatchRows_;
+            uint64_t last = 0U, bytes = 0U, rows = 0U;
+            for (uint32_t i = 0; i < dispatchCount_; ++i) {
+                const auto& obs = dispatchObservations_[i];
+                if (obs.rows) last = obs.tick;
+                bytes += obs.bytes;
+                rows += obs.rows;
+            }
+            record[7] = last;
+            record[8] = bytes;
+            record[9] = rows;
             FlushTraceLine(record);
             FlushTraceLine(record + 8);
         }
@@ -197,13 +204,14 @@ public:
         // Observation may happen inside a Reduce/quiet envelope. Append this
         // independent point after ordinary scopes, keeping its original tick.
         // The decoder allows only this zero-duration ID65 point out of order.
-        if (dispatchTick_ != 0U) {
+        for (uint32_t i = 0; i < dispatchCount_; ++i) {
+            const auto& obs = dispatchObservations_[i];
             TraceMeta meta;
-            meta.peer = dispatchPeer_;
-            meta.cv = dispatchCv_;
-            meta.rows = dispatchRows_;
-            meta.bytes = dispatchBytes_;
-            WriteTrace(TraceEvent::DispatchReceiveComplete, dispatchTick_, dispatchTick_, meta);
+            meta.peer = obs.peer;
+            meta.cv = obs.cv;
+            meta.rows = obs.rows;
+            meta.bytes = obs.bytes;
+            WriteTrace(TraceEvent::DispatchReceiveComplete, obs.tick, obs.tick, meta);
         }
         auto* header = TraceHeader();
         header[0] = kTraceSchema;
@@ -253,9 +261,12 @@ public:
     }
 
 private:
-    uint64_t dispatchTick_ = 0U;
-    uint64_t dispatchBytes_ = 0U;
-    uint32_t dispatchPeer_ = 0U, dispatchCv_ = 0U, dispatchRows_ = 0U;
+    struct DispatchObservation {
+        uint64_t tick, bytes;
+        uint32_t peer, cv, rows;
+    };
+    DispatchObservation dispatchObservations_[2];
+    uint32_t dispatchCount_ = 0U;
     bool shared_ = false;
     __aicore__ inline __gm__ uint64_t* TraceHeader() const
     {

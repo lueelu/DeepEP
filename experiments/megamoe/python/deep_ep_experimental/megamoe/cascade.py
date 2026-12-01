@@ -1,7 +1,7 @@
 # Copyright (c) 2026, Lu Lu
 # Modified by SimpleBrightMan 2026
 
-"""NPU operator cascade for accuracy, using the same raw FP4 data as MegaMoE.
+"""NPU operator cascade for accuracy, using the same raw weights as MegaMoE.
 
 GMM outputs and activated inputs round to BF16. Routing, EP reduction and
 shared-expert addition use FP32 before one final BF16 conversion, as in the CPU
@@ -10,7 +10,7 @@ Golden contract. This module does not import Torch or initialize HCCL on import.
 
 import math
 import struct
-from .numerics import normalize_clamp
+from .numerics import normalize_clamp, validate_mma_type
 
 
 def _positive_fp32(name, value):
@@ -27,8 +27,8 @@ def _positive_fp32(name, value):
 
 def normalize_activation(activation="swiglu", activation_params=None):
     """Return (name, beta, optional linear_beta) in the native FP32 representation."""
-    if activation not in ("swiglu", "situglu"):
-        raise ValueError("activation must be 'swiglu' or 'situglu'")
+    if activation not in ("swiglu", "situglu", "gelu"):
+        raise ValueError("activation must be 'swiglu', 'situglu' or 'gelu'")
     if activation_params is None:
         activation_params = {}
     if not isinstance(activation_params, dict):
@@ -37,7 +37,7 @@ def normalize_activation(activation="swiglu", activation_params=None):
     unknown = set(activation_params) - allowed
     if unknown:
         raise ValueError(f"Unsupported activation_params for {activation}: {list(unknown)!r}")
-    if activation == "swiglu":
+    if activation in ("swiglu", "gelu"):
         return activation, 1.0, None
     beta = _positive_fp32("beta", activation_params.get("beta", 1.0))
     linear_beta = (
@@ -87,14 +87,16 @@ def init_process_group(host_group):
 
 
 class CascadeReference:
-    """Independent MXFP8/FP4 FFN cascade; prepare planar weights once.
+    """Independent MXFP8 FFN cascade; prepare planar weights once.
 
-    raw and shared_raw are the two (packed_uint8, E8M0_uint8) weight pairs from
-    reference.make_weights, before any gate/up interleaving or NZ conversion.
+    raw and shared_raw are the GMM1/GMM2 (uint8 codes, E8M0 uint8 scales) pairs
+    from reference.make_weights, before any gate/up interleaving or NZ conversion.
     All ranks must call forward in the same order with the same batch size.
     """
 
     def __init__(self, model, raw, shared_raw=None, *, host_group):
+        self.mma_type = model.get("mma_type", "fp8xfp4")
+        validate_mma_type(self.mma_type)
         self.torch, self.npu, self.dist = _runtime()
         _check_process_group(self.dist, host_group)
         self.rank, self.world = host_group.rank(), host_group.size()
@@ -105,9 +107,6 @@ class CascadeReference:
         self.shared_experts = int(model["num_shared_experts"])
         self.shared_intermediate = int(model.get("shared_intermediate_hidden", self.intermediate))
         self.activation_clamp = normalize_clamp(model.get("activation_clamp"))
-        self.topk_weights_type = model.get("topk_weights_type", 0)
-        if type(self.topk_weights_type) is not int or self.topk_weights_type not in (0, 1):
-            raise ValueError("topk_weights_type must be 0 or 1")
         self.shared_output_rounding = model.get("shared_output_rounding", "single_cast")
         if self.experts <= 0 or self.experts % self.world:
             raise ValueError("Cascade requires global experts divisible by EP world size")
@@ -120,6 +119,14 @@ class CascadeReference:
         self.activation, self.beta, self.linear_beta = normalize_activation(
             model.get("activation", "swiglu"), model.get("activation_params")
         )
+        # 提前加权是为 GELU 设计的方案；SwiGLU 的 1 仅保留为早期控制实验。
+        self.topk_weights_type = model.get("topk_weights_type", int(self.activation == "gelu"))
+        if type(self.topk_weights_type) is not int or self.topk_weights_type not in (0, 1):
+            raise ValueError("topk_weights_type must be 0 or 1")
+        if self.activation == "gelu" and "activation_clamp" in model:
+            raise ValueError("activation_clamp is only defined for SwiGLU")
+        if self.mma_type == "fp8xfp8" and self.shared_experts:
+            raise ValueError("Shared experts in the cascade require A8W4")
         self._situ_glu = None
         if self.activation == "situglu":
             # aclnnSituGlu multiplies by FP32 reciprocals internally; reject
@@ -138,7 +145,7 @@ class CascadeReference:
         self.fp8 = self._tensor_dtype("float8_e4m3fn")
         self.e8m0 = self._tensor_dtype("float8_e8m0fnu")
         self.e8m0_operator = self._operator_dtype("float8_e8m0fnu")
-        self.fp4 = self._operator_dtype("float4_e2m1fn_x2")
+        self.fp4 = None if self.mma_type == "fp8xfp8" else self._operator_dtype("float4_e2m1fn_x2")
         self.weights = self._prepare_weights(raw, self.local_experts, "routed")
         if self.shared_experts:
             self.shared_weights = self._prepare_weights(shared_raw, self.shared_experts, "shared")
@@ -168,7 +175,7 @@ class CascadeReference:
         value = value if isinstance(value, torch.Tensor) else torch.as_tensor(value)
         allowed = (torch.uint8, torch.int8, self.e8m0) if scale else (torch.uint8, torch.int8)
         if value.dtype not in allowed:
-            raise TypeError(f"{name} requires raw packed uint8/int8 codes")
+            raise TypeError(f"{name} requires raw uint8/int8 codes")
         if value.device.type == "npu" and self.npu.get_npu_format(value) in (29, 50):
             raise ValueError(f"{name} requires raw ND data, before NZ conversion")
         return value.contiguous().view(torch.uint8).to(device="npu")
@@ -178,17 +185,24 @@ class CascadeReference:
             raise TypeError(f"{name} weights require raw GMM1 and GMM2 pairs")
         prepared = []
         intermediate = self.shared_intermediate if name == "shared" else self.intermediate
-        for layer, (n, k) in enumerate(((2 * intermediate, self.hidden), (self.hidden, intermediate))):
+        gmm1_width = intermediate * (1 if self.activation == "gelu" else 2)
+        fp8_weights = self.mma_type == "fp8xfp8"
+        for layer, (n, k) in enumerate(((gmm1_width, self.hidden), (self.hidden, intermediate))):
             pair = raw[layer]
             if not isinstance(pair, (tuple, list)) or len(pair) != 2:
-                raise TypeError(f"{name} GMM{layer + 1} requires (packed_data, E8M0_scales)")
+                raise TypeError(f"{name} GMM{layer + 1} requires (data_codes, E8M0_scales)")
             data = self._raw_bytes(pair[0], f"{name} GMM{layer + 1} data")
             scale = self._raw_bytes(pair[1], f"{name} GMM{layer + 1} scales", scale=True)
-            if tuple(data.shape) != (experts, n, k // 2) or tuple(scale.shape) != (experts, n, k // 64, 2):
-                raise ValueError(f"{name} GMM{layer + 1} raw packed weight/scale shapes differ from the model")
+            data_width = k if fp8_weights else k // 2
+            if tuple(data.shape) != (experts, n, data_width) or tuple(scale.shape) != (experts, n, k // 64, 2):
+                raise ValueError(f"{name} GMM{layer + 1} raw weight/scale shapes differ from the model")
             # The raw GMM1 rows are [gate | up], including at decode batch sizes.
-            data = self.npu.npu_format_cast(data, 29, customize_dtype=self.fp8, input_dtype=self.fp4)
-            prepared.append((data.transpose(1, 2), scale.view(self.e8m0).transpose(1, 2)))
+            if fp8_weights:
+                data = data.view(self.fp8)
+            else:
+                data = self.npu.npu_format_cast(data, 29, customize_dtype=self.fp8, input_dtype=self.fp4)
+                scale = scale.view(self.e8m0)
+            prepared.append((data.transpose(1, 2), scale.transpose(1, 2)))
         return tuple(prepared)
 
     def _normalize_scale(self, scale, rows, k):
@@ -200,8 +214,8 @@ class CascadeReference:
 
     def _quantize(self, x):
         data, scale = self.npu.npu_dynamic_mx_quant(x, axis=-1, dst_type=self.fp8, block_size=32)
-        if data.dtype != self.fp8 or tuple(data.shape) != tuple(x.shape):
-            raise RuntimeError("npu_dynamic_mx_quant returned an unexpected MXFP8 representation")
+        if data.dtype != self.fp8 or data.shape != x.shape:
+            raise RuntimeError("npu_dynamic_mx_quant returned an unexpected MX activation representation")
         return data, self._normalize_scale(scale, x.shape[0], x.shape[1])
 
     def _all_gather(self, value, *, codes=False):
@@ -249,10 +263,16 @@ class CascadeReference:
         return expanded.view(self.fp8), expanded_scale, row_idx, counts
 
     def _gmm(self, data, scale, counts, weight):
+        if self.mma_type == "fp8xfp8":
+            # Both MX operands are quantized. The operator takes the two E8M0
+            # payloads as scale and per_token_scale with explicit dtype enums.
+            weight_options = dict(scale=[weight[1]], scale_dtype=self.e8m0_operator)
+            scale = scale.view(self.torch.uint8)
+        else:
+            weight_options = dict(antiquant_scale=[weight[1]], weight_dtype=self.fp4)
         return self.npu.npu_grouped_matmul(
             x=[data],
             weight=[weight[0]],
-            antiquant_scale=[weight[1]],
             group_list=counts,
             group_type=0,
             group_list_type=1,
@@ -260,7 +280,7 @@ class CascadeReference:
             split_item=2,
             output_dtype=self.torch.bfloat16,
             per_token_scale_dtype=self.e8m0_operator,
-            weight_dtype=self.fp4,
+            **weight_options,
         )[0]
 
     def _activation_quantize(self, first, route_weights=None):
@@ -270,6 +290,9 @@ class CascadeReference:
             gate = torch.clamp_max(gate, self.activation_clamp)
             up = torch.clamp(up, -self.activation_clamp, self.activation_clamp)
             activated = gate * torch.sigmoid(gate) * up
+        elif self.activation == "gelu":
+            activated = first.to(torch.float32)
+            activated = 0.5 * activated * (1.0 + torch.erf(activated / math.sqrt(2.0)))
         else:
             # Official aclnnSituGlu takes planar [gate | up], computes in FP32
             # and rounds back to the BF16 GMM1 dtype before MX quantization.
@@ -288,6 +311,19 @@ class CascadeReference:
         first = self._gmm(data, scale, counts, weights[0])
         activated, activated_scale = self._activation_quantize(first, route_weights)
         return self._gmm(activated, activated_scale, counts, weights[1])
+
+    def _finalize_output(self, routed, data, scale):
+        torch, bs = self.torch, data.shape[0]
+        if self.shared_weights is not None:
+            if self.shared_output_rounding == "route_bf16_then_add":
+                routed = routed.to(torch.bfloat16).to(torch.float32)
+            shared_data = self._repeat_codes(data, self.shared_experts, 1)
+            shared_scale = self._repeat_codes(scale, self.shared_experts, 1, 1)
+            shared_counts = torch.full((self.shared_experts,), bs, device=data.device, dtype=torch.int64)
+            shared = self._ffn(shared_data, shared_scale, shared_counts, self.shared_weights)
+            shared = shared.to(torch.float32).reshape(self.shared_experts, bs, self.hidden)
+            routed = routed + shared.sum(dim=0)
+        return routed.to(torch.bfloat16)
 
     def _expanded_route_weights(self, ids, weights, counts, rows):
         # Route bit patterns with the same official operator used for X. This
@@ -309,6 +345,14 @@ class CascadeReference:
         result[:active] = (copied_weights * matches).sum(dim=1)
         return result
 
+    def _fp8_input(self, quantized):
+        if not isinstance(quantized, (tuple, list)) or len(quantized) != 2:
+            raise ValueError("Prequantized cascade input requires data and E8M0 scales")
+        data, scale = quantized
+        if data.ndim != 2 or data.shape[1] != self.hidden or data.dtype != self.fp8:
+            raise ValueError("Cascade activation data must be FP8 E4M3 [BS,H]")
+        return data, scale
+
     def forward(self, x, ids, weights, *, input_kind, quantized=None):
         """Return (BF16 local output, int64 local expert receive counts).
 
@@ -324,13 +368,11 @@ class CascadeReference:
                 raise ValueError("Cascade x must have shape [BS, hidden]")
             data, scale = self._quantize(x)
         elif input_kind == "fp8":
-            if x is not None or not isinstance(quantized, (tuple, list)) or len(quantized) != 2:
-                raise ValueError("FP8 cascade input requires x=None and the actual (FP8, E8M0) buffer views")
-            data, scale = quantized
-            if data.ndim != 2 or data.shape[1] != self.hidden or data.dtype != self.fp8:
-                raise ValueError("Cascade FP8 data must have shape [BS, hidden] and E4M3 dtype")
+            if x is not None:
+                raise ValueError("Prequantized cascade input requires x=None and the actual buffer views")
+            data, scale = self._fp8_input(quantized)
             if data.device.type != "npu" or scale.device != data.device:
-                raise ValueError("Cascade FP8 data and scales must reside on the same NPU")
+                raise ValueError("Cascade activation data and scales must reside on the same NPU")
             scale = self._normalize_scale(scale, data.shape[0], self.hidden)
         else:
             raise ValueError("Cascade input_kind must be bf16 or fp8")
@@ -341,6 +383,22 @@ class CascadeReference:
             raise TypeError("Cascade requires int32 expert IDs and FP32 route weights")
         ids = ids.to(device=data.device).contiguous()
         weights = weights.to(device=data.device).contiguous()
+        # Official routing may materialize every global token/slot. Bound the
+        # reference allocation even when the fused operator handles 39k tokens.
+        rows = max(1, 65536 // (self.world * self.topk))
+        if bs <= rows:
+            return self._forward_rows(data, scale, ids, weights)
+        output = torch.empty((bs, self.hidden), device=data.device, dtype=torch.bfloat16)
+        counts = torch.zeros(self.local_experts, device=data.device, dtype=torch.int64)
+        for start in range(0, bs, rows):
+            part = slice(start, min(start + rows, bs))
+            local_output, local_counts = self._forward_rows(data[part], scale[part], ids[part], weights[part])
+            output[part].copy_(local_output)
+            counts.add_(local_counts)
+        return output, counts
+
+    def _forward_rows(self, data, scale, ids, weights):
+        torch, bs = self.torch, data.shape[0]
         with torch.no_grad():
             global_data = self._all_gather(data, codes=True)
             global_scale = self._all_gather(scale, codes=True)
@@ -370,13 +428,4 @@ class CascadeReference:
                 self.dist.reduce_scatter_tensor(output, routed.contiguous())
             else:
                 output = routed
-            if self.shared_weights is not None:
-                if self.shared_output_rounding == "route_bf16_then_add":
-                    output = output.to(torch.bfloat16).to(torch.float32)
-                shared_data = self._repeat_codes(data, self.shared_experts, 1)
-                shared_scale = self._repeat_codes(scale, self.shared_experts, 1, 1)
-                shared_counts = torch.full((self.shared_experts,), bs, device=data.device, dtype=torch.int64)
-                shared = self._ffn(shared_data, shared_scale, shared_counts, self.shared_weights)
-                shared = shared.to(torch.float32).reshape(self.shared_experts, bs, self.hidden)
-                output = output + shared.sum(dim=0)
-            return output.to(torch.bfloat16), counts
+            return self._finalize_output(output, data, scale), counts

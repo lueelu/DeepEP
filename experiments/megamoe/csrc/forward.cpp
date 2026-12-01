@@ -4,6 +4,7 @@
 #include "forward.hpp"
 #include "csrc_ep32/forward.hpp"
 #include "kernel_launch.hpp"
+#include "urma_workspace.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -21,18 +22,19 @@
 #include "tiling/platform/platform_ascendc.h"
 
 #include "check.hpp"
+#include "gelu_lut_setup.hpp"
 #include "kernels/mega_moe_common/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe_common/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe_common/common/mega_moe_workspace.hpp"
 #include "kernels/mega_moe_common/mc2_common/mc2_moe_context.hpp"
+#include "kernels/mega_moe_hierarchical/common/ascend_timer_v2.hpp"
 
 namespace deepep::megamoe {
 
 static uint32_t DispatchCopyBytes(const MegaMoeTilingData& t)
 {
-    const uint32_t token = AlignUp(t.h, uint32_t{256});
-    const uint32_t scale = AlignUp(CeilDiv(t.h, uint32_t{32}), uint32_t{32});
-    return token + scale + (t.topkWeightsPrefetch ? AlignUp(t.topK * 4U, 32U) : 0U);
+    return static_cast<uint32_t>(MegaMoeImpl::CalcQuantTokenScaleBytes(
+        t.h, t.topK, t.topkWeightsPrefetch != 0));
 }
 
 MegaMoeDispatchBufferConfig DispatchConfig(uint32_t max_tokens, uint32_t world, uint32_t local_experts,
@@ -133,9 +135,7 @@ static uint64_t HostFlagElements(const MegaMoeTilingData& t)
     const uint64_t wave_slots = waves * MegaMoeImpl::INT_CACHELINE;
     uint64_t count = static_cast<uint64_t>(t.moeExpertPerRank) *
                      (wave_slots + wave_slots + static_cast<uint64_t>(MegaMoeImpl::INT_CACHELINE) * t.aicNum);
-    const bool is_w4 = t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4 ||
-                       t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4 ||
-                       t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ;
+    const bool is_w4 = t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4;
     if (is_w4 || (t.topoType == MegaMoeImpl::TOPO_TYPE_MTE && t.combineQuantMode == MegaMoeImpl::COMBINE_NO_QUANT)) {
         // Pairwise GMM2/combine publishes one sequence per AIC.
         count += static_cast<uint64_t>(t.aicNum) * MegaMoeImpl::INT_CACHELINE;
@@ -164,10 +164,12 @@ static void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
         static_cast<uint32_t>(CeilDiv(HostFlagElements(t), static_cast<uint64_t>(t.blockAivNum)));
     const uint32_t reset_count = std::min(reset_per_core, static_cast<uint32_t>(DISPATCH_RESET_BATCH));
     const uint32_t reset_bytes = AlignUp(reset_count, uint32_t{MegaMoeImpl::INT32_PER_256B}) * 4U;
-    const uint32_t quant_out = AlignUp(t.h, 256U) + AlignUp(CeilDiv(t.h, 32U), 32U);
+    const uint32_t quant_out = DispatchCopyBytes(t);
     const uint32_t quant_in = AlignUp(t.h, 128U) * 2U;
     const auto sharedPolicy = MegaMoeImpl::SelectSharedExpertPolicy(
-        t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4, t.sharedExpertNum, t.bs);
+        t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4 &&
+            t.actMode != static_cast<uint8_t>(MegaMoeImpl::MegaMoeActMode::GELU),
+        t.sharedExpertNum, t.bs);
     const uint32_t route_cores = sharedPolicy.routeAiv1Only ? t.aicNum : t.blockAivNum;
     const uint32_t max_experts = MegaMoeImpl::CalcSendMaskExpertCapacity(&t, route_cores);
     const uint32_t accumulator = AlignUp(max_experts * 4U, 32U);
@@ -231,10 +233,12 @@ PlatformInfo GetPlatformInfo()
             platform->GetLibApiWorkSpaceSize()};
 }
 
-uint32_t DefaultWaveGroups(uint32_t bs, uint32_t hidden_dim, uint32_t h, uint32_t aic, bool is_a8w4)
+uint32_t DefaultWaveGroups(uint32_t bs, uint32_t hidden_dim, uint32_t h, uint32_t aic, bool is_a8w4,
+                           const std::string& activation)
 {
     // 按本次每卡 BS 选择，不用预分配容量；小 batch 缩短 wave，较早释放 GMM2。
-    if (is_a8w4 && bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
+    // GELU 单投影不适用融合小 BS 调度，回退通用预算。
+    if (is_a8w4 && activation != "gelu" && bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
         const uint64_t gmm1_tasks_per_m_group =
             CeilDiv<uint64_t>(hidden_dim / MegaMoeImpl::ACTIVATION_N_HALF, MegaMoeImpl::GMM1_FUSED_TILE_N);
         return static_cast<uint32_t>(CeilDiv<uint64_t>(static_cast<uint64_t>(aic) * 2U, gmm1_tasks_per_m_group));
@@ -248,7 +252,8 @@ uint32_t DefaultWaveGroups(uint32_t bs, uint32_t hidden_dim, uint32_t h, uint32_
 
 static MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t topk, int64_t local_experts,
                                     int64_t world, int64_t max_tokens, int64_t max_recv, bool is_a8w4,
-                                    int64_t shared_experts, const PlatformInfo& p, int64_t topk_weights_type)
+                                    int64_t shared_experts, const PlatformInfo& p, int64_t topk_weights_type,
+                                    const std::string& activation)
 {
     MegaMoeTilingData t{};
     t.moeExpertPerRank = static_cast<uint32_t>(local_experts);
@@ -276,11 +281,12 @@ static MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, i
     t.maxTilesPerExpert = topk_weights_type
         ? CeilDiv<uint32_t>(t.numMaxTokensPerRank * t.epWorldSize, 256U) * CeilDiv<uint32_t>(t.hiddenDim, 256U)
         : 0U;
-    t.actMode = static_cast<uint8_t>(MegaMoeImpl::MegaMoeActMode::SWIGLU);
+    t.actMode = static_cast<uint8_t>(activation == "gelu" ? MegaMoeImpl::MegaMoeActMode::GELU
+                                                           : MegaMoeImpl::MegaMoeActMode::SWIGLU);
     t.actSubMode = static_cast<uint8_t>(MegaMoeImpl::MegaMoeActSubMode::DEFAULT);
     t.activationAlpha = 1.0F;
     t.activationBeta = 1.0F;
-    t.mGroupsPerWave = DefaultWaveGroups(t.bs, t.hiddenDim, t.h, p.aic, is_a8w4);
+    t.mGroupsPerWave = DefaultWaveGroups(t.bs, t.hiddenDim, t.h, p.aic, is_a8w4, activation);
     t.isPerExpertWeightTensor = false;
     t.dispatchBufferConfig = DispatchConfig(t.numMaxTokensPerRank, t.epWorldSize, t.moeExpertPerRank,
                                             DispatchCopyBytes(t), p.ub);
@@ -343,9 +349,35 @@ uint64_t Address(const torch::Tensor& tensor)
 {
     return reinterpret_cast<uint64_t>(tensor.data_ptr());
 }
-uint32_t SelectCv(int64_t world, int64_t bs)
+
+int64_t MteWorkspaceAllocationBytes(const MegaMoeTilingData& tiling, const PlatformInfo& platform)
 {
-    return world == 16 && bs <= 2560 ? 128U : 256U;
+    const MegaMoeImpl::WorkspaceInfo layout(nullptr, &tiling);
+    const int64_t overhead = static_cast<int64_t>(platform.system_workspace) + kReservedWorkspaceBytes;
+    TORCH_CHECK(layout.workspaceSize >= 0 && layout.workspaceSize <= std::numeric_limits<int64_t>::max() - overhead,
+                "MegaMoE workspace size overflow");
+    return layout.workspaceSize + overhead;
+}
+
+constexpr int64_t kTraceRowElements = MegaMoeUrma::kTimerCores * MegaMoeUrma::kTraceRecordElements;
+
+int64_t ValidateTimer(const torch::Tensor& timer, bool urma)
+{
+#ifndef DEEPEP_MEGAMOE_TIMER
+    TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before passing timer");
+#endif
+    CheckTensor(timer, 1, "timer");
+    TORCH_CHECK(timer.scalar_type() == torch::kInt64, "timer must be int64");
+    if (!urma) {
+        TORCH_CHECK(timer.numel() == AscendTimer::TOTAL_BUFFER_SIZE, "Invalid MTE timer allocation");
+        return 0;
+    }
+    const int64_t trace_elements = timer.numel() - int64_t{MegaMoeUrma::kTimerElements};
+    TORCH_CHECK(Address(timer) % 128U == 0 && trace_elements % kTraceRowElements == 0 &&
+                    trace_elements >= 2 * kTraceRowElements &&
+                    trace_elements <= (int64_t{MegaMoeUrma::kTraceMaxCapacity} + 1) * kTraceRowElements,
+                "Invalid URMA fine trace allocation");
+    return trace_elements;
 }
 
 struct SharedWorkspaceKey {
@@ -387,6 +419,21 @@ std::shared_ptr<torch::Tensor> AcquireSharedWorkspace(const torch::Tensor& examp
 
 }  // namespace
 
+// MTE 与 MTE+RoCE 两条路径共用同一份 GELU 查表校准结果。
+std::vector<uint32_t> BuildGeluLookupTable(const torch::Tensor& example, uint32_t blocks)
+{
+    // Calibrate once per plan with the device's BF16 cast and CANN Erf, including nonfinite inputs.
+    constexpr int64_t keys = MegaMoeImpl::MTE_GELU_LUT_KEY_COUNT;
+    auto scratch = torch::empty({keys}, example.options().dtype(torch::kInt32));
+    const auto stream = c10_npu::getCurrentNPUStream();
+    megamoe_init_gelu_factors(stream.stream(), static_cast<uint8_t*>(scratch.data_ptr()), blocks);
+    ASCEND_DEEPEP_CHECK_ACL(aclrtSynchronizeStream(stream.stream()));
+    std::vector<uint32_t> factors(keys);
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(factors.data(), factors.size() * sizeof(uint32_t), scratch.data_ptr(),
+                                        scratch.nbytes(), ACL_MEMCPY_DEVICE_TO_HOST));
+    return PackGeluLookupTable(factors);
+}
+
 struct UrmaWorkspace {
     MegaMoeUrma::Arguments args_{};
     std::shared_ptr<torch::Tensor> backing_owner_;
@@ -394,11 +441,18 @@ struct UrmaWorkspace {
 
     UrmaWorkspace(torch::Tensor example, int64_t world, int64_t intermediate, int64_t topk, int64_t cv_rows,
                   int64_t max_tokens, int64_t rank, uint64_t ffts, uint64_t symmetric_address, int64_t shared_experts,
-                  int64_t shared_intermediate, int64_t num_experts, const PlatformInfo& platform, int64_t topk_weights_type)
+                  int64_t shared_intermediate, int64_t num_experts, const PlatformInfo& platform, int64_t topk_weights_type,
+                  const std::string& activation, bool windowed, int64_t timeoutSeconds, bool fp8Weights)
     {
-        const int64_t max_recv_rows = world * max_tokens * topk;
-        args_.config = UrmaLayout(world, max_tokens, topk, example.size(1), max_recv_rows, cv_rows, topk_weights_type);
+        const auto layout = MakeUrmaSymmetricLayout(world, max_tokens, topk, example.size(1), cv_rows, topk_weights_type, windowed);
+        args_.config = layout.config;
+        args_.config.timeoutCycles = uint64_t(timeoutSeconds) * 1000000000ULL;
+        args_.config.windowedTransport = windowed ? 1U : 0U;
         auto& config = args_.config;
+        config.fp8Weights = fp8Weights;
+        config.activationMode = activation == "gelu"
+                                    ? static_cast<uint32_t>(DEEPEP_MEGAMOE_IMPL_NAMESPACE::MegaMoeActMode::GELU)
+                                    : static_cast<uint32_t>(DEEPEP_MEGAMOE_IMPL_NAMESPACE::MegaMoeActMode::SWIGLU);
         config.bs = example.size(0);
         config.intermediate = intermediate;
         config.localExperts = num_experts / world;
@@ -452,6 +506,7 @@ struct UrmaWorkspace {
         reserve(args_.inputScaleDone, groups * MegaMoeUrma::kFlagBytes);
         reserve(args_.activationDone, groups * MegaMoeUrma::kFlagBytes);
         reserve(args_.gmm2Done, groups * MegaMoeUrma::kFlagBytes);
+        reserve(args_.geluLookup, MegaMoeUrma::WindowGeluUb::tableBytes);
         reserve(args_.order, 0);  // compact order exists only in explicit post-run diagnostics
         reserve(args_.reduceIndex, expanded_rows * sizeof(int64_t));
         reserve(args_.reduceDependencies, 0);  // Reduce constructs its own UB dependency cache
@@ -477,6 +532,16 @@ struct UrmaWorkspace {
         const uint64_t base = Address(backing_);
         for (const auto& [slot, region_offset] : regions) {
             *slot = base + region_offset;
+        }
+        // GELU 查表在窗口化 URMA 下按激活实际使用情况校准并写入设备表。
+        if (args_.geluLookup && activation == "gelu") {
+            const auto factors = BuildGeluLookupTable(example, platform.aic);
+            if (!factors.empty() && factors.size() <= MegaMoeUrma::WindowGeluUb::tableWords) {
+                const auto bytes = factors.size() * sizeof(uint32_t);
+                ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(reinterpret_cast<void*>(args_.geluLookup),
+                    MegaMoeUrma::WindowGeluUb::tableBytes, factors.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+                args_.geluLookupWords = static_cast<uint32_t>(factors.size());
+            }
         }
     }
 
@@ -512,9 +577,10 @@ struct UrmaWorkspace {
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, const std::string& backend, int64_t topk_weights_type,
-           int64_t private_offset, uint32_t domain, Plan* base_plan)
+           const std::string& activation, const std::string& mma_type, bool windowed,
+           int64_t timeout_seconds, int64_t private_offset, uint32_t domain, Plan* base_plan)
     : backend_(backend == "urma" ? Backend::Urma : Backend::Mte),
-      topk_weights_type_(topk_weights_type),
+      topk_weights_type_(topk_weights_type == -1 ? static_cast<int64_t>(activation == "gelu") : topk_weights_type),
       ffts_(ffts),
       example_(example),
       intermediate_(intermediate),
@@ -525,25 +591,46 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
       shared_experts_(shared_experts),
       ranks_per_node_(ranks_per_node),
       is_a8w4_(is_a8w4),
+      windowed_(windowed),
+      timeout_seconds_(timeout_seconds),
+      activation_(activation),
       symmetric_address_(symmetric_address),
       symmetric_bytes_(symmetric_bytes)
 {
-    TORCH_CHECK(topk_weights_type == 0 || topk_weights_type == 1, "topk_weights_type must be 0 or 1");
+    TORCH_CHECK(topk_weights_type_ == 0 || topk_weights_type_ == 1, "topk_weights_type must be 0 or 1");
+    TORCH_CHECK(activation_ == "swiglu" || activation_ == "gelu", "activation must be 'swiglu' or 'gelu'");
+    const std::string resolved_mma_type = mma_type.empty() ? (is_a8w4 ? "fp8xfp4" : "fp8xfp8") : mma_type;
+    TORCH_CHECK(resolved_mma_type == "fp8xfp4" || resolved_mma_type == "fp8xfp8",
+                "mma_type must be fp8xfp4 or fp8xfp8");
+    TORCH_CHECK(is_a8w4_ == (resolved_mma_type == "fp8xfp4"),
+                "is_a8w4 and mma_type describe different matrix modes");
     TORCH_CHECK(backend == "mte" || backend == "urma" || backend == "ep32", "Unknown MegaMoE backend");
     CheckTensor(example, 2, "plan input");
+    TORCH_CHECK(example.scalar_type() == torch::kBFloat16 || example.scalar_type() == c10::ScalarType::Float8_e4m3fn,
+                "Plan input must be BF16 or FP8 E4M3");
     TORCH_CHECK(example.size(0) > 0 && example.size(0) <= max_tokens, "BS outside allocated capacity");
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && world % ranks_per_node == 0),
                 "ranks_per_node must divide EP");
     const bool urma = backend_ == Backend::Urma;
+    TORCH_CHECK(!windowed_ ||
+                    (urma && shared_experts == 0 &&
+                     (activation_ == "gelu" ||
+                      (activation_ == "swiglu" && topk_weights_type_ == 0 && (world == 16 || world == 32)))),
+                "Windowed MegaMoE requires URMA S0 with GELU or EP16/EP32 SwiGLU with Finalize weighting");
+    TORCH_CHECK(timeout_seconds_ > 0 && timeout_seconds_ <= 3600, "Plan timeout_seconds must be in [1,3600]");
+    TORCH_CHECK(!windowed_ || (world == 32 ? ranks_per_node == 16 : (ranks_per_node == 0 || ranks_per_node == world)),
+                "Windowed MegaMoE requires one host for EP8/16 or two contiguous 16-rank hosts for EP32");
     if (urma) {
-        TORCH_CHECK(is_a8w4 && intermediate >= 256 && intermediate <= 16384 && intermediate % 256 == 0,
-                    "URMA supports FP8xFP4 with I256..16384 aligned256");
+        TORCH_CHECK(is_a8w4_ || (windowed_ && (world == 16 || world == 32)),
+                    "URMA routed FP8xFP8 requires windowed EP16/EP32 without shared experts");
+        TORCH_CHECK(intermediate >= 256 && intermediate <= 16384 && intermediate % 256 == 0,
+                    "URMA intermediate width must be divisible by 256, in [256,16384]");
         TORCH_CHECK(shared_experts == 0 || shared_experts == 1, "URMA supports S0/S1");
     } else {
         TORCH_CHECK(intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
                     "Plan intermediate_hidden must be divisible by 128, in [256,4096]");
-        TORCH_CHECK(shared_experts >= 0 && shared_experts <= 8 && (is_a8w4 || shared_experts == 0),
-                    "Plan shared experts require W4A8, with count in [0,8]");
+        TORCH_CHECK(shared_experts >= 0 && shared_experts <= 8 && (is_a8w4_ || shared_experts == 0),
+                    "MTE shared experts require A8W4, with count in [0,8]");
     }
     if (backend == "ep32") {
         TORCH_CHECK(world == 32 && ranks_per_node == 16 && max_tokens <= 256 && is_a8w4 && topk_weights_type == 0,
@@ -553,7 +640,9 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
             base_plan ? base_plan->ep32_.get() : nullptr);
         return;
     }
-    const auto required = buffer_size(world, experts, max_tokens, topk, example.size(1), backend, topk_weights_type);
+    const int64_t input_hidden = example.size(1);
+    const auto required = buffer_size(world, experts, max_tokens, topk, input_hidden, backend, topk_weights_type_,
+                                      resolved_mma_type, windowed_);
     TORCH_CHECK(symmetric_address != 0 && symmetric_bytes >= required, "MegaMoE symmetric buffer needs ", required,
                 " bytes, got ", symmetric_bytes);
     platform_ = GetPlatformInfo();
@@ -577,27 +666,44 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     context.epRankId = static_cast<uint32_t>(rank);
     context.rankSizePerServer = static_cast<uint32_t>(world);
     for (int64_t peer = 0; peer < world; ++peer) {
+        if (urma && world == 32 && rank / 16 != peer / 16) continue;  // RDMA peers have no MTE mapping.
         void* address = aclshmem_ptr(reinterpret_cast<void*>(symmetric_address), static_cast<int32_t>(peer));
         TORCH_CHECK(address != nullptr, "rank=", rank, " prepare: cannot resolve peer=", peer);
         context.epHcclBuffer_[peer] = reinterpret_cast<uint64_t>(address);
     }
     if (!urma) {
-        tiling_ = MakeTiling(example.size(0), example.size(1), intermediate * 2, topk, experts, world, max_tokens, 0,
-                             is_a8w4, shared_experts, platform_, topk_weights_type);
+        tiling_ = MakeTiling(example.size(0), input_hidden, intermediate * (activation_ == "gelu" ? 1 : 2), topk,
+                             experts, world, max_tokens, 0, is_a8w4_, shared_experts, platform_,
+                             topk_weights_type_, activation_);
         tiling_.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
         static_assert(sizeof(MegaMoeTilingData) == 224, "MegaMoE tiling ABI changed");
+        std::vector<uint32_t> calibratedTable;
+        if (MegaMoeImpl::MteGeluLutFits(tiling_, platform_.ub)) {
+            calibratedTable = BuildGeluLookupTable(example, platform_.aic);
+            tiling_.geluLutWords = static_cast<uint16_t>(calibratedTable.size());
+        }
         const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling_);
         const int64_t bytes =
             info.workspaceSize + static_cast<int64_t>(platform_.system_workspace) + kReservedWorkspaceBytes;
         TORCH_CHECK(bytes > info.workspaceSize, "MegaMoE workspace size overflow");
         workspace_owner_ = AcquireSharedWorkspace(example, symmetric_address, bytes);
         workspace_ = *workspace_owner_;
+        const size_t lutBytes = tiling_.geluLutWords * sizeof(uint32_t);
+        if (lutBytes) {
+            ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(workspace_.data_ptr(),
+                                                lutBytes, calibratedTable.data(), lutBytes, ACL_MEMCPY_HOST_TO_DEVICE));
+        }
         context_ = torch::empty({static_cast<int64_t>(sizeof(context))}, workspace_.options());
         ASCEND_DEEPEP_CHECK_ACL(
             aclrtMemcpy(context_.data_ptr(), sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE));
+    } else if (windowed_) {
+        // S0 fixes all workspace dimensions at prepare, before any peer enters the wave.
+        urma_ = std::make_unique<UrmaWorkspace>(example_, world_, intermediate_, topk_, UrmaCvRows(world_, max_tokens_),
+                                               max_tokens_, rank, ffts_, symmetric_address_, shared_experts_, 0,
+                                               world_ * experts_, platform_, topk_weights_type_, activation_, windowed_,
+                                               timeout_seconds_, !is_a8w4_);
     }
-    // URMA workspace is prepared in forward once the shared tensor dimensions
-    // are available. MTE keeps its existing eager allocation in prepare.
+    // Other URMA plans still need the shared tensor dimensions from forward.
 }
 
 Plan::~Plan() = default;
@@ -633,19 +739,26 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     CheckTensor(weight_scales2, 4, "weight_scales2");
     TORCH_CHECK(ep32_ || (!routed_table && !shared_table), "Expert address tables require the hierarchical EP32 backend");
     const bool urma = backend_ == Backend::Urma;
-    const int64_t bs = x.size(0), h = x.size(1), hidden = 2 * intermediate_;
-    TORCH_CHECK(x.device() == example_.device() && bs > 0 && bs <= max_tokens_ && h == example_.size(1),
-                "Input shape/device exceeds prepared plan capacity");
+    const bool prequantized = x_scales.has_value();
+    const int64_t bs = x.size(0);
+    const int64_t h = x.size(1);
+    const int64_t hidden = intermediate_ * (activation_ == "gelu" ? 1 : 2);
+    const bool valid_bs = windowed_ ? (bs > 0 && bs <= max_tokens_) : bs == example_.size(0);
+    TORCH_CHECK(x.device() == example_.device() && valid_bs && h == example_.size(1),
+                "Input shape/device differs from prepared plan");
     TORCH_CHECK((topk_ids.scalar_type() == torch::kInt32 || topk_ids.scalar_type() == torch::kInt64) &&
                     topk_ids.sizes() == torch::IntArrayRef({bs, topk_}),
                 "topk_ids must be int32 or int64 [BS,TopK]");
     TORCH_CHECK(topk_weights.scalar_type() == torch::kFloat32 && topk_weights.sizes() == topk_ids.sizes(),
                 "topk_weights must be FP32 [BS,TopK]");
     TORCH_CHECK(activation_clamp >= 0.0F, "activation_clamp must be nonnegative and not NaN");
-    const bool prequantized = x_scales.has_value();
+    TORCH_CHECK(activation_ != "gelu" || activation_clamp == std::numeric_limits<float>::max(),
+                "activation_clamp is only defined for SwiGLU");
+    tiling_.clampLimit = std::min(activation_clamp, std::numeric_limits<float>::max());
     TORCH_CHECK(!urma || prequantized, "URMA requires prequantized FP8 input with E8M0 scales");
-    TORCH_CHECK(x.scalar_type() == (prequantized ? c10::ScalarType::Float8_e4m3fn : torch::kBFloat16),
-                "x must be BF16, or FP8 E4M3 with E8M0 scales");
+    const auto input_type = prequantized ? c10::ScalarType::Float8_e4m3fn : torch::kBFloat16;
+    TORCH_CHECK(x.scalar_type() == input_type,
+                "x must be BF16 or FP8 E4M3 with E8M0 scales");
     if (prequantized) {
         if (!ep32_ && x_scales->dim() == 2 && x_scales->scalar_type() == torch::kInt16) {
             CheckTensor(*x_scales, 2, "x_scales");
@@ -694,21 +807,24 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         CheckTensor(*shared_weight2, 3, "shared_weight2");
         CheckTensor(*shared_weight_scales1, 4, "shared_weight_scales1");
         CheckTensor(*shared_weight_scales2, 4, "shared_weight_scales2");
-        TORCH_CHECK(shared_weight1->size(1) % 2 == 0, "Shared GMM1 must contain gate/up pairs");
-        shared_i = shared_weight1->size(1) / 2;
+        TORCH_CHECK(activation_ == "gelu" || shared_weight1->size(1) % 2 == 0,
+                    "Shared SwiGLU GMM1 must contain gate/up pairs");
+        shared_i = shared_weight1->size(1) / (activation_ == "gelu" ? 1 : 2);
         TORCH_CHECK(urma ? (shared_i >= 256 && shared_i <= 16384 && shared_i % 256 == 0) : shared_i == intermediate_,
                     "Shared intermediate is unsupported for the selected backend");
         const auto shared_type = shared_fp8 ? c10::ScalarType::Float8_e4m3fn : torch::kUInt8;
         const int64_t stored_shared = shared_table ? 1 : shared_experts_;
         TORCH_CHECK(
             is_a8w4_ && shared_weight1->scalar_type() == shared_type && shared_weight2->scalar_type() == shared_type &&
-                shared_weight1->sizes() == torch::IntArrayRef({stored_shared, 2 * shared_i, shared_fp8 ? h : h / 2}) &&
+                shared_weight1->sizes() ==
+                    torch::IntArrayRef({stored_shared, shared_i * (activation_ == "gelu" ? 1 : 2), shared_fp8 ? h : h / 2}) &&
                 shared_weight2->sizes() == torch::IntArrayRef({stored_shared, h, shared_fp8 ? shared_i : shared_i / 2}),
             "Shared weights have invalid dtype or shape for the selected backend");
         TORCH_CHECK(shared_weight_scales1->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
                         shared_weight_scales2->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
                         shared_weight_scales1->sizes() ==
-                            torch::IntArrayRef({stored_shared, 2 * shared_i, CeilDiv(h, int64_t{64}), 2}) &&
+                            torch::IntArrayRef({stored_shared, shared_i * (activation_ == "gelu" ? 1 : 2),
+                                                CeilDiv(h, int64_t{64}), 2}) &&
                         shared_weight_scales2->sizes() ==
                             torch::IntArrayRef({stored_shared, h, CeilDiv(shared_i, int64_t{64}), 2}),
                     "Invalid shared weight scales");
@@ -716,41 +832,29 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     uint64_t trace_capacity = 0;
     int64_t trace_elements = 0;
     if (timer) {
-#ifndef DEEPEP_MEGAMOE_TIMER
-        TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before passing timer");
-#endif
-        TORCH_CHECK(is_a8w4_, "MegaMoE timer requires routed A8W4");
-        CheckTensor(*timer, 1, "timer");
-        TORCH_CHECK(timer->scalar_type() == torch::kInt64, "timer must be int64");
-        if (urma) {
-            constexpr int64_t row_elements = MegaMoeUrma::kTimerCores * MegaMoeUrma::kTraceRecordElements;
-            trace_elements = timer->numel() - MegaMoeUrma::kTimerElements;
-            TORCH_CHECK(Address(*timer) % 128U == 0 && trace_elements % row_elements == 0 &&
-                            trace_elements >= 2 * row_elements &&
-                            trace_elements <= (int64_t{MegaMoeUrma::kTraceMaxCapacity} + 1) * row_elements,
-                        "Invalid URMA fine trace allocation");
-            trace_capacity = trace_elements / row_elements - 1;
-        } else
-            TORCH_CHECK(timer->numel() == AscendTimer::TOTAL_BUFFER_SIZE, "Invalid MTE timer allocation");
+        TORCH_CHECK(is_a8w4_ || (urma && windowed_),
+                    "MegaMoE timer requires routed A8W4 or windowed URMA A8W8");
+        trace_elements = ValidateTimer(*timer, urma);
+        if (urma) trace_capacity = trace_elements / kTraceRowElements - 1;
     }
-    torch::Tensor y = out ? *out : torch::empty(x.sizes(), x.options().dtype(torch::kBFloat16));
+    const int64_t output_sizes[] = {bs, h};
+    const torch::IntArrayRef output_shape(output_sizes);
+    torch::Tensor y = out ? *out : torch::empty(output_shape, x.options().dtype(torch::kBFloat16));
     CheckTensor(y, 2, "out");
-    TORCH_CHECK(y.scalar_type() == torch::kBFloat16 && y.sizes() == x.sizes(), "out must be BF16 [BS,H]");
+    TORCH_CHECK(y.scalar_type() == torch::kBFloat16 && y.sizes() == output_shape, "out must be BF16 [BS,H]");
     torch::Tensor expert_tokens = torch::empty({experts_}, x.options().dtype(torch::kInt32));
     const auto stream = c10_npu::getCurrentNPUStream();
     // Prepare backend state before assembling either device argument block.
     if (urma) {
         TORCH_CHECK(generation > last_generation_ && generation < (1LL << 31),
                     "URMA generation must be positive and increase across the Buffer lifetime");
-        TORCH_CHECK(!urma_ || shared_intermediate_ == shared_i,
-                    "Shared intermediate hidden cannot change after Plan creation");
-        if (!urma_) {
-            // Allocate the backing workspace for the worst CV stride. EP16
-            // may switch between CV128 and CV256 as the active BS changes.
-            const int64_t workspace_cv = world_ == 16 ? 128 : 256;
-            urma_ = std::make_unique<UrmaWorkspace>(example_, world_, intermediate_, topk_, workspace_cv,
+        if (!urma_ || shared_intermediate_ != shared_i) {
+            if (urma_) ASCEND_DEEPEP_CHECK_ACL(aclrtSynchronizeStream(stream.stream()));
+            urma_.reset();
+            urma_ = std::make_unique<UrmaWorkspace>(example_, world_, intermediate_, topk_, UrmaCvRows(world_, bs),
                                                     max_tokens_, aclshmem_my_pe(), ffts_, symmetric_address_,
-                                                    shared_experts_, shared_i, world_ * experts_, platform_, topk_weights_type_);
+                                                    shared_experts_, shared_i, world_ * experts_, platform_, topk_weights_type_,
+                                                    activation_, windowed_, timeout_seconds_, !is_a8w4_);
             shared_intermediate_ = shared_i;
         }
         urma_->reconfigure(bs, world_, intermediate_, topk_, SelectCv(world_, bs), max_tokens_, aclshmem_my_pe(),
@@ -858,9 +962,12 @@ torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend)
     TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before allocating timer");
 #endif
     CheckTensor(example, 2, "timer example");
-    TORCH_CHECK(backend == "mte" || backend == "urma" || backend == "ep32", "Unknown MegaMoE timer backend");
+    TORCH_CHECK(backend == "mte" || backend == "urma" || backend == "ep32" || backend == "mte_roce",
+                "Unknown MegaMoE timer backend");
     int64_t elements = AscendTimer::TOTAL_BUFFER_SIZE;
-    if (backend == "urma") {
+    if (backend == "mte_roce") {
+        elements = HierarchicalAscendTimer::TOTAL_BUFFER_SIZE;
+    } else if (backend == "urma") {
         elements = int64_t{MegaMoeUrma::kTimerCores} *
                        (MegaMoeUrma::kTraceHeaderElements +
                         int64_t{MegaMoeUrma::kTraceMaxCapacity} * MegaMoeUrma::kTraceRecordElements) +
@@ -869,18 +976,88 @@ torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend)
     return torch::zeros({elements}, example.options().dtype(torch::kInt64));
 }
 
+void validate_timer(const torch::Tensor& timer, const std::string& backend)
+{
+    if (backend == "mte_roce") {
+#ifndef DEEPEP_MEGAMOE_TIMER
+        TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before passing timer");
+#endif
+        CheckTensor(timer, 1, "timer");
+        TORCH_CHECK(timer.scalar_type() == torch::kInt64 &&
+                        timer.numel() == HierarchicalAscendTimer::TOTAL_BUFFER_SIZE,
+                    "Invalid MTE+RoCE timer allocation");
+        return;
+    }
+    TORCH_CHECK(backend == "mte" || backend == "urma", "MegaMoE backend must be mte, urma or mte_roce");
+    ValidateTimer(timer, backend == "urma");
+}
+
+std::tuple<int64_t, int64_t> urma_window_bytes(int64_t world, int64_t experts, int64_t tokens, int64_t topk,
+                                               int64_t hidden, int64_t intermediate, const std::string& mma_type)
+{
+    TORCH_CHECK(mma_type == "fp8xfp4" || (mma_type == "fp8xfp8" && (world == 16 || world == 32)),
+                "URMA window supports routed FP8xFP4 or EP16/EP32 FP8xFP8");
+    const auto layout = MakeUrmaSymmetricLayout(world, tokens, topk, hidden, UrmaCvRows(world, tokens), 1, true);
+    TORCH_CHECK(experts >= 1 && experts <= 128 && topk <= world * experts, "Invalid URMA local expert count");
+    TORCH_CHECK(intermediate >= 256 && intermediate <= 16384 && intermediate % 256 == 0,
+                "Invalid URMA intermediate width");
+    MegaMoeUrma::Arguments args{};
+    args.config = layout.config;
+    args.config.localExperts = experts;
+    args.config.windowedTransport = 1U;
+    args.config.intermediate = intermediate;
+    args.config.fp8Weights = mma_type == "fp8xfp8";
+    uint64_t scratch = 0;
+    BindUrmaScratch(args, layout, tokens, GetPlatformInfo().system_workspace, [&](uint64_t bytes) {
+        scratch += bytes;
+        return uint64_t{0};
+    });
+    return {layout.config.symmetricBytes, scratch};
+}
+
+int64_t mte_plan_bytes(int64_t world, int64_t experts, int64_t tokens, int64_t capacity, int64_t topk,
+                       int64_t hidden, int64_t intermediate, const std::string& activation, const std::string& mma_type,
+                       int64_t shared_experts, int64_t topk_weights_type)
+{
+    TORCH_CHECK(tokens > 0 && tokens <= capacity, "MTE plan token count outside capacity");
+    TORCH_CHECK(intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
+                "Plan intermediate_hidden must be divisible by 128, in [256,4096]");
+    TORCH_CHECK(activation == "gelu" || activation == "swiglu", "activation must be 'swiglu' or 'gelu'");
+    const bool gelu = activation == "gelu";
+    const bool w4 = mma_type == "fp8xfp4";
+    const int64_t weight_mode = topk_weights_type == -1 ? static_cast<int64_t>(gelu) : topk_weights_type;
+    TORCH_CHECK(weight_mode == 0 || weight_mode == 1, "topk_weights_type must be 0 or 1");
+    TORCH_CHECK(shared_experts >= 0 && shared_experts <= 8 && (w4 || shared_experts == 0),
+                "Plan shared experts require W4A8, with count in [0,8]");
+    // Validate routed dimensions and MMA mode through the same entry point as Plan.
+    buffer_size(world, experts, capacity, topk, hidden, "mte", weight_mode, mma_type, false);
+    const auto platform = GetPlatformInfo();
+    auto tiling = MakeTiling(tokens, hidden, intermediate * (gelu ? 1 : 2), topk, experts, world, capacity,
+                             0, w4, shared_experts, platform, weight_mode, activation);
+    if (gelu && w4 && shared_experts == 0) {
+        // A different tail can pass the UB guard even when the current shape misses it.
+        // Budget the largest calibrated table for any tail at this capacity.
+        tiling.geluLutWords = static_cast<uint16_t>(MegaMoeImpl::MTE_GELU_LUT_WORD_CAPACITY);
+    }
+    return MteWorkspaceAllocationBytes(tiling, platform) + sizeof(Mc2Aclnn::Mc2MoeContext);
+}
+
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
-                    const std::string& backend, int64_t topk_weights_type)
+                    const std::string& backend, int64_t topk_weights_type, const std::string& mma_type, bool windowed)
 {
     if (backend == "ep32") return megamoe_ep32::layout(experts, tokens, topk, hidden)[0];
     TORCH_CHECK(topk_weights_type == 0 || topk_weights_type == 1, "topk_weights_type must be 0 or 1");
     TORCH_CHECK(backend == "mte" || backend == "urma" || backend == "ep32", "Unknown MegaMoE backend");
+    TORCH_CHECK(!windowed || backend == "urma", "Windowed native MegaMoE plans require URMA");
+    const std::string resolved_mma_type = mma_type.empty() ? "fp8xfp8" : mma_type;
+    TORCH_CHECK(resolved_mma_type == "fp8xfp4" || resolved_mma_type == "fp8xfp8",
+                "mma_type must be fp8xfp4 or fp8xfp8");
     if (backend == "urma") {
-        TORCH_CHECK((world == 4 || world == 8 || world == 16) && tokens >= 1 &&
-                        tokens <= MegaMoeUrma::kMaxTokensPerRank && topk >= 1 && topk <= 8,
-                    "Invalid URMA EP, capacity or TopK");
+        TORCH_CHECK(resolved_mma_type == "fp8xfp4" || (mma_type == "fp8xfp8" && windowed && (world == 16 || world == 32)),
+                    "URMA requires routed FP8xFP4 or windowed EP16/EP32 FP8xFP8");
+        const auto layout = MakeUrmaSymmetricLayout(world, tokens, topk, hidden, 128, topk_weights_type, windowed);
         TORCH_CHECK(experts >= 1 && experts <= 128 && topk <= world * experts, "Invalid URMA expert count");
-        return UrmaLayout(world, tokens, topk, hidden, world * tokens * topk, 128, topk_weights_type).symmetricBytes;
+        return layout.config.symmetricBytes;
     }
     TORCH_CHECK(world >= 2 && world <= 128 && experts >= 1 && experts <= 128 && tokens >= 1 && tokens <= 65536 &&
                     topk >= 1 && topk <= 32 && topk <= world * experts && hidden >= 1024 && hidden <= 8192 &&
@@ -888,8 +1065,16 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
                 "Invalid buffer shape");
     // The buffer outlives BS/weight-mode changes. Reserve the decode rail/count
     // layout as well; prefill continues to bind its original device offsets.
-    const MegaMoeImpl::PeermemSizeParams params{
-        tokens, topk, hidden, experts, world, 2, 1, topk_weights_type == 1, false, MegaMoeImpl::TOPO_TYPE_MTE, true};
+    const MegaMoeImpl::PeermemSizeParams params{tokens,
+                                                topk,
+                                                hidden,
+                                                experts,
+                                                world,
+                                                2,
+                                                topk_weights_type == 1,
+                                                false,
+                                                MegaMoeImpl::TOPO_TYPE_MTE,
+                                                true};
     return AlignUp<int64_t>(MegaMoeImpl::EXCEPTION_DUMP_REGION_SIZE + MegaMoeImpl::CalcPeermemLeastSize(params),
                             2LL << 20);
 }

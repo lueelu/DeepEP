@@ -15,7 +15,8 @@ import shutil
 import subprocess
 import tempfile
 
-from record_shmem_sdk import record
+from record_shmem_sdk import check, record
+from shmem_sdk_identity import validate_build_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -87,7 +88,8 @@ def seed_cmake_cache(source, processor, mode_info):
     (build / "CMakeCache.txt").write_text("\n".join(entries) + "\n", encoding="utf-8")
 
 
-def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=False, rdma_backend="HNS_1825"):
+def prepare(root=ROOT, *, source_dir=None, rebuild=False, if_needed=False, allow_local_changes=False,
+            rdma_backend="HNS_1825"):
     if rdma_backend not in {"NONE", "XSCALE", "HNS_1825"}:
         raise ValueError("rdma_backend must be NONE, XSCALE or HNS_1825")
     # New HNS1825 firmware requires PI-on-chip. Make this reproducible, including
@@ -103,9 +105,9 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
         raise ValueError(f"Invalid host processor for SHMEM SDK paths: {processor!r}")
     root = Path(root).resolve()
     lock = json.loads((root / "dependencies.lock.json").read_text(encoding="utf-8"))
-    source = root / "third-party/shmem"
+    source = root / "third-party/shmem" if source_dir is None else Path(source_dir).absolute()
     if not (source / ".git").exists() or not (source / "scripts/build.sh").is_file():
-        raise RuntimeError("Initialize dependencies first: git submodule update --init --recursive")
+        raise RuntimeError(f"Invalid SHMEM checkout at {source}; initialize the SHMEM sources first")
     if source.resolve() != source or source.parent.resolve() != source.parent:
         raise RuntimeError("SHMEM source must not be a symlink to another checkout")
 
@@ -113,7 +115,7 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
         return subprocess.check_output(["git", "-C", str(source), *args], text=True).strip()
 
     if Path(git("rev-parse", "--show-toplevel")).resolve() != source:
-        raise RuntimeError("third-party/shmem must be its own initialized Git submodule")
+        raise RuntimeError(f"{source} must be its own SHMEM Git checkout")
     revision = git("rev-parse", "HEAD")
     if revision != lock["shmem"]["revision"]:
         raise RuntimeError("SHMEM revision differs from dependencies.lock.json; do not build a moving branch")
@@ -125,6 +127,13 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
         )
 
     version = cann_version(lock["cann_version"])
+    build_identity = {
+        "cann_version": version["Version"],
+        "cann_timestamp": version.get("timestamp", "unknown"),
+        "target": lock["target"],
+        "source_patches": patches,
+        "rdma_backend": rdma_backend,
+    }
     jobs = os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL", "4")
     if not jobs.isdecimal() or not 1 <= int(jobs) <= 64:
         raise ValueError("CMAKE_BUILD_PARALLEL_LEVEL must be in [1, 64]")
@@ -139,29 +148,19 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
         identity = json.loads(manifest.read_text(encoding="utf-8"))
         if rdma_backend == "HNS_1825" and not mode_info:
             mode_info["hns_1825_pi_on_chip"] = rdma_build_mode(source)
-        expected_build = {
-            "cann_version": version["Version"],
-            "cann_timestamp": version.get("timestamp", "unknown"),
-            "target": lock["target"],
-            "source_patches": patches,
-            "rdma_backend": rdma_backend,
-            **mode_info,
-        }
+        expected_build = dict(build_identity, **mode_info)
         # SDKs recorded before the RoCE option are MTE-only builds.
         recorded_build = dict(identity.get("build", {}))
         recorded_build.setdefault("rdma_backend", "NONE")
+        if recorded_build["rdma_backend"] == "HNS_1825":
+            validate_build_identity(recorded_build, require_rdma=True)
         if identity.get("revision") != revision or recorded_build != expected_build:
             raise RuntimeError(
                 "Existing SHMEM build identity changed; stop SDK users and rebuild explicitly "
                 "with --rebuild (cluster launcher: --rebuild-shmem)"
             )
-        # 复用也校验全部头文件/库哈希，不把存在 manifest 当成构建成功。
-        import sys
-
-        sys.path.insert(0, str(ROOT))
-        from build_support import validate_shmem_sdk
-
-        validate_shmem_sdk(manifest.parent, lock["shmem"])
+        # 复用也校验全部头文件和库的哈希。
+        check(manifest.parent, expected=lock["shmem"])
         print(f"[SHMEM] Reusing validated SDK: {manifest.parent}", flush=True)
         return manifest
     if not rebuild and any((source / name).exists() for name in ("build", "install")):
@@ -221,14 +220,8 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
     manifest = record(
         sdk,
         revision,
-        build_info={
-            "cann_version": version["Version"],
-            "cann_timestamp": version.get("timestamp", "unknown"),
-            "target": lock["target"],
-            "source_patches": patches,
-            "rdma_backend": rdma_backend,
-            **mode_info,
-        },
+        build_info=dict(build_identity, **mode_info),
+        expected=lock["shmem"],
     )
     print(f"[SHMEM] SDK identity: {manifest}", flush=True)
     print("[SHMEM] Add third-party/shmem/install/shmem/lib to LD_LIBRARY_PATH before loading the wheel.")

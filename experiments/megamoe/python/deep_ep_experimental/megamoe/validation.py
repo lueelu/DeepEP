@@ -1,7 +1,7 @@
 # Copyright (c) 2026, Lu Lu
 # Modified by SimpleBright_Man 2026
 
-"""Explicit host-side preflight, never a hidden scan in the kernel hot path."""
+"""Routing and collective preflight checks for MegaMoE."""
 
 import math
 from deep_ep._store import StoreGroup
@@ -22,14 +22,35 @@ def check_routing(indices, weights, num_experts, num_topk):
             raise ValueError(f"token={token}: route weights must be finite")
 
 
-def collective_check(group, stage, error, signature=None):
-    if isinstance(group, StoreGroup):
-        peers = group.all_gather((error, signature), f"check:{stage}")
-    else:
-        import torch.distributed as dist
+def check_window_routes(indices, weights, num_experts):
+    """Check the entire logical batch before any window starts exchanging payloads."""
+    import torch
 
-        peers = [None] * dist.get_world_size(group)
-        dist.all_gather_object(peers, (error, signature), group=group)
+    ordered = indices.sort(dim=1).values
+    invalid_id = (ordered[:, 0] < 0).any() | (ordered[:, -1] >= num_experts).any()
+    failures = [(invalid_id, f"expert IDs must be in [0,{num_experts})")]
+    if ordered.shape[1] > 1:
+        duplicate = (ordered[:, 1:] == ordered[:, :-1]).any()
+        failures.append((duplicate, "duplicate expert IDs are unsupported"))
+    failures.append((~torch.isfinite(weights).all(), "route weights must be finite"))
+    flags = torch.stack([flag for flag, _ in failures]).cpu().tolist()
+    for failed, (_, reason) in zip(flags, failures):
+        if failed:
+            raise ValueError(reason)
+
+
+def gather_control(group, stage, value):
+    if isinstance(group, StoreGroup):
+        return group.all_gather(value, stage)
+    import torch.distributed as dist
+
+    peers = [None] * dist.get_world_size(group)
+    dist.all_gather_object(peers, value, group=group)
+    return peers
+
+
+def collective_check(group, stage, error, signature=None):
+    peers = gather_control(group, f"check:{stage}", (error, signature))
     failures = [f"rank={rank}: {value[0]}" for rank, value in enumerate(peers) if value[0]]
     if failures:
         raise ValueError(f"MegaMoE {stage} failed: " + "; ".join(failures))

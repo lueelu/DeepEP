@@ -1,4 +1,4 @@
-// Copyright (c) 2026, Lu Lu
+﻿// Copyright (c) 2026, Lu Lu
 #pragma once
 
 #include <cstdint>

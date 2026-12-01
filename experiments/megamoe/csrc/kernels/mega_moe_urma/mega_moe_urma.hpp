@@ -26,6 +26,7 @@ using namespace AscendC;
 // Peer-start publication uses scratch above Pack's live buffers.
 constexpr uint32_t kCommunicationSignalOffset = kPackUbBase + kPackUbBytes;
 static_assert(kCommunicationSignalOffset % 32U == 0U);
+static_assert(kCommunicationSignalOffset + kSignalCopyBytes <= kMteScratchOffset);
 
 __aicore__ inline void TraceLocalSync(Timer& timer, uint32_t stage)
 {
@@ -53,8 +54,11 @@ __aicore__ inline void PublishPeerStart(const Arguments& args, uint32_t owner, T
     meta.peer = peer;
     timer.Begin(Phase::Barrier);
     const uint64_t start = timer.TraceBegin();
-    PublishDone(reinterpret_cast<__gm__ uint8_t*>(args.symmetric), PeerPhaseSlot<S>(args, 0U, args.config.rank), peer,
-                args.config.epoch, signal, EVENT_ID0);
+    const uint64_t slot = PeerPhaseSlot<S>(args, 0U, args.config.rank);
+    if (RemoteHost(args, peer))
+        RocePublish(args, slot, peer, kPayloadQp);
+    else
+        PublishDone(reinterpret_cast<__gm__ uint8_t*>(args.symmetric), slot, peer, args.config.epoch, signal, EVENT_ID0);
     timer.TraceEnd(TraceEvent::PublishStart, start, meta);
     timer.End(Phase::Barrier);
 }
@@ -231,7 +235,7 @@ __aicore__ inline void ProcessShared(Arguments& a)
         timer.CoarseEnd(CoarsePhase::Reduce);
         if (block < comm) {
             const auto start = timer.TraceBegin();
-            Quiet(PeerForOwner(a.config.rank, block));
+            Quiet(a, PeerForOwner(a.config.rank, block));
             TraceMeta completion;
             completion.peer = PeerForOwner(a.config.rank, block);
             timer.TraceEnd(TraceEvent::CombineSendComplete, start, completion);

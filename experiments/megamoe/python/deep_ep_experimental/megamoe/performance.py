@@ -10,6 +10,7 @@ import math
 import re
 from pathlib import Path
 import statistics
+from time import perf_counter_ns
 
 
 # 整批开始前的计算，让 Host 有时间排入后续算子；不计入 kernel Duration。
@@ -45,8 +46,10 @@ def enqueue_batch(call, torch, prefix, alignment, iterations, timer=None, *, met
         call(timer if iteration + 1 == iterations else None)
 
 
-def read_kernel_samples(directory, iterations, *, require_read_sum=False):
+def read_kernel_samples(directory, iterations, windows_per_forward=1, *, require_read_sum=False):
     """Read only this rank/case's fresh profiler export; never subtract device clocks."""
+    if type(windows_per_forward) is not int or windows_per_forward < 1:
+        raise ValueError("windows_per_forward must be a positive integer")
     samples = []
     read_sequence = []
     paths = sorted(Path(directory).rglob("kernel_details*.csv"))
@@ -85,9 +88,11 @@ def read_kernel_samples(directory, iterations, *, require_read_sum=False):
     keys = [(s["device_id"], s["stream_id"], s["start_us"]) for s in samples]
     if len(keys) != len(set(keys)):
         raise ValueError(f"Duplicate MegaMoE kernel samples under {directory}; refuse misaligned rounds")
-    if len(samples) != iterations:
+    expected = iterations * windows_per_forward
+    if len(samples) != expected:
         raise ValueError(
-            f"{directory}: expected {iterations} MegaMoE kernels, found {len(samples)} "
+            f"{directory}: expected {expected} MegaMoE kernels ({iterations} forwards x {windows_per_forward} windows), "
+            f"found {len(samples)} "
             f"in {len(paths)} kernel_details CSV files; inspect the raw profiler export"
         )
     if require_read_sum:
@@ -100,7 +105,44 @@ def read_kernel_samples(directory, iterations, *, require_read_sum=False):
             raise ValueError(
                 f"{directory}: expected {iterations} alternating serial ReduceSum/MegaMoE pairs on one device"
             )
+    for index, sample in enumerate(samples):
+        sample["iteration"], sample["window"] = divmod(index, windows_per_forward)
+        sample["phase"] = "formal"
     return samples
+
+
+def forward_durations(samples, windows_per_forward):
+    """Sum native kernel durations for each completed public forward on a single rank."""
+    if windows_per_forward < 1 or len(samples) % windows_per_forward:
+        raise ValueError("Incomplete window group in profiler export")
+    return [
+        math.fsum(sample["duration_us"] for sample in samples[begin : begin + windows_per_forward])
+        for begin in range(0, len(samples), windows_per_forward)
+    ]
+
+
+def measure_synchronized_forward(call, group, torch, iterations, bs):
+    """Measure host invocation through device completion in a separate, unprofiled batch."""
+    durations = []
+    for index in range(iterations):
+        flush_l2_before_call()
+        torch.npu.synchronize()
+        group.barrier(f"host timing BS={bs} iteration={index}")
+        started = perf_counter_ns()
+        call()
+        torch.npu.synchronize()
+        durations.append((perf_counter_ns() - started) / 1000.0)
+    per_rank = group.all_gather(durations, f"host timings BS={bs}")
+    slowest = [max(values) for values in zip(*per_rank)]
+    rank_max_mean = statistics.mean(slowest)
+    return dict(
+        scope="public_forward_through_device_synchronize",
+        timer_pass=False,
+        rank_max_mean_us=rank_max_mean,
+        global_input_tokens_per_second=bs * len(per_rank) * 1e6 / rank_max_mean,
+        rank_max_rounds_us=slowest,
+        per_rank_rounds_us=per_rank,
+    )
 
 
 def summarize_rounds(per_rank, ranks_per_node=None):
@@ -150,7 +192,7 @@ def summarize_rounds(per_rank, ranks_per_node=None):
     return report
 
 
-def collect_profile(call, group, torch, config, prefix, directory, bs, **batch_options):
+def collect_profile(call, group, torch, config, prefix, directory, bs, windows_per_forward=1, **batch_options):
     import torch_npu
 
     profiler = torch_npu.profiler
@@ -179,8 +221,8 @@ def collect_profile(call, group, torch, config, prefix, directory, bs, **batch_o
         print(f"[PROFILE] BS={bs} batch complete; exporting {directory}", flush=True)
         prof.step()
     if batch_options.get("method") == "legacy-read":
-        return read_kernel_samples(directory, config["iters"], require_read_sum=True)
-    return read_kernel_samples(directory, config["iters"])
+        return read_kernel_samples(directory, config["iters"], windows_per_forward, require_read_sum=True)
+    return read_kernel_samples(directory, config["iters"], windows_per_forward)
 
 
 class UrmaLaunchGuard:
@@ -370,16 +412,19 @@ def read_profiled_kernels(directory, expected_samples):
     return samples
 
 
-def measure_profiled_forward(forward, *, warmup, iters, guard, directory, fine_forward=None):
+def measure_profiled_forward(forward, *, warmup, iters, guard, directory, fine_forward=None, windows_per_forward=1):
     """Profile one guarded continuous block, with no Events or per-round sync.
 
     The optional fine call runs once after formal iterations in the same
-    profiler context and is excluded from formal statistics.
+    profiler context and is excluded from formal statistics. Each logical
+    iteration sums the kernel durations of its consecutive token windows.
     """
     import torch_npu
 
     if type(warmup) is not int or warmup < 0 or type(iters) is not int or iters < 1:
         raise ValueError("warmup must be a nonnegative integer and iters a positive integer")
+    if type(windows_per_forward) is not int or windows_per_forward < 1:
+        raise ValueError("windows_per_forward must be a positive integer")
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
     profiler = torch_npu.profiler
@@ -412,23 +457,23 @@ def measure_profiled_forward(forward, *, warmup, iters, guard, directory, fine_f
             fine_forward()
         guard.end()
         capture.step()
-    modes = ["fine"] if fine_forward is not None else []
-    samples = read_profiled_kernels(directory, warmup + iters + len(modes))
-    for iteration, sample in enumerate(samples):
+    formal_end = warmup + iters
+    has_fine = fine_forward is not None
+    samples = read_profiled_kernels(directory, (formal_end + has_fine) * windows_per_forward)
+    for index, sample in enumerate(samples):
+        iteration, window = divmod(index, windows_per_forward)
         sample["iteration"] = iteration
-        sample["phase"] = (
-            "warmup"
-            if iteration < warmup
-            else "formal"
-            if iteration < warmup + iters
-            else modes[iteration - warmup - iters]
-        )
-    diagnostics = dict(zip(modes, samples[warmup + iters :]))
+        sample["window"] = window
+        sample["phase"] = "warmup" if iteration < warmup else "formal" if iteration < formal_end else "fine"
+    formal_samples = samples[warmup * windows_per_forward : formal_end * windows_per_forward]
+    durations = forward_durations(formal_samples, windows_per_forward)
+    # The public forward attaches the diagnostic timer only to window zero.
+    diagnostic = samples[formal_end * windows_per_forward] if has_fine else None
     return dict(
         samples=samples,
-        durations_us=[sample["duration_us"] for sample in samples[warmup : warmup + iters]],
-        diagnostics=diagnostics,
-        diagnostic_sample=samples[-1] if modes else None,
+        durations_us=durations,
+        diagnostics={"fine": diagnostic} if has_fine else {},
+        diagnostic_sample=diagnostic,
         profile_dir=str(directory),
     )
 

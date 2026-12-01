@@ -7,9 +7,7 @@
 #include "kernels/mega_moe_urma/stage/mega_moe_shared_expert.hpp"
 #include "kernels/mega_moe_urma/stage/mega_moe_reorder.hpp"
 #include "kernels/mega_moe_urma/common/mega_moe_completion.hpp"
-#include "kernels/mega_moe_urma/common/mega_moe_completion.hpp"
 #include "kernels/mega_moe_urma/stage/mega_moe_gmm.hpp"
-#include "kernels/mega_moe_urma/stage/mega_moe_reorder.hpp"
 #include "kernels/mega_moe_urma/stage/mega_moe_pack.hpp"
 
 namespace MegaMoeUrma {
@@ -104,7 +102,6 @@ public:
     __aicore__ inline bool TryDispatch(PackBatch<S>& pack, bool packDone)
     {
         if (!active_ || !TryStart() || DispatchDone()) return false;
-        auto* symmetric = reinterpret_cast<__gm__ uint8_t*>(a_.symmetric);
         if (a_.sharedExperts && a_.config.bs < 4096U && !sharedHeadReady_) {
             sharedHeadReady_ =
                 ReadGmByPassDCache(LocalCompletionFlag(a_, kLocalFlagSharedGmm1Done)) == static_cast<int32_t>(S::kCubeCores);
@@ -114,6 +111,9 @@ public:
         const Chunk c = RuntimeSendChunk<S>(a_, peer_, nextDispatch_);
         pack.FlushReady();
         if (ReadGmByPassDCache(PackReadyFlag(a_, peer_, c.cv)) < static_cast<int32_t>(c.rows)) return false;
+        // The window transports borrow event 7. Pack can still own that event
+        // for an inverse-index DMA even after a peer's CV is available.
+        if (a_.config.windowedTransport) pack.Close();
         // Retain S1's 1/1/2/4/8 ramp and merged-batch startup limit. Bound a
         // cooperative turn to eight CVs so FIX consumption gets a fair chance.
         const bool unrestricted = packDone && (sharedHeadReady_ || a_.config.bs >= 4096U);
@@ -135,14 +135,14 @@ public:
         auto m = CooperativeChunkMeta(c, 0U, rows);
         m.bytes = uint64_t(rows) * S::kHidden;
         auto start = timer_.TraceBegin();
-        Put(symmetric, a_.config.receiveXOffset + c.remoteRow * S::kHidden,
+        Put(a_, a_.config.receiveXOffset + c.remoteRow * S::kHidden,
             reinterpret_cast<__gm__ uint8_t*>(a_.expandedX + c.localRow * S::kHidden),
             static_cast<uint32_t>(m.bytes), peer_);
         timer_.TraceEnd(TraceEvent::DispatchPutX, start, m);
         const uint32_t scales = S::kDispatchScaleStride;
         m.bytes = uint64_t(rows) * scales;
         start = timer_.TraceBegin();
-        Put(symmetric, a_.config.receiveScaleOffset + c.remoteRow * scales,
+        Put(a_, a_.config.receiveScaleOffset + c.remoteRow * scales,
             reinterpret_cast<__gm__ uint8_t*>(a_.expandedScale + c.localRow * scales), static_cast<uint32_t>(m.bytes),
             peer_);
         timer_.TraceEnd(TraceEvent::DispatchPutScale, start, m);
@@ -150,7 +150,7 @@ public:
         start = timer_.TraceBegin();
         for (uint32_t cv = c.cv; cv < c.cv + count; ++cv)
             PublishOrdered(
-                symmetric,
+                a_,
                 a_.config.dispatchReadyOffset + (uint64_t(a_.config.rank) * a_.config.maxPeerChunks + cv) * kFlagBytes,
                 peer_, a_.config.epoch);
         timer_.TraceEnd(TraceEvent::DispatchPublish, start, m);
@@ -171,8 +171,7 @@ public:
         progress = TrySelf() || progress;
         if (remaining_ == 0U && !finished_) {
             const uint64_t start = timer_.TraceBegin();
-            PublishOrdered(reinterpret_cast<__gm__ uint8_t*>(a_.symmetric), PeerPhaseSlot<S>(a_, 1U, a_.config.rank),
-                           peer_, a_.config.epoch);
+            PublishOrdered(a_, PeerPhaseSlot<S>(a_, 1U, a_.config.rank), peer_, a_.config.epoch);
             TraceMeta m;
             m.peer = peer_;
             timer_.TraceEnd(TraceEvent::CombinePublish, start, m);
@@ -192,7 +191,7 @@ public:
     {
         if (!active_) return;
         const uint64_t start = timer_.TraceBegin();
-        Quiet(peer_);
+        Quiet(a_, peer_);
         incoming.dispatch.Poll();  // Final nonblocking receive observation; quiet is not receive evidence.
         TraceMeta m;
         m.peer = peer_;
@@ -243,7 +242,7 @@ private:
             auto m = CooperativeChunkMeta(c, sent, n);
             m.bytes = uint64_t(n) * S::kHidden * 2U;
             auto start = timer_.TraceBegin();
-            Put(reinterpret_cast<__gm__ uint8_t*>(a_.symmetric),
+            Put(a_,
                 a_.config.returnYOffset + (c.remoteRow + sent) * S::kHidden * 2U,
                 reinterpret_cast<__gm__ uint8_t*>(a_.gmm2Output + (c.localRow + sent) * S::kHidden * 2U),
                 static_cast<uint32_t>(m.bytes), peer_);
@@ -254,7 +253,7 @@ private:
             if (sent == c.rows) {
                 start = timer_.TraceBegin();
                 m.bytes = 0U;
-                PublishOrdered(reinterpret_cast<__gm__ uint8_t*>(a_.symmetric),
+                PublishOrdered(a_,
                                a_.config.combineReadyOffset +
                                    (uint64_t(a_.config.rank) * a_.config.maxPeerChunks + c.cv) * kFlagBytes,
                                peer_, a_.config.epoch);

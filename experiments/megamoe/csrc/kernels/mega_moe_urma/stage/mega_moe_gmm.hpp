@@ -54,25 +54,57 @@ __aicore__ inline uint32_t FragmentGmm2Tiles(const Arguments& args, const Fragme
     return ComputeTileCount(fragment.rows, S::kHidden);
 }
 
+// The projection width follows the activation mode: SwiGLU packs gate/up into
+// one N tile pair, GELU keeps a single projection.
+__aicore__ inline UrmaMegaMoeImpl::GMMAddrInfo Gmm1AddressesFor(const Arguments& args, const Fragment& fragment,
+                                                                uint64_t h, uint32_t intermediate, bool fp8Weights)
+{
+    const uint64_t factor = UrmaMegaMoeImpl::ActivationFactor(static_cast<uint8_t>(args.config.activationMode));
+    const uint64_t n = static_cast<uint64_t>(intermediate) * factor;
+    const uint64_t scaleH = h / 32U;
+    const uint64_t expert = fragment.expert;
+    UrmaMegaMoeImpl::GMMAddrInfo addr{};
+    // AIV1 packs MX scale rows for both modes. It also packs FP8 input rows
+    // for CATLASS's contiguous MX loader; the W4 pipeline gathers X in L1.
+    const uint64_t input =
+        fp8Weights ? args.gatheredInputX + fragment.rowBegin * h : args.symmetric + args.config.receiveXOffset;
+    addr.aGlobal = reinterpret_cast<GM_ADDR>(input);
+    addr.aScaleGlobal = reinterpret_cast<GM_ADDR>(args.gatheredInputScale + fragment.rowBegin * scaleH);
+    addr.bGlobal = reinterpret_cast<GM_ADDR>(args.weight1 + expert * h * n / (fp8Weights ? 1U : 2U));
+    addr.bScaleGlobal = reinterpret_cast<GM_ADDR>(args.weightScale1 + expert * scaleH * n);
+    addr.gmm1OutGlobal = reinterpret_cast<GM_ADDR>((args.gmm1Output ? args.gmm1Output : args.activation) +
+                                                   fragment.rowBegin * n * sizeof(bfloat16_t));
+    return addr;
+}
+
 // Routed callers pass S::kIntermediate; the optional shared expert keeps its
 // separately planned projection width and passes it explicitly.
 template <class S>
 __aicore__ inline UrmaMegaMoeImpl::GMMAddrInfo Gmm1Addresses(const Arguments& args, const Fragment& fragment,
                                                              uint32_t intermediate)
 {
-    const uint64_t h = S::kHidden;
-    const uint64_t n = static_cast<uint64_t>(intermediate) * 2U;
-    const uint64_t scaleH = h / 32U;
+    return Gmm1AddressesFor(args, fragment, S::kHidden, intermediate, false);
+}
+
+// Routed MX callers read the runtime geometry and the ND FP8 weight layout.
+template <bool Fp8Weights = false>
+__aicore__ inline UrmaMegaMoeImpl::GMMAddrInfo Gmm1Addresses(const Arguments& args, const Fragment& fragment)
+{
+    return Gmm1AddressesFor(args, fragment, args.config.hidden, args.config.intermediate, Fp8Weights);
+}
+
+__aicore__ inline UrmaMegaMoeImpl::GMMAddrInfo Gmm2AddressesFor(const Arguments& args, const Fragment& fragment,
+                                                                uint64_t h, uint32_t i, bool fp8Weights)
+{
+    const uint64_t scaleI = i / 32U;
     const uint64_t expert = fragment.expert;
     UrmaMegaMoeImpl::GMMAddrInfo addr{};
-    // X is gathered directly from source-major receive rows. MX scale rows
-    // have been packed once by AIV1 to preserve the normal aligned L1 loader.
-    addr.aGlobal = reinterpret_cast<GM_ADDR>(args.symmetric + args.config.receiveXOffset);
-    addr.aScaleGlobal = reinterpret_cast<GM_ADDR>(args.gatheredInputScale + fragment.rowBegin * scaleH);
-    addr.bGlobal = reinterpret_cast<GM_ADDR>(args.weight1 + expert * h * n / 2U);
-    addr.bScaleGlobal = reinterpret_cast<GM_ADDR>(args.weightScale1 + expert * scaleH * n);
-    addr.gmm1OutGlobal = reinterpret_cast<GM_ADDR>((args.gmm1Output ? args.gmm1Output : args.activation) +
-                                                   fragment.rowBegin * n * sizeof(bfloat16_t));
+    addr.aGlobal = reinterpret_cast<GM_ADDR>(args.activation + fragment.rowBegin * i);
+    addr.aScaleGlobal = reinterpret_cast<GM_ADDR>(args.activationScale + fragment.rowBegin * scaleI);
+    addr.bGlobal = reinterpret_cast<GM_ADDR>(args.weight2 + expert * i * h / (fp8Weights ? 1U : 2U));
+    addr.bScaleGlobal = reinterpret_cast<GM_ADDR>(args.weightScale2 + expert * scaleI * h);
+    // The peer's communication AIV1 copies full rows after all group N tiles finish.
+    addr.gmm2OutGlobal = reinterpret_cast<GM_ADDR>(args.gmm2Output + fragment.rowBegin * h * sizeof(bfloat16_t));
     return addr;
 }
 
@@ -80,18 +112,13 @@ template <class S>
 __aicore__ inline UrmaMegaMoeImpl::GMMAddrInfo Gmm2Addresses(const Arguments& args, const Fragment& fragment,
                                                              uint32_t intermediate)
 {
-    const uint64_t h = S::kHidden;
-    const uint64_t i = intermediate;
-    const uint64_t scaleI = i / 32U;
-    const uint64_t expert = fragment.expert;
-    UrmaMegaMoeImpl::GMMAddrInfo addr{};
-    addr.aGlobal = reinterpret_cast<GM_ADDR>(args.activation + fragment.rowBegin * i);
-    addr.aScaleGlobal = reinterpret_cast<GM_ADDR>(args.activationScale + fragment.rowBegin * scaleI);
-    addr.bGlobal = reinterpret_cast<GM_ADDR>(args.weight2 + expert * i * h / 2U);
-    addr.bScaleGlobal = reinterpret_cast<GM_ADDR>(args.weightScale2 + expert * scaleI * h);
-    // The peer's communication AIV1 copies full rows after all group N tiles finish.
-    addr.gmm2OutGlobal = reinterpret_cast<GM_ADDR>(args.gmm2Output + fragment.rowBegin * h * sizeof(bfloat16_t));
-    return addr;
+    return Gmm2AddressesFor(args, fragment, S::kHidden, intermediate, false);
+}
+
+template <bool Fp8Weights = false>
+__aicore__ inline UrmaMegaMoeImpl::GMMAddrInfo Gmm2Addresses(const Arguments& args, const Fragment& fragment)
+{
+    return Gmm2AddressesFor(args, fragment, args.config.hidden, args.config.intermediate, Fp8Weights);
 }
 
 using UrmaGmmConfig = UrmaMegaMoeImpl::GmmKernel::Config<true, 0, fp8_e4m3fn_t, fp4x2_e2m1_t, bfloat16_t, fp8_e8m0_t,
@@ -140,7 +167,8 @@ template <class S>
 __aicore__ inline UrmaMegaMoeImpl::ProblemShape FragmentShape(const Arguments& args, const Fragment& fragment,
                                                               uint32_t intermediate)
 {
-    return {fragment.rows, static_cast<int64_t>(intermediate) * 2, S::kHidden, 0};
+    const int64_t factor = UrmaMegaMoeImpl::ActivationFactor(static_cast<uint8_t>(args.config.activationMode));
+    return {fragment.rows, static_cast<int64_t>(intermediate) * factor, S::kHidden, factor};
 }
 
 __aicore__ inline TraceMeta FragmentTraceMeta(const Fragment& fragment, uint32_t index)
@@ -236,13 +264,16 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block,
         const uint32_t columns = Get<UrmaMegaMoeImpl::N_VALUE>(tileShape);
         const auto tileMeta = ComputeTileTraceMeta(fragmentMeta, m, n, rows, columns);
         if constexpr (g_coreType == AIC) {
-            const uint64_t start = timer.TraceBegin();
             completion.Acquire();
+            const uint64_t start = timer.TraceBegin();
             pipeline.Compute(m, n, rows, columns);
-            timer.TraceEnd(gmm1 ? TraceEvent::Gmm1Tile : TraceEvent::Gmm2Tile, start, tileMeta);
+            const uint64_t end = timer.TraceBegin();
             // Enqueue actual FIX completion, then announce issue. Scalar does
-            // not wait for the output and cannot publish compute-ready here.
+            // not wait for the output. Trace writeback must not delay issue.
             completion.Commit();
+            if (end != 0U) {
+                timer.WriteTrace(gmm1 ? TraceEvent::Gmm1Tile : TraceEvent::Gmm2Tile, start, end, tileMeta);
+            }
         } else {
             const uint64_t start = timer.TraceBegin();
             pipeline.Dequantize(n, rows, columns);
@@ -265,12 +296,50 @@ __aicore__ inline ComputeBatchTask LoadComputeTask(const Arguments& args, uint32
     return {gm->stage, gm->batchIndex};
 }
 
+template <class TimerT>
+__aicore__ inline void RunRoutedMxCompute(const Arguments& args, uint32_t block, TimerT& timer)
+{
+    RoutedMxMatmul pipeline;
+    RoutedCompletionProducer completion(args, block);
+    OwnedRouteTileCursor tiles(args, block);
+    RoutedCompletionItem item;
+    while (tiles.Next(item)) {
+        const auto& fragment = item.fragment;
+        if (item.gmm1)
+            WaitComputeFlag(args.inputScaleDone, item.group, 1U);
+        else
+            WaitComputeFlag(args.activationDone, item.group, Gmm1ComputeTileCount(fragment.rows, args.config));
+        const uint32_t k = item.gmm1 ? args.config.hidden : args.config.intermediate;
+        const auto columns = GetMxRoutedTileColumns(args.config, item.gmm1, item.tile);
+        const auto addresses = item.gmm1 ? Gmm1Addresses<true>(args, fragment) : Gmm2Addresses<true>(args, fragment);
+        const auto meta = ComputeTileTraceMeta(FragmentTraceMeta(fragment, item.group), 0U, columns.logicalColumn,
+                                               fragment.rows, columns.logicalColumns);
+        const auto phase = item.gmm1 ? Phase::Gmm1 : Phase::Gmm2;
+        timer.Begin(phase);
+        completion.Acquire();
+        const auto start = timer.TraceBegin();
+        pipeline.Compute(addresses, fragment.rows, columns.weightWidth, k, columns.weightColumn, columns.weightColumns);
+        const auto end = timer.TraceBegin();
+        completion.Commit();
+        if (end != 0U) {
+            timer.WriteTrace(item.gmm1 ? TraceEvent::Gmm1Tile : TraceEvent::Gmm2Tile, start, end, meta);
+        }
+        timer.End(phase);
+    }
+    completion.Finish(timer);
+}
+
 // Only an AIC and its paired AIV0 enter this routine. They use the identical
 // host-planned expert schedule and global tile ownership. SwiGLU remains
 // independent; the GMM1 M-group window covers earlier activation latency.
 template <class S, class TimerT>
 __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block, TimerT& timer)
 {
+    if (args.config.fp8Weights) {
+        // The AIC loads native FP8 weights directly. AIV0 can proceed to Reduce.
+        if constexpr (g_coreType == AIC) RunRoutedMxCompute(args, block, timer);
+        return;
+    }
     UrmaContinuousGmm pipeline;
     RoutedCompletionProducer completion(args, block);
     bool hasWork = false;
@@ -325,6 +394,38 @@ __aicore__ inline bool AreGroupInputsReady(const Arguments& args, const Fragment
     return true;
 }
 
+template <class S>
+__aicore__ inline void GatherMxInput(const Arguments& args, const Fragment& fragment)
+{
+    // FIX may own low 128KiB while this worker gathers. Temporarily use the
+    // scale-gather range and finish each copy before reusing it or gathering scales.
+    constexpr uint32_t scratchBytes = 64U * 1024U;
+    constexpr uint32_t scratchOffset = ActivationUbContract::inputEnd;
+    static_assert(scratchOffset + scratchBytes <= WindowGeluUb::tableOffset);
+    LocalTensor<uint8_t> scratch(TPosition::VECCALC, scratchOffset, scratchBytes);
+    GlobalTensor<uint8_t> source, destination;
+    source.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.symmetric + args.config.receiveXOffset));
+    source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    destination.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.gatheredInputX));
+    const uint32_t width = args.config.hidden;
+    const uint32_t rowsPerCopy = scratchBytes / width;
+    auto cursor = RuntimeSegments<S>(args, fragment).MakeCursor();
+    RowSegment segment{};
+    while (cursor.Next(segment)) {
+        for (uint32_t first = 0; first < segment.rows; first += rowsPerCopy) {
+            const uint32_t remaining = segment.rows - first;
+            const uint32_t rows = remaining < rowsPerCopy ? remaining : rowsPerCopy;
+            const uint32_t bytes = rows * width;
+            DataCopy(scratch, source[(segment.receiveRow + first) * width], bytes);
+            SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            DataCopy(destination[(fragment.rowBegin + segment.tileRow + first) * width], scratch, bytes);
+            SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        }
+    }
+}
+
 // A single worker owns a whole group's scales. Arbitrary segment row offsets
 // cannot be represented safely by the MX zZ L1 copy, so gather just this small
 // plane in aligned UB rows, then store compact GM rows for the original loader.
@@ -343,6 +444,7 @@ __aicore__ inline void GatherInputScaleImpl(const Arguments& args, const Fragmen
     // ends at192KiB, below the persistent counters at240KiB.
     static_assert(128U * 1024U + kComputeTileM * (8192U / 32U) <= kAiv1PersistentUbBase);
     const uint64_t start = timer.TraceBegin();
+    if (args.config.fp8Weights) GatherMxInput<S>(args, fragment);
     auto cursor = RuntimeSegments<S>(args, fragment).MakeCursor();
     RowSegment segment{};
     while (cursor.Next(segment)) {
@@ -351,7 +453,9 @@ __aicore__ inline void GatherInputScaleImpl(const Arguments& args, const Fragmen
                     {false, 0U, 0U, 0U});
     }
     GlobalTensor<uint8_t> weights;
-    LocalTensor<uint8_t> weightScratch(TPosition::VECCALC, 192U * 1024U, kComputeTileM * 32U);
+    // The H4096 window lookup owns [192,224) KiB throughout the cooperative loop.
+    const uint32_t weightsOffset = args.geluLookupWords ? WindowGeluUb::gatherWeightOffset : 192U * 1024U;
+    LocalTensor<uint8_t> weightScratch(TPosition::VECCALC, weightsOffset, kComputeTileM * 32U);
     if (S::kWeightsType) {
         weights.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.gatheredRouteWeights));
         auto weightCursor = RuntimeSegments<S>(args, fragment).MakeCursor();
@@ -375,7 +479,8 @@ __aicore__ inline void GatherInputScaleImpl(const Arguments& args, const Fragmen
     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
     WriteGmByPassDCache(ComputeFlag(args.inputScaleDone, index), 1);
     auto meta = FragmentTraceMeta(fragment, index);
-    meta.bytes = static_cast<uint64_t>(fragment.rows) * (scaleBytes + (S::kWeightsType ? 4U : 0U));
+    meta.bytes = static_cast<uint64_t>(fragment.rows) * (scaleBytes + (S::kWeightsType ? 4U : 0U) +
+                                                         (args.config.fp8Weights ? args.config.hidden : 0U));
     timer.TraceEnd(TraceEvent::InputScaleGather, start, meta);
 }
 
@@ -407,7 +512,7 @@ __aicore__ inline void RunReadyActivationTile(const Arguments& args, uint32_t wo
     UrmaMegaMoeImpl::GmmKernel::BlockScheduler scheduler(
         {config.m, config.outputN, config.k},
         UrmaMegaMoeImpl::GmmKernel::BlockScheduler::Params{
-            Te::MakeCoord(static_cast<int64_t>(kComputeTileM), static_cast<int64_t>(kGmm1LogicalTileN))});
+            Te::MakeCoord(static_cast<int64_t>(kComputeTileM), static_cast<int64_t>(Gmm1LogicalTileN(args.config)))});
     epilogue.UpdateNextProblem({config.m, config.outputN, config.k, 0});
     const auto coord = scheduler.GetBlockCoord(tile);
     const auto tileShape = scheduler.GetBlockShape(coord);
@@ -454,7 +559,8 @@ __aicore__ inline void RunActivation(Arguments& args, uint32_t worker, Timer& ti
     // which clamps every up value to zero and makes the entire FFN zero.
     epilogue.Init({.yGmAddr = reinterpret_cast<GM_ADDR>(args.activation),
                    .yScaleGmAddr = reinterpret_cast<GM_ADDR>(args.activationScale),
-                   .clampLimit = args.activationClamp});
+                   .clampLimit = args.activationClamp,
+                   .actMode = static_cast<uint8_t>(args.config.activationMode)});
     uint32_t nextGather = worker;
     uint32_t nextActivation = 0U;
     uint32_t activationTile = 0U;
@@ -552,35 +658,89 @@ __aicore__ inline void RunActivation(Arguments& args, uint32_t worker, Timer& ti
 namespace MegaMoeUrma {
 
 // FIX writes an ND M256 x [gate128, up128] BF16 matrix to the paired AIV1's
-// low128KiB mailbox. The interleaved epilogue compacts its BF16 result in place
-// to M256x128, then reuses dead input space for FP8 data and E8M0 scales.
+// low128KiB mailbox. SwiGLU uses the interleaved half-width layout; single-projection
+// GELU uses the full-width layout, whose quant/scratch area extends above the mailbox.
 // The caller must have consumed real FIX full and must NOT return UB empty
 // until Run() returns (its final activation/scale MTE3 stores are complete).
 class UbRoutedActivation {
     using Op = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 256U, 256U, false, true, true>;
     using WeightedOp = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 256U, 256U, true, true, true>;
+    using GeluOp = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 256U, 256U, false, false, true>;
+    using WeightedGeluOp = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 256U, 256U, true, false, true>;
+    using LookupGeluOp = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t,
+        WindowGeluUb::rows, kComputeTileN, true, false, true>;
+    static_assert(kPackUbBase + kPackUbBytes <= WindowGeluUb::tableOffset);
+    static_assert(WindowGeluUb::tableOffset + WindowGeluUb::tableBytes <= kMteScratchOffset);
+    static_assert(WindowGeluUb::tableOffset + WindowGeluUb::tableBytes <= kRoceScratchOffset);
+    static constexpr uint32_t kGeluWeightUbOffset = 208U * 1024U;
     static_assert(128U * 1024U + 256U * 32U <= kAiv1PersistentUbBase);
+    static_assert(kGeluWeightUbOffset + 256U * 32U <= kAiv1PersistentUbBase);
     static constexpr auto offsets =
         UrmaMegaMoeImpl::Detail::BuildActivationMxQuantUbOffsets<bfloat16_t, 256U, 256U, true>();
+    static constexpr auto geluOffsets =
+        UrmaMegaMoeImpl::Detail::BuildActivationMxQuantUbOffsets<bfloat16_t, 256U, 256U, false>();
     static_assert(offsets.firstInputElementCapacity * sizeof(bfloat16_t) == 128U * 1024U);
     static_assert(offsets.reciprocalScaleOffsetBytes + offsets.scaleElementCapacity * sizeof(uint16_t) <= 128U * 1024U);
+    static_assert(geluOffsets.firstInputElementCapacity * sizeof(bfloat16_t) == 128U * 1024U);
+    static_assert(geluOffsets.reciprocalScaleOffsetBytes + geluOffsets.scaleElementCapacity * sizeof(uint16_t) <=
+                  kGeluWeightUbOffset);
 
 public:
-    static constexpr uint32_t kColumns = 128U;
+    __aicore__ static inline uint32_t Columns(const Arguments& a)
+    {
+        return UrmaMegaMoeImpl::ActivationFactor(static_cast<uint8_t>(a.config.activationMode)) == 1U ? 256U : 128U;
+    }
     template <class S>
     __aicore__ inline void Init(const Arguments& a)
     {
-        if (S::kWeightsType) {
+        const bool singleProjection =
+            UrmaMegaMoeImpl::ActivationFactor(static_cast<uint8_t>(a.config.activationMode)) == 1U;
+        if (singleProjection) {
+            if (a.geluLookupWords) {
+                lookupGelu_.Init({.yGmAddr = reinterpret_cast<GM_ADDR>(a.activation),
+                                  .yScaleGmAddr = reinterpret_cast<GM_ADDR>(a.activationScale),
+                                  .actMode = static_cast<uint8_t>(a.config.activationMode),
+                                  .ubOffsetBytes = WindowGeluUb::epilogueBase,
+                                  .topkWeightUbOffsetBytes = WindowGeluUb::weightOffset - WindowGeluUb::epilogueBase,
+                                  .topkWeightIndex = 0U});
+                lookupGelu_.LoadWindowGeluTable(a.geluLookup, a.geluLookupWords);
+                lookupGelu_.UpdateNextProblem({0, a.config.intermediate, 0, 0});
+                return;
+            }
+            if (a.config.topkWeightsType) {
+                weightedGelu_.Init({.yGmAddr = reinterpret_cast<GM_ADDR>(a.activation),
+                                    .yScaleGmAddr = reinterpret_cast<GM_ADDR>(a.activationScale),
+                                    .clampLimit = a.activationClamp,
+                                    .actMode = static_cast<uint8_t>(a.config.activationMode),
+                                    .ubOffsetBytes = 0U,
+                                    .topkWeightUbOffsetBytes = kGeluWeightUbOffset,
+                                    .topkWeightIndex = 0U});
+                weightedGelu_.UpdateNextProblem({0, a.config.intermediate, 0, 0});
+            } else {
+                gelu_.Init({.yGmAddr = reinterpret_cast<GM_ADDR>(a.activation),
+                            .yScaleGmAddr = reinterpret_cast<GM_ADDR>(a.activationScale),
+                            .clampLimit = a.activationClamp,
+                            .actMode = static_cast<uint8_t>(a.config.activationMode),
+                            .ubOffsetBytes = 0U});
+                gelu_.UpdateNextProblem({0, a.config.intermediate, 0, 0});
+            }
+            return;
+        }
+        if (a.config.topkWeightsType) {
             weighted_.Init({.yGmAddr = reinterpret_cast<GM_ADDR>(a.activation),
                             .yScaleGmAddr = reinterpret_cast<GM_ADDR>(a.activationScale),
-                            .clampLimit = a.activationClamp, .ubOffsetBytes = 0U,
-                            .topkWeightUbOffsetBytes = 128U * 1024U, .topkWeightIndex = 0U});
-            weighted_.UpdateNextProblem({0, S::kIntermediate, 0, 0});
+                            .clampLimit = a.activationClamp,
+                            .actMode = static_cast<uint8_t>(a.config.activationMode),
+                            .ubOffsetBytes = 0U,
+                            .topkWeightUbOffsetBytes = 128U * 1024U,
+                            .topkWeightIndex = 0U});
+            weighted_.UpdateNextProblem({0, a.config.intermediate, 0, 0});
             return;
         }
         op_.Init({.yGmAddr = reinterpret_cast<GM_ADDR>(a.activation),
                   .yScaleGmAddr = reinterpret_cast<GM_ADDR>(a.activationScale),
                   .clampLimit = a.activationClamp,
+                  .actMode = static_cast<uint8_t>(a.config.activationMode),
                   .ubOffsetBytes = 0U});
         op_.UpdateNextProblem({0, S::kIntermediate, 0, 0});
     }
@@ -588,33 +748,49 @@ public:
     template <class S, class TimerT>
     __aicore__ inline void Run(const Arguments& a, const Fragment& f, uint32_t group, uint32_t tile, TimerT& timer)
     {
-        if (S::kWeightsType) RunImpl<S, true>(a, f, group, tile, timer, weighted_);
-        else RunImpl<S, false>(a, f, group, tile, timer, op_);
+        const bool singleProjection =
+            UrmaMegaMoeImpl::ActivationFactor(static_cast<uint8_t>(a.config.activationMode)) == 1U;
+        if (singleProjection) {
+            if (a.geluLookupWords) RunImpl<true, true>(a, f, group, tile, timer, lookupGelu_);
+            else if (a.config.topkWeightsType) RunImpl<true>(a, f, group, tile, timer, weightedGelu_);
+            else RunImpl<false>(a, f, group, tile, timer, gelu_);
+            return;
+        }
+        if (a.config.topkWeightsType) RunImpl<true>(a, f, group, tile, timer, weighted_);
+        else RunImpl<false>(a, f, group, tile, timer, op_);
     }
 
 private:
-    template <class S, bool Early, class TimerT, class ActivationOp>
+    template <bool Early, bool Lookup = false, class TimerT, class ActivationOp>
     __aicore__ inline void RunImpl(const Arguments& a, const Fragment& f, uint32_t group,
                                     uint32_t tile, TimerT& timer, ActivationOp& op)
     {
-        const uint32_t n = tile * kColumns;
-        // I is256-aligned, so fused N128 task columns have no partial tail.
+        const uint32_t columns = Columns(a);
+        const uint32_t n = tile * columns;
+        // I is256-aligned, so fused N128 or single-projection N256 tasks have no partial tail.
         // Only the M tail changes; each UB input row remains256 BF16 elements.
-        op.UpdateGlobalAddr({static_cast<int64_t>(f.rowBegin * S::kIntermediate),
-                              static_cast<int64_t>(f.rowBegin * (S::kIntermediate / 32U)), 0, 0, 0, 0});
-        auto meta = ComputeTileTraceMeta(FragmentTraceMeta(f, group), 0U, n, f.rows, kColumns);
+        op.UpdateGlobalAddr({static_cast<int64_t>(f.rowBegin * a.config.intermediate),
+                              static_cast<int64_t>(f.rowBegin * (a.config.intermediate / 32U)), 0, 0, 0, 0});
+        auto meta = ComputeTileTraceMeta(FragmentTraceMeta(f, group), 0U, n, f.rows, columns);
         timer.Begin(Phase::Activation);
         const auto start = timer.TraceBegin();
-        if constexpr (Early) {
-            AscendC::GlobalTensor<float> weights;
-            weights.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.gatheredRouteWeights));
-            auto ub = op.GetTopkWeightTensor();
-            AscendC::DataCopy(ub, weights[f.rowBegin * 8U], f.rows * 8U);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        constexpr uint32_t batch = Lookup ? WindowGeluUb::rows : kComputeTileM;
+        for (uint32_t first = 0; first < f.rows; first += batch) {
+            const uint32_t rows = f.rows - first < batch ? f.rows - first : batch;
+            if constexpr (Lookup) op.SelectGeluMailboxRows(first);
+            if constexpr (Early) {
+                AscendC::GlobalTensor<float> weights;
+                weights.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.gatheredRouteWeights));
+                auto ub = op.GetTopkWeightTensor();
+                AscendC::DataCopy(ub, weights[(f.rowBegin + first) * 8U], rows * 8U);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+            }
+            AscendC::SetCtrlSpr<60, 60>(0);
+            const auto outputOffset = static_cast<int64_t>(first) * a.config.intermediate + n;
+            op({rows, columns, 0, 0}, {outputOffset, outputOffset / 32U, 0, 0, 0, 0}, 0U);
+            if constexpr (!Lookup) break;
         }
-        AscendC::SetCtrlSpr<60, 60>(0);
-        op({f.rows, kColumns, 0, 0}, {n, n / 32U, 0, 0, 0, 0}, 0U);
         // operator() retains the existing SeparateSigmoid FP32 sequence,
         // BF16 rounding and MX groups. It drains both output DMA planes.
         AscendC::AtomicAdd(ComputeFlag(a.activationDone, group), 1);
@@ -625,5 +801,8 @@ private:
 private:
     Op op_;
     WeightedOp weighted_;
+    GeluOp gelu_;
+    WeightedGeluOp weightedGelu_;
+    LookupGeluOp lookupGelu_;
 };
 }  // namespace MegaMoeUrma

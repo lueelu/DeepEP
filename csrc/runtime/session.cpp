@@ -1,6 +1,10 @@
 // Copyright (c) 2026, Lu Lu
 
 #include "runtime/session.hpp"
+#ifdef DEEPEP_MEGAMOE_MTE_ROCE
+#include "common/megamoe_combine_config.hpp"
+#include <algorithm>
+#endif
 #ifdef DEEPEP_LL_RDMA
 #include "runtime/ll_core_config.hpp"
 #include <deep_ep/common/compiled.hpp>
@@ -62,7 +66,8 @@ void checked_barrier(int rank)
     check(destroy_status, "destroy SHMEM barrier stream");
 }
 
-std::string check_peer_access(int rank, int world, uint64_t required_transports)
+std::string check_peer_access(int rank, int world, uint64_t required_transports, uint32_t roce_ranks_per_host,
+                              bool hierarchical_roce)
 {
     const auto* state = static_cast<const aclshmem_device_host_state_t*>(dlsym(RTLD_DEFAULT, "g_state"));
     if (state == nullptr) return "Cannot verify peer access: SHMEM lacks the pinned SDK's g_state symbol";
@@ -71,6 +76,13 @@ std::string check_peer_access(int rank, int world, uint64_t required_transports)
     std::string missing;
     std::string missing_udma;
     for (int peer = 0; peer < world; ++peer) {
+        if (roce_ranks_per_host && uint32_t(peer) / roce_ranks_per_host != uint32_t(rank) / roce_ranks_per_host) {
+            // The hierarchical Wave transports data only through its paired gateway.
+            if (hierarchical_roce && uint32_t(peer) != (uint32_t(rank) ^ roce_ranks_per_host)) continue;
+            if ((state->topo_list[peer] & ACLSHMEM_TRANSPORT_ROCE) == 0)
+                return "MegaMoE rank=" + std::to_string(rank) + " has no RoCE path to remote peer=" + std::to_string(peer);
+            continue;
+        }
         if (peer != rank && (required_transports & ACLSHMEM_TRANSPORT_MTE) &&
             (state->topo_list[peer] & ACLSHMEM_TRANSPORT_MTE) == 0) {
             if (!missing.empty()) missing += ",";
@@ -118,18 +130,30 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     const char* backend_env = std::getenv("DEEPEP_LL_BACKEND");
     const std::string backend = backend_env ? backend_env : "mte";
     if (backend != "mte" && backend != "rdma") throw std::invalid_argument("DEEPEP_LL_BACKEND must be mte or rdma");
-    ll_rdma_ = backend == "rdma";
+    const bool windowed = options.window_ranks_per_host != 0;
+    const bool hierarchical_roce = options.megamoe_hierarchical_roce;
+    // Explicit MegaMoE transports use their own peer and QP policies.
+    ll_rdma_ = !windowed && !hierarchical_roce && backend == "rdma";
     const bool udma = options.udma;
     const bool megamoe = options.megamoe;
-    megamoe_roce_ = options.roce_qps != 0;
-    if (megamoe_roce_ && (!megamoe || udma || size != 32))
+    megamoe_roce_ = options.roce_qps != 0 || hierarchical_roce || (windowed && size == 32);
+    if (options.roce_qps != 0 && (!megamoe || udma || size != 32))
         throw std::invalid_argument("Hierarchical MegaMoE requires EP32 and the MTE/RoCE engines");
+    if (windowed && (!megamoe || udma || (size != 8 && size != 16 && size != 32) ||
+                     options.window_ranks_per_host != uint32_t(size == 32 ? 16 : size)))
+        throw std::invalid_argument("Invalid UBX window rank layout");
+    if (hierarchical_roce && (!megamoe || windowed || udma || size != 32))
+        throw std::invalid_argument("MegaMoE MTE+RoCE requires two contiguous 16-rank hosts");
+#ifndef DEEPEP_MEGAMOE_MTE_ROCE
+    if (hierarchical_roce) throw std::runtime_error("MegaMoE MTE+RoCE requires the HNS_1825 MegaMoE build");
+#endif
     const bool mpi = options.mpi;
     const bool combine_only = options.combine_only;
     const bool use_1g_huge_pages = options.use_1g_huge_pages;
     if (ll_rdma_ && (udma || megamoe || combine_only || use_1g_huge_pages))
         throw std::invalid_argument("RDMA LL requires a plain LL Session; mixed HT/UDMA runtimes are unsupported");
 #ifndef DEEPEP_LL_RDMA
+    if (megamoe_roce_) throw std::runtime_error("Cross-host MegaMoE requires HNS RoCE support");
     if (ll_rdma_) throw std::runtime_error("RDMA selected but wheel lacks DEEPEP_LL_RDMA=ON; no MTE fallback");
 #endif
     if (combine_only && (!udma || megamoe)) throw std::invalid_argument("Combine-only requires UDMA");
@@ -214,9 +238,20 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     bool runtime_started = false;
     try {
 #ifdef DEEPEP_LL_RDMA
+        if (megamoe_roce_) {
+            uint32_t qps = options.roce_qps;
+            if (qps == 0) qps = 2U;  // Windowed URMA data and mailbox.
+#ifdef DEEPEP_MEGAMOE_MTE_ROCE
+            constexpr uint32_t hierarchical_qps =
+                1U + std::max(megamoe_config::COMBINE_QPS, megamoe_config::DISPATCH_QPS);
+            static_assert(hierarchical_qps <= ACLSHMEM_MAX_QP_NUM);
+            if (hierarchical_roce) qps = hierarchical_qps;  // QP0 belongs to the SDK.
+#endif
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, qps), "MegaMoE RoCE QP configuration");
+        }
         if (ll_rdma_ && size > int(deep_ep::kNumRanksPerHost)) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, ll_rdma_qps_), "ROCE QP configuration");
 #endif
-        if (megamoe_roce_) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, options.roce_qps), "MegaMoE RoCE QPs");
+        if (megamoe_roce_ && options.roce_qps != 0) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, options.roce_qps), "MegaMoE RoCE QPs");
         if (options.dedicated_peer_qp) {
             // MegaMoE owns one UDMA QP per peer and does not use shared Clos
             // SQs.  This branch is selected only by the MegaMoE factory.
@@ -267,20 +302,23 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             runtime_started = true;
             // Peer-table aggregate packets require physical 512B boundaries.
             init_trace(rank, "workspace allocation enter");
-            workspace_ = (udma || ll_rdma_ || megamoe_roce_) ? aclshmem_align(512U, allocation_bytes) : aclshmem_malloc(allocation_bytes);
+            workspace_ = (udma || ll_rdma_ || windowed || megamoe_roce_) ? aclshmem_align(512U, allocation_bytes)
+                                                                        : aclshmem_malloc(allocation_bytes);
             init_trace(rank, "workspace allocation return");
         }
         if (workspace_ == nullptr) {
             throw std::runtime_error("SHMEM workspace allocation or translation failed");
         }
-        if ((ll_rdma_ || megamoe_roce_) && reinterpret_cast<uintptr_t>(workspace_) % 512U)
+        if ((ll_rdma_ || windowed || megamoe_roce_) && reinterpret_cast<uintptr_t>(workspace_) % 512U)
             throw std::runtime_error("RDMA workspace requires 512-byte alignment");
         init_trace(rank, "workspace memset enter");
         check(aclrtMemset(workspace_, allocation_bytes, 0, allocation_bytes), "aclrtMemset");
         init_trace(rank, "workspace memset return");
         if (staging_bytes) ll_rdma_stage_ = static_cast<uint8_t*>(workspace_) + workspace_bytes;
         if (options.required_peer_transports) {
-            peer_access_error_ = check_peer_access(rank, size, options.required_peer_transports);
+            peer_access_error_ = check_peer_access(rank, size, options.required_peer_transports,
+                                                  hierarchical_roce ? 16U : options.window_ranks_per_host,
+                                                  hierarchical_roce);
         }
         bytes_ = bytes;
         allocation_bytes_ = allocation_bytes;
@@ -474,7 +512,7 @@ void Session::barrier(bool host_coordinated)
     std::lock_guard<std::mutex> guard(runtime_mutex);
     check_context();
     if (ll_rdma_ || megamoe_roce_) {
-        if (!host_coordinated) throw std::runtime_error("NDR barrier requires HCCL Host coordination");
+        if (!host_coordinated) throw std::runtime_error("RoCE barrier requires host coordination");
         return;
     }
     try { checked_barrier(rank_); }
@@ -489,7 +527,7 @@ void Session::close(bool host_coordinated)
     }
     check_context();
     if ((ll_rdma_ || megamoe_roce_) && !host_coordinated)
-        throw std::runtime_error("NDR close requires HCCL Host coordination");
+        throw std::runtime_error("RoCE close requires host coordination");
     try { if (!ll_rdma_ && !megamoe_roce_) checked_barrier(rank_); }
     catch (...) { poisoned_ = true; throw; }
     if (workspace_ != nullptr && !use_1g_huge_pages_) {

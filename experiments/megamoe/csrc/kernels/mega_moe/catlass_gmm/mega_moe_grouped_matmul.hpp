@@ -239,8 +239,8 @@ public:
     __aicore__ inline void UpdateProblem(const ProblemConfig& config, const GMMAddrInfo& addr, bool down = false)
     {
         Pipeline::UpdateProblem(config, addr, down ? addr.gmm2OutGlobal : addr.gmm1OutGlobal);
-        fused_ = !down && ProblemConfig::FUSED_GATE_UP;
-        planarSingle_ = down || config.sharedPolicy.decode;
+        fused_ = !down && ProblemConfig::FUSED_GATE_UP && config.activationFactor == ACTIVATION_N_HALF;
+        planarSingle_ = down || config.sharedPolicy.decode || config.activationFactor == ACTIVATION_N_SINGLE;
         halfN_ = config.outputN;
     }
     __aicore__ inline bool Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols,

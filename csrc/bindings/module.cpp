@@ -72,9 +72,12 @@ PYBIND11_MODULE(_C, module)
     module.attr("megamoe_dispatch_qps") = deepep::megamoe_config::DISPATCH_QPS;
     module.attr("megamoe_dispatch_workers") = deepep::megamoe_config::DISPATCH_WORKERS;
     module.attr("shmem_rdma_backend") = "HNS_1825";
+#ifdef DEEPEP_MEGAMOE_MTE_ROCE
+    module.attr("megamoe_mte_roce_enabled") = true;
+#endif
     module.def("create_megamoe_runtime", &deepep::megamoe::create_runtime, py::arg("rank"), py::arg("size"),
                py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"), py::arg("backend") = "mte",
-               py::call_guard<py::gil_scoped_release>());
+               py::arg("windowed") = false, py::call_guard<py::gil_scoped_release>());
     module.def("megamoe_workspace_address", &deepep::Session::workspace_address);
 #endif
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED

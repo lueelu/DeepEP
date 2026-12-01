@@ -32,6 +32,7 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         raise ValueError("Global experts must divide positive EP size")
     if input_kind not in ("bf16", "fp8") or routing not in ("balanced", "random", "skewed", "random-balanced"):
         raise ValueError("Invalid Golden input/routing")
+    numerics.validate_mma_type(config["model"].get("mma_type", "fp8xfp4"))
     token_indices(bs, check_tokens)
     # 权重/输入或参考算法变化自动失效；编译参数、性能轮数不影响 Golden。
     source = inspect.getsource(numerics) + inspect.getsource(reference) + inspect.getsource(inputs) + Path(__file__).read_text(encoding="utf-8")
@@ -52,7 +53,7 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         input=input_kind,
         routing=routing,
         check_tokens=check_tokens,
-        numerical_contract=("ascend_pre_quant_route_weight_v1" if config["model"].get("topk_weights_type", 0) else "ascend_post_gmm2_route_weight_v1"),
+        numerical_contract=("ascend_pre_quant_route_weight_v1" if numerics.prequant_route_weight(config["model"]) else "ascend_post_gmm2_route_weight_v1"),
     )
 
 
@@ -128,14 +129,17 @@ def save(directory, spec, rank, output, counts, selected):
 def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     """Compute a node's source ranks together; bound dense weights by worker count."""
     import numpy as np
+    from . import numerics
     from .benchmark import inputs
-    from .reference import bf16, dequantize_input, expert_forward, make_weights, quantize_input, unpack_weight
+    from .reference import bf16, dequantize_activation, expert_forward, make_weights, quantize_activation, unpack_weight
 
     if workers < 1 or chunk_tokens < 1 or not ranks or len(set(ranks)) != len(ranks):
         raise ValueError("Need positive workers/chunk_tokens and distinct source ranks")
     if any(not 0 <= rank < spec["world"] for rank in ranks):
         raise ValueError("Golden source rank exceeds EP size")
     model, bs, world = spec["model"], spec["bs"], spec["world"]
+    activation, mma_type = model.get("activation", "swiglu"), model.get("mma_type", "fp8xfp4")
+    early_weight = numerics.prequant_route_weight(model)
     local = model["num_experts"] // world
     selected = token_indices(bs, spec["check_tokens"])
     counts = np.zeros(model["num_experts"], dtype=np.int64)
@@ -144,7 +148,11 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
         x, ids, weights = inputs(config, source, bs, spec["routing"], world=world)
         counts += np.bincount(ids.ravel(), minlength=len(counts))
         if source in ranks:
-            sources[source] = (dequantize_input(*quantize_input(x[selected])), ids[selected], weights[selected])
+            sources[source] = (
+                dequantize_activation(*quantize_activation(x[selected], mma_type), mma_type),
+                ids[selected],
+                weights[selected],
+            )
         if source == 0 or (source + 1) % 8 == 0:
             print(f"[GOLDEN] BS={bs} input/counts source={source + 1}/{world}", flush=True)
     x = np.concatenate([sources[rank][0] for rank in ranks])
@@ -159,11 +167,13 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
             if not needed:
                 continue
             # 必须保留原始 RNG 的整组生成顺序；单专家重新播种会改变待测权重。
-            raw = make_weights(local, model["hidden"], model["intermediate_hidden"], config["seed"] + owner)
+            raw = make_weights(
+                local, model["hidden"], model["intermediate_hidden"], config["seed"] + owner, activation, mma_type
+            )
             for expert in needed:
                 token, slot = np.where(ids == owner * local + expert)
                 pair = tuple((data[expert], scale[expert]) for data, scale in raw)
-                yield token, weights[token, slot], pair
+                yield token, weights[token, slot], pair, mma_type
         shared = model["num_shared_experts"]
         if shared:
             raw = make_weights(
@@ -171,23 +181,29 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
                 model["hidden"],
                 model.get("shared_intermediate_hidden", model["intermediate_hidden"]),
                 config["seed"] + 100000,
-                native_fp8=spec.get("shared_fixture") == "native-fp8",
+                activation,
             )
             for expert in range(shared):
-                yield np.arange(len(x)), None, tuple((data[expert], scale[expert]) for data, scale in raw)
+                pair = tuple((data[expert], scale[expert]) for data, scale in raw)
+                yield np.arange(len(x)), None, pair, "fp8xfp4"
 
     def forward(job):
-        token, route_weight, pair = job
-        native = route_weight is None and spec.get("shared_fixture") == "native-fp8"
-        w1, w2 = (unpack_weight(p, fp8=native) for p in pair)
+        token, route_weight, pair, weight_mode = job
+        w1, w2 = (unpack_weight(layer, weight_mode) for layer in pair)
         result = np.empty((len(token), model["hidden"]), dtype=np.float32)
         for start in range(0, len(token), chunk_tokens):
             stop = start + chunk_tokens
-            early = route_weight is not None and model.get("topk_weights_type", 0) == 1
+            early = early_weight and route_weight is not None
             result[start:stop] = expert_forward(
-                x[token[start:stop]], w1, w2, spec.get("activation_clamp"), route_weight[start:stop] if early else None
+                x[token[start:stop]],
+                w1,
+                w2,
+                model.get("activation_clamp"),
+                route_weight[start:stop] if early else None,
+                activation,
+                mma_type,
             )
-        if route_weight is not None and model.get("topk_weights_type", 0) == 0:
+        if route_weight is not None and not early_weight:
             result *= route_weight[:, None]
         return token, result
 
