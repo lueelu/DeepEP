@@ -1,4 +1,5 @@
 #pragma once
+#include "kernels/common/fault_trace.h"
 
 #include "common/platform.h"
 #include "common/types.h"
@@ -95,6 +96,8 @@ template <class Resource>
 __aicore__ inline void BuildDispatchPlan(
     Resource& resource, GM_ADDR routes, GM_ADDR plan, GM_ADDR head, const DispatchTilingData& td, uint32_t channel)
 {
+    deepep::fault::DeviceTrace fault(td.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     auto counts = resource.template GetBufferByByte<int32_t>(0);
     auto tile = resource.template GetBufferByByte<uint8_t>(kPlanCountBytes);
     auto chunks = resource.template GetBufferByByte<int32_t>(kPlanChunksOffset);
@@ -107,16 +110,28 @@ __aicore__ inline void BuildDispatchPlan(
     const uint32_t tile_tokens = kPlanRouteBytes / td.world_size;
     AscendC::Duplicate(counts, int32_t(0), td.rank_stride);
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    {
+        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+    }
     for (uint32_t start = begin; start < end; start += tile_tokens) {
         const uint32_t size = end - start < tile_tokens ? end - start : tile_tokens;
         AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+        {
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+        }
         AscendC::DataCopyExtParams copy{1, size * td.world_size, 0, 0, 0};
-        AscendC::DataCopyPad(
+        fault.CopyPad(DEEPEP_FAULT_SITE,
             tile, input[uint64_t(start) * td.world_size], copy, AscendC::DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        {
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+        }
         const uint32_t per_peer = (size + kPlanChunkTokens - 1) / kPlanChunkTokens;
         asc_vf_call<CountDispatchChunksVf>(
             dim3(128), reinterpret_cast<__ubuf__ uint8_t*>(tile.GetPhyAddr()),
@@ -132,8 +147,14 @@ __aicore__ inline void BuildDispatchPlan(
             reinterpret_cast<__gm__ int32_t*>(head), td.world_size, td.num_channels, channel, stride, start, size,
             per_peer);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        {
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+        }
     }
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 #endif
 } // namespace ascend_deepep

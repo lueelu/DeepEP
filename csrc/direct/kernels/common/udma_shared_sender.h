@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernel_operator.h"
+#include "kernels/common/fault_trace.h"
 #include "shmem.h"
 #include "simt_api/device_sync_functions.h"
 #include "kernels/dispatch/dispatch_device_trace.h"
@@ -45,8 +46,9 @@ __aicore__ inline __gm__ uint64_t* Signal(GM_ADDR base, uint64_t offset, uint32_
 // Dispatch's pre-Begin scale packing/top-k initialization still needs notify.
 __aicore__ inline void Begin(
     GM_ADDR base, uint64_t offset, uint32_t rank, uint32_t world, uint32_t core, uint32_t cores,
-    AscendC::LocalTensor<uint64_t> scratch, uint32_t marker_count = 1)
+    AscendC::LocalTensor<uint64_t> scratch, uint32_t marker_count = 1, deepep::fault::Config config = {})
 {
+    deepep::fault::DeviceTrace fault(config);
     if (marker_count > kQpCount) { trap(); return; }
     for (uint32_t source = core; source < world; source += cores) {
         for (uint32_t worker = 0; worker < marker_count; ++worker)
@@ -56,11 +58,13 @@ __aicore__ inline void Begin(
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID4);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID4);
         AscendC::DataCopyExtParams copy{1, marker_count * uint32_t(sizeof(uint64_t)), 0, 0, 0};
-        AscendC::DataCopyPad(out, scratch, copy);
+        fault.CopyPad(DEEPEP_FAULT_SITE, out, scratch, copy);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
     }
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::CollectiveEnter);
     aclshmemx_sync_vec_all();
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::CollectiveReturned);
 }
 
 struct PeerQueue {
@@ -104,8 +108,8 @@ public:
     __aicore__ SenderT(
         uint32_t rank, uint32_t world, uint32_t owner, uint32_t group, __ubuf__ uint8_t* scratch, GM_ADDR workspace,
         uint32_t peer_start = UINT32_MAX, uint32_t rotation = 0,
-        uint32_t peer_order = kRankOrder, uint32_t ranks_per_group = 0, uint32_t workers_per_peer = 1)
-        : qp_(owner * Qps), qp_base_(owner * Qps), scratch_(scratch), local_base_(reinterpret_cast<uint64_t>(workspace)), rank_(rank)
+        uint32_t peer_order = kRankOrder, uint32_t ranks_per_group = 0, uint32_t workers_per_peer = 1, deepep::fault::Config fault_config = {})
+        : qp_(owner * Qps), qp_base_(owner * Qps), scratch_(scratch), local_base_(reinterpret_cast<uint64_t>(workspace)), rank_(rank), fault_(fault_config)
     {
         auto* info = aclshmemi_udma_qp_info_fetch();
         if (info->qp_num != kQpCount)
@@ -139,6 +143,9 @@ public:
                     uint8_t, aclshmemi_udma_opcode_t::UDMA_OP_WRITE, __ubuf__ aclshmemi_sqe_ctx_t*, kData>(
                     reinterpret_cast<__ubuf__ aclshmemi_sqe_ctx_t*>(headers), remote, memory, 0U);
                 peers_[index] = {peer, slot, ctx->state_addr, reinterpret_cast<uint64_t>(remote), ctx};
+                fault_.Record(DEEPEP_FAULT_SITE, deepep::fault::Mapping, local_base_,
+                    reinterpret_cast<uint64_t>(remote), 0, 0, 0, 0, 0, peer, qp, ctx->state_addr);
+
                 // Independent QP lanes must never alias the same SQ state, even
                 // when two peer endpoints within one lane share a Jetty.
                 if constexpr (Qps == 2) {
@@ -190,7 +197,9 @@ public:
             // unsignaled suffix. Never set sq_tail = sq_head in software.
             if (state->cqe_cnt != state->cq_tail) {
                 TraceCount(Trace::CreditQuietCalls);
+                fault_.Record(DEEPEP_FAULT_SITE, deepep::fault::QuietEnter, 0, 0, 0, 0, 0, 0, 0, peers_[p].peer, qp, peers_[p].state, state->sq_head, state->sq_tail);
                 aclshmemx_udma_qp_quiet(peers_[p].peer, qp);
+                fault_.Record(DEEPEP_FAULT_SITE, deepep::fault::QuietReturned);
             }
             if (!aclshmemi_udma_sq_has_credit(state, required_bb)) {
                 if (!aclshmemi_udma_sq_has_credit(state, 1U)) { trap(); return; }
@@ -199,13 +208,18 @@ public:
                 // Begin. The outgoing source is released by the quiet below.
                 auto* one = Signal(reinterpret_cast<GM_ADDR>(local_base_), 0, rank_);
                 auto* sink = one + kQpCount + qp;
+                fault_.Record(DEEPEP_FAULT_SITE, deepep::fault::Wqe, reinterpret_cast<uint64_t>(one),
+                    peers_[p].remote_base + (reinterpret_cast<uint64_t>(sink) - local_base_), 8,
+                    0, 0, 0, 0, peers_[p].peer, qp, peers_[p].state, state->sq_head, 1);
                 aclshmemx_udma_qp_put_nbi<uint64_t, PIPE_MTE3, kDone>(
                     sink, one, reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kPressureScratchOffset),
                     1U, peers_[p].peer, qp, EVENT_ID5);
                 TraceCount(Trace::CqeRequested);
                 TraceCount(Trace::CreditCheckpoints);
                 TraceCount(Trace::CreditQuietCalls);
+                fault_.Record(DEEPEP_FAULT_SITE, deepep::fault::QuietEnter, 0, 0, 0, 0, 0, 0, 0, peers_[p].peer, qp, peers_[p].state, state->sq_head, state->sq_tail);
                 aclshmemx_udma_qp_quiet(peers_[p].peer, qp);
+                fault_.Record(DEEPEP_FAULT_SITE, deepep::fault::QuietReturned);
             }
             if (!aclshmemi_udma_sq_has_credit(state, required_bb)) { trap(); return; }
         }
@@ -243,6 +257,25 @@ public:
         if (!count || count > kBatchWqes || !aclshmemi_udma_sq_has_credit(state, count + 1U)) {
             trap(); return;
         }
+        if (fault_.Enabled()) {
+            // Diagnostic-only scalar dependency permits inspecting VF-built WQEs.
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID7);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID7);
+            const auto* words = reinterpret_cast<__ubuf__ uint64_t*>(scratch_);
+            for (uint32_t w = 0; w < count; ++w) {
+                const auto* row = words + w * 8;
+                uint32_t destination = UINT32_MAX;
+                for (uint32_t candidate = 0; candidate < count_ * Qps; ++candidate) {
+                    const uint32_t q = (candidate / count_) * Capacity + candidate % count_;
+                    const auto* header = reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kHeadersOffset + q * 2U * kWqeBytes);
+                    bool matches = true;
+                    for (uint32_t h = 0; h < 5; ++h) matches &= header[h] == row[h];
+                    if (matches) destination = peers_[q].peer;
+                }
+                fault_.Record(DEEPEP_FAULT_SITE, deepep::fault::Wqe, row[7], row[5], uint32_t(row[6]),
+                    row[0], row[1], row[2], 0, destination, qp_, peers_[last_].state, state->sq_head + w, count);
+            }
+        }
         const uint32_t head = state->sq_head;
         const uint32_t index = head % ctx->depth;
         const uint32_t first = count < ctx->depth - index ? count : ctx->depth - index;
@@ -260,7 +293,11 @@ public:
         }
         // Both ring spans are visible before the doorbell. The SDK copy's
         // MTE3_S releases UB, but NOT the payload or metadata GM sources.
+        fault_.Record(DEEPEP_FAULT_SITE, deepep::fault::DoorbellEnter, ctx->buf_addr, 0, count,
+            0, 0, 0, 0, UINT32_MAX, qp_, peers_[last_].state, head + count, head);
         aclshmemi_udma_post_send_update_info(head + count, ctx, state);
+        fault_.Record(DEEPEP_FAULT_SITE, deepep::fault::DoorbellReturned);
+
         TraceAdd(Trace::WqeSubmitCycles, start);
     }
 
@@ -318,6 +355,10 @@ public:
             auto* one = Signal(base, offset, rank) + worker * Qps + lane;
             for (uint32_t p = 0; p < count_; ++p) {
                 EnsureCredit(lane * Capacity + p, 1U);
+                const auto& flag_peer = peers_[lane * Capacity + p];
+                fault_.Record(DEEPEP_FAULT_SITE, deepep::fault::Wqe, reinterpret_cast<uint64_t>(one),
+                    flag_peer.remote_base + (reinterpret_cast<uint64_t>(one) - local_base_), 8,
+                    0, 0, 0, 0, flag_peer.peer, qp_base_ + lane, flag_peer.state);
                 aclshmemx_udma_qp_put_nbi<uint64_t, PIPE_MTE3, kDone>(
                     one, one, reinterpret_cast<__ubuf__ uint64_t*>(scratch_), 1U,
                     peers_[lane * Capacity + p].peer, qp_base_ + lane, EVENT_ID5);
@@ -337,7 +378,10 @@ public:
                     seen |= peers_[lane * Capacity + before].state == peer.state;
                 if (!seen) {
                     const uint64_t start = TraceNow();
+                    fault_.Record(DEEPEP_FAULT_SITE, deepep::fault::QuietEnter, 0, 0, 0, 0, 0, 0, 0,
+                                  peer.peer, qp_base_ + lane, peer.state);
                     aclshmemx_udma_qp_quiet(peer.peer, qp_base_ + lane);
+                    fault_.Record(DEEPEP_FAULT_SITE, deepep::fault::QuietReturned);
                     TraceAdd(Trace::FinalQuietCycles, start);
                     TraceCount(Trace::FinalQuietCalls);
                 }
@@ -355,6 +399,7 @@ protected:
     uint64_t local_base_, active_state_ = 0;
     uint32_t rank_, last_ = 0;
     Trace* trace_ = nullptr;
+    deepep::fault::DeviceTrace fault_;
 };
 
 using Sender = SenderT<>;
@@ -363,6 +408,7 @@ template <bool IsDispatch, class Tiling>
 __aicore__ inline void WaitIncoming(
     GM_ADDR base, const Tiling& td, uint32_t core, uint32_t cores, uint32_t marker_count)
 {
+    deepep::fault::DeviceTrace fault(td.fault_trace);
     // One deadline for this AIV's entire incoming-marker phase.
     const uint64_t start = static_cast<uint64_t>(AscendC::GetSystemCycle());
     for (uint32_t item = core; item < td.world_size * marker_count; item += cores) {
@@ -373,13 +419,21 @@ __aicore__ inline void WaitIncoming(
         auto* address = Signal(base, td.udma_completion_signal_offset, source) + worker;
         AscendC::GlobalTensor<uint64_t> signal;
         signal.SetGlobalBuffer(address);
+        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::WaitEnter, reinterpret_cast<uint64_t>(address),
+                     0, 8, 0, 0, 0, 0, source, worker, 0, 1);
+
         while (true) {
             dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(address));
             const uint64_t value = signal.GetValue(0);
-            if (value == 1U)
+            if (value == 1U) {
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::WaitObserved, reinterpret_cast<uint64_t>(address),
+                             0, 8, 0, 0, 0, 0, source, worker, 0, 1, value);
                 break;
+            }
             const uint64_t elapsed = static_cast<uint64_t>(AscendC::GetSystemCycle()) - start;
             if (elapsed >= td.npu_timeout_cycles) {
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::WaitObserved, reinterpret_cast<uint64_t>(address),
+                             0, 8, 0, 0, 0, 0, source, worker, 0, 1, value);
                 const auto elapsed_us = static_cast<unsigned long long>(elapsed / kNpuSystemCyclesPerUs);
                 const auto timeout_s = static_cast<uint32_t>(td.npu_timeout_cycles / kNpuSystemCyclesPerSecond);
                 if constexpr (IsDispatch) {

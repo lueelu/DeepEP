@@ -1,3 +1,4 @@
+#include "kernels/common/fault_trace.h"
 #include <cstdint>
 
 #include "kernels/common/ub_workspace.h"
@@ -59,6 +60,8 @@ __aicore__ inline void CombineMteImpl(
     GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
     GM_ADDR recv_topk_weights, const ascend_deepep::CombineTilingData& tiling)
 {
+    deepep::fault::DeviceTrace fault(tiling.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     const int32_t core_idx = get_block_idx() * get_subblockdim() + get_subblockid();
     const int32_t rank = static_cast<int32_t>(tiling.rank);
     const int32_t world_size = static_cast<int32_t>(tiling.world_size);
@@ -133,11 +136,11 @@ __aicore__ inline void CombineMteImpl(
 
             const int32_t source_rank_base =
                 source_rank > 0 ? rank_prefix_gm.GetValue((source_rank - 1) * world_size + rank) : 0;
-            const int32_t source_rank_end = rank_prefix_gm.GetValue(source_rank * world_size + rank);
+            const int32_t source_rank_end = fault.Read(DEEPEP_FAULT_SITE, rank_prefix_gm, source_rank * world_size + rank);
             const int32_t source_rank_tokens = source_rank_end - source_rank_base;
-            const int32_t channel_begin = channel_prefix_gm.GetValue(source_rank * num_channels + core_idx);
+            const int32_t channel_begin = fault.Read(DEEPEP_FAULT_SITE, channel_prefix_gm, source_rank * num_channels + core_idx);
             const int32_t channel_end = core_idx + 1 < num_channels ?
-                                            channel_prefix_gm.GetValue(source_rank * num_channels + core_idx + 1) :
+                                            fault.Read(DEEPEP_FAULT_SITE, channel_prefix_gm, source_rank * num_channels + core_idx + 1) :
                                             source_rank_tokens;
 
             __gm__ uint8_t* remote_shmem_base = static_cast<__gm__ uint8_t*>(
@@ -157,33 +160,49 @@ __aicore__ inline void CombineMteImpl(
                 if (src_idx_buffer_elements > 0) {
                     const int32_t src_idx_copy_elements = src_idx_leading_elements + source_token_tile_count;
                     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID2);
-                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID2);
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID2);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
                     AscendC::DataCopyExtParams src_idx_copy_params(
                         1, static_cast<uint32_t>(src_idx_copy_elements) * sizeof(int32_t), 0, 0, 0);
-                    AscendC::DataCopyPad(
+                    fault.CopyPad(DEEPEP_FAULT_SITE,
                         src_idx_ub, src_idx_gm[aligned_recv_token_tile_begin], src_idx_copy_params, int32_pad_params);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
                 }
 
                 for (int32_t source_token_tile_idx = 0; source_token_tile_idx < source_token_tile_count;
                      ++source_token_tile_idx) {
                     const int32_t recv_token = recv_token_tile_begin + source_token_tile_idx;
                     const int32_t source_token = src_idx_buffer_elements > 0 ?
-                                                     src_idx_ub.GetValue(src_idx_leading_elements + source_token_tile_idx) :
-                                                     src_idx_gm.GetValue(recv_token);
+                                                     fault.Read(DEEPEP_FAULT_SITE, src_idx_ub, src_idx_leading_elements + source_token_tile_idx) :
+                                                     fault.Read(DEEPEP_FAULT_SITE, src_idx_gm, recv_token);
                     const uint64_t remote_slot = static_cast<uint64_t>(rank) * token_capacity + source_token;
 
                     const auto x_event_id = staging_buffer_idx == 0 ? EVENT_ID0 : EVENT_ID1;
                     AscendC::LocalTensor<uint8_t> x_staging_ub = staging_ub[staging_buffer_idx * staging_stride];
                     AscendC::DataCopyExtParams x_copy_params(1, hidden_bytes, 0, 0, 0);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(x_event_id);
-                    AscendC::DataCopyPad(
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(x_event_id);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
+                    fault.CopyPad(DEEPEP_FAULT_SITE,
                         x_staging_ub, x_bytes_gm[static_cast<uint64_t>(recv_token) * hidden_bytes], x_copy_params,
                         uint8_pad_params);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(x_event_id);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(x_event_id);
-                    AscendC::DataCopyPad(
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(x_event_id);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
+                    fault.CopyPad(DEEPEP_FAULT_SITE,
                         remote_shmem_gm[tiling.x_buffer_offset + remote_slot * tiling.x_row_stride], x_staging_ub,
                         x_copy_params);
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(x_event_id);
@@ -194,13 +213,21 @@ __aicore__ inline void CombineMteImpl(
                         AscendC::LocalTensor<uint8_t> weight_staging_ub = staging_ub[staging_buffer_idx * staging_stride];
                         AscendC::LocalTensor<float> weight_staging_float_ub = weight_staging_ub.ReinterpretCast<float>();
                         AscendC::DataCopyExtParams weight_copy_params(1, topk_weights_row_bytes, 0, 0, 0);
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(weight_event_id);
-                        AscendC::DataCopyPad(
+                        {
+                            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(weight_event_id);
+                            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                        }
+                        fault.CopyPad(DEEPEP_FAULT_SITE,
                             weight_staging_float_ub, topk_weights_gm[recv_token * num_topk], weight_copy_params,
                             float_pad_params);
                         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(weight_event_id);
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(weight_event_id);
-                        AscendC::DataCopyPad(
+                        {
+                            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(weight_event_id);
+                            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                        }
+                        fault.CopyPad(DEEPEP_FAULT_SITE,
                             remote_shmem_gm
                                 [tiling.topk_weights_buffer_offset + remote_slot * tiling.topk_weights_row_stride],
                             weight_staging_ub, weight_copy_params);
@@ -212,9 +239,25 @@ __aicore__ inline void CombineMteImpl(
             }
         }
 
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
-        aclshmemx_sync_vec_all();
+        {
+
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+
+        }
+        {
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+        }
+        {
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::CollectiveEnter);
+            aclshmemx_sync_vec_all();
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::CollectiveReturned);
+        }
 
     }
 
@@ -263,7 +306,7 @@ __aicore__ inline void CombineMteImpl(
                         contributor_ptr =
                             reinterpret_cast<__gm__ uint8_t*>(bias_1) + static_cast<uint64_t>(token) * hidden_bytes;
                     } else {
-                        if (send_head_gm.GetValue(token * world_size + contributor) < 0) {
+                        if (fault.Read(DEEPEP_FAULT_SITE, send_head_gm, token * world_size + contributor) < 0) {
                             continue;
                         }
                         const uint64_t local_slot = static_cast<uint64_t>(contributor) * token_capacity + token;
@@ -278,12 +321,20 @@ __aicore__ inline void CombineMteImpl(
                     AscendC::LocalTensor<uint8_t> input_bytes_ub =
                         input_pingpong_bytes_ub[input_buffer_idx * kCombineInputBufferBytes];
                     AscendC::LocalTensor<T> input_ub = input_bytes_ub.ReinterpretCast<T>();
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(input_event_id);
-                    AscendC::DataCopyPad(
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(input_event_id);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
+                    fault.CopyPad(DEEPEP_FAULT_SITE,
                         input_bytes_ub, contributor_gm[static_cast<uint64_t>(hidden_begin) * tiling.x_element_bytes],
                         contributor_copy_params, uint8_pad_params);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(input_event_id);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(input_event_id);
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(input_event_id);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
                     AscendC::Cast(temporary_ub, input_ub, AscendC::RoundMode::CAST_NONE, aligned_hidden_count);
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(input_event_id);
                     AscendC::PipeBarrier<PIPE_V>();
@@ -292,12 +343,20 @@ __aicore__ inline void CombineMteImpl(
                 }
 
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+                {
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                }
                 AscendC::Cast(output_ub, accumulator_ub, AscendC::RoundMode::CAST_RINT, aligned_hidden_count);
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
+                {
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                }
                 AscendC::DataCopyExtParams output_copy_params(1, hidden_chunk_bytes, 0, 0, 0);
-                AscendC::DataCopyPad(
+                fault.CopyPad(DEEPEP_FAULT_SITE,
                     recv_x_bytes_gm
                         [static_cast<uint64_t>(token) * hidden_bytes +
                          static_cast<uint64_t>(hidden_begin) * tiling.x_element_bytes],
@@ -305,9 +364,21 @@ __aicore__ inline void CombineMteImpl(
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
             }
         }
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+        {
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+        }
+        {
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+        }
+        {
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+        }
 
         if (tiling.has_topk_weights != 0) {
             // X reduction is drained, so top-k reduction also starts at UB offset 0.
@@ -322,23 +393,35 @@ __aicore__ inline void CombineMteImpl(
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID5);
 
             for (int32_t token = token_begin; token < token_end; ++token) {
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID5);
+                {
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID5);
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                }
                 AscendC::Duplicate(weight_accumulator_ub, 0.0F, aligned_num_topk);
                 AscendC::PipeBarrier<PIPE_V>();
 
                 for (int32_t contributor = 0; contributor < world_size; ++contributor) {
-                    if (send_head_gm.GetValue(token * world_size + contributor) < 0) {
+                    if (fault.Read(DEEPEP_FAULT_SITE, send_head_gm, token * world_size + contributor) < 0) {
                         continue;
                     }
                     const uint64_t local_slot = static_cast<uint64_t>(contributor) * token_capacity + token;
                     AscendC::DataCopyExtParams weight_copy_params(1, topk_weights_row_bytes, 0, 0, 0);
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
-                    AscendC::DataCopyPad(
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
+                    fault.CopyPad(DEEPEP_FAULT_SITE,
                         weight_input_bytes_ub,
                         local_shmem_gm[tiling.topk_weights_buffer_offset + local_slot * tiling.topk_weights_row_stride],
                         weight_copy_params, uint8_pad_params);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
                     AscendC::Add(weight_accumulator_ub, weight_accumulator_ub, weight_input_ub, aligned_num_topk);
                     // The next contributor reads the accumulator on PIPE_V.
                     AscendC::PipeBarrier<PIPE_V>();
@@ -346,15 +429,29 @@ __aicore__ inline void CombineMteImpl(
                 }
 
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID5);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID5);
+                {
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID5);
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                }
                 AscendC::DataCopyExtParams weight_output_params(1, topk_weights_row_bytes, 0, 0, 0);
-                AscendC::DataCopyPad(recv_topk_weights_gm[token * num_topk], weight_accumulator_ub, weight_output_params);
+                fault.CopyPad(DEEPEP_FAULT_SITE, recv_topk_weights_gm[token * num_topk], weight_accumulator_ub, weight_output_params);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID5);
             }
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID5);
+            {
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+            }
+            {
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID5);
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+            }
         }
     }
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 
 } // namespace
@@ -364,6 +461,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
     GM_ADDR recv_topk_weights, ascend_deepep::CombineTilingData tiling, uint64_t ffts_addr)
 {
+    deepep::fault::DeviceTrace fault(tiling.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     aclshmemx_instance_ctx_set(tiling.instance_id);
     util_set_ffts_config(ffts_addr);
     if ASCEND_IS_AIC {
@@ -379,6 +478,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     }
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 
 extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_kernel_do(
@@ -397,6 +498,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
     GM_ADDR recv_topk_weights, ascend_deepep::CombineTilingData tiling, uint64_t ffts_addr)
 {
+    deepep::fault::DeviceTrace fault(tiling.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     aclshmemx_instance_ctx_set(tiling.instance_id);
     util_set_ffts_config(ffts_addr);
     if ASCEND_IS_AIC {
@@ -412,6 +515,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     }
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 
 extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_comm_kernel_do(
@@ -430,6 +535,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void direct_combi
     GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
     GM_ADDR recv_topk_weights, ascend_deepep::CombineTilingData tiling, uint64_t ffts_addr)
 {
+    deepep::fault::DeviceTrace fault(tiling.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     aclshmemx_instance_ctx_set(tiling.instance_id);
     util_set_ffts_config(ffts_addr);
     if ASCEND_IS_AIC {
@@ -445,6 +552,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void direct_combi
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     }
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 
 extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_reduce_kernel_do(

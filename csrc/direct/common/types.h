@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "../../runtime/fault_trace_abi.h"
 
 #ifndef EP_NUM_TOPK_IDX_BITS
 #define EP_NUM_TOPK_IDX_BITS 64
@@ -50,6 +51,7 @@ struct alignas(8) DispatchLayoutTilingData {
 };
 
 struct alignas(8) DispatchTilingData {
+    deepep::fault::Config fault_trace{};
     uint32_t rank;
     uint32_t world_size;
     uint32_t num_tokens;
@@ -137,6 +139,7 @@ struct alignas(8) DispatchTilingData {
 };
 
 struct alignas(8) CombineTilingData {
+    deepep::fault::Config fault_trace{};
     uint64_t combine_device_trace = 0;
     uint32_t rank;
     uint32_t world_size;

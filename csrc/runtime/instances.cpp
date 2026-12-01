@@ -1,4 +1,6 @@
 #include "instances.hpp"
+#include "fault_trace.hpp"
+extern "C" void deepep_instance_sync_traced_do(void*, uint32_t, uint64_t, bool, deepep::fault::Config);
 #include <acl/acl.h>
 #include <algorithm>
 #include <array>
@@ -73,7 +75,10 @@ extern "C" void deepep_instance_barrier(uint32_t id, uint64_t ffts)
 {
     aclrtStream stream = nullptr;
     if (aclrtCreateStream(&stream) != ACL_SUCCESS) throw std::runtime_error("Cannot create barrier stream");
-    deepep_instance_sync_do(stream, id, ffts, false);
+    deepep::fault::Launch fault(id, -1, 1, stream, "instance_sync");
+    deepep_instance_sync_traced_do(stream, id, ffts, false, fault.config);
+    deepep_fault_end(fault.config, stream, false);
+    fault.config = {};
     const auto status = aclrtSynchronizeStream(stream);
     const auto cleanup = aclrtDestroyStream(stream);
     if (status != ACL_SUCCESS || cleanup != ACL_SUCCESS) throw std::runtime_error("Buffer instance barrier failed");

@@ -1,4 +1,5 @@
 #pragma once
+#include "kernels/common/fault_trace.h"
 
 #include "kernels/common/udma_shared_sender.h"
 
@@ -23,6 +24,8 @@ __aicore__ inline void StoreAggregateReady(
 
 __aicore__ inline void WaitAggregateReady(const CombineTilingData& td, uint32_t core, uint32_t row)
 {
+    deepep::fault::DeviceTrace fault(td.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     const uint32_t chunk = row / td.pipeline_chunk_tokens;
     auto* address = reinterpret_cast<__gm__ uint64_t*>(td.pipeline_ready + uint64_t(chunk) * kAggregateReadyStride);
     AscendC::GlobalTensor<uint64_t> ready;
@@ -30,7 +33,7 @@ __aicore__ inline void WaitAggregateReady(const CombineTilingData& td, uint32_t 
     const uint64_t start = static_cast<uint64_t>(AscendC::GetSystemCycle());
     while (true) {
         dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(address));
-        const uint64_t value = ready.GetValue(0);
+        const uint64_t value = fault.Read(DEEPEP_FAULT_SITE, ready, 0);
         if (value == 1U) return;
         const uint64_t elapsed = static_cast<uint64_t>(AscendC::GetSystemCycle()) - start;
         if (elapsed >= td.npu_timeout_cycles) {
@@ -43,6 +46,8 @@ __aicore__ inline void WaitAggregateReady(const CombineTilingData& td, uint32_t 
             trap();
         }
     }
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 #endif
 } // namespace ascend_deepep::udma

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernel_operator.h"
+#include "kernels/common/fault_trace.h"
 #include "shmem.h"
 
 namespace ascend_deepep {
@@ -13,8 +14,9 @@ namespace ascend_deepep {
 __aicore__ inline void GatherRecvChannelPrefixes(
     GM_ADDR workspace, GM_ADDR recv_prefix, uint64_t published_offset_elements, uint32_t rank, uint32_t world,
     uint32_t channels, uint32_t channel_stride, uint32_t core, uint32_t cores, AscendC::LocalTensor<int32_t> input,
-    AscendC::LocalTensor<int32_t> output)
+    AscendC::LocalTensor<int32_t> output, deepep::fault::Config config = {})
 {
+    deepep::fault::DeviceTrace fault(config);
     // Adjacent compact rows can share a 32-byte line (e.g. channels=2/6).
     // Give all rows in such a group to one AIV, including the last partial group.
     uint32_t rows_per_group = 1;
@@ -29,17 +31,19 @@ __aicore__ inline void GatherRecvChannelPrefixes(
             auto* remote = reinterpret_cast<__gm__ int32_t*>(aclshmem_ptr(workspace, source));
             AscendC::GlobalTensor<int32_t> published;
             published.SetGlobalBuffer(remote + published_offset_elements + uint64_t(rank) * channel_stride);
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Mapping, reinterpret_cast<uint64_t>(workspace),
+                         reinterpret_cast<uint64_t>(remote), 0, 0, 0, 0, 0, source);
             AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
-            AscendC::DataCopyPad(input, published, copy, AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            fault.CopyPad(DEEPEP_FAULT_SITE, input, published, copy, AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
             AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
             output.SetValue(0, 0);
             for (uint32_t channel = 1; channel < channels; ++channel)
-                output.SetValue(channel, input.GetValue(channel - 1));
+                output.SetValue(channel, fault.Read(DEEPEP_FAULT_SITE, input, channel - 1));
             AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-            AscendC::DataCopyPad(result[uint64_t(source) * channels], output, copy);
+            fault.CopyPad(DEEPEP_FAULT_SITE, result[uint64_t(source) * channels], output, copy);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         }

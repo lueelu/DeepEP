@@ -1,4 +1,5 @@
 #pragma once
+#include "kernels/common/fault_trace.h"
 
 #include "common/dispatch_channel_metadata.h"
 #include "common/platform.h"
@@ -67,6 +68,8 @@ __aicore__ inline void LoadRemoteMetadataWindow(Resource& resource, Sender& send
                                                 uint32_t offset, uint32_t slot, uint32_t plan_tokens,
                                                 uint32_t* cache_begin, uint32_t* cache_rows)
 {
+    deepep::fault::DeviceTrace fault(td.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     constexpr uint32_t descriptor_bytes = (Capacity * kChannelMetadataDescriptorWords * 4U + 31U) / 32U * 32U;
     const auto event = slot ? EVENT_ID7 : EVENT_ID6;
     auto descriptors = resource.template GetBufferByByte<uint32_t>(offset);
@@ -81,7 +84,11 @@ __aicore__ inline void LoadRemoteMetadataWindow(Resource& resource, Sender& send
     ig.SetGlobalBuffer(reinterpret_cast<__gm__ topk_idx_t*>(td.notify_topk_idx));
     wg.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(td.notify_topk_weights));
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(event);
-    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(event);
+    {
+        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(event);
+        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+    }
     bool loaded = false;
     for (uint32_t p = 0; p < sender.Count(); ++p) {
         const uint32_t left = totals[p] - consumed[p];
@@ -92,10 +99,10 @@ __aicore__ inline void LoadRemoteMetadataWindow(Resource& resource, Sender& send
         const uint32_t cached_end = cache_begin[p] + cache_rows[p];
         if (consumed[p] >= cache_begin[p] && consumed[p] < cached_end &&
             (cached_end == totals[p] ||
-             uint32_t(plans.GetValue(p * plan_tokens + cache_rows[p] - 1U)) >= input_begin + input_count - 1U))
+             uint32_t(fault.Read(DEEPEP_FAULT_SITE, plans, p * plan_tokens + cache_rows[p] - 1U)) >= input_begin + input_count - 1U))
             continue;
         const uint64_t first = (uint64_t(sender.Rank(p)) * td.num_channels + channel) * stride + consumed[p];
-        AscendC::DataCopyPad(plans[p * plan_tokens], pg[first], AscendC::DataCopyExtParams{1, n * 4U, 0, 0, 0},
+        fault.CopyPad(DEEPEP_FAULT_SITE, plans[p * plan_tokens], pg[first], AscendC::DataCopyExtParams{1, n * 4U, 0, 0, 0},
                              AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         cache_begin[p] = consumed[p];
         cache_rows[p] = n;
@@ -103,7 +110,11 @@ __aicore__ inline void LoadRemoteMetadataWindow(Resource& resource, Sender& send
     }
     if (loaded) {
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(event);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(event);
+        {
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(event);
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+        }
     }
     for (uint32_t p = 0; p < sender.Count(); ++p) {
         if (consumed[p] == totals[p]) {
@@ -117,7 +128,7 @@ __aicore__ inline void LoadRemoteMetadataWindow(Resource& resource, Sender& send
         uint32_t low = cursor, high = cache_rows[p];
         while (low < high) {
             const uint32_t middle = low + (high - low) / 2U;
-            if (uint32_t(plans.GetValue(p * plan_tokens + middle)) < input_begin + input_count)
+            if (uint32_t(fault.Read(DEEPEP_FAULT_SITE, plans, p * plan_tokens + middle)) < input_begin + input_count)
                 low = middle + 1U;
             else
                 high = middle;
@@ -129,16 +140,18 @@ __aicore__ inline void LoadRemoteMetadataWindow(Resource& resource, Sender& send
         consumed[p] += low - cursor;
     }
     // Input DMA need only complete before VF reads it, not before scalar work.
-    AscendC::DataCopyPad(
+    fault.CopyPad(DEEPEP_FAULT_SITE,
         indices, ig[uint64_t(input_begin) * td.num_topk],
         AscendC::DataCopyExtParams{1, input_count * td.num_topk * uint32_t(sizeof(topk_idx_t)), 0, 0, 0},
         AscendC::DataCopyPadExtParams<topk_idx_t>{false, 0, 0, 0});
     if (td.has_topk_weights)
-        AscendC::DataCopyPad(weights, wg[uint64_t(input_begin) * td.num_topk],
+        fault.CopyPad(DEEPEP_FAULT_SITE, weights, wg[uint64_t(input_begin) * td.num_topk],
                              AscendC::DataCopyExtParams{1, input_count * td.num_topk * 4U, 0, 0, 0},
                              AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0});
     AscendC::SetFlag<AscendC::HardEvent::S_V>(event);
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(event);
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 
 template <uint32_t Capacity, class Resource, class Sender, class PostChannel>
@@ -147,6 +160,8 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
                                                  const DispatchTilingData& td, uint32_t core,
                                                  uint32_t scratch_offset, PostChannel& post_channel)
 {
+    deepep::fault::DeviceTrace fault(td.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     if (!sender.Count()) return;
     constexpr uint32_t descriptor_bytes = (Capacity * kChannelMetadataDescriptorWords * 4U + 31U) / 32U * 32U;
     const uint32_t slots = td.channel_metadata_double_buffer ? 2U : 1U;
@@ -165,8 +180,8 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
     for (uint32_t ch = core % td.udma_workers_per_peer; ch < td.num_channels; ch += td.udma_workers_per_peer) {
         uint32_t totals[Capacity]{}, consumed[Capacity]{}, total = 0;
         for (uint32_t p = 0; p < sender.Count(); ++p) {
-            const uint32_t previous = ch ? prefixes.GetValue(p * prefix_stride + ch - 1U) : 0;
-            totals[p] = prefixes.GetValue(p * prefix_stride + ch) - previous;
+            const uint32_t previous = ch ? fault.Read(DEEPEP_FAULT_SITE, prefixes, p * prefix_stride + ch - 1U) : 0;
+            totals[p] = fault.Read(DEEPEP_FAULT_SITE, prefixes, p * prefix_stride + ch) - previous;
             total += totals[p];
         }
         if (!total) continue;
@@ -181,8 +196,16 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
                                            cache_rows[0]);
         for (uint32_t start = begin; start < end; start += tile.tokens) {
             const auto event = slot ? EVENT_ID7 : EVENT_ID6;
-            AscendC::WaitFlag<AscendC::HardEvent::S_V>(event);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(event);
+            {
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(event);
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+            }
+            {
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(event);
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+            }
             const uint32_t next = start + tile.tokens, other = slot ^ 1U;
             const uint32_t offset = scratch_offset + slot * slot_bytes;
             auto descriptors = resource.template GetBufferByByte<uint32_t>(offset);
@@ -204,8 +227,16 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
             // Launch the current VF before blocking on the next slot's DMA.
             if (slots == 2U && next < end) {
                 if (pending[other]) {
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(other ? EVENT_ID7 : EVENT_ID6);
-                    AscendC::WaitFlag<AscendC::HardEvent::V_S>(other ? EVENT_ID7 : EVENT_ID6);
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(other ? EVENT_ID7 : EVENT_ID6);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::V_S>(other ? EVENT_ID7 : EVENT_ID6);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
                     pending[other] = false;
                 }
                 LoadRemoteMetadataWindow<Capacity>(resource, sender, plan, td, tile, ch, stride, next,
@@ -214,8 +245,16 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
                                                    cached.plan_tokens, cache_begin[other], cache_rows[other]);
             }
             if (slots == 1U) {
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(event);
-                AscendC::WaitFlag<AscendC::HardEvent::V_S>(event);
+                {
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(event);
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                }
+                {
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_S>(event);
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                }
                 pending[slot] = false;
                 if (next < end)
                     LoadRemoteMetadataWindow<Capacity>(resource, sender, plan, td, tile, ch, stride, next,
@@ -227,14 +266,24 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
         }
         for (uint32_t i = 0; i < slots; ++i) {
             if (pending[i]) {
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(i ? EVENT_ID7 : EVENT_ID6);
-                AscendC::WaitFlag<AscendC::HardEvent::V_S>(i ? EVENT_ID7 : EVENT_ID6);
+                {
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(i ? EVENT_ID7 : EVENT_ID6);
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                }
+                {
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_S>(i ? EVENT_ID7 : EVENT_ID6);
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                }
             }
         }
         // GM staging is immutable until final Quiet. Retire this channel's
         // SIMT stores before handing its addresses to the UDMA sender.
         post_channel(ch);
     }
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 
 // Load a bounded sorted plan prefix, then one contiguous input window covering
@@ -246,6 +295,8 @@ __aicore__ inline PlanMetadataWindow LoadPlanMetadataWindow(Resource& resource, 
                                                             const ChannelMetadataTile& tile, uint64_t plan_row,
                                                             uint32_t remaining, uint32_t offset, uint32_t slot)
 {
+    deepep::fault::DeviceTrace fault(td.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     const auto event = slot ? EVENT_ID7 : EVENT_ID6;
     auto tokens = resource.template GetBufferByByte<int32_t>(offset);
     auto indices = resource.template GetBufferByByte<topk_idx_t>(offset + tile.index_offset);
@@ -258,28 +309,40 @@ __aicore__ inline PlanMetadataWindow LoadPlanMetadataWindow(Resource& resource, 
     wg.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(td.notify_topk_weights));
     const uint32_t candidates = remaining < tile.tokens ? remaining : tile.tokens;
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(event);
-    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(event);
-    AscendC::DataCopyPad(tokens, pg[plan_row], AscendC::DataCopyExtParams{1, candidates * 4U, 0, 0, 0},
+    {
+        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(event);
+        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+    }
+    fault.CopyPad(DEEPEP_FAULT_SITE, tokens, pg[plan_row], AscendC::DataCopyExtParams{1, candidates * 4U, 0, 0, 0},
                          AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(event);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(event);
-    const uint32_t begin = uint32_t(tokens.GetValue(0));
+    {
+        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(event);
+        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+    }
+    const uint32_t begin = uint32_t(fault.Read(DEEPEP_FAULT_SITE, tokens, 0));
     uint32_t low = 1, high = candidates;
     while (low < high) {
         const uint32_t middle = low + (high - low) / 2U;
-        if (uint32_t(tokens.GetValue(middle)) - begin < tile.tokens)
+        if (uint32_t(fault.Read(DEEPEP_FAULT_SITE, tokens, middle)) - begin < tile.tokens)
             low = middle + 1U;
         else
             high = middle;
     }
-    const uint32_t span = uint32_t(tokens.GetValue(low - 1U)) - begin + 1U;
+    const uint32_t span = uint32_t(fault.Read(DEEPEP_FAULT_SITE, tokens, low - 1U)) - begin + 1U;
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(event);
-    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(event);
-    AscendC::DataCopyPad(indices, ig[uint64_t(begin) * td.num_topk],
+    {
+        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(event);
+        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+    }
+    fault.CopyPad(DEEPEP_FAULT_SITE, indices, ig[uint64_t(begin) * td.num_topk],
                          AscendC::DataCopyExtParams{1, span * td.num_topk * uint32_t(sizeof(topk_idx_t)), 0, 0, 0},
                          AscendC::DataCopyPadExtParams<topk_idx_t>{false, 0, 0, 0});
     if (td.has_topk_weights)
-        AscendC::DataCopyPad(weights, wg[uint64_t(begin) * td.num_topk],
+        fault.CopyPad(DEEPEP_FAULT_SITE, weights, wg[uint64_t(begin) * td.num_topk],
                              AscendC::DataCopyExtParams{1, span * td.num_topk * 4U, 0, 0, 0},
                              AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0});
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(event);
@@ -298,6 +361,8 @@ __aicore__ inline void PackPeerChannelMetadata(Resource& resource, GM_ADDR plan,
                                                uint64_t output_indices, uint64_t output_weights, uint64_t output_src,
                                                uint32_t scratch_offset)
 {
+    deepep::fault::DeviceTrace fault(td.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     if (!count) return;
     const uint32_t slots = td.channel_metadata_double_buffer ? 2U : 1U;
     const auto tile =
@@ -313,7 +378,11 @@ __aicore__ inline void PackPeerChannelMetadata(Resource& resource, GM_ADDR plan,
     uint32_t slot = 0;
     for (uint32_t row = 0; row < count;) {
         const auto event = slot ? EVENT_ID7 : EVENT_ID6;
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(event);
+        {
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(event);
+            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+        }
         const uint32_t next_row = row + window.rows;
         const uint32_t other = slot ^ 1U;
         PlanMetadataWindow next{};
@@ -336,16 +405,32 @@ __aicore__ inline void PackPeerChannelMetadata(Resource& resource, GM_ADDR plan,
         pending[slot] = true;
         if (slots == 2U && next_row < count) {
             if (pending[other]) {
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(other ? EVENT_ID7 : EVENT_ID6);
-                AscendC::WaitFlag<AscendC::HardEvent::V_S>(other ? EVENT_ID7 : EVENT_ID6);
+                {
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(other ? EVENT_ID7 : EVENT_ID6);
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                }
+                {
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_S>(other ? EVENT_ID7 : EVENT_ID6);
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                }
                 pending[other] = false;
             }
             next = LoadPlanMetadataWindow(resource, plan, td, tile, base + next_row, count - next_row,
                                           scratch_offset + other * tile.bytes, other);
         }
         if (slots == 1U) {
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(event);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(event);
+            {
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(event);
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+            }
+            {
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(event);
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+            }
             pending[slot] = false;
             if (next_row < count)
                 next = LoadPlanMetadataWindow(resource, plan, td, tile, base + next_row, count - next_row,
@@ -357,11 +442,21 @@ __aicore__ inline void PackPeerChannelMetadata(Resource& resource, GM_ADDR plan,
     }
     for (uint32_t i = 0; i < slots; ++i) {
         if (pending[i]) {
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(i ? EVENT_ID7 : EVENT_ID6);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(i ? EVENT_ID7 : EVENT_ID6);
+            {
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(i ? EVENT_ID7 : EVENT_ID6);
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+            }
+            {
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(i ? EVENT_ID7 : EVENT_ID6);
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+            }
         }
     }
     // Finish SIMT GM writes before UDMA reads staging or a consumer uses self.
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 #endif
 }  // namespace ascend_deepep

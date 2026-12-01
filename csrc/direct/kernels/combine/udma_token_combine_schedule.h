@@ -1,4 +1,5 @@
 #pragma once
+#include "kernels/common/fault_trace.h"
 
 #include "kernels/combine/udma_combine_sender.h"
 #include "kernels/combine/udma_combine_self_copy.h"
@@ -20,6 +21,8 @@ __aicore__ inline void CombineTokenRemote(
     Resource& resource, GM_ADDR x, GM_ADDR weights, GM_ADDR src_idx, GM_ADDR rank_prefix, GM_ADDR channel_prefix,
     GM_ADDR workspace, const CombineTilingData& td, uint32_t core)
 {
+    deepep::fault::DeviceTrace fault(td.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     auto wq = resource.template GetBufferByByte<uint8_t>(0);
     auto indices = resource.template GetBufferByByte<int32_t>(kCombineSenderBytes);
     const uint32_t workers = TokenWorkers(td.block_dim);
@@ -39,7 +42,7 @@ __aicore__ inline void CombineTokenRemote(
             for (uint32_t p = 0; p < sender.Count(); ++p) {
                 const uint32_t peer = sender.Rank(p);
                 row[p] = peer ? rank_gm.GetValue((peer - 1) * td.world_size + td.rank) : 0;
-                end[p] = rank_gm.GetValue(peer * td.world_size + td.rank);
+                end[p] = fault.Read(DEEPEP_FAULT_SITE, rank_gm, peer * td.world_size + td.rank);
                 row[p] += (core + peer * ((workers + td.world_size - 1) / td.world_size)) % workers;
                 if (row[p] < end[p])
                     remaining += (end[p] - row[p] + workers - 1) / workers;
@@ -56,12 +59,20 @@ __aicore__ inline void CombineTokenRemote(
                             // Flush has completed the previous WQE VF's index reads.
                             // V_S then S_V orders this gather before any later reader.
                             AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID6);
-                            AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID6);
+                            {
+                                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                                AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID6);
+                                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                            }
                             asc_vf_call<GatherTokenIndices>(
                                 dim3(32), reinterpret_cast<__ubuf__ int32_t*>(indices.GetPhyAddr()) + p * kTileTokens,
                                 reinterpret_cast<const __gm__ int32_t*>(src_idx), row[p], workers, count);
                             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-                            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
+                            {
+                                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
+                                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                            }
                             cursor[p] = 0;
                             loaded[p] = count;
                         }
@@ -87,7 +98,11 @@ __aicore__ inline void CombineTokenRemote(
                     // The final peer window is submitted; overlap this owner's
                     // local rows with its final quiet instead of waiting first.
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID2);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID2);
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID2);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
                     CombineSelfCopy(resource, x, weights, src_idx, rank_prefix, channel_prefix, workspace, td, core);
                 }
                 sender.Quiet();
@@ -102,6 +117,8 @@ __aicore__ inline void CombineTokenRemote(
         WaitIncoming<false>(workspace, td, core, td.block_dim, workers);
     }
     // WaitIncoming's all-core barrier includes drained local self copies.
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 #endif
 } // namespace ascend_deepep::udma

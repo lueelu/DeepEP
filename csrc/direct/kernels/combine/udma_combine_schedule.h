@@ -1,4 +1,5 @@
 #pragma once
+#include "kernels/common/fault_trace.h"
 
 #include "kernels/combine/udma_combine_sender.h"
 #include "kernels/combine/udma_combine_self_copy.h"
@@ -14,6 +15,8 @@ __aicore__ inline void CombineRemoteImpl(
     Resource& resource, GM_ADDR x, GM_ADDR weights, GM_ADDR src_idx, GM_ADDR rank_prefix, GM_ADDR channel_prefix,
     GM_ADDR workspace, const CombineTilingData& td, uint32_t core, Trace& trace)
 {
+    deepep::fault::DeviceTrace fault(td.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     // Separate VF-produced count from descriptors, indices and pressure scratch.
     constexpr uint32_t sender_base_bytes = kHeadersOffset + Capacity * Qps * (2U * kWqeBytes + sizeof(uint64_t));
     const uint32_t sender_bytes = sender_base_bytes + (td.combine_payload_max_rows > 1U ? 32U : 0U);
@@ -47,7 +50,7 @@ __aicore__ inline void CombineRemoteImpl(
     for (uint32_t p = 0; p < sender.Count(); ++p) {
         const uint32_t peer = sender.Rank(p);
         row[p] = peer ? rank_gm.GetValue((peer - 1) * td.world_size + td.rank) : 0;
-        end[p] = rank_gm.GetValue(peer * td.world_size + td.rank);
+        end[p] = fault.Read(DEEPEP_FAULT_SITE, rank_gm, peer * td.world_size + td.rank);
         // Split the original peer row interval, retaining src_idx and output addresses.
         const uint32_t begin = row[p], length = end[p] - begin;
         peer_begin[p] = begin;
@@ -97,16 +100,28 @@ __aicore__ inline void CombineRemoteImpl(
                     const uint32_t count =
                         end[p] - row[p] < kTileTokens - leading ? end[p] - row[p] : kTileTokens - leading;
                     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
                     AscendC::DataCopyExtParams copy{1, (count + leading) * uint32_t(sizeof(int32_t)), 0, 0, 0};
-                    AscendC::DataCopyPad(
+                    fault.CopyPad(DEEPEP_FAULT_SITE,
                         indices[p * kTileTokens], src_gm[aligned], copy,
                         AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID6);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID6);
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID6);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
                     if constexpr (Trace::enabled) {
                         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+                        {
+                            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+                            fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                        }
                     }
                     trace.Add(Trace::ListCycles, loaded_at);
                     trace.Count(Trace::ListWindows);
@@ -143,7 +158,7 @@ __aicore__ inline void CombineRemoteImpl(
             for (uint32_t p = 0; p < sender.Count(); ++p) {
                 const uint32_t peer = sender.Rank(p);
                 const uint32_t base = peer ? rank_gm.GetValue((peer - 1) * td.world_size + td.rank) : 0;
-                const uint32_t length = rank_gm.GetValue(peer * td.world_size + td.rank) - base;
+                const uint32_t length = fault.Read(DEEPEP_FAULT_SITE, rank_gm, peer * td.world_size + td.rank) - base;
                 const uint32_t lane = core % td.udma_workers_per_peer;
                 const uint32_t begin = base + uint64_t(length) * lane / td.udma_workers_per_peer;
                 const uint32_t finish = base + uint64_t(length) * (lane + 1U) / td.udma_workers_per_peer;
@@ -169,7 +184,11 @@ __aicore__ inline void CombineRemoteImpl(
             // UB before self-copy loads use it, while UDMA reads GM payload.
             if (!td.combine_direct_self) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID2);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID2);
+                {
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID2);
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                }
                 CombineSelfCopy(resource, x, weights, src_idx, rank_prefix, channel_prefix, workspace, td, core);
             }
             trace.SelfDone(self_started);
@@ -182,17 +201,29 @@ __aicore__ inline void CombineRemoteImpl(
         // UDMA SO markers do not cover SIMT stores issued by other AIVs.
         // Match Dispatch's full-rank completion before Reduce/workspace reuse.
         if (simt_weights)
-            aclshmemx_sync_vec_all();
+            {
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::CollectiveEnter);
+                aclshmemx_sync_vec_all();
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::CollectiveReturned);
+            }
         else
-            AscendC::SyncAll<true>();
+            {
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::CollectiveEnter);
+                AscendC::SyncAll<true>();
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::CollectiveReturned);
+            }
         trace.Mark(Trace::SyncDone);
     }
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 template <uint32_t Phase = 0, class Resource, class Trace>
 __aicore__ inline void CombineRemote(
     Resource& r, GM_ADDR x, GM_ADDR weights, GM_ADDR idx, GM_ADDR rp, GM_ADDR cp,
     GM_ADDR workspace, const CombineTilingData& td, uint32_t core, Trace& trace)
 {
+    deepep::fault::DeviceTrace fault(td.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     if (td.udma_qps_per_worker == 2) {
         if (td.udma_peers_per_worker > kMidRankPeers)
             CombineRemoteImpl<kMaxRankPeers, Phase, 2>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
@@ -206,14 +237,20 @@ __aicore__ inline void CombineRemote(
         CombineRemoteImpl<kMidRankPeers, Phase, 1>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
     else
         CombineRemoteImpl<kMaxPeers, Phase, 1>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 template <uint32_t Phase = 0, class Resource>
 __aicore__ inline void CombineRemote(
     Resource& r, GM_ADDR x, GM_ADDR weights, GM_ADDR idx, GM_ADDR rp, GM_ADDR cp,
     GM_ADDR workspace, const CombineTilingData& td, uint32_t core)
 {
+    deepep::fault::DeviceTrace fault(td.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     DisabledDispatchDeviceTrace trace(0);
     CombineRemote<Phase>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 #endif
 } // namespace ascend_deepep::udma

@@ -1,4 +1,5 @@
 #pragma once
+#include "kernels/common/fault_trace.h"
 
 #include "kernels/aggregate/aggregate_impl.h"
 #include "kernels/combine/udma_combine_schedule.h"
@@ -10,6 +11,8 @@ __aicore__ inline void CopyAggregateSelf(
     Resource& resource, GM_ADDR x, GM_ADDR weights, GM_ADDR src_idx, GM_ADDR workspace,
     const CombineTilingData& td, uint32_t begin, uint32_t end)
 {
+    deepep::fault::DeviceTrace fault(td.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     auto staging = resource.template GetBufferByByte<uint8_t>(ReservedUbBytes);
     AscendC::GlobalTensor<uint8_t> input, values, output;
     AscendC::GlobalTensor<int32_t> indices;
@@ -21,7 +24,7 @@ __aicore__ inline void CopyAggregateSelf(
     const uint32_t weight_bytes = td.num_topk * sizeof(float);
     AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
     for (uint32_t row = begin; row < end; ++row) {
-        const int32_t original = indices.GetValue(row);
+        const int32_t original = fault.Read(DEEPEP_FAULT_SITE, indices, row);
         if (original < 0 || static_cast<uint32_t>(original) >= td.token_capacity) trap();
         const uint64_t slot = uint64_t(td.rank) * td.token_capacity + static_cast<uint32_t>(original);
         for (uint32_t field = 0; field < (td.has_topk_weights ? 2U : 1U); ++field) {
@@ -30,20 +33,38 @@ __aicore__ inline void CopyAggregateSelf(
             for (uint32_t offset = 0; offset < bytes; offset += capacity) {
                 const uint32_t count = bytes - offset < capacity ? bytes - offset : capacity;
                 AscendC::DataCopyExtParams copy{1, count, 0, 0, 0};
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-                AscendC::DataCopyPad(staging, field ? values[uint64_t(row) * bytes + offset] : input[uint64_t(row) * bytes + offset],
+                {
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                }
+                fault.CopyPad(DEEPEP_FAULT_SITE, staging, field ? values[uint64_t(row) * bytes + offset] : input[uint64_t(row) * bytes + offset],
                     copy, AscendC::DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
-                AscendC::DataCopyPad(output[(field ? td.topk_weights_buffer_offset : td.x_buffer_offset) +
+                {
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+                    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                }
+                fault.CopyPad(DEEPEP_FAULT_SITE, output[(field ? td.topk_weights_buffer_offset : td.x_buffer_offset) +
                     slot * (field ? td.topk_weights_row_stride : td.x_row_stride) + offset], staging, copy);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
             }
         }
     }
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    {
+        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+    }
     AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+    {
+        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+    }
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 
 // All AIVs own their aggregate rows and an independent QP. Persistent sender
@@ -53,6 +74,8 @@ __aicore__ inline void CombineSelfPipelineImpl(
     GM_ADDR x, GM_ADDR weights, GM_ADDR src_idx, GM_ADDR rank_prefix,
     GM_ADDR workspace, const CombineTilingData& td)
 {
+    deepep::fault::DeviceTrace fault(td.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     const uint32_t core = get_block_idx() * get_subblockdim() + get_subblockid();
     const uint32_t cores = get_block_num() * get_subblockdim();
     if (cores != kQpCount || td.num_channels != cores || td.world_size > 8 ||
@@ -89,7 +112,7 @@ __aicore__ inline void CombineSelfPipelineImpl(
         const uint32_t peer = sender.Rank(p);
         const uint32_t begin = peer ? prefix.GetValue((peer - 1) * td.world_size + td.rank) : 0;
         row[p] = begin + core * chunk;
-        end[p] = prefix.GetValue(peer * td.world_size + td.rank);
+        end[p] = fault.Read(DEEPEP_FAULT_SITE, prefix, peer * td.world_size + td.rank);
     }
     bool pending = true;
     while (pending) {
@@ -106,16 +129,28 @@ __aicore__ inline void CombineSelfPipelineImpl(
                         reinterpret_cast<GM_ADDR>(td.pipeline_values), reinterpret_cast<GM_ADDR>(td.pipeline_mapping),
                         x, weights, a, static_cast<int32_t>(row[p]), static_cast<int32_t>(chunk_end[p]));
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
                     const uint32_t aligned = row[p] / 8 * 8;
                     cursor[p] = row[p] - aligned;
                     AscendC::DataCopyExtParams copy{1, (chunk_end[p] - aligned) * uint32_t(sizeof(int32_t)), 0, 0, 0};
                     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                    AscendC::DataCopyPad(indices[p * kTileTokens], original[aligned], copy,
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
+                    fault.CopyPad(DEEPEP_FAULT_SITE, indices[p * kTileTokens], original[aligned], copy,
                         AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID6);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID6);
+                    {
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID6);
+                        fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+                    }
                 }
                 const uint32_t available = (chunk_end[p] - row[p]) * fields - field[p];
                 auto* window = reinterpret_cast<__ubuf__ int32_t*>(indices.GetPhyAddr()) + p * kTileTokens + cursor[p];
@@ -137,7 +172,7 @@ __aicore__ inline void CombineSelfPipelineImpl(
         }
     }
     const uint32_t self_begin = td.rank ? prefix.GetValue((td.rank - 1) * td.world_size + td.rank) : 0;
-    const uint32_t self_end = prefix.GetValue(td.rank * td.world_size + td.rank);
+    const uint32_t self_end = fault.Read(DEEPEP_FAULT_SITE, prefix, td.rank * td.world_size + td.rank);
     for (uint32_t begin = self_begin + core * chunk; begin < self_end; begin += cores * chunk) {
         const uint32_t end = begin + chunk < self_end ? begin + chunk : self_end;
         aggregate::AggregateRange<T, reserved>(resource, reinterpret_cast<GM_ADDR>(td.expanded_x), nullptr,
@@ -150,6 +185,8 @@ __aicore__ inline void CombineSelfPipelineImpl(
     sender.Publish(workspace, td.udma_completion_signal_offset, td.rank, core);
     sender.Quiet();
     WaitIncoming<false>(workspace, td, core, cores, cores);
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 
 template <typename T>
@@ -157,6 +194,8 @@ __aicore__ inline void CombinePipelineImpl(
     GM_ADDR x, GM_ADDR weights, GM_ADDR src_idx, GM_ADDR rank_prefix,
     GM_ADDR channel_prefix, GM_ADDR workspace, const CombineTilingData& td)
 {
+    deepep::fault::DeviceTrace fault(td.fault_trace);
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Enter);
     const uint32_t core = get_block_idx() * get_subblockdim() + get_subblockid();
     const uint32_t cores = get_block_num() * get_subblockdim();
     if (td.udma_token_schedule) {
@@ -179,7 +218,7 @@ __aicore__ inline void CombinePipelineImpl(
         AscendC::GlobalTensor<int32_t> prefix;
         prefix.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix));
         const uint32_t self_begin = td.rank ? prefix.GetValue((td.rank - 1) * td.world_size + td.rank) : 0;
-        const uint32_t self_end = prefix.GetValue(td.rank * td.world_size + td.rank);
+        const uint32_t self_end = fault.Read(DEEPEP_FAULT_SITE, prefix, td.rank * td.world_size + td.rank);
         AggregateTilingData a{};
         a.num_recv_tokens = td.num_recv_tokens;
         a.num_expanded_tokens = td.num_expanded_tokens;
@@ -203,7 +242,11 @@ __aicore__ inline void CombinePipelineImpl(
             // Range drains every actual MTE3/V operation, including mapped
             // values, before the ordered ready store on the same MTE3 pipeline.
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
+            {
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyEnter);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
+                fault.Record(DEEPEP_FAULT_SITE, deepep::fault::DependencyReturned);
+            }
             StoreAggregateReady(td.pipeline_ready, chunk, 1, flag);
         }
         // Publish all aggregate chunks before independent local copies so a
@@ -220,5 +263,7 @@ __aicore__ inline void CombinePipelineImpl(
     }
     // Producers have no QP peers, but must join all original completion waits.
     CombineRemote<3>(resource, x, weights, src_idx, rank_prefix, channel_prefix, workspace, td, core);
+
+    fault.Record(DEEPEP_FAULT_SITE, deepep::fault::Exit);
 }
 } // namespace ascend_deepep::udma
