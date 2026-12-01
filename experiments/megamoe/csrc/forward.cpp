@@ -335,7 +335,8 @@ Config UrmaLayout(int64_t world, int64_t max_tokens, int64_t topk, int64_t hidde
     config.routeInboxOffset = Align(config.barrierOffset + 4ULL * world * MegaMoeUrma::kFlagBytes);
     config.routeEntryOffset = Align(config.routeInboxOffset + world * MegaMoeUrma::kRouteMailboxBytes);
     config.routeReadyOffset = config.routeEntryOffset + world * MegaMoeUrma::kFlagBytes;
-    config.symmetricBytes = Align(config.routeReadyOffset + world * MegaMoeUrma::kFlagBytes, 2ULL << 20);
+    config.epochOffset = config.routeReadyOffset + world * MegaMoeUrma::kFlagBytes;
+    config.symmetricBytes = Align(config.epochOffset + MegaMoeUrma::kFlagBytes, 2ULL << 20);
     return config;
 }
 
@@ -769,8 +770,6 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const auto stream = c10_npu::getCurrentNPUStream();
     // Prepare backend state before assembling either device argument block.
     if (urma) {
-        TORCH_CHECK(generation > last_generation_ && generation < (1LL << 31),
-                    "URMA generation must be positive and increase across the Buffer lifetime");
         TORCH_CHECK(!urma_ || shared_intermediate_ == shared_i,
                     "Shared intermediate hidden cannot change after Plan creation");
         if (!urma_) {
@@ -809,7 +808,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     if (urma) {
         auto& args = urma_->args_;
         args.activationClamp = tiling_.clampLimit;
-        args.config.epoch = generation;
+        // Device kernel derives epoch monotonically from its own symmetric slot (ACLGraph-safe).
+        args.config.epoch = 0;
         if (prequantized) {
             args.x = Address(x);
             args.xScale = Address(*x_scales);

@@ -143,6 +143,13 @@ __aicore__ inline void ProcessRouted(Arguments& args)
     // A local MIX join, not a rank barrier: every reducer, peer owner and AIC
     // must finish before returning and reusing this invocation's workspaces.
     TraceLocalSync(timer, 3U);
+    if constexpr (g_coreType == AIV) {
+        if (block == 0U && GetSubBlockIdx() == 0U) {
+            auto* epochPtr = reinterpret_cast<__gm__ uint64_t*>(args.symmetric + args.config.epochOffset);
+            AscendC::WriteGmByPassDCache(epochPtr, args.config.epoch);
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+    }
     timer.FinishTrace();
     SetCtrlSpr<UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL, UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL>(originalOverflow);
 }
@@ -259,18 +266,21 @@ __aicore__ inline void ProcessShared(Arguments& a)
             }
         }
     }
-    if (decoupledBf16) {
-        if constexpr (g_coreType == AIV) {
-            if (block == 0U && GetSubBlockIdx() == 0U) {
+    // SharedAdd is now fused into ReduceGeneric<S, true>; one final local join suffices.
+    TraceLocalSync(timer, 3U);
+    if constexpr (g_coreType == AIV) {
+        if (block == 0U && GetSubBlockIdx() == 0U) {
+            auto* epochPtr = reinterpret_cast<__gm__ uint64_t*>(a.symmetric + a.config.epochOffset);
+            AscendC::WriteGmByPassDCache(epochPtr, a.config.epoch);
+            if (decoupledBf16) {
                 AscendC::WriteGmByPassDCache(
                     reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync1 * kFlagBytes), 0);
                 AscendC::WriteGmByPassDCache(
                     reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync2 * kFlagBytes), 0);
             }
+            AscendC::PipeBarrier<PIPE_ALL>();
         }
     }
-    // SharedAdd is now fused into ReduceGeneric<S, true>; one final local join suffices.
-    TraceLocalSync(timer, 3U);
     timer.FinishTrace();
     SetCtrlSpr<UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL, UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL>(overflow);
 }

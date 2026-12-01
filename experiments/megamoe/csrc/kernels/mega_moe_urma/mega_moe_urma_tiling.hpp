@@ -269,7 +269,7 @@ struct Config {
     uint64_t selfRecvRow;
     uint64_t selfRows;
     uint64_t sourceRowCapacity;  // fixed pitch; no receiver offset reply
-    uint64_t routeInboxOffset, routeEntryOffset, routeReadyOffset;
+    uint64_t routeInboxOffset, routeEntryOffset, routeReadyOffset, epochOffset;
     uint32_t routeSegmentCount, routeLinkCount;
     uint32_t cubeCores = kAic;
     uint32_t vectorCores = 2U * kAic;

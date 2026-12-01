@@ -27,6 +27,8 @@ __aicore__ inline void MegaMoeUrmaPrologue(MegaMoeUrma::Arguments& args)
     InitSocState();
     util_set_ffts_config(args.ffts);
     SetSysWorkspaceForce(reinterpret_cast<GM_ADDR>(args.systemWorkspace));
+    auto* epochPtr = reinterpret_cast<__gm__ uint64_t*>(args.symmetric + args.config.epochOffset);
+    args.config.epoch = AscendC::ReadGmByPassDCache(epochPtr) + 1ULL;
 }
 
 // Capacity and model geometry are compile-time arguments of the generated JIT
