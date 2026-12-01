@@ -342,9 +342,9 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
     activation.template Init<S>(a);
     const uint32_t comm = CommunicationWorkers<S>(), helpers = S::kCubeCores - comm;
     // In S1 (shared expert) mode, offload all steady-state Pack rounds from comm AIV1s
-    // onto the non-comm AIV1 helpers so comm cores stay free for Dispatch/Combine and
-    // paired AIC UB mailbox consumption without requiring Gmm2 load shedding.
-    const bool offloadCommPack = (a.sharedExperts != 0U) && (helpers > 0U);
+    // onto non-comm AIV1 helpers when helpers >= comm (EP4/EP8 on 28/32 AIC, EP16 on 32 AIC;
+    // keeps all-AIV1 Pack on 28-AIC EP16 where helpers=13 < comm=15).
+    const bool offloadCommPack = (a.sharedExperts != 0U) && (helpers >= comm);
     uint32_t nextPack = (offloadCommPack && peer.Active()) ? a.config.packRoundCount : kPackStartupRounds;
     uint32_t nextGather = peer.Active() ? UINT32_MAX : core - comm;
     bool ready = false, packDone = false;
