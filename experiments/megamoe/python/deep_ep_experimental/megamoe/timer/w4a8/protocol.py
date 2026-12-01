@@ -48,6 +48,8 @@ DYNAMIC_NAMES = [
     "AIV_SWIGLU_ISSUE",
     "AIV_SWIGLU_SYNC",
     "AIV_COMBINE_ISSUE",
+    "AIV_SHARED_GMM2_WAIT",
+    "AIV_SHARED_GMM2_WRITEBACK",
 ]
 
 # W4 动态槽保存 tile/slice；其他路径保持原有区间协议。

@@ -60,7 +60,7 @@ def fp8_fp4_mega_moe(
 请完整保留返回的 `w1` 和 `w2`，并将它们作为不可变权重使用。更新权重或更换设备时，从原始 ND 重新转换。W4A8 共享专家将首维 L 换成 S，并传入 `shared=True`，共享 GMM1 使用 planar 布局。
 原生 FP8 共享权重使用 `[S,2I,H]` 和 `[S,H,I]`，通过同一接口从 ND 准备为 NZ。FP4 共享权重继续使用打包维度。
 
-W4A8 的 GitCode 优化入口在单卡 BS >= 512 时将路由 GMM2 延后一波，兼容入口的门槛为 BS >= 4096。完成当前波 GMM1 后，矩阵核先推进下一波 GMM1，再执行当前波的 GMM2。
+W4A8 在单卡 BS > 256 时将路由 GMM2 延后一波。完成当前波 GMM1 后，矩阵核先推进下一波 GMM1，再执行当前波的 GMM2。
 
 W4A8 的 `SymmBuffer` 支持 `variable_token_counts=True`，允许各 rank 的输入 token 数不同。屏蔽位置使用专家编号 `-1` 和权重 `0`。设置 `route_weight_before_quant=True` 时，在中间激活量化前乘路由权重，适用于 TopK 不超过 8 的 W4A8。前向的 `activation_clamp` 参数用于限制激活范围。
 

@@ -143,14 +143,11 @@ __aicore__ inline void AccumulateMoeExpertsForToken(const TokenUnpermuteConfig& 
     }
 }
 
-// 等待该共享专家的 GMM2 结果就绪后累加进当前 token（等待与累加是一体动作，调用方无需分两步）。
+// 共享结果在本卡 GM，逐 M 组等到所有 N 块写回完成后才能读取。
 template <uint32_t Gmm1TileM>
-__aicore__ inline void AccumulateSharedExpertForToken(const MoeStageCommonConfig& common, const Params& params,
-                                                      TokenUnpermuteScratch& scratch, int32_t tokenIdx,
-                                                      int32_t localIdx, uint32_t sharedExpertIdx,
-                                                      const MegaMoeUnpermuteBufferConfig& bufferConfig)
+__aicore__ inline void WaitForSharedExpertResult(const MoeStageCommonConfig& common, const Params& params,
+                                                 uint32_t tokenGroupIndex, uint32_t sharedExpertIdx)
 {
-    uint32_t tokenGroupIndex = static_cast<uint32_t>(tokenIdx) / Gmm1TileM;
     uint32_t tokenGroupCount = Ops::Base::CeilDiv(common.tokenNum, Gmm1TileM);
     uint64_t sharedExpertStride = static_cast<uint64_t>(tokenGroupCount) * INT_CACHELINE;
     __gm__ int32_t* counterAddr = GetCombineSyncCounterAddress(
@@ -161,7 +158,15 @@ __aicore__ inline void AccumulateSharedExpertForToken(const MoeStageCommonConfig
                                                        common.sharedExpertNum, common.tokenNum);
     uint32_t gmm2NTilesPerGroup = Ops::Base::CeilDiv(common.tokenHiddenDim, sharedPolicy.gmm2TileN);
     WaitUntilGmFlagEquals(counterAddr, static_cast<int32_t>(gmm2NTilesPerGroup));
+}
 
+template <uint32_t Gmm1TileM>
+__aicore__ inline void AccumulateSharedExpertForToken(const MoeStageCommonConfig& common, const Params& params,
+                                                      TokenUnpermuteScratch& scratch, int32_t tokenIdx,
+                                                      int32_t localIdx, uint32_t sharedExpertIdx,
+                                                      const MegaMoeUnpermuteBufferConfig& bufferConfig)
+{
+    WaitForSharedExpertResult<Gmm1TileM>(common, params, static_cast<uint32_t>(tokenIdx) / Gmm1TileM, sharedExpertIdx);
     GlobalTensor<bfloat16_t> sharedResult;
     sharedResult.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.workspaceInfo.sharedExpertResultPtr));
     int32_t accumulationItemIdx = localIdx * static_cast<int32_t>(common.topK + common.sharedExpertNum) +
@@ -270,6 +275,7 @@ __aicore__ inline MegaMoeUnpermuteBufferConfig CreateTokenUnpermuteBuffers(const
 #if defined(__DAV_C310__)
 // 仅复用host已经批准的dataRes/dataResFp32前缀，不侵占其后的top-k权重区。
 // 同一token的top-k结果在GM连续，以一次2D搬运收集；两个槽分别由MTE3归还。
+template <bool HasSharedOutput, uint32_t Gmm1TileM>
 __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common, const Params& params,
                                               TokenUnpermuteScratch& scratch,
                                               const MegaMoeUnpermuteBufferConfig& buffers, const WorkRange& range,
@@ -277,15 +283,23 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
 {
     const uint32_t prefixBytes = (buffers.inputBufferCount + 1U) * (buffers.bf16SlotElementCount * sizeof(bfloat16_t) +
                                                                     buffers.fp32SlotElementCount * sizeof(float));
-    const uint32_t capacity = common.topK == 0U ? 0U : prefixBytes / (2U * common.topK * sizeof(bfloat16_t));
+    constexpr uint32_t sharedRows = HasSharedOutput ? 1U : 0U;
+    const uint32_t rowsPerToken = common.topK + sharedRows;
+    const uint32_t capacity = common.topK == 0U ? 0U : prefixBytes / (2U * rowsPerToken * sizeof(bfloat16_t));
     uint32_t chunk = (capacity / 128U) * 128U;
     chunk = chunk < common.tokenHiddenDim ? chunk : common.tokenHiddenDim;
     // 非整向量尾部保留原实现；不能越界读GM或使用未初始化的BF16 lane。
-    if (params.tilingData->variableTokenCounts != 0U || common.sharedExpertNum != 0U ||
-        common.tokenHiddenDim % 128U != 0U || chunk == 0U || common.topK > 65535U)
+    if (params.tilingData->variableTokenCounts != 0U || common.sharedExpertNum != sharedRows ||
+        common.tokenHiddenDim % 128U != 0U || chunk == 0U || common.topK > 65535U) {
         return false;
-    const uint32_t slotElements = common.topK * chunk;
+    }
+    const uint32_t slotElements = rowsPerToken * chunk;
     LocalTensor<bfloat16_t> packed(TPosition::VECCALC, 0U, 2U * slotElements);
+    GlobalTensor<bfloat16_t> sharedResult;
+    uint32_t lastSharedGroup = ~uint32_t{0};
+    if constexpr (HasSharedOutput) {
+        sharedResult.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.workspaceInfo.sharedExpertResultPtr));
+    }
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     uint32_t sequence = 0U;
@@ -294,6 +308,14 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
         LoadTokenUnpermuteWeights<float>(common, params, scratch, range.start, batch, count);
         for (uint32_t local = 0; local < count; ++local) {
             const uint64_t token = range.start + batch + local;
+            if constexpr (HasSharedOutput) {
+                const uint32_t group = token / Gmm1TileM;
+                // 本核顺序处理连续 token，已就绪的组在本次 launch 内无需重复轮询。
+                if (group != lastSharedGroup) {
+                    WaitForSharedExpertResult<Gmm1TileM>(common, params, group, 0U);
+                    lastSharedGroup = group;
+                }
+            }
             for (uint32_t channel = 0; channel < common.tokenHiddenDim; channel += chunk) {
                 const uint32_t columns = Min(chunk, common.tokenHiddenDim - channel);
                 const uint32_t slot = sequence++ % 2U;
@@ -304,9 +326,14 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
                     tile, input[token * common.topK * common.tokenHiddenDim + channel],
                     {static_cast<uint16_t>(common.topK), columns * 2U, (common.tokenHiddenDim - columns) * 2U, 0U, 0U},
                     {false, 0U, 0U, 0U});
+                if constexpr (HasSharedOutput) {
+                    // 共享行来自本地 workspace，追加到本次实际宽度的 TopK 紧凑行之后。
+                    DataCopy(tile[common.topK * columns], sharedResult[token * common.tokenHiddenDim + channel],
+                             columns);
+                }
                 SetFlag<HardEvent::MTE2_V>(event);
                 WaitFlag<HardEvent::MTE2_V>(event);
-                WeightedUnpermuteVf(
+                WeightedUnpermuteVf<HasSharedOutput>(
                     reinterpret_cast<__ubuf__ bfloat16_t*>(tile.GetPhyAddr()),
                     reinterpret_cast<__ubuf__ float*>(scratch.topKWeightsTensor.GetPhyAddr()) + local * common.topK,
                     common.topK, columns);
@@ -352,7 +379,16 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
         // 3510下DISABLE映射硬件mode4=NOTALLOC_KEEP，与DS归并读策略一致。
         // 保留已有L2命中、不为一次性消费分配新行；不改完成边界或数据布局。
         expandedX.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        if (TryFusedTokenUnpermute(common, params, scratch, bufferConfig, tokenRange, expandedX, output)) return;
+        if (TryFusedTokenUnpermute<false, Gmm1TileM>(common, params, scratch, bufferConfig, tokenRange, expandedX,
+                                                     output)) {
+            return;
+        }
+#if defined(DEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE)
+        if (common.sharedExpertNum == 1U && TryFusedTokenUnpermute<true, Gmm1TileM>(
+                                                common, params, scratch, bufferConfig, tokenRange, expandedX, output)) {
+            return;
+        }
+#endif
     }
 #endif
 

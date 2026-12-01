@@ -7,6 +7,7 @@
 #include "../common/ascend_timer_v2_device.hpp"
 #include "catlass/gemm/block/block_mmad.hpp"
 #include "catlass/gemm/gemm_type.hpp"
+#include "catlass/gemm/tile/ascend950/copy_l0c_to_ub.hpp"
 #include "block_mmad_a8w4.hpp"
 #include "block_prologue_a8w4.hpp"
 #include <c_api/asc_simd.h>
@@ -38,15 +39,38 @@ __aicore__ inline constexpr uint64_t ReusedActivationReadAddress(uint64_t addres
     return (address & mask) | (static_cast<uint64_t>(asc_load_l2_cache_mode::NORMAL_LAST_VICTIM) << shift);
 }
 
-template <class Config, bool IsGmm2 = false>
+template <class Base>
+struct SharedGmm2AivTileCopy : Base {
+    template <class TensorC>
+    struct CopyL0CToDst {
+        struct {
+            float scale = 1.0F;
+        } params;
+
+        template <class TensorL0C>
+        __aicore__ inline void operator()(const TensorC& dst, const TensorL0C& src, uint8_t unitFlag = 0)
+        {
+            // Shared weights are native FP8, so FIX only converts the accumulator to BF16.
+            Catlass::Gemm::Tile::CopyL0CToUBTla<Catlass::Arch::Ascend950, TensorL0C, TensorC,
+                                                Catlass::Gemm::Tile::CopyL0CToUBMode::NO_SPLIT,
+                                                Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT, false>
+                copy;
+            copy(dst, src, true, unitFlag);
+        }
+    };
+};
+
+template <class Config, bool IsGmm2 = false, bool AivWriteback = false>
 class A8W4MatmulPipeline {
-    template <class, bool>
+    template <class, bool, bool>
     friend class A8W4MatmulPipeline;
     using C = typename Config::KernelConfig;
     using A = typename C::ElementAType;
     using W = typename C::ElementBType;
     static constexpr bool PACKED_WEIGHT = std::is_same_v<W, __fp4e2m1x2>;
     using Out = typename C::ElementCType;
+    static_assert(!AivWriteback || (IsGmm2 && std::is_same_v<W, __fp8e4m3> && std::is_same_v<Out, bfloat16_t>),
+                  "AIV writeback requires native FP8 GMM2 weights and BF16 output");
     using SA = typename C::ElementMxScaleAType;
     using SB = typename C::ElementMxScaleBType;
     using Arch = Catlass::Arch::Ascend950;
@@ -61,10 +85,11 @@ class A8W4MatmulPipeline {
     using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
     using ScaleALayout = decltype(tla::MakeMxScaleLayout<SA, LayoutScaleA, false>(uint32_t{}, uint32_t{}));
     using ScaleBLayout = decltype(tla::MakeMxScaleLayout<SB, LayoutScaleB, true>(uint32_t{}, uint32_t{}));
-    using TileCopy =
+    using GmTileCopy =
         Catlass::Gemm::Tile::PackedMxA8W4TileCopyTla<Arch, A, LayoutA, W, LayoutB, A, LayoutDequantizedB, SA,
                                                      ScaleALayout, SB, ScaleBLayout, Out, LayoutC, void, false,
                                                      Catlass::Gemm::Tile::ScaleGranularity::PER_TENSOR>;
+    using TileCopy = std::conditional_t<AivWriteback, SharedGmm2AivTileCopy<GmTileCopy>, GmTileCopy>;
     using Policy = Catlass::Gemm::MmadA8W4Mx<Arch, true, false, 8, 1, Buffers::AStages, Buffers::BStages, 2, 2>;
     using Mmad =
         Catlass::Gemm::Block::MegaMoeOptimizedBlockMmadA8W4<Policy, L1, L0, A, A, Out, void, TileCopy, PACKED_WEIGHT>;
@@ -155,10 +180,10 @@ class A8W4MatmulPipeline {
     }
 
 public:
-    template <class NextConfig, bool NextGmm2>
-    __aicore__ inline void HandoffTo(A8W4MatmulPipeline<NextConfig, NextGmm2>& next)
+    template <class NextConfig, bool NextGmm2, bool NextAivWriteback>
+    __aicore__ inline void HandoffTo(A8W4MatmulPipeline<NextConfig, NextGmm2, NextAivWriteback>& next)
     {
-        using Next = A8W4MatmulPipeline<NextConfig, NextGmm2>;
+        using Next = A8W4MatmulPipeline<NextConfig, NextGmm2, NextAivWriteback>;
         static_assert(std::is_same_v<Mmad, typename Next::Mmad> && std::is_same_v<Prologue, typename Next::Prologue>,
                       "Pipeline handoff requires identical physical layouts and event policy");
         // 两端不能同时 active。调度器只从当前唯一 owner 向 inactive 的下一阶段交接。
@@ -285,9 +310,18 @@ protected:
         auto tileA = tla::GetTile(a, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.k));
         auto tileSA = tla::GetTile(sa, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.scaleK));
         auto compute = [&](auto& tileSB) __aicore__ {
-            auto tileC = tla::GetTile(c, tla::MakeCoord(m, outputN), tla::MakeShape(rows, cols));
-            block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
-                   Catlass::EmptyClass{}, inputReady);
+            if constexpr (AivWriteback) {
+                AscendC::LocalTensor<Out> ub(AscendC::TPosition::VECCALC, 0U, rows * L1_TILE_N);
+                auto ubC =
+                    tla::MakeTensor(ub, tla::MakeLayout<Out, LayoutC>(rows, L1_TILE_N), Catlass::Arch::PositionUB{});
+                auto tileC = tla::GetTile(ubC, tla::MakeCoord(0, 0), tla::MakeShape(rows, cols));
+                block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
+                       Catlass::EmptyClass{}, inputReady);
+            } else {
+                auto tileC = tla::GetTile(c, tla::MakeCoord(m, outputN), tla::MakeShape(rows, cols));
+                block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
+                       Catlass::EmptyClass{}, inputReady);
+            }
         };
         if (blockedWeightScales_) {
             // 所有blocked调用均为N256任务；planar GMM1仍允许原N192策略。
@@ -376,10 +410,10 @@ public:
     }
 };
 
-// GMM2 owns the down projection and always writes row-major output.
-template <class Config>
-class CatlassGmm2 : private detail::A8W4MatmulPipeline<Config, true> {
-    using Pipeline = detail::A8W4MatmulPipeline<Config, true>;
+// GMM2 writes row-major down-projection output to GM or to the paired AIV1 buffer.
+template <class Config, bool AivWriteback = false>
+class CatlassGmm2 : private detail::A8W4MatmulPipeline<Config, true, AivWriteback> {
+    using Pipeline = detail::A8W4MatmulPipeline<Config, true, AivWriteback>;
 
 public:
     __aicore__ inline CatlassGmm2() = default;

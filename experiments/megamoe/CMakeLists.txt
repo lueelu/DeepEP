@@ -94,7 +94,8 @@ list(APPEND megamoe_objects "${object}")
 set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe.cpp")
 set(optimized_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_quantized.o")
 add_custom_command(OUTPUT "${optimized_object}"
-    COMMAND "${BISHENG}" ${megamoe_device_flags} -c "${optimized_entry}" -o "${optimized_object}"
+    COMMAND "${BISHENG}" ${megamoe_device_flags}
+        -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1 -c "${optimized_entry}" -o "${optimized_object}"
     DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
 list(APPEND megamoe_objects "${optimized_object}")
 

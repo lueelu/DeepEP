@@ -12,6 +12,7 @@
 #ifndef DEEPEP_OPTIMIZED_MEGA_MOE_GMM2_COMBINE_H
 #define DEEPEP_OPTIMIZED_MEGA_MOE_GMM2_COMBINE_H
 #include "../common/mega_moe_aiv1_ub_layout.hpp"
+#include "../common/gmm2_aiv_completion.hpp"
 
 #include <type_traits>
 
@@ -329,14 +330,19 @@ __aicore__ inline void NotifyCombineConsumersOfTileCompletion(uint32_t rowTileOf
     }
 }
 
-// Notifies the AIV consumer assigned to the completed shared-expert token group.
+// Publish the group counter only after the output tile is visible in GM.
+__aicore__ inline void PublishSharedExpertTileCompletion(uint32_t rowTileOffset,
+                                                         __gm__ int32_t* sharedExpertCounterBase)
+{
+    uint32_t tokenGroupIndex = rowTileOffset / COMBINE_TOKEN_GROUP_SIZE;
+    AscendC::AtomicAdd(GetCombineSyncCounterAddress(sharedExpertCounterBase, tokenGroupIndex), int32_t(1));
+}
+
 __aicore__ inline void NotifySharedExpertTileCompletion(uint32_t rowTileOffset, __gm__ int32_t* sharedExpertCounterBase)
 {
     AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
     AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-
-    uint32_t tokenGroupIndex = rowTileOffset / COMBINE_TOKEN_GROUP_SIZE;
-    AscendC::AtomicAdd(GetCombineSyncCounterAddress(sharedExpertCounterBase, tokenGroupIndex), int32_t(1));
+    PublishSharedExpertTileCompletion(rowTileOffset, sharedExpertCounterBase);
 }
 
 namespace GmmKernel {
@@ -391,8 +397,8 @@ __aicore__ inline void CombineTokenRange(Scheduler& scheduler, TensorC& l0cOutGm
 }
 
 // 执行 A8W4 GMM2 tile 循环。
-template <bool IsShared, bool NotifyCombineTileReady, bool TokenCombine, typename BlockMmad, typename Scheduler,
-          typename Config>
+template <bool IsShared, bool NotifyCombineTileReady, bool TokenCombine, bool AivWriteback, typename BlockMmad,
+          typename Scheduler, typename Config>
 __aicore__ inline void Gmm2AicMmadA8W4(BlockMmad& blockMmad, Scheduler& scheduler, const GMMAddrInfo& gmmAddrInfo,
                                        const Config& config, uint32_t startLoopIdx, uint32_t tileNum,
                                        uint32_t expertTokenCount, uint32_t rowOffsetInExpert,
@@ -400,7 +406,6 @@ __aicore__ inline void Gmm2AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
 {
     uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
     GroupSyncSlotLayout groupSyncSlotLayout{};
-
     for (uint32_t loopIdx = startLoopIdx; loopIdx < tileNum; loopIdx += config.blockNum) {
         auto blockCoord = scheduler.GetBlockCoord(loopIdx);
         auto actualShape = scheduler.GetBlockShape(blockCoord);
@@ -423,8 +428,14 @@ __aicore__ inline void Gmm2AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
             WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
         }
 
+        if constexpr (AivWriteback) {
+            // Both halves of the short-M FIX output must wait before touching the single UB tile.
+            SharedGmm2AivCompletion::WaitProducerSlot();
+        }
         blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
-        if constexpr (NotifyCombineTileReady && !IsShared) {
+        if constexpr (AivWriteback) {
+            SharedGmm2AivCompletion::PublishProducerSlot();
+        } else if constexpr (NotifyCombineTileReady && !IsShared) {
             // 只有逐tile消费者需要此处确认FIX完成。TokenCombine在slice出口排空并发布，
             // MMAD/后继tile仍由unit flag保护L0C复用，不能把每tile的Scalar排空当成依赖。
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
@@ -433,6 +444,43 @@ __aicore__ inline void Gmm2AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
         } else if constexpr (IsShared) {
             NotifySharedExpertTileCompletion(mLoc, gmmAddrInfo.sharedExpertGmm2TileCounter);
         }
+    }
+}
+
+// The paired AIC writes FP8-weight GMM2 results to this AIV1's UB at a fixed 256-element pitch.
+// Reuse the producer's tile scheduler, including tail shape and the rotating first owner.
+template <typename Scheduler, typename Config>
+__aicore__ inline void StoreSharedGmm2Tiles(Scheduler& scheduler, const GMMAddrInfo& addr, const Config& config,
+                                            uint32_t firstTile, uint32_t tileCount)
+{
+    LocalTensor<bfloat16_t> tile(TPosition::VECCALC, 0U, L1_TILE_M_256 * L1_TILE_N);
+    GlobalTensor<bfloat16_t> result;
+    result.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(addr.gmm2OutGlobal));
+    for (uint32_t tileIndex = firstTile; tileIndex < tileCount; tileIndex += config.blockNum) {
+        const auto coord = scheduler.GetBlockCoord(tileIndex);
+        const auto shape = scheduler.GetBlockShape(coord);
+        const uint32_t row = Get<M_VALUE>(coord);
+        const uint32_t col = Get<N_VALUE>(coord);
+        const uint32_t rows = Get<M_VALUE>(shape);
+        const uint32_t cols = Get<N_VALUE>(shape);
+        {
+            OptimizedAscendTimerTileScope wait(addr.timer, OptimizedAscendTimer::AIV_SHARED_GMM2_WAIT, row, col, rows,
+                                               config.tileN);
+            SharedGmm2AivCompletion::WaitConsumer();
+        }
+        OptimizedAscendTimerTileScope store(addr.timer, OptimizedAscendTimer::AIV_SHARED_GMM2_WRITEBACK, row, col, rows,
+                                            config.tileN);
+        constexpr uint32_t elementBytes = sizeof(bfloat16_t);
+        const uint32_t rowBytes = cols * elementBytes;
+        const uint32_t paddedRowBytes = (rowBytes + ALIGN_32 - 1U) / ALIGN_32 * ALIGN_32;
+        const DataCopyExtParams copyParams{static_cast<uint16_t>(rows), rowBytes,
+                                           (L1_TILE_N * elementBytes - paddedRowBytes) / ALIGN_32,
+                                           (config.outputN - cols) * elementBytes, 0U};
+        DataCopyPad(result[static_cast<uint64_t>(row) * config.outputN + col], tile, copyParams);
+        SetFlag<HardEvent::MTE3_S>(0);
+        WaitFlag<HardEvent::MTE3_S>(0);
+        PublishSharedExpertTileCompletion(row, addr.sharedExpertGmm2TileCounter);
+        SharedGmm2AivCompletion::ReleaseConsumer();
     }
 }
 
@@ -452,26 +500,27 @@ __aicore__ inline void Gmm2Aiv0PrologueA8W4(BlockPrologue& blockPrologue, Schedu
 }
 
 // 根据 GM 地址建立执行资源，并执行 A8W4 GMM2 阶段。
-template <typename ElementC, bool IsShared, bool NotifyCombineTileReady, bool TokenCombine, typename Scheduler,
-          typename Config>
+template <typename ElementC, bool IsShared, bool NotifyCombineTileReady, bool TokenCombine, bool AivWriteback,
+          typename Scheduler, typename Config>
 __aicore__ inline void Gmm2ExecA8W4(Scheduler& scheduler, const GMMAddrInfo& gmmAddrInfo, const Config& config,
                                     uint32_t startLoopIdx, uint32_t tileNum, uint32_t expertTokenCount,
                                     uint32_t rowOffsetInExpert, const Params* params = nullptr,
-                                    int32_t* gmTileSequence = nullptr, CatlassGmm2<Config>* waveKernel = nullptr)
+                                    int32_t* gmTileSequence = nullptr,
+                                    CatlassGmm2<Config, AivWriteback>* waveKernel = nullptr)
 {
     if constexpr (g_coreType == AscendC::AIC) {
         if (waveKernel != nullptr) {
             waveKernel->UpdateProblem(config, gmmAddrInfo);
             waveKernel->Begin();
-            Gmm2AicMmadA8W4<IsShared, NotifyCombineTileReady, TokenCombine>(*waveKernel, scheduler, gmmAddrInfo, config,
-                                                                            startLoopIdx, tileNum, expertTokenCount,
-                                                                            rowOffsetInExpert, gmTileSequence);
+            Gmm2AicMmadA8W4<IsShared, NotifyCombineTileReady, TokenCombine, AivWriteback>(
+                *waveKernel, scheduler, gmmAddrInfo, config, startLoopIdx, tileNum, expertTokenCount, rowOffsetInExpert,
+                gmTileSequence);
             return;
         }
-        CatlassGmm2<Config> blockMmad(config, gmmAddrInfo);
-        Gmm2AicMmadA8W4<IsShared, NotifyCombineTileReady, TokenCombine>(blockMmad, scheduler, gmmAddrInfo, config,
-                                                                        startLoopIdx, tileNum, expertTokenCount,
-                                                                        rowOffsetInExpert, gmTileSequence);
+        CatlassGmm2<Config, AivWriteback> blockMmad(config, gmmAddrInfo);
+        Gmm2AicMmadA8W4<IsShared, NotifyCombineTileReady, TokenCombine, AivWriteback>(
+            blockMmad, scheduler, gmmAddrInfo, config, startLoopIdx, tileNum, expertTokenCount, rowOffsetInExpert,
+            gmTileSequence);
     } else {
         if (GetSubBlockIdx() == 0U) {
             OptimizedAscendTimerSpanScope prologueTimer(IsShared ? gmmAddrInfo.timer : nullptr,
@@ -482,8 +531,10 @@ __aicore__ inline void Gmm2ExecA8W4(Scheduler& scheduler, const GMMAddrInfo& gmm
                 Gmm2Aiv0PrologueA8W4(*waveKernel, scheduler, config, startLoopIdx, tileNum);
                 return;
             }
-            CatlassGmm2<Config> blockPrologue(config, gmmAddrInfo);
+            CatlassGmm2<Config, AivWriteback> blockPrologue(config, gmmAddrInfo);
             Gmm2Aiv0PrologueA8W4(blockPrologue, scheduler, config, startLoopIdx, tileNum);
+        } else if constexpr (AivWriteback) {
+            StoreSharedGmm2Tiles(scheduler, gmmAddrInfo, config, startLoopIdx, tileNum);
         } else if constexpr (NotifyCombineTileReady) {
             using KernelConfig = typename Config::KernelConfig;
             using MakeLayoutC = typename KernelConfig::MakeLayoutC;
@@ -502,7 +553,7 @@ __aicore__ inline void Gmm2ExecA8W4(Scheduler& scheduler, const GMMAddrInfo& gmm
 template <typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA, typename ElementMxScaleB,
           uint32_t Gmm1TileM = L1_TILE_M_256, bool IsShared = false, bool IsWaveFlagGrained = false,
           bool NotifyCombineTileReady = false, bool TokenCombine = false, bool SourceGmm1Fused = false,
-          typename WaveKernel = std::nullptr_t>
+          bool AivWriteback = false, typename WaveKernel = std::nullptr_t>
 __aicore__ inline void RunGmm2A8W4(const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                                    const GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
                                    const BlockJobContext& blockJob, uint32_t expertTokenCount,
@@ -511,6 +562,7 @@ __aicore__ inline void RunGmm2A8W4(const AscendC::Shape<int64_t, int64_t, int64_
                                    WaveKernel* waveContext = nullptr)
 {
     static_assert(!IsShared || !NotifyCombineTileReady, "Shared expert GMM2 has its own completion counter");
+    static_assert(!AivWriteback || IsShared, "AIV writeback is specific to the shared expert");
     static_assert(!TokenCombine || (IsWaveFlagGrained && !IsShared && !NotifyCombineTileReady),
                   "Token Combine requires wave slice readiness instead of tile/shared/layered notifications");
     static_assert(!SourceGmm1Fused || (IsWaveFlagGrained && !IsShared),
@@ -533,14 +585,15 @@ __aicore__ inline void RunGmm2A8W4(const AscendC::Shape<int64_t, int64_t, int64_
         return;
     }
 
-    using Kernel = GmmKernel::CatlassGmm2<decltype(config)>;
+    using Kernel = GmmKernel::CatlassGmm2<decltype(config), AivWriteback>;
     static_assert(std::is_same_v<WaveKernel, std::nullptr_t> || std::is_same_v<WaveKernel, Kernel>,
                   "GMM2 pipeline/config types must match");
     Kernel* kernel = nullptr;
     if constexpr (!std::is_same_v<WaveKernel, std::nullptr_t>) kernel = waveContext;
-    GmmKernel::Gmm2ExecA8W4<ElementC, IsShared, NotifyCombineTileReady, TokenCombine, GmmKernel::BlockScheduler,
-                            decltype(config)>(scheduler, gmmAddrInfo, config, startLoopIdx, tileNum, expertTokenCount,
-                                              rowOffsetInExpert, params, gmTileSequence, kernel);
+    GmmKernel::Gmm2ExecA8W4<ElementC, IsShared, NotifyCombineTileReady, TokenCombine, AivWriteback,
+                            GmmKernel::BlockScheduler, decltype(config)>(scheduler, gmmAddrInfo, config, startLoopIdx,
+                                                                         tileNum, expertTokenCount, rowOffsetInExpert,
+                                                                         params, gmTileSequence, kernel);
 
     startBlockIdx = (startBlockIdx + tileNum) % config.blockNum;
 }

@@ -615,7 +615,7 @@ __aicore__ inline bool MegaMoe<TemplateMegaMoeTypeFunc>::TryRunSharedExpertActiv
 }
 
 // AIC 等共享 Activation 写完再读；非量化 AIV0 可先做权重 Prologue，L1 槽位仍由跨核事件保护。
-// AIV1 不进入共享 GMM2，继续自己的 Combine；这里不能增加三角色公共屏障。
+// AIV1 完成本核路由阶段后归还 UB 写回槽，三种角色通过各自的事件独立推进。
 template <TemplateMegaMoeTypeClass>
 __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail()
 {
@@ -627,7 +627,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail
 
         } else {
             if (GetSubBlockIdx() != 0U) {
-                return;  // AIV1 continues Combine independently.
+                // Routed activation and communication used the same UB. Retire those
+                // transfers before letting the paired AIC write the first shared tile.
+                PipeBarrier<PIPE_ALL>();
+                SharedGmm2AivCompletion::InitConsumer();
             }
         }
 
@@ -638,6 +641,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail
         // Non-quantized AIV0 enters the weight prologue directly after the previous
         // prologue drains. Existing AIC/AIV0 credits protect L1 reuse without a GM gate.
         ProcessSharedExpertGmm2();
+        if constexpr (g_coreType == AIC) SharedGmm2AivCompletion::DrainProducer();
     }
 }
 
@@ -652,6 +656,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm2
     int32_t vecSetSyncCom = 0;
     GmmRuntimeState runtimeState{startBlockIdx, vecSetSyncCom, gmm2PingPongIdx_};
     GMMAddrInfo gmmAddrInfo{};
+    constexpr bool aivWriteback = ENABLE_A8W4;
     for (uint32_t sharedExpertIdx = 0U; sharedExpertIdx < sharedExpertNum_; ++sharedExpertIdx) {
         UpdateSharedExpertGmm2GlobalBuffer<ActivationQuantOutType, SharedWeightType, QuantScaleOutType, GMM1_TILE_M>(
             commonConfig_, gmmExecutionConfig_, params_.workspaceInfo, sharedWeightTensorListAddrs_, gmmAddrInfo,
@@ -662,8 +667,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm2
             gmmAddrInfo.timer = timer_.Enabled() ? &timer_ : nullptr;
         }
         RunGmm2A8W4<ActivationQuantOutType, SharedWeightType, bfloat16_t, QuantScaleOutType, QuantScaleOutType,
-                    GMM1_TILE_M, true, true>(problemShape, gmmAddrInfo, startBlockIdx, gmmExecutionConfig_.blockJob,
-                                             commonConfig_.tokenNum, 0U);
+                    GMM1_TILE_M, true, true, false, false, false, aivWriteback>(
+            problemShape, gmmAddrInfo, startBlockIdx, gmmExecutionConfig_.blockJob, commonConfig_.tokenNum, 0U);
         if constexpr (ENABLE_A8W4) {
             timer_.ClearSlice();
         }
@@ -859,7 +864,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
     if constexpr (ENABLE_A8W4) {
         if (computeReplay_) {
             // 只清计算握手 flag；Dispatch 数据、scale、专家计数均保留 priming 的真实值。
-            // 不运行 Quant/Route/跨卡握手；GMM 内部的 CV 和激活依赖仍完整保留。
+            // 不运行 MegaMoeOptimizedQuant/Route/跨卡握手；GMM 内部的 CV 和激活依赖仍完整保留。
             SendAndQuantBuffInit();
             if constexpr (g_coreType == AIV) {
                 timer_.Start(OptimizedAscendTimer::AIV_RESET);
