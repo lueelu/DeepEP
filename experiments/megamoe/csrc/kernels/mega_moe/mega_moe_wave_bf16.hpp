@@ -317,8 +317,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::PrepareDispatchInputs(TP
             MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_GATHER_TOPK_WEIGHTS);
             needsFallback = !MegaMoeBF16Routing::TryGatherTopkWeights<TopkWeightT>(
                 pipe, params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx,
-                params_.peermemInfo.ptrRoutedTopkWeights, static_cast<uint64_t>(m_) * topK_, aivCoreIdx_, blockAivNum_,
-                true);
+                params_.peermemInfo.ptrRoutedTopkWeights, static_cast<uint64_t>(m_) * topK_, activeSourceRows_,
+                aivCoreIdx_, blockAivNum_, true);
         }
     }
     FirstBuffInit(&pipe);
@@ -632,7 +632,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights(
     if constexpr (g_coreType == AscendC::AIC) {
         return;
     }
-    const int64_t totalRoutes = static_cast<int64_t>(m_) * topK_;
+    const int64_t totalRoutes = activeSourceRows_;
     const int64_t routesPerCore = Ops::Base::CeilDiv(totalRoutes, static_cast<int64_t>(blockAivNum_));
     const int64_t indexBase = static_cast<int64_t>(aivCoreIdx_) * routesPerCore;
     const int64_t elements = indexBase >= totalRoutes                  ? 0

@@ -17,10 +17,11 @@ constexpr uint32_t kIndexBatch = 64;
 // Publish this call's route table, including when backward follows a newer microbatch.
 __aicore__ inline void PublishDispatchInput(GM_ADDR input, GM_ADDR sourceTokens, GM_ADDR rows, GM_ADDR routeIndices,
                                             uint32_t m, uint32_t hidden, uint32_t topK, uint32_t core, uint32_t cores,
-                                            LocalTensor<uint8_t> scratch)
+                                            LocalTensor<uint8_t> scratch, uint32_t skippedRoutes = 0)
 {
     MegaMoeImpl::CopyContiguous(sourceTokens, input, uint64_t(m) * hidden * sizeof(bfloat16_t), core, cores, scratch);
-    MegaMoeImpl::CopyContiguous(routeIndices, rows, uint64_t(m) * topK * sizeof(int32_t), core, cores, scratch);
+    MegaMoeImpl::CopyContiguous(routeIndices, rows, (uint64_t(m) * topK - skippedRoutes) * sizeof(int32_t), core, cores,
+                                scratch);
 }
 
 template <class Visit>
@@ -159,7 +160,7 @@ __aicore__ inline uint32_t InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR so
     TBuf<> storage;
     pipe.InitBuffer(storage, MegaMoeImpl::kCopyBufferBytes);
     PublishDispatchInput(x, sourceTokens, rowsAddr, routeIndices, items / topK, hidden, topK, core, cores,
-                         storage.Get<uint8_t>());
+                         storage.Get<uint8_t>(), items - active);
     PipeBarrier<PIPE_ALL>();
     pipe.Destroy();
     return active;
