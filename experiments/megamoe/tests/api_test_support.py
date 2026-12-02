@@ -59,6 +59,9 @@ class Tensor:
     def transpose(self, first, second):
         return Tensor(self.data.swapaxes(first, second), self.dtype, self.device)
 
+    def permute(self, *axes):
+        return Tensor(self.data.transpose(axes), self.dtype, self.device)
+
     def contiguous(self):
         return Tensor(np.ascontiguousarray(self.data), self.dtype, self.device)
 
@@ -107,19 +110,25 @@ def quantized_backend(monkeypatch):
         empty=lambda shape, dtype, device: Tensor(np.empty(shape, dtype=DTYPES[dtype]), dtype, device),
         zeros=lambda shape, dtype, device: Tensor(np.zeros(shape), dtype, device),
         empty_like=lambda t, dtype: Tensor(np.empty(t.shape, dtype=DTYPES[dtype]), dtype, t.device),
+        cat=lambda tensors, dim: Tensor(
+            np.concatenate([t.data for t in tensors], axis=dim), tensors[0].dtype, tensors[0].device
+        ),
         distributed=dist,
         inference_mode=lambda _: contextlib.nullcontext(),
     )
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "torch.distributed", dist)
 
-    def format_cast(t, acl_format, *, customize_dtype, input_dtype):
+    def format_cast(t, acl_format, *, customize_dtype=None, input_dtype=None):
         # 检查实际传入的协议，不能把所有 format_cast 参数都静默忽略。
-        assert t.dtype == "uint8" and acl_format == 29
-        assert customize_dtype == "float8_e4m3fn" and input_dtype == "float4_e2m1fn_x2"
+        assert acl_format == 29
+        if t.dtype == "uint8":
+            assert customize_dtype == "float8_e4m3fn" and input_dtype == "float4_e2m1fn_x2"
+        else:
+            assert t.dtype == "float8_e4m3fn" and customize_dtype is None and input_dtype is None
         events.append(("format_cast", t))
         t = Tensor(t.data.copy(), t.dtype, t.device)
-        t.npu_format = 50  # FP4 打包成 uint8 后，输出码与请求的29不同。
+        t.npu_format = 50 if t.dtype == "uint8" else 51
         return t
 
     monkeypatch.setitem(
@@ -157,7 +166,11 @@ def quantized_backend(monkeypatch):
     class Plan:
         def __init__(self, example, *args):
             self.bs, self.workspace_bytes = example.shape[0], 4096
+            self.workspace_tensor = args[-1] if args[-1] is not None else object()
             events.append(("prepare", self.bs))
+
+        def disable_compute_replay(self):
+            pass
 
         def forward(self, *args):
             events.append(("launch", args))

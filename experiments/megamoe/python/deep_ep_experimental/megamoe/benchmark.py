@@ -20,8 +20,12 @@ def load_config(name, bs_values=None):
         path = files(__package__).joinpath("configs", name + ".json")
     config = json.loads(path.read_text(encoding="utf-8"))
     required = {"schema_version", "model", "bs_values", "warmup", "iters", "seed"}
-    if not required <= set(config) or set(config) - required - {"alignment"} or config["schema_version"] != 1:
+    supported = required | {"alignment", "shared_weight_bits"}
+    if not required <= set(config) <= supported or config["schema_version"] != 1:
         raise ValueError("Invalid config schema; see the packaged smoke.json")
+    config.setdefault("shared_weight_bits", 8)
+    if type(config["shared_weight_bits"]) is not int or config["shared_weight_bits"] not in (4, 8):
+        raise ValueError("shared_weight_bits must be 4 or 8")
     if set(config["model"]) != {"hidden", "intermediate_hidden", "num_experts", "num_topk", "num_shared_experts"}:
         raise ValueError("Model must specify H, intermediate width, global experts, top-k and shared experts")
     if bs_values is not None:
@@ -213,6 +217,8 @@ def run(args, config, group):
         device_communication="shmem_mte",
         api="fp8_fp4_mega_moe",
         numerical_contract="ascend_post_gmm2_route_weight_v1",
+        measurement="full_moe",
+        weight_storage=dict(routed="FP4_E2M1", shared="FP8_E4M3" if config["shared_weight_bits"] == 8 else "FP4_E2M1"),
         created_utc=datetime.now(timezone.utc).isoformat(),
         build=json.loads(files("deep_ep").joinpath("_build_info.json").read_text()),
     )
@@ -225,9 +231,12 @@ def run(args, config, group):
         **model,
     )
 
-    def device_pair(pair):
+    def device_pair(pair, *, fp8=False):
         data, scale = pair
-        return (torch.from_numpy(data).npu(), torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu))
+        weight = torch.from_numpy(data).npu()
+        if fp8:
+            weight = weight.view(torch.float8_e4m3fn)
+        return weight, torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu)
 
     if args.timer and not buffer.timer_enabled:
         raise RuntimeError("Timer requires a W4A8 wheel built with DEEPEP_MEGAMOE_TIMER=ON")
@@ -238,9 +247,15 @@ def run(args, config, group):
     shared_raw, shared_kwargs = None, {}
     if model["num_shared_experts"]:
         shared_raw = make_weights(
-            model["num_shared_experts"], model["hidden"], model["intermediate_hidden"], config["seed"] + 100000
+            model["num_shared_experts"],
+            model["hidden"],
+            model["intermediate_hidden"],
+            config["seed"] + 100000,
+            weight_bits=config["shared_weight_bits"],
         )
-        shared = transform_weights_for_mega_moe(*map(device_pair, shared_raw), shared=True)
+        shared = transform_weights_for_mega_moe(
+            *(device_pair(pair, fp8=config["shared_weight_bits"] == 8) for pair in shared_raw), shared=True
+        )
         shared_kwargs = dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1])
     for bs in config["bs_values"]:
         case = rank_dir / f"bs_{bs}"
@@ -338,6 +353,7 @@ def run(args, config, group):
             per_rank = group.all_gather(timings, f"profiling BS={bs}")
             report = summarize_rounds(per_rank, int(os.environ["LOCAL_WORLD_SIZE"]))
             report["alignment"] = config["alignment"]
+            report["measurement"] = "full_moe"
             (case / "profiling.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
             if rank == 0:
                 print(

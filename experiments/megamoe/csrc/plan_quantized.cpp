@@ -2,17 +2,21 @@
 // Modified by SimpleBright_Man 2026
 
 #include "plan.hpp"
+#include "plan_optimized.hpp"
 
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 #include <acl/acl.h>
 #include "check.hpp"
 #include "shmem.h"
+#include "csrc/runtime/session.hpp"
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/common/mega_moe_workspace.hpp"
 #include "kernels/mega_moe/mc2_common/mc2_moe_context.hpp"
+#include "plan_quantized_buffers.hpp"
 
 namespace deepep::megamoe {
 namespace {
@@ -21,86 +25,24 @@ namespace {
 // the AscendC system workspace, and a 50 MiB reserve.
 constexpr int64_t kReservedWorkspaceBytes = 50LL * 1024LL * 1024LL;
 
+int64_t LegacyBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
+{
+    TORCH_CHECK(world >= 2 && world <= 128 && experts >= 1 && experts <= 128 && tokens >= 1 && tokens <= 65536 &&
+                    topk >= 1 && topk <= 32 && topk <= world * experts && hidden >= 1024 && hidden <= 8192 &&
+                    hidden % 64 == 0,
+                "Invalid buffer shape");
+    // The buffer outlives BS/weight-mode changes, so reserve the decode rail/count layout.
+    const MegaMoeImpl::PeermemSizeParams params{
+        tokens, topk, hidden, experts, world, 2, 1, false, false, MegaMoeImpl::TOPO_TYPE_MTE, true};
+    return AlignUp<int64_t>(MegaMoeImpl::EXCEPTION_DUMP_REGION_SIZE + MegaMoeImpl::CalcPeermemLeastSize(params),
+                            2LL << 20);
+}
+
 uint32_t DispatchCopyBytes(const MegaMoeTilingData& t)
 {
     const uint32_t token = AlignUp(t.h, uint32_t{256});
     const uint32_t scale = AlignUp(CeilDiv(t.h, uint32_t{32}), uint32_t{32});
     return token + scale;
-}
-
-MegaMoeDispatchBufferConfig DispatchConfig(const MegaMoeTilingData& t, uint32_t ub)
-{
-    MegaMoeDispatchBufferConfig c{};
-    // Compact-route receive stores at most one local-expert index per source
-    // token.  The old mask route used numMaxTokens * topK here.
-    const uint64_t total = static_cast<uint64_t>(t.numMaxTokensPerRank);
-    const uint64_t aligned = AlignUp(total, uint64_t{256});
-    c.copyBufferBytes = DispatchCopyBytes(t);
-    const uint32_t fixed =
-        AlignUp(t.epWorldSize * t.moeExpertPerRank * 4U, 32U) + AlignUp(t.moeExpertPerRank * 4U, 32U);
-    c.routeItemsPerBatch = static_cast<int32_t>(std::min<uint64_t>(aligned, BASE_RECV_ROUTE_ITEMS_PER_BATCH));
-    c.routeBatchCount = static_cast<int32_t>(CeilDiv(total, static_cast<uint64_t>(c.routeItemsPerBatch)));
-    const uint32_t route = static_cast<uint32_t>(c.routeItemsPerBatch);
-    const uint32_t without_slots = fixed + route * sizeof(int32_t);
-    const uint32_t budget = ub > without_slots ? ub - without_slots : 0U;
-    c.bufferCount = std::clamp(static_cast<int32_t>(budget / (c.copyBufferBytes + 32U)), MIN_DISPATCH_BUFFER_COUNT,
-                               MAX_DISPATCH_BUFFER_COUNT);
-    if (static_cast<uint64_t>(c.routeItemsPerBatch) < total) {
-        const uint32_t fixed_with_slots = fixed + static_cast<uint32_t>(c.bufferCount) * (c.copyBufferBytes + 32U);
-        const uint32_t route_budget = ub > fixed_with_slots ? ub - fixed_with_slots : 0U;
-        uint32_t expanded = route_budget / sizeof(int32_t);
-        expanded = expanded / 256U * 256U;
-        expanded = static_cast<uint32_t>(std::min<uint64_t>(expanded, aligned));
-        if (expanded > static_cast<uint32_t>(c.routeItemsPerBatch)) {
-            c.routeItemsPerBatch = static_cast<int32_t>(expanded);
-            c.routeBatchCount = static_cast<int32_t>(CeilDiv(total, static_cast<uint64_t>(expanded)));
-        }
-    }
-    return c;
-}
-
-MegaMoeSendMaskBufferConfig SendMaskConfig(const MegaMoeTilingData& t, uint32_t fixed, uint32_t owned_experts,
-                                           uint32_t ub)
-{
-    MegaMoeSendMaskBufferConfig c{};
-    const uint64_t total = static_cast<uint64_t>(t.numMaxTokensPerRank) * t.topK;
-    const uint64_t aligned = AlignUp(total, uint64_t{256});
-    c.routeItemsPerBatch = static_cast<int32_t>(std::min<uint64_t>(aligned, BASE_SEND_ROUTE_ITEMS_PER_BATCH));
-    c.routeBatchCount = static_cast<int32_t>(CeilDiv(total, static_cast<uint64_t>(c.routeItemsPerBatch)));
-    auto route_slot_bytes = [&](uint32_t route_items) {
-        // A batch can begin in the middle of a token's top-k segment.  Reserve
-        // one matched index per covered token, including both boundary tokens.
-        const uint64_t matched = CeilDiv<uint64_t>(static_cast<uint64_t>(route_items) + t.topK - 1U, t.topK);
-        const uint64_t valid_index_bytes = AlignUp<uint64_t>(matched * sizeof(int32_t), 32U);
-        return static_cast<uint32_t>(route_items / 8U + valid_index_bytes);
-    };
-    c.bufferBytes = route_slot_bytes(static_cast<uint32_t>(c.routeItemsPerBatch));
-    const uint32_t route_bytes = static_cast<uint32_t>(c.routeItemsPerBatch) * 4U;
-    const uint32_t without_masks = fixed + 2U * route_bytes;
-    const uint32_t budget = ub > without_masks ? ub - without_masks : 0U;
-    c.bufferCount = std::min(static_cast<int32_t>(budget / c.bufferBytes), MAX_SEND_MASK_BUFFER_COUNT);
-    const uint64_t pushes = static_cast<uint64_t>(c.routeBatchCount) * owned_experts;
-    if (pushes > 0 && static_cast<uint64_t>(c.bufferCount) > pushes) {
-        c.bufferCount = static_cast<int32_t>(pushes);
-    }
-    c.bufferCount = std::max(c.bufferCount, MIN_SEND_MASK_BUFFER_COUNT);
-    if (static_cast<uint64_t>(c.routeItemsPerBatch) < total) {
-        const uint64_t fixed_with_padding =
-            static_cast<uint64_t>(fixed) + static_cast<uint64_t>(c.bufferCount) * (32U + 2U * sizeof(int32_t));
-        const uint64_t route_budget = ub > fixed_with_padding ? ub - fixed_with_padding : 0U;
-        const uint64_t ring_bits =
-            static_cast<uint64_t>(c.bufferCount) +
-            CeilDiv<uint64_t>(static_cast<uint64_t>(c.bufferCount) * sizeof(int32_t) * 8U, t.topK);
-        uint64_t expanded = route_budget * 8U / (2U * sizeof(int32_t) * 8U + ring_bits);
-        expanded = expanded / 256U * 256U;
-        expanded = std::min<uint64_t>(expanded, aligned);
-        if (expanded > static_cast<uint64_t>(c.routeItemsPerBatch)) {
-            c.routeItemsPerBatch = static_cast<int32_t>(expanded);
-            c.routeBatchCount = static_cast<int32_t>(CeilDiv(total, static_cast<uint64_t>(expanded)));
-            c.bufferBytes = route_slot_bytes(static_cast<uint32_t>(expanded));
-        }
-    }
-    return c;
 }
 
 uint64_t HostFlagElements(const MegaMoeTilingData& t)
@@ -156,55 +98,10 @@ void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
     const uint32_t base = experts / route_cores;
     t.sendMaskCoreCountWithExtraExpert = experts % route_cores;
     const bool rail = MegaMoeImpl::UseDecodeRailRouting(&t);
-    t.sendMaskConfigForCoreWithExtraExpert = SendMaskConfig(t, fixed, rail ? max_experts : base + 1U, ub);
-    t.sendMaskConfigForCoreWithoutExtraExpert = SendMaskConfig(t, fixed, rail ? max_experts : base, ub);
-}
-
-MegaMoeUnpermuteBufferConfig UnpermuteConfig(const MegaMoeTilingData& t, uint32_t core_tokens, uint32_t ub)
-{
-    MegaMoeUnpermuteBufferConfig c{};
-    if (core_tokens == 0) return c;
-    const uint32_t bf16_bytes = AlignUp(t.h * 2U, 32U);
-    const uint32_t fp32_bytes = AlignUp(t.h * 4U, 32U);
-    const uint32_t slot_bytes = bf16_bytes + fp32_bytes;
-    c.bf16SlotElementCount = bf16_bytes / 2U;
-    c.fp32SlotElementCount = fp32_bytes / 4U;
-    const uint32_t base_tokens = UNPERMUTE_WEIGHT_ITEMS_PER_BATCH / t.topK;
-    c.tokensPerBatch = static_cast<int32_t>(std::min(base_tokens, core_tokens));
-    auto set_weight_bytes = [&]() {
-        c.topKWeightsBufferBytes = AlignUp(static_cast<uint32_t>(c.tokensPerBatch) * t.topK * 4U, 32U);
-        c.topKWeightsConversionBufferBytes = 0U;
-    };
-    set_weight_bytes();
-    const uint32_t before_inputs = c.topKWeightsBufferBytes + slot_bytes;
-    const uint32_t input_budget = ub > before_inputs ? ub - before_inputs : 0U;
-    c.inputBufferCount = std::clamp(static_cast<int32_t>(input_budget / slot_bytes), MIN_UNPERMUTE_INPUT_BUFFER_COUNT,
-                                    MAX_UNPERMUTE_INPUT_BUFFER_COUNT);
-    c.inputBufferCount = std::min(c.inputBufferCount, c.tokensPerBatch * static_cast<int32_t>(t.topK));
-    c.inputBufferCount = std::max(c.inputBufferCount, MIN_UNPERMUTE_INPUT_BUFFER_COUNT);
-    if (base_tokens < core_tokens) {
-        const uint32_t fixed = (static_cast<uint32_t>(c.inputBufferCount) + 1U) * slot_bytes;
-        const uint32_t weight_budget = ub > fixed + UNPERMUTE_WEIGHT_ALIGNMENT_RESERVE_BYTES
-                                           ? ub - fixed - UNPERMUTE_WEIGHT_ALIGNMENT_RESERVE_BYTES
-                                           : 0U;
-        const uint32_t expanded = std::min(weight_budget / (t.topK * 4U), core_tokens);
-        if (expanded > static_cast<uint32_t>(c.tokensPerBatch)) {
-            c.tokensPerBatch = static_cast<int32_t>(expanded);
-            set_weight_bytes();
-        }
-    }
-    return c;
-}
-
-void SetUnpermuteConfigs(MegaMoeTilingData& t, uint32_t ub)
-{
-    const uint32_t full = CeilDiv(t.bs, t.blockAivNum);
-    const uint32_t active = CeilDiv(t.bs, full);
-    const uint32_t tail = t.bs - (active - 1U) * full;
-    const bool tail_full = tail == full;
-    t.unpermuteFullTokenChunkCoreCount = tail_full ? active : active - 1U;
-    t.unpermuteConfigForFullTokenChunk = UnpermuteConfig(t, full, ub);
-    t.unpermuteConfigForTailTokenChunk = tail_full ? MegaMoeUnpermuteBufferConfig{} : UnpermuteConfig(t, tail, ub);
+    t.sendMaskConfigForCoreWithExtraExpert =
+        quantized_buffers::SendMaskConfig<MegaMoeSendMaskBufferConfig>(t, fixed, rail ? max_experts : base + 1U, ub);
+    t.sendMaskConfigForCoreWithoutExtraExpert =
+        quantized_buffers::SendMaskConfig<MegaMoeSendMaskBufferConfig>(t, fixed, rail ? max_experts : base, ub);
 }
 
 MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t topk, int64_t local_experts,
@@ -253,9 +150,10 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
         t.scratchWaveSlots = MegaMoeImpl::kWaveScratchSlots;
     }
     t.isPerExpertWeightTensor = false;
-    t.dispatchBufferConfig = DispatchConfig(t, p.ub);
+    t.dispatchBufferConfig =
+        quantized_buffers::DispatchConfig<MegaMoeDispatchBufferConfig>(t, DispatchCopyBytes(t), p.ub);
     SetSendMaskConfigs(t, p.ub);
-    SetUnpermuteConfigs(t, p.ub);
+    quantized_buffers::SetUnpermuteConfigs<MegaMoeUnpermuteBufferConfig>(t, p.ub);
     return t;
 }
 
@@ -280,7 +178,8 @@ void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world)
 
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
-           uint64_t symmetric_address, int64_t symmetric_bytes)
+           uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
+           bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint)
     : ffts_(ffts)
 {
     CheckTensor(example, 2, "plan input");
@@ -292,7 +191,23 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 "Plan shared experts require W4A8, with count in [0,8]");
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
                 "Plan ranks_per_node must divide EP");
-    const auto required = buffer_size(world, experts, max_tokens, topk, example.size(1));
+    const auto required = LegacyBufferSize(world, experts, max_tokens, topk, example.size(1));
+    const auto optimized_required = OptimizedBufferSize(world, experts, max_tokens, topk, example.size(1));
+    TORCH_CHECK(local_rank >= -1 && local_rank < world, "Local rank must be -1 or a valid virtual EP rank");
+    TORCH_CHECK(local_rank == -1 || (is_a8w4 && shared_experts == 0),
+                "Local compute requires W4A8 and no shared experts");
+    TORCH_CHECK(local_rank < 0 || !route_weight_before_quant, "Local compute does not support pre-quant routing");
+    TORCH_CHECK(!route_weight_before_quant || (is_a8w4 && topk <= MegaMoeImpl::META_INFO_SIZE),
+                "pre-quant routing requires A8W4 and topK<=8");
+    TORCH_CHECK(!variable_token_counts || is_a8w4, "variable_token_counts requires A8W4");
+    requires_optimized_ = local_rank >= 0 || route_weight_before_quant || variable_token_counts;
+    const bool optimized_shape = !is_a8w4 || example.size(1) % 256 == 0;
+    TORCH_CHECK(!requires_optimized_ || optimized_shape, "This MegaMoE mode requires a supported optimized shape");
+    if (local_rank >= 0) {
+        symmetric_bytes = std::max(required, optimized_required);
+        local_buffer_ = torch::zeros({symmetric_bytes}, example.options().dtype(torch::kUInt8));
+        symmetric_address = reinterpret_cast<uint64_t>(local_buffer_.data_ptr());
+    }
     TORCH_CHECK(symmetric_address != 0 && symmetric_bytes >= required, "MegaMoE symmetric buffer needs ", required,
                 " bytes, got ", symmetric_bytes);
     platform_ = GetPlatformInfo();
@@ -301,36 +216,59 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     tiling_.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
     static_assert(sizeof(MegaMoeTilingData) == 224, "MegaMoE tiling ABI changed");
     const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling_);
-    const int64_t bytes =
-        info.workspaceSize + static_cast<int64_t>(platform_.system_workspace) + kReservedWorkspaceBytes;
-    TORCH_CHECK(bytes > info.workspaceSize, "MegaMoE workspace size overflow");
-    workspace_ = torch::empty({bytes}, example.options().dtype(torch::kUInt8));
+    int64_t workspace_bytes = info.workspaceSize;
+    if (optimized_shape && symmetric_bytes >= optimized_required) {
+        auto optimized = MakeOptimizedPlan(
+            tiling_.bs, tiling_.h, tiling_.hiddenDim, tiling_.topK, tiling_.moeExpertPerRank, tiling_.epWorldSize,
+            tiling_.numMaxTokensPerRank, tiling_.maxOutputSize, is_a8w4, tiling_.sharedExpertNum,
+            tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts);
+        workspace_bytes = std::max(workspace_bytes, optimized.workspace_bytes);
+        optimized_tiling_ = std::move(optimized.tiling);
+    }
+    TORCH_CHECK(!requires_optimized_ || optimized_available(),
+                "This MegaMoE mode requires a symmetric buffer sized for the optimized kernel");
+    const int64_t reserve = static_cast<int64_t>(platform_.system_workspace) + kReservedWorkspaceBytes;
+    TORCH_CHECK(workspace_bytes >= 0 && workspace_bytes <= std::numeric_limits<int64_t>::max() - reserve,
+                "MegaMoE workspace size overflow");
+    const int64_t bytes = workspace_bytes + reserve;
+    if (workspace_hint.has_value()) {
+        CheckTensor(*workspace_hint, 1, "workspace_hint");
+        TORCH_CHECK(workspace_hint->device() == example.device() && workspace_hint->scalar_type() == torch::kUInt8,
+                    "workspace_hint must be uint8 on the plan device");
+    }
+    workspace_ = workspace_hint.has_value() && workspace_hint->numel() >= bytes
+                     ? *workspace_hint
+                     : torch::empty({bytes}, example.options().dtype(torch::kUInt8));
     context_ = torch::empty({static_cast<int64_t>(sizeof(Mc2Aclnn::Mc2MoeContext))}, workspace_.options());
 
     // peer 地址和 context 只在准备阶段解析，不在每次 forward 中重新分配、同步拷贝。
     Mc2Aclnn::Mc2MoeContext context{};
-    const int rank = aclshmem_my_pe();
+    const int rank = local_rank >= 0 ? static_cast<int>(local_rank) : aclshmem_my_pe();
     TORCH_CHECK(rank >= 0 && rank < world && world <= Mc2Aclnn::HCCL_MAX_RANK_SIZE, "Invalid SHMEM rank/world: ", rank,
                 "/", world);
     context.epRankId = static_cast<uint32_t>(rank);
     context.rankSizePerServer = static_cast<uint32_t>(world);
-    FillPeerAddresses(context.epHcclBuffer_, reinterpret_cast<void*>(symmetric_address), world);
+    if (local_rank >= 0) {
+        std::fill_n(context.epHcclBuffer_, world, symmetric_address);
+    } else {
+        FillPeerAddresses(context.epHcclBuffer_, reinterpret_cast<void*>(symmetric_address), world);
+    }
     ASCEND_DEEPEP_CHECK_ACL(
         aclrtMemcpy(context_.data_ptr(), sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE));
 }
 
-int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
+int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
+                    bool require_optimized)
 {
-    TORCH_CHECK(world >= 2 && world <= 128 && experts >= 1 && experts <= 128 && tokens >= 1 && tokens <= 65536 &&
-                    topk >= 1 && topk <= 32 && topk <= world * experts && hidden >= 1024 && hidden <= 8192 &&
-                    hidden % 64 == 0,
-                "Invalid buffer shape");
-    // The buffer outlives BS/weight-mode changes. Reserve the decode rail/count
-    // layout as well; prefill continues to bind its original device offsets.
-    const MegaMoeImpl::PeermemSizeParams params{
-        tokens, topk, hidden, experts, world, 2, 1, false, false, MegaMoeImpl::TOPO_TYPE_MTE, true};
-    return AlignUp<int64_t>(MegaMoeImpl::EXCEPTION_DUMP_REGION_SIZE + MegaMoeImpl::CalcPeermemLeastSize(params),
-                            2LL << 20);
+    const auto legacy_bytes = LegacyBufferSize(world, experts, tokens, topk, hidden);
+    const auto limit = Session::kMegaMoeCapacityLimit;
+    TORCH_CHECK(legacy_bytes <= limit, "MegaMoE legacy SHMEM needs ", legacy_bytes, " bytes, limit is ", limit);
+    const auto optimized_bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden);
+    if (optimized_bytes <= limit) {
+        return std::max(legacy_bytes, optimized_bytes);
+    }
+    TORCH_CHECK(!require_optimized, "MegaMoE optimized SHMEM needs ", optimized_bytes, " bytes, limit is ", limit);
+    return legacy_bytes;
 }
 
 }  // namespace deepep::megamoe
