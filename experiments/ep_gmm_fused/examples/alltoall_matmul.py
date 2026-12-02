@@ -79,13 +79,15 @@ def run(args):
             if iteration >= args.warmup:
                 samples.append(elapsed_us)
         torch.testing.assert_close(out.cpu(), expected, rtol=0.015625, atol=0.03125)
-        print(json.dumps(dict(
+        report = dict(
             rank=rank, world_size=world, group_size=config.group_size,
             dtype=args.dtype, shape=[args.m, args.n, k], correct=True,
             workspace_bytes=config.workspace_bytes, samples_us=samples,
             mean_us=sum(samples) / len(samples),
             timing="host submit-to-sync, including per-call device barrier and Torch dispatch",
-        )), flush=True)
+        )
+        # Keep the JSON and newline in one write when ranks share stdout.
+        os.write(1, (json.dumps(report) + "\n").encode())
 
 
 if __name__ == "__main__":
