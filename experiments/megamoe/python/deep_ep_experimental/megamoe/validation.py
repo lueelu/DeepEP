@@ -14,11 +14,12 @@ def check_routing(indices, weights, num_experts, num_topk):
     for token, (ids, probs) in enumerate(zip(indices, weights)):
         if len(ids) != num_topk or len(probs) != num_topk:
             raise ValueError(f"token={token}: routing width must equal top-k={num_topk}")
-        if any(type(expert) is not int or not 0 <= expert < num_experts for expert in ids):
-            raise ValueError(f"token={token}: expert IDs must be in [0,{num_experts}); -1 masking is unsupported")
-        if len(set(ids)) != num_topk:
+        if any(type(expert) is not int or not -1 <= expert < num_experts for expert in ids):
+            raise ValueError(f"token={token}: expected -1 or an expert ID in [0,{num_experts})")
+        valid = [expert for expert in ids if expert != -1]
+        if len(set(valid)) != len(valid):
             raise ValueError(f"token={token}: duplicate expert IDs are unsupported")
-        if any(not math.isfinite(value) for value in probs):
+        if any(not math.isfinite(value) for expert, value in zip(ids, probs) if expert != -1):
             raise ValueError(f"token={token}: route weights must be finite")
 
 

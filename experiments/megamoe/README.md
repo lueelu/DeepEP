@@ -30,7 +30,7 @@ def fp8_fp4_mega_moe(
 | `y` | 调用方预分配的 BF16 `[B,H]` 输出，不能与输入重叠 |
 | `sym_buffer.x / x_sf` | 默认输入：FP8 E4M3 `[B,H]` + packed int16 `[B,H/64]`（每个 int16 包含两个 E8M0），调用前填入 buffer 的前 B 行 |
 | `x` | 可选 BF16 `[B,H]`，覆盖 buffer 中的 FP8 输入；内部量化为 FP8，**不是 BF16 GEMM** |
-| `sym_buffer.topk_idx` | 默认 int64 `[B,K]`，也接受 int32，全局专家 ID，同 token 不重复且不能为 -1 |
+| `sym_buffer.topk_idx` | 默认 int64 `[B,K]`，也接受 int32。有效专家 ID 在同一 token 内唯一；`-1` 跳过该槽的派发、计数和加权，可重复 |
 | `sym_buffer.topk_weights` | FP32 `[B,K]` 路由权重；BF16/FP8 输入均从 buffer 读取路由 |
 | `l1_weights / l2_weights` | 两对 `(weight, scale)`，当前测试使用 FP4 E2M1 权重 + E8M0 scale |
 | `shared_l1_weights / shared_l2_weights` | 共享专家的两对权重，必须同时传入，数量与 buffer 的 S 一致；默认不使用 |
@@ -39,6 +39,10 @@ def fp8_fp4_mega_moe(
 
 `activation_clamp` 可传非负有限 host 实数，None 使用 FP32 最大有限值。GMM1 的 BF16 输出转 FP32 后，gate 只裁上限，up 裁到 [−C, C]，随后计算 SwiGLU。C 是每次调用按值捕获的参数。其余 recipe、activation、fast_math 参数使用默认值。所有张量在 buffer 所在 NPU 上。
 FP8 输入仍需打包到通信区，因此流水中的 `AIV_QUANT` 此时表示打包，不是重新量化。
+
+屏蔽槽的权重可为 NaN。其余路由保留原始权重，算子不重新归一化。若某个 token 的全部路由为 `-1`，它只保留共享专家的输出；没有共享专家时输出为零。
+
+单机 benchmark 默认使用 int64 路由 ID。复用同一份 golden，传入 `--id-dtype int32` 可验证 int32 路径。
 
 权重在测试/推理前转换一次，转换过程不计入性能测量：
 
@@ -182,6 +186,19 @@ launch=(torchrun --nnodes=2 --nproc-per-node=16 --node-rank="$NODE_RANK" --maste
 `fixed` 按实际物理路由独立核对专家计数，每个 rank 的 `fixed_metrics.json` 记录逐位不一致数、最大绝对误差和相对 RMSE。另测 graph replay 时，对照版用 `eager`，当前版用 `replay`，使用新的输出目录。脚本比对全 32 rank 的 160 轮输出摘要及 8 轮交替调用。
 同一双机 `torchrun` 命令可运行 `"$script" small --out DIR`，检查小视图先准备时的扩容与销毁。模式 `stress` 在 Top-6 和 Top-3 两个视图上切换 55 组 BS，并记录分配和释放的 workspace 显存。模式 `graph` 交替运行 BS17 eager 与 BS96 replay，候选版加 `--reference BASE_DIR` 比对基线版同模式输出。
 用 `--input fp8` 重复 golden、eager 和 replay 可复查调用方提供 scale 的路径。
+
+验证 DeepSeek-V4.1-Flash 主模型时，各命令使用 `--experts 384`（H5120、I2304、K6、S1）。下例中的 `CASE` 为两台主机可见的共享目录。在首台生成 golden。两台同时以各自的 `NODE_RANK` 启动 eager，待作业结束后再启动 replay。每个运行目录须为新目录。
+
+```bash
+opts=(--experts 384 --bs 96 --input bf16 --routing masked --id-dtype int64)
+python "$script" golden "${opts[@]}" --golden "$CASE/golden"
+"${launch[@]}" "$script" eager "${opts[@]}" --golden "$CASE/golden" --out "$CASE/eager"
+"${launch[@]}" "$script" replay "${opts[@]}" --golden "$CASE/golden" --reference "$CASE/eager" --out "$CASE/replay"
+```
+
+`masked` 混合了首槽、末槽、交错槽和整 token 屏蔽。`rank_masked` 清空 rank 0 的全部路由，`all_masked` 清空 32 个 rank 的路由并保留共享专家。用 `--input bf16` 和 `--input fp8` 分别覆盖两种输入，切换 `--id-dtype int32` 可复核窄 ID 路径。每卡 BS24、48、96、120、144 覆盖优化调度的 BF16 输入，BS128 覆盖通用调度。每步检查输出有限性和有效专家计数，首轮对照 golden，replay 逐轮对照 eager。用 `graph --experts 384 --routing masked` 交替运行主模型 K6 和 DSpark（E128、K3）视图。
+
+检查此次屏蔽支持的性能时，用本分支改动前的 wheel 作为基线。给两版的 `perf` 传入相同的 `--experts 384 --routing balanced --input … --bs …`，逐个形状比较四批 A/B/B/A 的 `rank_max_mean_us`。每组候选与基线的中位数之比不得超过 1.01。
 EP32 的 timer 使用上游 MTE 格式，包含 kernel 总耗时、各阶段和计算 tile 事件。历史逐包、逐 QP 的 trace 需使用采集该 trace 的版本解析。
 性能作业在 timer-off 的两套 wheel 上按 A/B/B/A 顺序运行 `perf --out 新目录`；
 历史输入对照需在四批作业中传入同一 `--bank`。每批预热 20 次、采集 30 次，`fixed_perf.json` 保存每次的 32 个 rank 耗时和后 15 轮汇总。

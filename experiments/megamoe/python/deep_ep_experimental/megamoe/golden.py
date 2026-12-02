@@ -14,6 +14,8 @@ from pathlib import Path
 import tempfile
 
 DEFAULT_WORKERS = min(16, os.cpu_count() or 1)
+MASKED_ROUTES = ("masked", "rank_masked", "all_masked")
+ROUTING_PATTERNS = ("balanced", "random", "skewed", "random-balanced", *MASKED_ROUTES)
 
 
 def token_indices(bs, check_tokens):
@@ -30,7 +32,7 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
 
     if world <= 0 or config["model"]["num_experts"] % world:
         raise ValueError("Global experts must divide positive EP size")
-    if input_kind not in ("bf16", "fp8") or routing not in ("balanced", "random", "skewed", "random-balanced"):
+    if input_kind not in ("bf16", "fp8") or routing not in ROUTING_PATTERNS:
         raise ValueError("Invalid Golden input/routing")
     token_indices(bs, check_tokens)
     # 权重/输入或参考算法变化自动失效；编译参数、性能轮数不影响 Golden。
@@ -142,7 +144,7 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     sources = {}
     for source in range(world):
         x, ids, weights = inputs(config, source, bs, spec["routing"], world=world)
-        counts += np.bincount(ids.ravel(), minlength=len(counts))
+        counts += np.bincount(ids[ids >= 0], minlength=len(counts))
         if source in ranks:
             sources[source] = (dequantize_input(*quantize_input(x[selected])), ids[selected], weights[selected])
         if source == 0 or (source + 1) % 8 == 0:
@@ -288,7 +290,7 @@ def main():
     parser.add_argument("--ranks", required=True, help="Source ranks on this host, e.g. 0-7")
     parser.add_argument("--golden-dir", type=Path, default=Path("benchmark-golden"))
     parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
-    parser.add_argument("--routing", choices=("balanced", "random", "skewed", "random-balanced"), default="balanced")
+    parser.add_argument("--routing", choices=ROUTING_PATTERNS, default="balanced")
     parser.add_argument("--check-tokens", type=int, default=0)
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     parser.add_argument("--chunk-tokens", type=int, default=256)
