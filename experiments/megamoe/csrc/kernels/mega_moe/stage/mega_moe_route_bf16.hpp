@@ -81,6 +81,16 @@ __aicore__ inline uint32_t ScanExpert(CompactScratch& ub, GlobalTensor<int32_t>&
     return count;
 }
 
+__aicore__ inline uint32_t CountEarlierExperts(CompactScratch& ub, int32_t expert, uint32_t items)
+{
+    uint64_t count = 0;
+    // A masked ID becomes UINT32_MAX. The unsigned comparison selects only valid, preceding experts.
+    CompareScalar(ub.mask, ub.ids.ReinterpretCast<uint32_t>(), static_cast<uint32_t>(expert), CMPMODE::LT, items);
+    GatherMask(ub.indices, ub.ids, ub.mask.ReinterpretCast<uint32_t>(), true, items, {1, 1, 0, 0}, count);
+    SyncFunc<HardEvent::V_S>();
+    return static_cast<uint32_t>(count);
+}
+
 template <bool Masked>
 __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void InvertRows(__gm__ int32_t* rows, __gm__ int32_t* inverse,
                                                                 __gm__ int32_t* ids, uint32_t active, uint32_t items,
@@ -124,10 +134,15 @@ __aicore__ inline uint32_t InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR so
             ownedRows += count;
             WriteGmByPassDCache(counts + e, static_cast<int32_t>(count));
         }
-        SyncAll();
+        // Each owner still has the complete ID tile when there is at most one expert per core.
+        const bool prefixFromIds = experts <= cores && items <= kBatch;
+        if (!prefixFromIds) SyncAll();
         uint32_t firstRow = 0;
-        if (owned.count > 0) {
-            for (int32_t e = 0; e < owned.begin; ++e) firstRow += ReadGmByPassDCache(counts + e);
+        if (owned.count && owned.begin) {
+            if (prefixFromIds)
+                firstRow = CountEarlierExperts(scratch, owned.begin, items);
+            else
+                for (int32_t e = 0; e < owned.begin; ++e) firstRow += ReadGmByPassDCache(counts + e);
         }
         // The rank-prefix workspace is first consumed after input preparation.
         if (owned.count && owned.begin + owned.count == experts)
