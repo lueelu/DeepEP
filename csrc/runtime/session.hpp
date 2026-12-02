@@ -19,6 +19,7 @@ namespace deepep {
 // and the SHMEM instance are owned here. Destruction is an explicit collective.
 class Session {
 public:
+    static constexpr int64_t kMegaMoeCapacityLimit = 1LL << 30;
     Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma = false,
             bool megamoe = false, bool mpi = false, bool combine_only = false, bool use_1g_huge_pages = false,
             const std::vector<uint8_t>& uid_bytes = {}, bool megamoe_train = false);

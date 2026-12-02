@@ -243,8 +243,7 @@ def run(args, config, group):
     raw = make_weights(
         model["num_experts"] // world, model["hidden"], model["intermediate_hidden"], config["seed"] + rank
     )
-    legacy_layout = (model["num_shared_experts"] and config["shared_weight_bits"] == 4) or model["hidden"] % 256
-    prepared = None if legacy_layout else transform_weights_for_mega_moe(*map(device_pair, raw))
+    prepared = transform_weights_for_mega_moe(*map(device_pair, raw))
     shared_raw, shared_kwargs = None, {}
     if model["num_shared_experts"]:
         shared_raw = make_weights(
@@ -259,9 +258,6 @@ def run(args, config, group):
         )
         shared_kwargs = dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1])
     for bs in config["bs_values"]:
-        if legacy_layout:
-            prepared = None
-            prepared = transform_weights_for_mega_moe(*map(device_pair, raw), layout="legacy", legacy_batch_size=bs)
         case = rank_dir / f"bs_{bs}"
         case.mkdir()
         x, ids, weights = inputs(config, rank, bs, args.routing, world=world)

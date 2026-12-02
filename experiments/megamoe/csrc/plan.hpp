@@ -46,6 +46,11 @@ public:
         bool use_optimized = false, c10::optional<double> activation_clamp = c10::nullopt);
 
     void enable_compute_replay();
+    void disable_compute_replay();
+    bool compute_replay_enabled() const
+    {
+        return compute_replay_;
+    }
     void prepare_local_compute(torch::Tensor data, torch::Tensor scales, torch::Tensor counts);
     torch::Tensor local_compute_output();
 
@@ -78,7 +83,8 @@ private:
     bool compute_replay_ = false;
 };
 
-int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden);
+int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
+                    bool require_optimized = false);
 
 }  // namespace deepep::megamoe
 

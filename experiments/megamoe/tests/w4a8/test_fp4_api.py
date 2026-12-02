@@ -103,6 +103,106 @@ def test_shared_weight_formats_keep_routed_fp4_and_launch(backend, dtype):
             api.fp8_fp4_mega_moe(y, *weights(), b, shared_l1_weights=shared_w1, shared_l2_weights=shared_w2)
 
 
+@pytest.mark.parametrize("keep_planar", [True, False])
+@pytest.mark.parametrize("capacity_fallback", [False, True])
+def test_default_routed_weights_can_use_legacy_layout(backend, monkeypatch, keep_planar, capacity_fallback):
+    monkeypatch.setattr(backend.ext.Plan, "optimized_available", not capacity_fallback, raising=False)
+    b = backend.buffer
+    b.num_shared_experts = 1
+    b.num_max_tokens_per_rank = 257
+    b.x = Tensor(np.zeros((257, b.hidden)), "float8_e4m3fn")
+    b.x_sf = Tensor(np.ones((257, b.hidden // 32)), "float8_e8m0fnu")
+    b.topk_idx = Tensor(np.tile([0, 1], (257, 1)), "int32")
+    b.topk_weights = Tensor(np.tile([0.4, 0.6], (257, 1)), "float32")
+    torch_npu = sys.modules["torch_npu"]
+    format_cast = torch_npu.npu_format_cast
+    to_nd = []
+
+    def cast_with_inverse(tensor, acl_format, **kwargs):
+        if acl_format == 2:
+            assert tensor.npu_format == 50 and tensor.dtype == "uint8"
+            to_nd.append(tensor)
+            return Tensor(tensor.data.copy(), tensor.dtype, tensor.device)
+        return format_cast(tensor, acl_format, **kwargs)
+
+    monkeypatch.setattr(torch_npu, "npu_format_cast", cast_with_inverse)
+    synchronizations = []
+    monkeypatch.setattr(b._runtime.stream, "synchronize", lambda: synchronizations.append(True), raising=False)
+    rng = np.random.default_rng(12345)
+    routed = weights()
+    for weight, scale in routed:
+        weight.npu_format = 2
+        weight.data[:] = rng.integers(0, 256, weight.shape, dtype=np.uint8)
+        scale.data[:] = rng.integers(0, 255, scale.shape, dtype=np.uint8)
+    shared_raw = tuple(
+        (Tensor(weight.data[:1].copy(), "uint8"), Tensor(scale.data[:1].copy(), "float8_e8m0fnu"))
+        for weight, scale in routed
+    )
+    if capacity_fallback:
+        # At the SHMEM limit the plan only has a legacy layout, even with FP8 shared weights.
+        shared_raw = tuple(
+            (
+                Tensor(np.zeros((1, n, k), np.uint8), "float8_e4m3fn"),
+                Tensor(np.full((1, n, k // 64, 2), 127, np.uint8), "float8_e8m0fnu"),
+            )
+            for n, k in ((512, 1024), (1024, 256))
+        )
+    options = {} if keep_planar else {"keep_planar": False}
+    w1, w2 = api.transform_weights_for_mega_moe(*routed, **options)
+    shared_w1, shared_w2 = api.transform_weights_for_mega_moe(*shared_raw, shared=True)
+
+    capturing = True
+    monkeypatch.setattr(b, "_stream_is_capturing", lambda: capturing)
+    y = Tensor(np.zeros((256, b.hidden)), "bfloat16")
+    with pytest.raises(RuntimeError, match="before graph capture"):
+        api.fp8_fp4_mega_moe(y, w1, w2, b, shared_l1_weights=shared_w1, shared_l2_weights=shared_w2)
+    assert not to_nd
+
+    for bs, capturing, expected_preparations in ((256, False, 2), (257, False, 3), (256, True, 3), (257, True, 3)):
+        y = Tensor(np.zeros((bs, b.hidden)), "bfloat16")
+        api.fp8_fp4_mega_moe(y, w1, w2, b, shared_l1_weights=shared_w1, shared_l2_weights=shared_w2)
+        assert len(to_nd) == len(synchronizations) == expected_preparations
+        launch = [event[1] for event in backend.events if isinstance(event, tuple) and event[0] == "launch"][-1]
+        rows = np.array([*range(128), *range(256, 384), *range(128, 256), *range(384, 512)])
+        if bs > 256:
+            rows = np.arange(512)
+        np.testing.assert_array_equal(launch[4].data, routed[0][0].data[:, rows])
+        np.testing.assert_array_equal(launch[5].data, routed[1][0].data)
+        np.testing.assert_array_equal(launch[6].data, routed[0][1].data[:, rows])
+        np.testing.assert_array_equal(launch[7].data, routed[1][1].data)
+        assert launch[9] is shared_w1[0] and launch[10] is shared_w2[0]
+
+    w1[0].add_(Tensor(np.ones(w1[0].shape), "uint8"))
+    with pytest.raises(ValueError, match="modified in-place"):
+        api.fp8_fp4_mega_moe(y, w1, w2, b, shared_l1_weights=shared_w1, shared_l2_weights=shared_w2)
+    assert len(to_nd) == len(synchronizations) == 3
+
+
+def test_explicit_tiled_weights_reject_fp4_shared(backend, monkeypatch):
+    monkeypatch.setattr(backend.ext.Plan, "optimized_available", True, raising=False)
+    b = backend.buffer
+    b.num_shared_experts = 1
+    raw = weights()
+    for weight, _ in raw:
+        weight.npu_format = 2
+    shared_raw = tuple(
+        (Tensor(weight.data[:1].copy(), "uint8"), Tensor(scale.data[:1].copy(), "float8_e8m0fnu"))
+        for weight, scale in raw
+    )
+    w1, w2 = api.transform_weights_for_mega_moe(*raw, layout="tiled", keep_planar=False)
+    shared_w1, shared_w2 = api.transform_weights_for_mega_moe(*shared_raw, shared=True)
+    y = Tensor(np.zeros((17, b.hidden)), "bfloat16")
+    with pytest.raises(ValueError, match='layout="legacy"'):
+        api.fp8_fp4_mega_moe(y, w1, w2, b, shared_l1_weights=shared_w1, shared_l2_weights=shared_w2)
+
+
+def test_fp4_untile_preserves_nonperiodic_bytes_with_a_k_tail(backend):
+    rng = np.random.default_rng(23456)
+    weight = Tensor(rng.integers(0, 256, (2, 768, 640), dtype=np.uint8), "uint8")
+    round_trip = api._untile_fp4_weight(api._tilepack_fp4_for_nz_cast(weight))
+    np.testing.assert_array_equal(round_trip.data, weight.data)
+
+
 def test_mixed_shared_weight_formats_are_rejected_before_launch(backend):
     b = backend.buffer
     b.num_shared_experts = 1
@@ -175,6 +275,7 @@ def test_optimized_launch_uses_both_tiled_weight_pairs(backend, monkeypatch, opt
     assert calls[-1][-2:] == (True, None)
     assert len(w1.tensors()) == gmm1_tensors
     assert len(w2.tensors()) == 2
+    assert w1._legacy_layouts is None and w2._legacy_layouts is None
     assert sum(isinstance(e, tuple) and e[0] == "format_cast" for e in backend.events) == casts
 
 

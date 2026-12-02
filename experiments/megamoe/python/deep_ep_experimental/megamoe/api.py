@@ -33,7 +33,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 6:
+    if getattr(extension, "api_protocol", None) != 8:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -210,7 +210,16 @@ class SymmBuffer:
         else:
             if not getattr(ext, "quantized_enabled", True):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
-            capacity = int(ext.buffer_size(size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden))
+            capacity = int(
+                ext.buffer_size(
+                    size,
+                    num_experts // size,
+                    num_max_tokens_per_rank,
+                    num_topk,
+                    hidden,
+                    route_weight_before_quant or variable_token_counts,
+                )
+            )
         self._lock = threading.Lock()
         self._device = torch.device(f"npu:{npu_api().current_device()}")
         self._plan = self._plan_bs = None
@@ -265,44 +274,52 @@ class SymmBuffer:
         self.topk_weights = torch.empty_like(self.topk_idx, dtype=torch.float32)
         return self
 
-    def _prepare(self, bs, limit=0.0, save_type=None):
+    def _prepare(self, bs, limit=0.0, save_type=None, *, capturing=None):
         integer("BS", bs, 1, self.num_max_tokens_per_rank)
         if self.mma_type == "bf16xbf16":
             from ._bf16 import prepare_plan, validate_buffer_inputs
 
             validate_buffer_inputs(self, bs)
             return prepare_plan(self, bs, limit, save_type)
-        capturing = self._stream_is_capturing()
+        if capturing is None:
+            capturing = self._stream_is_capturing()
         if self._plan_bs == bs:
             if capturing:
+                if self._plan.compute_replay_enabled:
+                    raise RuntimeError("Compute replay cannot run during graph capture")
                 self._graph_plans[bs] = self._plan
             return
-        if bs in self._graph_plans:
-            self._plan, self._plan_bs = self._graph_plans[bs], bs
-            return
-        workspace_hint = getattr(self._plan, "workspace_tensor", None)
-        runtime = self._runtime
-        address = require_native("MegaMoE").megamoe_workspace_address(runtime.native)
-        ext = _extension()
-        self._plan = ext.Plan(
-            self.x[:bs],
-            self.intermediate_hidden,
-            self.num_topk,
-            self.num_experts // self.group.size(),
-            self.group.size(),
-            self.num_max_tokens_per_rank,
-            self.mma_type == "fp8xfp4",
-            self.num_shared_experts,
-            self.ranks_per_node,
-            ext.ffts_config(),
-            address,
-            runtime.native.capacity,
-            -1,
-            self.route_weight_before_quant,
-            self.variable_token_counts,
-            workspace_hint,
-        )
-        self._plan_bs = bs
+        previous = self._plan
+        plan = self._graph_plans.get(bs)
+        if plan is None:
+            # A captured graph can later write its scratch without going through this method.
+            workspace_hint = None
+            if previous is not None and self._plan_bs not in self._graph_plans:
+                workspace_hint = previous.workspace_tensor
+            runtime = self._runtime
+            address = require_native("MegaMoE").megamoe_workspace_address(runtime.native)
+            ext = _extension()
+            plan = ext.Plan(
+                self.x[:bs],
+                self.intermediate_hidden,
+                self.num_topk,
+                self.num_experts // self.group.size(),
+                self.group.size(),
+                self.num_max_tokens_per_rank,
+                self.mma_type == "fp8xfp4",
+                self.num_shared_experts,
+                self.ranks_per_node,
+                ext.ffts_config(),
+                address,
+                runtime.native.capacity,
+                -1,
+                self.route_weight_before_quant,
+                self.variable_token_counts,
+                workspace_hint,
+            )
+        if previous is not None:
+            previous.disable_compute_replay()
+        self._plan, self._plan_bs = plan, bs
         if capturing:
             self._graph_plans[bs] = self._plan
 
@@ -349,7 +366,17 @@ class SymmBuffer:
             self._runtime.ensure_alive()
             if self.mma_type == "bf16xbf16" or self._plan is None:
                 raise RuntimeError("Compute replay requires a quantized plan and a priming forward")
+            if self._stream_is_capturing():
+                raise RuntimeError("Compute replay cannot be enabled during graph capture")
             self._plan.enable_compute_replay()
+
+    def disable_compute_replay(self):
+        """Restore complete forwards and require a new one before re-enabling replay."""
+        with self._lock:
+            self._runtime.ensure_alive()
+            if self.mma_type == "bf16xbf16" or self._plan is None:
+                raise RuntimeError("Compute replay requires a prepared quantized plan")
+            self._plan.disable_compute_replay()
 
     @property
     def workspace_bytes(self) -> int:
@@ -464,12 +491,16 @@ def _interleave_gate_up_128(tensor):
 class _RoutedWeightPair(tuple):
     """Tag a single prepared weight/scale layout without retaining raw tensors."""
 
-    def __new__(cls, standard, planar=None, *, tiled=False, fused=True):
+    _legacy_preparation_lock = threading.Lock()
+
+    def __new__(cls, standard, planar=None, *, tiled=False, fused=True, allow_legacy_fallback=False):
         value = super().__new__(cls, standard)
         value._planar = planar
         value.tiled = tiled
         value.fused = fused
         value._versions = tuple(t._version for t in value.tensors())
+        value._allow_legacy_fallback = allow_legacy_fallback
+        value._legacy_layouts = None
         return value
 
     def tensors(self):
@@ -485,6 +516,53 @@ class _RoutedWeightPair(tuple):
         if self.tiled:
             return tuple(self)
         raise ValueError("Prepare the legacy routed GMM1 layout for the actual BS")
+
+    def select_legacy(self, fused, stream, *, capturing):
+        if not self._allow_legacy_fallback:
+            raise ValueError('This call requires routed weights prepared with layout="auto" or layout="legacy"')
+        layout = fused if self.fused is not None else None
+        layouts = self._legacy_layouts
+        prepared = layouts.get(layout) if layouts is not None else None
+        if prepared is not None:
+            return prepared.select(fused)
+        if capturing:
+            raise RuntimeError("Prepare the FP4 shared legacy weight layouts before graph capture")
+        with self._legacy_preparation_lock:
+            layouts = self._legacy_layouts
+            prepared = layouts.get(layout) if layouts is not None else None
+            if prepared is None:
+                prepared = self._prepare_legacy(layout, stream)
+                if layouts is None:
+                    self._legacy_layouts = {layout: prepared}
+                else:
+                    layouts[layout] = prepared
+        return prepared.select(fused)
+
+    def _prepare_legacy(self, fused, stream):
+        import torch
+        import torch_npu
+
+        with torch.inference_mode(False):
+            weight, scale = self
+            weight = _untile_fp4_weight(torch_npu.npu_format_cast(weight, 2))
+            experts, columns, pairs, _ = scale.shape
+            scale = (
+                scale.view(torch.uint8)
+                .reshape((experts, columns // 256, pairs, 256, 2))
+                .transpose(2, 3)
+                .contiguous()
+                .reshape(scale.shape)
+            )
+            if fused is False:
+                weight = _deinterleave_gate_up_128(weight)
+                scale = _deinterleave_gate_up_128(scale)
+            weight = _cast_fp4_nz(weight)
+            _check_fp4_weight_format(weight, "legacy routed weights")
+            prepared = _RoutedWeightPair((weight, scale.view(torch.float8_e8m0fnu)), fused=fused)
+        # Other buffers can share this pair and submit on different streams.
+        # Publish only after preparation finishes so cached launches need no wait.
+        stream.synchronize()
+        return prepared
 
 
 def _cast_fp4_nz(weight):
@@ -524,6 +602,38 @@ def _tilepack_fp4_for_nz_cast(weight):
     return physical.reshape((experts, half_k // 16, columns, 16)).permute(0, 2, 1, 3).contiguous().reshape(weight.shape)
 
 
+def _untile_fp4_weight(weight):
+    """Undo tile-packing after the packed FP4 NZ tensor has been cast to ND."""
+    import torch
+
+    experts, columns, half_k = weight.shape
+    physical = (
+        weight.reshape((experts, columns, half_k // 16, 16))
+        .permute(0, 2, 1, 3)
+        .contiguous()
+        .reshape((experts, columns // 256, 256 * half_k))
+    )
+    blocks = []
+    for begin in range(0, half_k, 256):
+        width = min(256, half_k - begin)
+        tile = physical[..., begin * 256 : (begin + width) * 256].reshape(
+            (experts, columns // 256, 2, width // 16, 128, 16)
+        )
+        blocks.append(tile.permute(0, 1, 2, 4, 3, 5).contiguous().reshape((experts, columns, width)))
+    return torch.cat(blocks, dim=2)
+
+
+def _deinterleave_gate_up_128(tensor):
+    """Restore the planar [gate | up] column order."""
+    experts, columns, *tail = tensor.shape
+    return (
+        tensor.reshape((experts, columns // 256, 2, 128, *tail))
+        .transpose(1, 2)
+        .contiguous()
+        .reshape((experts, columns, *tail))
+    )
+
+
 def transform_weights_for_mega_moe(
     l1_weights: WeightPair,
     l2_weights: WeightPair,
@@ -540,7 +650,9 @@ def transform_weights_for_mega_moe(
     batch size. For the upstream compatibility kernel, request layout="legacy"
     and pass its actual BS to select the GMM1 layout. When preparing fused GMM1
     weights, keep_planar retains the planar alternative. Set keep_planar=False
-    to retain only the selected layout.
+    to retain only the selected layout. With layout="auto" and packed FP4 shared
+    weights, the first forward for each needed layout also caches a legacy
+    projection. Prime those layouts before graph capture.
     """
     import torch
     import torch_npu
@@ -604,7 +716,13 @@ def transform_weights_for_mega_moe(
                             scale = scale.view(torch.uint8).clone().view(torch.float8_e8m0fnu)
                     _check_fp4_weight_format(weight, name)
                     transformed.append(
-                        _RoutedWeightPair((weight, scale), alternate, tiled=tiled, fused=fused if is_gmm1 else None)
+                        _RoutedWeightPair(
+                            (weight, scale),
+                            alternate,
+                            tiled=tiled,
+                            fused=fused if is_gmm1 else None,
+                            allow_legacy_fallback=tiled and layout == "auto",
+                        )
                     )
                 continue
             weight = _cast_fp4_nz(weight)
@@ -768,18 +886,20 @@ def _run(
         runtime.stream.wait_stream(caller)
         # 同一 owner 的调用串行进入专属流，禁止不同流覆盖仍在使用的对称空间。
         with npu_api().stream(runtime.stream):
-            b._prepare(data.shape[0])
+            b._prepare(data.shape[0], capturing=capturing)
             native_args = ()
             optimized = getattr(b._plan, "optimized_available", False)
-            if tiled:
-                if not optimized:
-                    raise ValueError("Tiled routed weights require a plan that supports the GitCode kernel")
-                if (
-                    shared[0] is not None
-                    and shared[0].dtype == torch.uint8
-                    and not getattr(_extension(), "optimized_shared_fp4", False)
-                ):
-                    raise ValueError('Packed FP4 shared weights require routed weights prepared with layout="legacy"')
+            if activation_clamp is not None and not optimized:
+                raise ValueError("Activation clamp requires an optimized MegaMoE plan")
+            if tiled and (not optimized or (shared[0] is not None and shared[0].dtype == torch.uint8)):
+                w1, s1 = l1_weights.select_legacy(fused, runtime.stream, capturing=capturing)
+                w2, s2 = l2_weights.select_legacy(True, runtime.stream, capturing=capturing)
+                legacy_storage = {t.untyped_storage().data_ptr() for t in (w1, s1, w2, s2)}
+                if out is not None and out.untyped_storage().data_ptr() in legacy_storage:
+                    raise ValueError("out must not overlap any input or timer storage")
+                if cumulative_stats is not None and cumulative_stats.untyped_storage().data_ptr() in legacy_storage:
+                    raise ValueError("Cumulative stats must not alias inputs, output or timer")
+                tiled = False
             use_optimized = optimized and (tiled or w1.dtype == torch.float8_e4m3fn)
             if use_optimized or activation_clamp is not None:
                 native_args = (use_optimized, activation_clamp)
@@ -790,7 +910,8 @@ def _run(
                 cumulative_stats.add_(result[1])
                 cumulative_stats.record_stream(runtime.stream)
         if capturing:
-            b._graph_plans[data.shape[0]] = b._plan
+            # Recording a complete forward does not execute its dispatch.
+            b._plan.disable_compute_replay()
         caller.wait_stream(runtime.stream)
         for tensor in result:
             tensor.record_stream(caller)

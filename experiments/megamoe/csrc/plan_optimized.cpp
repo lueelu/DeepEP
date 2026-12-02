@@ -113,6 +113,12 @@ void Plan::enable_compute_replay()
     compute_replay_ = true;
 }
 
+void Plan::disable_compute_replay()
+{
+    compute_replay_ = false;
+    replay_counts_ = torch::Tensor();
+}
+
 void Plan::prepare_local_compute(torch::Tensor data, torch::Tensor scales, torch::Tensor counts)
 {
     TORCH_CHECK(local_buffer_.defined(), "prepare_local_compute requires a local-only Plan");

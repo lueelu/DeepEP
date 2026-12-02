@@ -11,6 +11,7 @@
 #include <acl/acl.h>
 #include "check.hpp"
 #include "shmem.h"
+#include "csrc/runtime/session.hpp"
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/common/mega_moe_workspace.hpp"
@@ -195,6 +196,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     TORCH_CHECK(local_rank >= -1 && local_rank < world, "Local rank must be -1 or a valid virtual EP rank");
     TORCH_CHECK(local_rank == -1 || (is_a8w4 && shared_experts == 0),
                 "Local compute requires W4A8 and no shared experts");
+    TORCH_CHECK(local_rank < 0 || !route_weight_before_quant, "Local compute does not support pre-quant routing");
     TORCH_CHECK(!route_weight_before_quant || (is_a8w4 && topk <= MegaMoeImpl::META_INFO_SIZE),
                 "pre-quant routing requires A8W4 and topK<=8");
     TORCH_CHECK(!variable_token_counts || is_a8w4, "variable_token_counts requires A8W4");
@@ -255,10 +257,18 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         aclrtMemcpy(context_.data_ptr(), sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE));
 }
 
-int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
+int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
+                    bool require_optimized)
 {
     const auto legacy_bytes = LegacyBufferSize(world, experts, tokens, topk, hidden);
-    return std::max(legacy_bytes, OptimizedBufferSize(world, experts, tokens, topk, hidden));
+    const auto limit = Session::kMegaMoeCapacityLimit;
+    TORCH_CHECK(legacy_bytes <= limit, "MegaMoE legacy SHMEM needs ", legacy_bytes, " bytes, limit is ", limit);
+    const auto optimized_bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden);
+    if (optimized_bytes <= limit) {
+        return std::max(legacy_bytes, optimized_bytes);
+    }
+    TORCH_CHECK(!require_optimized, "MegaMoE optimized SHMEM needs ", optimized_bytes, " bytes, limit is ", limit);
+    return legacy_bytes;
 }
 
 }  // namespace deepep::megamoe

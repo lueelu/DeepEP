@@ -12,12 +12,13 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
-    module.attr("api_protocol") = 6;
+    module.attr("api_protocol") = 8;
     module.attr("quantized_enabled") = true;
     using deepep::megamoe::Plan;
     module.attr("small_batch_max_tokens") = MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS;
     module.attr("paired_gate_up_max_tokens") = MegaMoeOptimizedImpl::W4A8_PAIRED_GATE_UP_MAX_TOKENS;
-    module.def("buffer_size", &deepep::megamoe::buffer_size);
+    module.def("buffer_size", &deepep::megamoe::buffer_size, py::arg("world"), py::arg("experts"), py::arg("tokens"),
+               py::arg("topk"), py::arg("hidden"), py::arg("require_optimized") = false);
     module.def("_inference_max_recv_tokens", &deepep::megamoe::InferenceMaxRecvTokens);
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
@@ -33,6 +34,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("shared_weight_scales2"), py::arg("out"), py::arg("use_optimized") = false,
              py::arg("activation_clamp") = py::none())
         .def("enable_compute_replay", &Plan::enable_compute_replay)
+        .def("disable_compute_replay", &Plan::disable_compute_replay)
+        .def_property_readonly("compute_replay_enabled", &Plan::compute_replay_enabled)
         .def("prepare_local_compute", &Plan::prepare_local_compute, py::arg("data"), py::arg("scales"),
              py::arg("counts"))
         .def("local_compute_output", &Plan::local_compute_output)
