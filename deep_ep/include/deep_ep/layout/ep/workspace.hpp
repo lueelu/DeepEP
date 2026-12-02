@@ -38,6 +38,7 @@ struct EpServerDedupCountLayout {
     // 清理对其它核不可见。合并成共享槽位会让清理影响他核读取，需要额外的 epoch。
     uint64_t cumsumFlagOffset;
     uint64_t prefixOffset;  // One shared, read-only prefix begins here.
+    uint64_t qPrefixOffset;  // Q (receiver quantization work) prefix, trailing C.
     uint64_t prefixStride;  // Retained replica reservation: keep control offsets/capacity unchanged.
     uint64_t counterOffset;  // Retired counter: preserve its reserved layout, never read/write it.
     uint64_t stateBytes;
@@ -66,6 +67,10 @@ constexpr __aicore__ __forceinline__ EpServerDedupCountLayout DispatchServerDedu
     layout.cumsumOffset = uint64_t(experts) * kEpServerDedupCountGmStride;
     layout.prefixOffset = layout.cumsumOffset + matrixBytes;
     layout.prefixStride = (uint64_t(experts) * sizeof(int32_t) + 31U) / 32U * 32U;
+    // Smooth mode publishes a second full prefix for Q directly after C. The
+    // replica reservation below always holds at least two copies (recvCores>=8),
+    // so this does not move readiness controls or change the window layout.
+    layout.qPrefixOffset = layout.prefixOffset + layout.prefixStride;
     // Only the first prefixStride is used. Retain the old reservation so this
     // optimization does not move readiness controls or change the wire layout.
     layout.cumsumFlagOffset = layout.prefixOffset + recvCores * layout.prefixStride;

@@ -14,7 +14,7 @@ constexpr uint64_t kMagic = 0x4c4c4350ULL;
 constexpr uint32_t kSlots = 80U;
 constexpr uint32_t kFields = 8U;
 constexpr uint32_t kWordsPerCore = kSlots * kFields;
-constexpr uint32_t kPacketTraceCapacity = 128U;
+constexpr uint32_t kPacketTraceCapacity = 32U;
 constexpr uint32_t kPacketTraceFields = 8U; // 32B per stable receive task
 constexpr uint32_t kPacketLogWord = 128U;
 constexpr const char* kNames[kWordsPerCore] = {
@@ -32,7 +32,7 @@ constexpr const char* kNames[kWordsPerCore] = {
     "send_packet_count", "send_lanes", "second_stage_queued", "second_stage_wait_begin", "second_stage_wait_end", "deferred_remote_packets", "second_previous_submit_ticks", "second_post_deferred",
     "recv_trace_rows", "recv_trace_capacity", "recv_trace_total_tasks", "recv_trace_ready_seen", "recv_trace_processed_seen", "recv_trace_lanes", "recv_trace_export_begin", "recv_trace_export_end",
     "recv_trace_row_begin", "recv_trace_bs", "recv_trace_local_experts", "recv_trace_truncated", "detail_reserved", "detail_reserved", "detail_reserved", "detail_reserved",
-    "detail_reserved", "detail_reserved", "detail_reserved", "detail_reserved", "detail_reserved", "detail_reserved", "detail_reserved", "detail_reserved",
+    "recv_trace_row_stride", "detail_reserved", "detail_reserved", "detail_reserved", "detail_reserved", "detail_reserved", "detail_reserved", "detail_reserved",
     "detail_reserved", "detail_reserved", "detail_reserved", "detail_reserved", "detail_reserved", "detail_reserved", "detail_reserved", "detail_reserved",
     "packet_log_word_0", "packet_log_word_1", "packet_log_word_2", "packet_log_word_3", "packet_log_word_4", "packet_log_word_5", "packet_log_word_6", "packet_log_word_7",
     "packet_log_word_8", "packet_log_word_9", "packet_log_word_10", "packet_log_word_11", "packet_log_word_12", "packet_log_word_13", "packet_log_word_14", "packet_log_word_15",
