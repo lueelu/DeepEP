@@ -43,7 +43,7 @@
     "commit": "6331f052b5dcce22080cafc7b82e207fadd23440",
     "kernel": "include/catccos/dgemm/kernel/ascend950_alltoall_matmul_fused.hpp",
     "configuration": "examples/ascend950_alltoall_matmul_fused/ascend950_alltoall_matmul_fused_device.h",
-    "integration": "Direct header reuse through the pinned CatCCOS dependency; no copied kernel implementation."
+    "integration": "Direct header reuse through ALLTOALL_MATMUL_SOURCE_PATH; existing GMM dependency revisions are unchanged."
   },
   "performance_sync": {
     "commit": "3ab6b8bba2cbdaf3751596c3e4b0488e1991df5f",

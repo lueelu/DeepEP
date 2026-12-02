@@ -80,7 +80,7 @@ struct Runtime {
     bool failed = false;
     Geometry geometry{};
     uint8_t* workspace = nullptr;
-    uint32_t rank = 0, baseTicket = 0, epoch = 0;
+    uint32_t rank = 0, cores = 0, baseTicket = 0, epoch = 0;
     std::optional<c10::Device> device;
     std::optional<c10_npu::NPUStream> lastStream;
 };
@@ -109,8 +109,15 @@ void Attach(const at::Tensor& anchor, int64_t rank, int64_t address, int64_t byt
                     bytes >= static_cast<int64_t>(g.bytes),
                 "invalid rank or symmetric workspace");
     TORCH_CHECK(shmem_my_pe() == rank && shmem_n_pes() == g.world, "SHMEM domain does not match the operator");
+    auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
+    TORCH_CHECK(platform != nullptr, "Ascend platform is unavailable");
+    const auto cores = static_cast<uint32_t>(platform->GetCoreNumAic());
+    TORCH_CHECK(cores > 0 && cores <= Ring::MAX_AIC_COUNT && 2 * cores >= g.world + 1 &&
+                    platform->GetCoreNumAiv() >= static_cast<int>(g.world + 1),
+                "insufficient AIC/AIV resources");
     runtime.geometry = g;
     runtime.rank = static_cast<uint32_t>(rank);
+    runtime.cores = cores;
     runtime.workspace = reinterpret_cast<uint8_t*>(address);
     runtime.baseTicket = runtime.epoch = 0;
     runtime.device = anchor.device();
@@ -223,10 +230,9 @@ void SubmitMx(const Geometry& g, Args&&... args)
     }
 }
 
-void RunOut(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>& aScale,
-            const c10::optional<at::Tensor>& bScale, const at::Tensor& output)
+void RunChecked(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>& aScale,
+                const c10::optional<at::Tensor>& bScale, const at::Tensor& output, const InputShape& shape)
 {
-    const auto shape = CheckInputs(a, b, aScale, bScale, true);
     const c10::OptionalDeviceGuard guard(a.device());
     TORCH_CHECK(output.device() == a.device() && output.scalar_type() == at::kBFloat16 && output.is_contiguous() &&
                     output.sizes() == at::IntArrayRef({shape.m, shape.n}) &&
@@ -251,12 +257,7 @@ void RunOut(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Te
                 "window ticket exhausted; recreate the group collectively");
     const auto npuStream = c10_npu::getCurrentNPUStream();
     if (runtime.lastStream && *runtime.lastStream != npuStream) Synchronize(*runtime.lastStream);
-    auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
-    TORCH_CHECK(platform != nullptr, "Ascend platform is unavailable");
-    const auto cores = static_cast<uint32_t>(platform->GetCoreNumAic());
-    TORCH_CHECK(cores > 0 && cores <= Ring::MAX_AIC_COUNT && 2 * cores >= g.world + 1 &&
-                    platform->GetCoreNumAiv() >= static_cast<int>(g.world + 1),
-                "insufficient AIC/AIV resources");
+    const auto cores = runtime.cores;
     inputs.push_back(output);
     for (const auto& input : inputs) c10_npu::NPUCachingAllocator::recordStream(input.storage().data_ptr(), npuStream);
     const auto ticket = runtime.baseTicket;
@@ -284,6 +285,12 @@ void RunOut(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Te
     }
 }
 
+void RunOut(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>& aScale,
+            const c10::optional<at::Tensor>& bScale, const at::Tensor& output)
+{
+    RunChecked(a, b, aScale, bScale, output, CheckInputs(a, b, aScale, bScale, true));
+}
+
 at::Tensor Run(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>& aScale,
                const c10::optional<at::Tensor>& bScale)
 {
@@ -291,7 +298,7 @@ at::Tensor Run(const at::Tensor& a, const at::Tensor& b, const c10::optional<at:
     const c10::OptionalDeviceGuard guard(a.device());
     auto output =
         at_npu::native::empty_with_format({shape.m, shape.n}, a.options().dtype(at::kBFloat16), ACL_FORMAT_ND);
-    RunOut(a, b, aScale, bScale, output);
+    RunChecked(a, b, aScale, bScale, output, shape);
     return output;
 }
 

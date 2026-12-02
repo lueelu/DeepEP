@@ -12,6 +12,8 @@
 固定版本的 HNS_1825 SHMEM SDK，PI-on-chip 模式从 SDK 身份读取；本接口不增加另一套 SDK。
 先按[构建指南](../../docs/build.md)准备 CANN、Torch/torch_npu 和构建依赖，
 再运行依赖准备脚本，并将脚本输出的 `export` 命令复制到当前终端。
+新算子的源码由 `ALLTOALL_MATMUL_SOURCE_PATH` 指定，默认位于 `third-party/alltoall_matmul`；
+其编译依赖与已有 GMM 算子分开管理。
 
 ```bash
 export DEEPEP_NPU_ARCH=Ascend950
@@ -42,7 +44,8 @@ SDK 的拓扑初始化另有部署要求：没有 `/etc/hccl_rootinfo.json` 时�
 ## 调用
 
 每个 rank 一个进程。先创建固定形状的域，随后可反复调用函数；更换形状、dtype 或窗口布局时，
-各 rank 同步销毁并重新创建域。初始化根据形状计算 SHMEM 环形工作区大小，默认每窗 512 行、4 槽，
+各 rank 完成销毁后，由调用方同步，再重新创建域，避免过早复用 bootstrap endpoint。
+初始化根据形状计算 SHMEM 环形工作区大小，默认每窗 512 行、4 槽，
 占用不随总 M 增长。堆大小默认按布局计算，也可通过 `heap_size` 提供更大的容量。
 
 ```python

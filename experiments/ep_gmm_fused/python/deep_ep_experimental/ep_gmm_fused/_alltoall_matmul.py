@@ -39,12 +39,6 @@ _leases = 0
 _context_owned = False
 
 
-def _integer(value, name, minimum=0):
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise ValueError(f"{name} must be an integer >= {minimum}")
-    return value
-
-
 def init_alltoall_matmul(
     *, m, n, k, dtype="bf16", rank=None, world_size=None, device_id=None,
     group_size=None, init_method=None, window_rows=512, ring_slots=4, heap_size=None,
@@ -70,14 +64,6 @@ def init_alltoall_matmul(
         world_size = int(os.environ.get("WORLD_SIZE", "0")) if world_size is None else world_size
         if device_id is None:
             device_id = int(os.environ.get("LOCAL_RANK", torch_npu.npu.current_device()))
-        for name, value, minimum in (
-            ("m", m, 1), ("n", n, 1), ("k", k, 1), ("rank", rank, 0),
-            ("world_size", world_size, 2), ("device_id", device_id, 0),
-            ("window_rows", window_rows, 1), ("ring_slots", ring_slots, 2),
-        ):
-            _integer(value, name, minimum)
-        if rank >= world_size:
-            raise ValueError("rank must be smaller than world_size")
         if init_method is None:
             host = _resolve_master_addr(os.environ.get("ALLTOALL_MASTER_ADDR", os.environ.get("MASTER_ADDR", "127.0.0.1")))
             port = int(os.environ.get("ALLTOALL_MASTER_PORT", int(os.environ.get("MASTER_PORT", "29500")) + 1))
@@ -88,16 +74,14 @@ def init_alltoall_matmul(
             raise ValueError("init_method must be a tcp://host:port endpoint")
         torch_npu.npu.set_device(device_id)
         core = require_native("AllToAll MatMul")
-        if not hasattr(core, "create_alltoall_matmul_runtime"):
-            raise RuntimeError("Install a wheel built with the AllToAll MatMul EP_GMM_FUSED extension")
         import_module(f"{__package__}._C")
         native = torch.ops.deep_ep_ep_gmm_fused
         geometry = [m, n, k, world_size, window_rows, ring_slots, int(dtype == "mxfp8")]
         workspace_bytes, required_heap, compiled_group = native._alltoall_matmul_workspace(geometry)
-        group_size = compiled_group if group_size is None else _integer(group_size, "group_size", 1)
+        group_size = compiled_group if group_size is None else group_size
         if group_size != compiled_group:
             raise ValueError(f"group_size={group_size} differs from the wheel's compiled group size {compiled_group}")
-        heap_size = required_heap if heap_size is None else _integer(heap_size, "heap_size", 1)
+        heap_size = required_heap if heap_size is None else heap_size
         if heap_size < required_heap:
             raise ValueError(f"heap_size must be at least {required_heap} bytes for this window layout")
         requested = AllToAllMatmulConfig(
