@@ -176,7 +176,8 @@ MegaMoeUnpermuteBufferConfig UnpermuteConfig(const MegaMoeTilingData& t, uint32_
         c.topKWeightsConversionBufferBytes = 0U;
     };
     set_weight_bytes();
-    const uint32_t before_inputs = c.topKWeightsBufferBytes + slot_bytes;
+    // The unpermute stage loads one int32 expert ID alongside each FP32 weight.
+    const uint32_t before_inputs = 2U * c.topKWeightsBufferBytes + slot_bytes;
     const uint32_t input_budget = ub > before_inputs ? ub - before_inputs : 0U;
     c.inputBufferCount = std::clamp(static_cast<int32_t>(input_budget / slot_bytes), MIN_UNPERMUTE_INPUT_BUFFER_COUNT,
                                     MAX_UNPERMUTE_INPUT_BUFFER_COUNT);
@@ -187,7 +188,7 @@ MegaMoeUnpermuteBufferConfig UnpermuteConfig(const MegaMoeTilingData& t, uint32_
         const uint32_t weight_budget = ub > fixed + UNPERMUTE_WEIGHT_ALIGNMENT_RESERVE_BYTES
                                            ? ub - fixed - UNPERMUTE_WEIGHT_ALIGNMENT_RESERVE_BYTES
                                            : 0U;
-        const uint32_t expanded = std::min(weight_budget / (t.topK * 4U), core_tokens);
+        const uint32_t expanded = std::min(weight_budget / (t.topK * 8U), core_tokens);
         if (expanded > static_cast<uint32_t>(c.tokensPerBatch)) {
             c.tokensPerBatch = static_cast<int32_t>(expanded);
             set_weight_bytes();

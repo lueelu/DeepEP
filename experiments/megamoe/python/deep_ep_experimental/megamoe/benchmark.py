@@ -14,7 +14,7 @@ from .timer.w4a8.__main__ import parse_ranks
 from .performance import alignment_config, collect_profile, enqueue_batch, summarize_rounds
 
 
-def load_config(name, bs_values=None):
+def load_config(name, bs_values=None, weight_format="fp4"):
     path = Path(name)
     if not path.is_file():
         path = files(__package__).joinpath("configs", name + ".json")
@@ -37,6 +37,9 @@ def load_config(name, bs_values=None):
         if type(config[name]) is not int or config[name] < minimum:
             raise ValueError(f"Invalid {name}")
     config["alignment"] = alignment_config(config)
+    if weight_format == "fp8" and config["model"]["num_shared_experts"]:
+        raise ValueError("FP8 weights support routed experts only")
+    config["weight_format"] = weight_format
     return config
 
 
@@ -51,7 +54,7 @@ def inputs(config, rank, bs, routing="balanced", *, world):
         raise ValueError("Invalid rank, BS or top-k for input generation")
     rng = np.random.default_rng(config["seed"] + rank * 1009 + bs)
     x = bf16(rng.normal(0, 0.2, (bs, model["hidden"])).astype(np.float32))
-    if routing == "balanced":
+    if routing in ("balanced", "masked", "all_masked"):
         # Enumerate destinations rank-first, then advance the local expert. Each source
         # takes its own slice of the global [token, top-k] route stream.
         local_experts = model["num_experts"] // world
@@ -68,6 +71,15 @@ def inputs(config, rank, bs, routing="balanced", *, world):
     if routing == "random":
         weights = 2 * weights - 1  # 精度覆盖负权重；不能隐含依赖概率非负。
     weights /= np.abs(weights).sum(axis=1, keepdims=True)
+    if routing == "masked":
+        pattern = (np.arange(bs) + rank) % 4
+        ids[pattern == 0] = -1
+        ids[pattern == 1, 0] = -1
+        ids[pattern == 2, -1] = -1
+    elif routing == "all_masked":
+        ids.fill(-1)
+    if routing in ("masked", "all_masked"):
+        weights[ids == -1] = np.nan
     return x, ids.astype(np.int32), weights
 
 
@@ -119,9 +131,10 @@ def main():
     parser.add_argument("--bs-values", help="Only model config override, e.g. 96,4096")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
     parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument("--weight-format", choices=("fp4", "fp8"), default="fp4")
     parser.add_argument(
         "--routing",
-        choices=("balanced", "random", "skewed"),
+        choices=("balanced", "random", "skewed", "masked", "all_masked"),
         default="balanced",
         help="Reproducible accuracy stress pattern; record the same pattern for performance comparisons",
     )
@@ -134,7 +147,7 @@ def main():
     )
     parser.add_argument("--relative-rmse", type=float, default=0.02, help="Timer on/off output tolerance only")
     args = parser.parse_args()
-    config = load_config(args.config, args.bs_values)
+    config = load_config(args.config, args.bs_values, args.weight_format)
     if args.check_tokens < 0 or not 0 < args.relative_rmse < 1:
         parser.error("Invalid accuracy sample count or tolerance")
     import torch
@@ -222,17 +235,25 @@ def run(args, config, group):
         group,
         num_max_tokens_per_rank=max(config["bs_values"]),
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
+        mma_type="fp8x" + config["weight_format"],
         **model,
     )
 
     def device_pair(pair):
         data, scale = pair
-        return (torch.from_numpy(data).npu(), torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu))
+        weight = torch.from_numpy(data).npu()
+        if config["weight_format"] == "fp8":
+            weight = weight.view(torch.float8_e4m3fn)
+        return weight, torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu)
 
     if args.timer and not buffer.timer_enabled:
         raise RuntimeError("Timer requires a W4A8 wheel built with DEEPEP_MEGAMOE_TIMER=ON")
     raw = make_weights(
-        model["num_experts"] // world, model["hidden"], model["intermediate_hidden"], config["seed"] + rank
+        model["num_experts"] // world,
+        model["hidden"],
+        model["intermediate_hidden"],
+        config["seed"] + rank,
+        weight_format=config["weight_format"],
     )
     prepared = transform_weights_for_mega_moe(*map(device_pair, raw))
     shared_raw, shared_kwargs = None, {}
@@ -282,6 +303,14 @@ def run(args, config, group):
                 **shared_kwargs,
             )
 
+        if args.mode == "accuracy" and args.routing in ("masked", "all_masked"):
+            # Populate every return slot before masking so stale reads cannot pass by chance.
+            _, dense_ids, dense_weights = inputs(config, rank, bs, "balanced", world=world)
+            buffer.topk_idx[:bs].copy_(torch.from_numpy(dense_ids))
+            buffer.topk_weights[:bs].copy_(torch.from_numpy(dense_weights))
+            call()
+            buffer.topk_idx[:bs].copy_(torch.from_numpy(ids))
+            buffer.topk_weights[:bs].copy_(torch.from_numpy(weights))
         prefix = None
         if args.mode == "perf" or args.timer:
             error = None

@@ -62,6 +62,8 @@ def dequantize_input(codes, scales):
 def unpack_weight(pair):
     packed, scales = pair
     packed = np.asarray(packed, dtype=np.uint8)
+    if packed.shape[-1] == scales.shape[-2] * 64:
+        return dequantize_input(packed, scales.reshape(*packed.shape[:-1], -1))
     values = np.empty((*packed.shape[:-1], packed.shape[-1] * 2), dtype=np.float32)
     values[..., ::2], values[..., 1::2] = FP4[packed & 15], FP4[packed >> 4]
     shape = (*values.shape[:-1], values.shape[-1] // 32)
@@ -69,12 +71,15 @@ def unpack_weight(pair):
     return values * np.repeat(scale, 32, axis=-1)
 
 
-def make_weights(experts, hidden, intermediate, seed):
-    """Generate packed FP4 and non-uniform E8M0 scales; never quantize weights on the hot path."""
+def make_weights(experts, hidden, intermediate, seed, *, weight_format="fp4"):
+    """Generate FP4 or FP8 weights and non-uniform E8M0 scales."""
     rng = np.random.default_rng(seed)
     result = []
     for n, k in ((2 * intermediate, hidden), (hidden, intermediate)):
-        packed = rng.integers(0, 256, (experts, n, k // 2), dtype=np.uint8)
+        if weight_format == "fp8":
+            packed = fp8_encode(rng.uniform(-6, 6, (experts, n, k)).astype(np.float32))
+        else:
+            packed = rng.integers(0, 256, (experts, n, k // 2), dtype=np.uint8)
         exponent = int(np.floor(-0.5 * np.log2(k))) - 2
         scales = rng.integers(127 + exponent - 1, 127 + exponent + 2, (experts, n, k // 64, 2), dtype=np.uint8)
         result.append((packed, scales))

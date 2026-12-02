@@ -75,19 +75,27 @@ __aicore__ inline uint32_t ScanExpert(CompactScratch& ub, GlobalTensor<int32_t>&
     return count;
 }
 
+template <bool Masked>
 __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void InvertRows(__gm__ int32_t* rows, __gm__ int32_t* inverse,
+                                                                __gm__ int32_t* ids, uint32_t active, uint32_t items,
                                                                 uint32_t begin, uint32_t end)
 {
     for (uint32_t i = begin + Simt::GetThreadIdx(); i < end; i += Simt::GetThreadNum()) {
+        if constexpr (Masked) {
+            // The unused last row is an in-bounds marker in the saved routing map.
+            if (ids[i] == -1) inverse[i] = items - 1;
+            if (i >= active) continue;
+        }
         inverse[rows[i]] = i;
     }
 }
 
 }  // namespace Bf16Route
 
-__aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR sourceTokens, GM_ADDR routeIndices,
-                                      GM_ADDR countsAddr, GM_ADDR rowsAddr, GM_ADDR inverseAddr, uint32_t items,
-                                      uint32_t topK, uint32_t hidden, uint32_t experts, uint32_t core, uint32_t cores)
+__aicore__ inline uint32_t InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR sourceTokens, GM_ADDR routeIndices,
+                                          GM_ADDR countsAddr, GM_ADDR rowsAddr, GM_ADDR inverseAddr,
+                                          GM_ADDR countScratch, uint32_t items, uint32_t topK, uint32_t hidden,
+                                          uint32_t experts, uint32_t core, uint32_t cores)
 {
     using namespace AscendC;
     using namespace Bf16Route;
@@ -115,14 +123,24 @@ __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR source
         for (int32_t e = owned.begin; e < owned.begin + owned.count; ++e) {
             firstRow += ScanExpert<true>(scratch, ids, rows, e, items, firstRow);
         }
+        // The rank-prefix workspace is first consumed after input preparation.
+        if (owned.count && owned.begin + owned.count == experts)
+            WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(countScratch), static_cast<int32_t>(firstRow));
         PipeBarrier<PIPE_ALL>();
         SyncAll();
         pipe.Destroy();
     }
     const uint32_t begin = (static_cast<uint64_t>(items) * core) / cores;
     const uint32_t end = (static_cast<uint64_t>(items) * (core + 1)) / cores;
+    const uint32_t active = ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(countScratch));
     if (begin < end) {
-        Simt::VF_CALL<InvertRows>(Simt::Dim3{256, 1, 1}, rowPtr, inverse, begin, end);
+        auto* inputIds = reinterpret_cast<__gm__ int32_t*>(idsAddr);
+        if (active == items)
+            Simt::VF_CALL<InvertRows<false>>(Simt::Dim3{256, 1, 1}, rowPtr, inverse, inputIds, active, items, begin,
+                                             end);
+        else
+            Simt::VF_CALL<InvertRows<true>>(Simt::Dim3{256, 1, 1}, rowPtr, inverse, inputIds, active, items, begin,
+                                            end);
     }
     TPipe pipe;
     TBuf<> storage;
@@ -131,6 +149,7 @@ __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR source
                          storage.Get<uint8_t>());
     PipeBarrier<PIPE_ALL>();
     pipe.Destroy();
+    return active;
 }
 
 }  // namespace MegaMoeImpl

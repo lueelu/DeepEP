@@ -29,6 +29,7 @@ struct TokenUnpermuteConfig {
 };
 
 struct TokenUnpermuteScratch {
+    LocalTensor<int32_t> expertIds;
     LocalTensor<bfloat16_t> dataResTensor;
     LocalTensor<float> dataResFp32Tensor;
     LocalTensor<float> topKWeightsTensor;
@@ -101,7 +102,11 @@ __aicore__ inline void AccumulateMoeExpertsForToken(const TokenUnpermuteConfig& 
                                                     const GlobalTensor<bfloat16_t>& expandedX,
                                                     const MegaMoeUnpermuteBufferConfig& bufferConfig)
 {
+    bool first = true;
     for (int32_t expertIdx = 0; expertIdx < static_cast<int32_t>(common.topK); ++expertIdx) {
+        if (scratch.expertIds.GetValue(localIdx * common.topK + expertIdx) == -1) {
+            continue;
+        }
         int32_t accumulationItemIdx = localIdx * static_cast<int32_t>(common.topK + common.sharedExpertNum) + expertIdx;
         int32_t inputBufferIdx = accumulationItemIdx % bufferConfig.inputBufferCount;
         TEventID event = static_cast<TEventID>(inputBufferIdx);
@@ -118,11 +123,71 @@ __aicore__ inline void AccumulateMoeExpertsForToken(const TokenUnpermuteConfig& 
         float weight = 1.0F;
         if constexpr (!TopkWeightsPrefetch)
             weight = scratch.topKWeightsTensor.GetValue(localIdx * common.topK + expertIdx);
-        AccumulateRoute<!TopkWeightsPrefetch>(scratch.dataResFp32Tensor, dataInFp32, common.tokenHiddenDim,
-                                              expertIdx == 0, weight);
-        if (expertIdx != 0) PipeBarrier<PIPE_V>();
+        AccumulateRoute<!TopkWeightsPrefetch>(scratch.dataResFp32Tensor, dataInFp32, common.tokenHiddenDim, first,
+                                              weight);
+        if (!first) PipeBarrier<PIPE_V>();
+        first = false;
         SetFlag<HardEvent::V_MTE2>(event);
     }
+    if (first) {
+        Duplicate(scratch.dataResFp32Tensor, 0.0F, common.tokenHiddenDim);
+        PipeBarrier<PIPE_V>();
+    }
+}
+
+// Dense returns are [token, slot, hidden]. Keep the whole FP32 sum in registers until BF16 writeback.
+__simd_vf__ inline void ReduceDenseReturns(__ubuf__ bfloat16_t* dst, __ubuf__ bfloat16_t* src, __ubuf__ float* weights,
+                                           uint16_t tokens, uint16_t topK, uint32_t hidden)
+{
+    static constexpr Reg::CastTrait widen{Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN, Reg::MaskMergeMode::ZEROING,
+                                          RoundMode::UNKNOWN};
+    static constexpr Reg::CastTrait narrow{Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT, Reg::MaskMergeMode::ZEROING,
+                                           RoundMode::CAST_RINT};
+    constexpr uint32_t lanes = GetVecLen() / sizeof(float);
+    const uint16_t blocks = (hidden + lanes - 1) / lanes;
+    for (uint16_t token = 0; token < tokens; ++token) {
+        uint32_t remaining = hidden;
+        for (uint16_t block = 0; block < blocks; ++block) {
+            auto mask = Reg::UpdateMask<float>(remaining);
+            Reg::RegTensor<float> sum, value, weight;
+            Reg::RegTensor<bfloat16_t> data;
+            Reg::Duplicate(sum, 0.0F);
+            for (uint16_t slot = 0; slot < topK; ++slot) {
+                const uint32_t row = token * topK + slot;
+                Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(data, src + row * hidden + block * lanes);
+                Reg::Cast<float, bfloat16_t, widen>(value, data, mask);
+                Reg::DataCopy<float, Reg::LoadDist::DIST_BRC_B32>(weight, weights + row);
+                Reg::Mul(value, value, weight, mask);
+                Reg::Add(sum, sum, value, mask);
+            }
+            Reg::Cast<bfloat16_t, float, narrow>(data, sum, mask);
+            Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + token * hidden + block * lanes, data, mask);
+        }
+    }
+}
+
+// Reuse the regular scratch for a contiguous tile of BF16 input and output rows.
+__aicore__ inline void UnpermuteDenseBatch(TokenUnpermuteScratch& scratch, const GlobalTensor<bfloat16_t>& expandedX,
+                                           GlobalTensor<bfloat16_t>& output, uint32_t start, uint32_t count,
+                                           uint32_t topK, uint32_t hidden, uint32_t tile, TEventID outputEvent)
+{
+    auto input = scratch.dataResFp32Tensor.ReinterpretCast<bfloat16_t>();
+    auto* dst = reinterpret_cast<__ubuf__ bfloat16_t*>(scratch.dataResTensor.GetPhyAddr());
+    auto* src = reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr());
+    auto* weights = reinterpret_cast<__ubuf__ float*>(scratch.topKWeightsTensor.GetPhyAddr());
+    for (uint32_t begin = 0; begin < count; begin += tile) {
+        const uint32_t rows = count - begin < tile ? count - begin : tile;
+        const uint64_t offset = static_cast<uint64_t>(start + begin) * hidden;
+        SyncFuncStatic<HardEvent::V_MTE2, SYNC_EVENT_ID1>();
+        DataCopy(input, expandedX[offset * topK], rows * topK * hidden);
+        SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID1>();
+        WaitFlag<HardEvent::MTE3_V>(outputEvent);
+        ReduceDenseReturns(dst, src, weights + begin * topK, rows, topK, hidden);
+        SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID1>();
+        DataCopy(output[offset], scratch.dataResTensor, rows * hidden);
+        SetFlag<HardEvent::MTE3_V>(outputEvent);
+    }
+    SyncFuncStatic<HardEvent::MTE3_MTE2, SYNC_EVENT_ID1>();  // The next batch may reuse output rows for staging.
 }
 
 // 等待该共享专家的 GMM2 结果就绪后累加进当前 token（等待与累加是一体动作，调用方无需分两步）。
@@ -176,9 +241,30 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
     const GlobalTensor<bfloat16_t>& expandedX, GlobalTensor<bfloat16_t>& output, int32_t jobOffset,
     int32_t batchTokenOffset, int32_t batchTokenCount, TEventID outputBufferEvent)
 {
+    GlobalTensor<int32_t> expertIds;
+    expertIds.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
+    DataCopyPad(scratch.expertIds, expertIds[static_cast<uint64_t>(jobOffset + batchTokenOffset) * common.topK],
+                {1U, static_cast<uint32_t>(batchTokenCount * common.topK * sizeof(int32_t)), 0U, 0U, 0U},
+                {false, 0U, 0U, 0U});
     if constexpr (!TopkWeightsPrefetch) {
         LoadTokenUnpermuteWeights<TopkWeightsType>(common, params, scratch, jobOffset, batchTokenOffset,
                                                    batchTokenCount);
+    } else {
+        SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID1>();
+    }
+    if constexpr (CombineMode == COMBINE_NO_QUANT && !TopkWeightsPrefetch) {
+        const uint32_t slots = bufferConfig.inputBufferCount + 1;
+        const uint32_t inputTokens = 2 * slots / common.topK;
+        const uint32_t tile = inputTokens < slots ? inputTokens : slots;
+        if (tile && common.sharedExpertNum == 0) {
+            uint32_t i = 0, items = batchTokenCount * common.topK;
+            while (i < items && scratch.expertIds.GetValue(i) != -1) ++i;
+            if (i == items) {
+                UnpermuteDenseBatch(scratch, expandedX, output, jobOffset + batchTokenOffset, batchTokenCount,
+                                    common.topK, common.tokenHiddenDim, tile, outputBufferEvent);
+                return;
+            }
+        }
     }
     for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.inputBufferCount; ++bufferIdx) {
         SetFlag<HardEvent::V_MTE2>(static_cast<TEventID>(bufferIdx));
@@ -208,6 +294,7 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
  * UB 从地址 0 起按下列顺序连续排布（N = inputBufferCount，每段起点=上一段末尾）：
  *   [dataRes    ] (N+1) 个 bf16 槽 × bf16SlotElementCount —— 累加结果 bf16 输出
  *   [dataResFp32] (N+1) 个 fp32 槽 × fp32SlotElementCount —— fp32 累加中间态
+ *   [expertIds  ] topKWeightsBufferBytes —— 与权重对应的 int32 专家编号
  *   [topKWeights] topKWeightsBufferBytes —— 本批 token 的 topk 权重（fp32）
  *   [权重转换区 ] 仅 TopkWeightsType==bf16 时存在（topKWeightsConversionBufferBytes）
  *   [bf16Scale  ] 仅量化 combine 时存在，Align32(ceil(H/32)·2B·扩展系数)
@@ -245,6 +332,9 @@ __aicore__ inline MegaMoeUnpermuteBufferConfig CreateTokenUnpermuteBuffers(const
     scratch.dataResFp32Tensor =
         LocalTensor<float>(TPosition::VECCALC, dataResFp32Addr, dataResFp32BufBytes / sizeof(float));
     uint32_t tempAddr = dataResFp32Addr + dataResFp32BufBytes;
+    scratch.expertIds =
+        LocalTensor<int32_t>(TPosition::VECCALC, tempAddr, bufferConfig.topKWeightsBufferBytes / sizeof(int32_t));
+    tempAddr += bufferConfig.topKWeightsBufferBytes;
 
     scratch.topKWeightsTensor =
         LocalTensor<float>(TPosition::VECCALC, tempAddr, bufferConfig.topKWeightsBufferBytes / sizeof(float));

@@ -36,7 +36,7 @@ def fp8_fp4_mega_moe(
 | `y` | 调用方预分配的 BF16 `[B,H]` 输出，不能与输入重叠 |
 | `sym_buffer.x / x_sf` | 默认输入：FP8 E4M3 `[B,H]` + E8M0 `[B,H/32]`，调用前填入 buffer 的前 B 行 |
 | `x` | 可选 BF16 `[B,H]`，覆盖 buffer 中的 FP8 输入；内部量化为 FP8，**不是 BF16 GEMM** |
-| `sym_buffer.topk_idx` | int32 `[B,K]`，全局专家 ID，同 token 不重复且不能为 -1 |
+| `sym_buffer.topk_idx` | int32 `[B,K]`，同一 token 的有效全局专家 ID 互不重复。用 `-1` 屏蔽任意槽位，该槽的权重被忽略，专家计数不增加。整行均为 `-1` 时路由专家贡献为零，W4A8 的共享专家仍按配置计算。 |
 | `sym_buffer.topk_weights` | FP32 `[B,K]` 路由权重；BF16/FP8 输入均从 buffer 读取路由 |
 | `l1_weights / l2_weights` | 两对 `(weight, scale)`，W4A8 使用 FP4 E2M1，W8A8 使用 FP8 E4M3，两者的 scale 均为 E8M0 |
 | `shared_l1_weights / shared_l2_weights` | 仅 W4A8 支持。共享专家的两对权重，必须同时传入，数量与 buffer 的 S 一致；默认不使用 |
@@ -111,6 +111,8 @@ B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
 ### BF16 接口
 
 推理和训练调用同一个 `bf16_mega_moe`。`SymmBuffer.need_grad` 决定路由权重的乘法位置和反向语义。BF16 只计算路由专家，`num_shared_experts` 取 0，两个共享权重参数均留空。
+
+BF16 推理及训练前向与量化推理使用相同的 `topk_idx == -1` 路由约定，适用于 BF16 和 FP32 路由权重。执行 BF16 反向时，各槽位仍须提供有效专家 ID。
 
 ```python
 # 公开调用签名；原位写入 y，返回 None。
@@ -233,7 +235,7 @@ python -m pip install --force-reinstall --no-deps dist/*.whl
 
 `SymmBuffer` 的 `ranks_per_node` 默认为 `0`。同一 EP 组内，各机的 rank 数相同且按机器连续编号时，可填每机参与该组的 rank 数，例如 `8`。
 
-各节点使用同一 wheel，并加载相同的 CANN 和 SHMEM 环境。W4A8 的批量脚本从控制机启动；BF16 的推理和训练使用同一测试脚本，在每个节点运行 `torchrun`。W8A8 可通过量化接口调用，当前批量脚本固定生成 FP4 权重，没有权重 dtype 开关。`--input bf16` 只切换 W4A8 的激活输入。
+各节点使用同一 wheel，并加载相同的 CANN 和 SHMEM 环境。W4A8 的批量脚本从控制机启动；BF16 的推理和训练使用同一测试脚本，在每个节点运行 `torchrun`。量化测试的 `golden` 和 `benchmark` 入口通过 `--weight-format fp4|fp8` 选择 W4A8 或 W8A8，`--input bf16|fp8` 选择激活输入。
 
 ### W4A8 批量测试
 
@@ -337,7 +339,7 @@ torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
   --shmem-ip-port "tcp://${MASTER_ADDR}:${SHMEM_PORT}" --output "$REPORT_DIR"
 ```
 
-在同一条命令上加 `--inference` 即可测 BF16 推理前向。训练时加 `--timer` 可采集前反向，`--timer-ranks` 选择采集的全局 rank。`--output` 使用新目录；跨节点收集打点时，各节点须能读取同一共享目录。
+在同一条命令上加 `--inference` 即可测 BF16 推理前向。`--check-forward-mask` 同时校验部分和全部槽位为 `-1` 时的前向输出及本地专家计数，可用于推理和训练前向。训练时加 `--timer` 可采集前反向，`--timer-ranks` 选择采集的全局 rank。`--output` 使用新目录；跨节点收集打点时，各节点须能读取同一共享目录。
 
 ## 4. 测试与验证范围
 
@@ -351,7 +353,7 @@ python -m pytest experiments/megamoe/tests -q
 | 设备验证路径 | 精度对照 | 性能和打点 |
 | --- | --- | --- |
 | W4A8 推理 | 同输入的 CPU Golden，对比全量输出和专家计数，包含配置的共享专家 | profiler 统计前向 kernel 耗时；Timer 单独采集 |
-| W8A8 推理 | W4A8 批量脚本只覆盖 FP4 权重，W8A8 需使用 FP8 权重单独验证 | 当前量化 Timer 仅支持 W4A8 |
+| W8A8 推理 | `golden` 和 `benchmark` 均传 `--weight-format fp8`，可用 `--routing masked|all_masked` 覆盖部分或全部屏蔽 | 当前量化 Timer 仅支持 W4A8 |
 | BF16 推理 | CPU FP64 真值和设备小算子，对比后乘权的 Y 和专家计数 | 连续下发前向，统计稳态耗时 |
 | BF16 训练 | CPU FP64 真值和设备小算子，检查 Y、专家计数、dX、dP、dW1、dW2 | 分别测前向、反向和完整前反向，可单独采集训练 Timer |
 
