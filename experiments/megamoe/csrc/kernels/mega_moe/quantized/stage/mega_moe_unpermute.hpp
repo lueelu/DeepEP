@@ -29,13 +29,17 @@ struct TokenUnpermuteConfig {
 };
 
 struct TokenUnpermuteScratch {
-    LocalTensor<int32_t> expertIds;
     LocalTensor<bfloat16_t> dataResTensor;
     LocalTensor<float> dataResFp32Tensor;
     LocalTensor<float> topKWeightsTensor;
     LocalTensor<float> fp32ScaleTensor;
     LocalTensor<bfloat16_t> bf16ScaleTensor;
     LocalTensor<bfloat16_t> topKWeightsBf16Tensor;
+
+    __aicore__ inline LocalTensor<int32_t> ExpertIds(const MegaMoeUnpermuteBufferConfig& config)
+    {
+        return topKWeightsTensor.ReinterpretCast<int32_t>()[config.topKWeightsBufferBytes / sizeof(float)];
+    }
 };
 
 __aicore__ inline void LoadUnpermuteIds(const Params& params, LocalTensor<int32_t> ids, uint64_t first, uint32_t count)
@@ -109,9 +113,10 @@ __aicore__ inline void AccumulateMoeExpertsForToken(const TokenUnpermuteConfig& 
                                                     const MegaMoeUnpermuteBufferConfig& bufferConfig)
 {
     bool hasRoutedValue = false;
+    auto expertIds = scratch.ExpertIds(bufferConfig);
     for (int32_t expertIdx = 0; expertIdx < static_cast<int32_t>(common.topK); ++expertIdx) {
         // -1不产生远端Combine写回，必须跳过；读取未初始化槽再乘零仍可能传播NaN。
-        if (scratch.expertIds.GetValue(localIdx * common.topK + expertIdx) == -1) continue;
+        if (expertIds.GetValue(localIdx * common.topK + expertIdx) == -1) continue;
         int32_t accumulationItemIdx = localIdx * static_cast<int32_t>(common.topK + common.sharedExpertNum) + expertIdx;
         int32_t inputBufferIdx = accumulationItemIdx % bufferConfig.inputBufferCount;
         TEventID event = static_cast<TEventID>(inputBufferIdx);
@@ -204,7 +209,7 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
     const GlobalTensor<bfloat16_t>& expandedX, GlobalTensor<bfloat16_t>& output, int32_t jobOffset,
     int32_t batchTokenOffset, int32_t batchTokenCount, TEventID outputBufferEvent)
 {
-    LoadUnpermuteIds(params, scratch.expertIds, uint64_t(jobOffset + batchTokenOffset) * common.topK,
+    LoadUnpermuteIds(params, scratch.ExpertIds(bufferConfig), uint64_t(jobOffset + batchTokenOffset) * common.topK,
                      batchTokenCount * common.topK);
     LoadTokenUnpermuteWeights<TopkWeightsType>(common, params, scratch, jobOffset, batchTokenOffset, batchTokenCount);
     for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.inputBufferCount; ++bufferIdx) {
@@ -264,12 +269,10 @@ __aicore__ inline MegaMoeUnpermuteBufferConfig CreateTokenUnpermuteBuffers(const
         LocalTensor<float>(TPosition::VECCALC, dataResFp32Addr, dataResFp32BufBytes / sizeof(float));
     uint32_t tempAddr = dataResFp32Addr + dataResFp32BufBytes;
 
-    scratch.expertIds =
-        LocalTensor<int32_t>(TPosition::VECCALC, tempAddr, bufferConfig.topKWeightsBufferBytes / sizeof(int32_t));
-    tempAddr += bufferConfig.topKWeightsBufferBytes;
+    // Keep the original weight offset; its equally sized second half holds the IDs.
     scratch.topKWeightsTensor =
-        LocalTensor<float>(TPosition::VECCALC, tempAddr, bufferConfig.topKWeightsBufferBytes / sizeof(float));
-    tempAddr += bufferConfig.topKWeightsBufferBytes;
+        LocalTensor<float>(TPosition::VECCALC, tempAddr, 2U * bufferConfig.topKWeightsBufferBytes / sizeof(float));
+    tempAddr += 2U * bufferConfig.topKWeightsBufferBytes;
     if constexpr (Std::IsSame<TopkWeightsType, bfloat16_t>::value) {
         scratch.topKWeightsBf16Tensor = LocalTensor<bfloat16_t>(
             TPosition::VECCALC, tempAddr, bufferConfig.topKWeightsConversionBufferBytes / sizeof(bfloat16_t));
@@ -329,10 +332,11 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
     // A masked slot has no Combine writeback. Select the sparse accumulation
     // before queuing any dense reads or modifying the ping-pong event state.
     const bool oneBatch = range.count <= static_cast<uint32_t>(buffers.tokensPerBatch);
+    auto expertIds = scratch.ExpertIds(buffers);
     for (uint32_t batch = 0; batch < range.count; batch += buffers.tokensPerBatch) {
         const uint32_t count = Min(static_cast<uint32_t>(buffers.tokensPerBatch), range.count - batch);
         const uint32_t items = count * common.topK;
-        LoadUnpermuteIds(params, scratch.expertIds, uint64_t(range.start + batch) * common.topK, items);
+        LoadUnpermuteIds(params, expertIds, uint64_t(range.start + batch) * common.topK, items);
         // Both DMA reads share MTE2. The weight loader also orders the preceding IDs before scalar access.
         if (oneBatch) {
             LoadTokenUnpermuteWeights<float>(common, params, scratch, range.start, batch, count);
@@ -340,7 +344,7 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
             SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID1>();
         }
         for (uint32_t i = 0; i < items; ++i)
-            if (scratch.expertIds.GetValue(i) == -1) return false;
+            if (expertIds.GetValue(i) == -1) return false;
     }
     if constexpr (!HasSharedOutput) {
         const uint32_t tile = prefixBytes / ((common.topK + 1U) * common.tokenHiddenDim * sizeof(bfloat16_t));
