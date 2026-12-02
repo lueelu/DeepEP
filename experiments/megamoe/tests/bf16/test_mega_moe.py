@@ -377,6 +377,8 @@ def launch_options(args):
         argv.append("--bitwise")
     if args.tensor_hashes:
         argv.append("--tensor-hashes")
+    if args.check_forward_mask:
+        argv.append("--check-forward-mask")
     if args.save_topk_grad:
         argv.append("--save-topk-grad")
     if args.profile_forward_kernel:
