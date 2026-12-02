@@ -612,13 +612,15 @@ def suite_performance_summary(cases, args):
             f"{roofline[scope]['floor_ms']:.2f}" for scope in ("forward", "backward", "complete") if scope in roofline
         )
         overhead = roofline.get("complete", {}).get("overhead_ms")
+        latencies = "".join(
+            f"{perf[key]['median']:>9.2f}" if key in perf else f"{'--':>9}"
+            for key in ("forward_ms", "backward_ms", "complete_ms")
+        )
         rows.append(
             f"[SUMMARY] {record['id']:<14}"
             f"{config['seq']:>5}{config['hidden']:>6}{config['ffn']:>6}{config['topk']:>4}"
             f"{config['expert_per_rank'] * len(args.devices):>5}"
-            f"{perf['forward_ms']['median']:>9.2f}"
-            f"{perf['backward_ms']['median']:>9.2f}"
-            f"{perf['complete_ms']['median']:>9.2f}  "
+            f"{latencies}  "
             f"{speed_cell:<15} "
             f"{mfu_cell:<12}"
             f"{floor_cell:<20}" + (f"{overhead:>+12.2f}" if overhead is not None else f"{'--':>12}")
