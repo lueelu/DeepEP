@@ -280,6 +280,32 @@ __aicore__ inline MegaMoeUnpermuteBufferConfig CreateTokenUnpermuteBuffers(const
 }
 
 #if defined(__DAV_C310__)
+// Full routed rows are contiguous. A single DMA per tile can serve several tokens; the FP32 reduction
+// and BF16 rounding are identical to the chunked path. Input and output occupy disjoint UB regions.
+__aicore__ inline void UnpermuteRoutedTile(const WorkRange& range, uint32_t hidden, uint32_t topK, uint32_t capacity,
+                                           LocalTensor<float> weights, const GlobalTensor<bfloat16_t>& input,
+                                           GlobalTensor<bfloat16_t>& output)
+{
+    const uint32_t rowElements = topK * hidden;
+    LocalTensor<bfloat16_t> packed(TPosition::VECCALC, 0U, capacity * rowElements);
+    LocalTensor<bfloat16_t> reduced(TPosition::VECCALC, capacity * rowElements * sizeof(bfloat16_t), capacity * hidden);
+    auto* src = reinterpret_cast<__ubuf__ bfloat16_t*>(packed.GetPhyAddr());
+    auto* dst = reinterpret_cast<__ubuf__ bfloat16_t*>(reduced.GetPhyAddr());
+    auto* scales = reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr());
+    for (uint32_t begin = 0; begin < range.count; begin += capacity) {
+        const uint32_t count = Min(capacity, range.count - begin);
+        const uint64_t token = uint64_t(range.start) + begin;
+        DataCopy(packed, input[token * rowElements], count * rowElements);
+        SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID1>();
+        for (uint32_t i = 0; i < count; ++i)
+            WeightedUnpermuteVf<false>(src + i * rowElements, scales + (begin + i) * topK, topK, hidden,
+                                       dst + i * hidden);
+        SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID1>();
+        DataCopy(output[token * hidden], reduced, count * hidden);
+        SyncFuncStatic<HardEvent::MTE3_MTE2, SYNC_EVENT_ID1>();
+    }
+}
+
 // 仅复用host已经批准的dataRes/dataResFp32前缀，不侵占其后的top-k权重区。
 // 同一token的top-k结果在GM连续，以一次2D搬运收集；两个槽分别由MTE3归还。
 template <bool HasSharedOutput, uint32_t Gmm1TileM>
@@ -315,6 +341,14 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
         }
         for (uint32_t i = 0; i < items; ++i)
             if (scratch.expertIds.GetValue(i) == -1) return false;
+    }
+    if constexpr (!HasSharedOutput) {
+        const uint32_t tile = prefixBytes / ((common.topK + 1U) * common.tokenHiddenDim * sizeof(bfloat16_t));
+        if (oneBatch && (tile >= 2U || (tile == 1U && range.count == 1U))) {
+            UnpermuteRoutedTile(range, common.tokenHiddenDim, common.topK, Min(tile, range.count),
+                                scratch.topKWeightsTensor, input, output);
+            return true;
+        }
     }
     const uint32_t slotElements = rowsPerToken * chunk;
     LocalTensor<bfloat16_t> packed(TPosition::VECCALC, 0U, 2U * slotElements);
@@ -356,10 +390,11 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
                 }
                 SetFlag<HardEvent::MTE2_V>(event);
                 WaitFlag<HardEvent::MTE2_V>(event);
+                auto* tilePtr = reinterpret_cast<__ubuf__ bfloat16_t*>(tile.GetPhyAddr());
                 WeightedUnpermuteVf<HasSharedOutput>(
-                    reinterpret_cast<__ubuf__ bfloat16_t*>(tile.GetPhyAddr()),
+                    tilePtr,
                     reinterpret_cast<__ubuf__ float*>(scratch.topKWeightsTensor.GetPhyAddr()) + local * common.topK,
-                    common.topK, columns);
+                    common.topK, columns, tilePtr);
                 SetFlag<HardEvent::V_MTE3>(event);
                 WaitFlag<HardEvent::V_MTE3>(event);
                 DataCopy(output[token * common.tokenHiddenDim + channel], tile, columns);
