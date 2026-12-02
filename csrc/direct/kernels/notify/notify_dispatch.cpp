@@ -1,4 +1,5 @@
 #include <cstdint>
+#include "kernels/notify/notify_address_guard.h"
 
 #include "kernels/common/ub_workspace.h"
 #include "kernel_operator.h"
@@ -94,7 +95,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     GM_ADDR rank_prefix_matrix, GM_ADDR channel_prefix_matrix, GM_ADDR recv_channel_prefix_matrix,
     GM_ADDR num_recv_tokens,
     GM_ADDR num_recv_tokens_per_expert, GM_ADDR dispatch_plan, GM_ADDR send_head,
-    ascend_deepep::DispatchTilingData tiling, uint64_t ffts_addr)
+    ascend_deepep::DispatchTilingData tiling, uint64_t ffts_addr,
+    ascend_deepep::notify_check::Config checks)
 {
     aclshmemx_instance_ctx_set(tiling.instance_id);
     util_set_ffts_config(ffts_addr);
@@ -151,6 +153,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     is_token_in_rank_gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(is_token_in_rank));
 
     ascend_deepep::UbWorkspace resource;
+    ascend_deepep::notify_check::Guard check(checks,
+        reinterpret_cast<uint64_t>(resource.GetBufferByByte<uint8_t>(0).GetPhyAddr()), kNotifyDispatchUbBytes);
     AscendC::LocalTensor<int32_t> accumulator_ub = resource.template GetBufferByByte<int32_t>(0);
     AscendC::LocalTensor<int32_t> temporary_ub =
         resource.template GetBufferByByte<int32_t>(kMaxVectorTileElems * kNotifyInt32Bytes);
@@ -181,7 +185,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         for (int32_t token = token_begin; token < token_end; ++token) {
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
             AscendC::DataCopyExtParams route_load_params(1, static_cast<uint32_t>(world_size), 0, 0, 0);
-            AscendC::DataCopyPad(
+            check.CopyPad(DEEPEP_NOTIFY_SITE,
                 route_row_ub, is_token_in_rank_gm[token * world_size], route_load_params, route_pad_params);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
@@ -199,7 +203,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
     AscendC::DataCopyExtParams channel_count_store_params(
         1, static_cast<uint32_t>(rank_stride * kNotifyInt32Bytes), 0, 0, 0);
-    AscendC::DataCopyPad(channel_values_gm[core_idx * rank_stride], accumulator_ub, channel_count_store_params);
+    check.CopyPad(DEEPEP_NOTIFY_SITE, channel_values_gm[core_idx * rank_stride], accumulator_ub, channel_count_store_params);
     AscendC::SyncAll<true>();
 
     if (tiling.fused_layout_notify != 0) {
@@ -227,7 +231,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             // rank-vector DMA and round-trip event sequence per channel.
             const uint32_t bytes = static_cast<uint32_t>(channel_matrix_elems) * kNotifyInt32Bytes;
             AscendC::DataCopyExtParams copy(1, bytes, 0, 0, 0);
-            AscendC::DataCopyPad(temporary_ub, channel_values_gm, copy, int32_pad_params);
+            check.CopyPad(DEEPEP_NOTIFY_SITE, temporary_ub, channel_values_gm, copy, int32_pad_params);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             asc_vf_call<ascend_deepep::PrefixAndPublishChannelsVf>(
@@ -243,7 +247,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         for (int32_t channel = 0; channel < num_channels; ++channel) {
             AscendC::DataCopyExtParams prefix_copy_params(
                 1, static_cast<uint32_t>(rank_worker_elems * kNotifyInt32Bytes), 0, 0, 0);
-            AscendC::DataCopyPad(
+            check.CopyPad(DEEPEP_NOTIFY_SITE,
                 temporary_ub, channel_values_gm[channel * rank_stride + rank_begin], prefix_copy_params,
                 int32_pad_params);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
@@ -251,7 +255,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             AscendC::Add(accumulator_ub, accumulator_ub, temporary_ub, rank_worker_elems);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-            AscendC::DataCopyPad(
+            check.CopyPad(DEEPEP_NOTIFY_SITE,
                 channel_values_gm[channel * rank_stride + rank_begin], accumulator_ub, prefix_copy_params);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
@@ -272,10 +276,10 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         AscendC::DataCopyExtParams channel_output_store_params(
             1, static_cast<uint32_t>(num_channels * kNotifyInt32Bytes), 0, 0, 0);
-        AscendC::DataCopyPad(channel_prefix_gm[dst_rank * num_channels], accumulator_ub, channel_output_store_params);
+        check.CopyPad(DEEPEP_NOTIFY_SITE, channel_prefix_gm[dst_rank * num_channels], accumulator_ub, channel_output_store_params);
         AscendC::DataCopyExtParams published_channel_store_params(
             1, static_cast<uint32_t>(channel_stride * kNotifyInt32Bytes), 0, 0, 0);
-        AscendC::DataCopyPad(
+        check.CopyPad(DEEPEP_NOTIFY_SITE,
             published_channel_prefix_gm[dst_rank * channel_stride], accumulator_ub, published_channel_store_params);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
@@ -300,7 +304,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         if (logical_len > 0) {
             AscendC::DataCopyExtParams rank_publish_load_params(
                 1, static_cast<uint32_t>(logical_len * kNotifyInt32Bytes), 0, 0, 0);
-            AscendC::DataCopyPad(
+            check.CopyPad(DEEPEP_NOTIFY_SITE,
                 temporary_ub, local_rank_counts_gm[publish_rank_current], rank_publish_load_params, int32_pad_params);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
@@ -310,7 +314,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         }
         AscendC::DataCopyExtParams rank_publish_store_params(
             1, static_cast<uint32_t>(len * kNotifyInt32Bytes), 0, 0, 0);
-        AscendC::DataCopyPad(
+        check.CopyPad(DEEPEP_NOTIFY_SITE,
             local_shmem_gm[rank_counts_offset + publish_rank_current], temporary_ub, rank_publish_store_params);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
@@ -335,7 +339,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         if (logical_len > 0) {
             AscendC::DataCopyExtParams expert_publish_load_params(
                 1, static_cast<uint32_t>(logical_len * kNotifyInt32Bytes), 0, 0, 0);
-            AscendC::DataCopyPad(
+            check.CopyPad(DEEPEP_NOTIFY_SITE,
                 temporary_ub, local_expert_counts_gm[expert_current], expert_publish_load_params, int32_pad_params);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
@@ -345,7 +349,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         }
         AscendC::DataCopyExtParams expert_publish_store_params(
             1, static_cast<uint32_t>(len * kNotifyInt32Bytes), 0, 0, 0);
-        AscendC::DataCopyPad(
+        check.CopyPad(DEEPEP_NOTIFY_SITE,
             local_shmem_gm[expert_counts_offset + expert_current], temporary_ub, expert_publish_store_params);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
@@ -374,20 +378,20 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
              first += core_num * rows_per_owner) {
             const uint32_t end = NotifyIntMin(first + rows_per_owner, world_size);
             for (uint32_t source = first; source < end; ++source) {
-                auto* remote_base = static_cast<__gm__ int32_t*>(aclshmem_ptr(shmem_base, source));
+                auto* remote_base = static_cast<__gm__ int32_t*>(check.Remote(DEEPEP_NOTIFY_SITE, shmem_base, source));
                 AscendC::GlobalTensor<int32_t> remote;
                 remote.SetGlobalBuffer(remote_base);
-                AscendC::DataCopyPad(temporary_ub, remote[rank_counts_offset], ranks_copy, int32_pad_params);
+                check.CopyPad(DEEPEP_NOTIFY_SITE, temporary_ub, remote[rank_counts_offset], ranks_copy, int32_pad_params);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
-                AscendC::DataCopyPad(rank_prefix_gm[source * world_size], temporary_ub, ranks_copy);
+                check.CopyPad(DEEPEP_NOTIFY_SITE, rank_prefix_gm[source * world_size], temporary_ub, ranks_copy);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
-                AscendC::DataCopyPad(temporary_ub, remote[expert_counts_offset + rank * num_local_experts],
+                check.CopyPad(DEEPEP_NOTIFY_SITE, temporary_ub, remote[expert_counts_offset + rank * num_local_experts],
                     first_experts_copy, int32_pad_params);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
-                AscendC::DataCopyPad(channel_values_gm[source * expert_tile], temporary_ub, first_experts_copy);
+                check.CopyPad(DEEPEP_NOTIFY_SITE, channel_values_gm[source * expert_tile], temporary_ub, first_experts_copy);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
             }
@@ -401,12 +405,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                 // Keep the whole-matrix case as one contiguous DMA.
                 if (columns == uint32_t(world_size) && stride == columns) {
                     const AscendC::DataCopyExtParams copy(1, world_size * columns * kNotifyInt32Bytes, 0, 0, 0);
-                    AscendC::DataCopyPad(accumulator_ub, rank_prefix_gm, copy, int32_pad_params);
+                    check.CopyPad(DEEPEP_NOTIFY_SITE, accumulator_ub, rank_prefix_gm, copy, int32_pad_params);
                 } else {
                     const AscendC::DataCopyExtParams copy(
                         static_cast<uint16_t>(world_size), columns * kNotifyInt32Bytes,
                         (world_size - columns) * kNotifyInt32Bytes, 0, 0);
-                    AscendC::DataCopyPad(accumulator_ub, rank_prefix_gm[begin], copy, int32_pad_params);
+                    check.CopyPad(DEEPEP_NOTIFY_SITE, accumulator_ub, rank_prefix_gm[begin], copy, int32_pad_params);
                 }
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
@@ -426,14 +430,14 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                 AscendC::SyncAll<true>();
                 const AscendC::DataCopyExtParams copy(1, columns * kNotifyInt32Bytes, 0, 0, 0);
                 for (uint32_t source = core_idx; source < uint32_t(world_size); source += core_num) {
-                    auto* remote_base = static_cast<__gm__ int32_t*>(aclshmem_ptr(shmem_base, source));
+                    auto* remote_base = static_cast<__gm__ int32_t*>(check.Remote(DEEPEP_NOTIFY_SITE, shmem_base, source));
                     AscendC::GlobalTensor<int32_t> remote;
                     remote.SetGlobalBuffer(remote_base);
-                    AscendC::DataCopyPad(temporary_ub,
+                    check.CopyPad(DEEPEP_NOTIFY_SITE, temporary_ub,
                         remote[expert_counts_offset + rank * num_local_experts + begin], copy, int32_pad_params);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
-                    AscendC::DataCopyPad(channel_values_gm[source * expert_tile], temporary_ub, copy);
+                    check.CopyPad(DEEPEP_NOTIFY_SITE, channel_values_gm[source * expert_tile], temporary_ub, copy);
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
                 }
@@ -441,7 +445,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             }
             if (core_idx == 0) {
                 const AscendC::DataCopyExtParams copy(1, world_size * expert_tile * kNotifyInt32Bytes, 0, 0, 0);
-                AscendC::DataCopyPad(temporary_ub, channel_values_gm, copy, int32_pad_params);
+                check.CopyPad(DEEPEP_NOTIFY_SITE, temporary_ub, channel_values_gm, copy, int32_pad_params);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
                 asc_vf_call<ReduceNotifyExpertsVf>(dim3(128),
@@ -460,12 +464,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                 rank_begin < world_size ? NotifyIntMin(rank_worker_elems, world_size - rank_begin) : 0;
 
             for (int32_t source_rank = 0; source_rank < world_size; ++source_rank) {
-                __gm__ int32_t* remote_shmem_base = static_cast<__gm__ int32_t*>(aclshmem_ptr(shmem_base, source_rank));
+                __gm__ int32_t* remote_shmem_base = static_cast<__gm__ int32_t*>(check.Remote(DEEPEP_NOTIFY_SITE, shmem_base, source_rank));
                 AscendC::GlobalTensor<int32_t> remote_shmem_gm;
                 remote_shmem_gm.SetGlobalBuffer(remote_shmem_base);
                 AscendC::DataCopyExtParams rank_prefix_load_params(
                     1, static_cast<uint32_t>(rank_worker_elems * kNotifyInt32Bytes), 0, 0, 0);
-                AscendC::DataCopyPad(
+                check.CopyPad(DEEPEP_NOTIFY_SITE,
                     temporary_ub, remote_shmem_gm[rank_counts_offset + rank_begin], rank_prefix_load_params,
                     int32_pad_params);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
@@ -476,9 +480,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
                     AscendC::DataCopyExtParams rank_prefix_store_params(
                         1, static_cast<uint32_t>(logical_len * kNotifyInt32Bytes), 0, 0, 0);
-                    AscendC::DataCopyPad(
+                    check.CopyPad(DEEPEP_NOTIFY_SITE,
                         rank_prefix_gm[source_rank * world_size + rank_begin], accumulator_ub, rank_prefix_store_params);
-                    AscendC::DataCopyPad(
+                    check.CopyPad(DEEPEP_NOTIFY_SITE,
                         published_rank_prefix_gm[source_rank * world_size + rank_begin], accumulator_ub,
                         rank_prefix_store_params);
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
@@ -508,12 +512,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
                 if (logical_len > 0) {
-                    __gm__ int32_t* remote_shmem_base = static_cast<__gm__ int32_t*>(aclshmem_ptr(shmem_base, source_rank));
+                    __gm__ int32_t* remote_shmem_base = static_cast<__gm__ int32_t*>(check.Remote(DEEPEP_NOTIFY_SITE, shmem_base, source_rank));
                     AscendC::GlobalTensor<int32_t> remote_shmem_gm;
                     remote_shmem_gm.SetGlobalBuffer(remote_shmem_base);
                     AscendC::DataCopyExtParams expert_reduce_load_params(
                         1, static_cast<uint32_t>(logical_len * kNotifyInt32Bytes), 0, 0, 0);
-                    AscendC::DataCopyPad(
+                    check.CopyPad(DEEPEP_NOTIFY_SITE,
                         temporary_ub, remote_shmem_gm[expert_counts_offset + global_expert_begin + local_expert_current],
                         expert_reduce_load_params, int32_pad_params);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
@@ -525,7 +529,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
             AscendC::DataCopyExtParams expert_reduce_store_params(
                 1, static_cast<uint32_t>(len * kNotifyInt32Bytes), 0, 0, 0);
-            AscendC::DataCopyPad(recv_expert_counts_gm[local_expert_current], accumulator_ub, expert_reduce_store_params);
+            check.CopyPad(DEEPEP_NOTIFY_SITE, recv_expert_counts_gm[local_expert_current], accumulator_ub, expert_reduce_store_params);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
             local_expert_current += len;
@@ -552,7 +556,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID6);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID6);
             AscendC::DataCopyExtParams copy(1, length * kNotifyInt32Bytes, 0, 0, 0);
-            AscendC::DataCopyPad(host_counts_gm[offset], packed_ub, copy);
+            check.CopyPad(DEEPEP_NOTIFY_SITE, host_counts_gm[offset], packed_ub, copy);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID6);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID6);
             offset += length;
@@ -574,14 +578,14 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         symmetric_buffer + tiling.notify_workspace_offset,
         recv_channel_prefix_matrix, published_channel_prefix_offset,
         rank, world_size, num_channels, channel_stride, core_idx, core_num,
-        temporary_ub, accumulator_ub);
+        temporary_ub, accumulator_ub, check);
 
     if (core_idx == 0) {
         accumulator_ub.SetValue(0, rank_prefix_gm.GetValue((world_size - 1) * world_size + rank));
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         AscendC::DataCopyExtParams recv_tokens_store_params(1, static_cast<uint32_t>(kNotifyInt32Bytes), 0, 0, 0);
-        AscendC::DataCopyPad(recv_tokens_gm[0], accumulator_ub, recv_tokens_store_params);
+        check.CopyPad(DEEPEP_NOTIFY_SITE, recv_tokens_gm[0], accumulator_ub, recv_tokens_store_params);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
     }
@@ -606,7 +610,60 @@ extern "C" ASCEND_DEEPEP_EXPORT void notify_dispatch_plan_kernel_do(
     notify_dispatch_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kNotifyDispatchUbBytes), stream>>>(
         num_tokens_per_rank, num_tokens_per_expert, is_token_in_rank, symmetric_buffer, rank_prefix_matrix,
         channel_prefix_matrix, recv_channel_prefix_matrix, num_recv_tokens, num_recv_tokens_per_expert,
-        dispatch_plan, send_head, *td, ffts_addr);
+        dispatch_plan, send_head, *td, ffts_addr, {});
+}
+
+extern "C" ASCEND_DEEPEP_EXPORT void notify_dispatch_checked_kernel_do(
+    uint32_t block_dim, void* stream, uint8_t* num_tokens_per_rank, uint8_t* num_tokens_per_expert,
+    uint8_t* is_token_in_rank, uint8_t* symmetric_buffer, uint8_t* rank_prefix_matrix, uint8_t* channel_prefix_matrix,
+    uint8_t* recv_channel_prefix_matrix, uint8_t* num_recv_tokens, uint8_t* num_recv_tokens_per_expert,
+    uint8_t* dispatch_plan, uint8_t* send_head, uint8_t* tiling_host, uint64_t ffts_addr, const void* checks_host)
+{
+    auto* td = reinterpret_cast<ascend_deepep::DispatchTilingData*>(tiling_host);
+    notify_dispatch_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kNotifyDispatchUbBytes), stream>>>(
+        num_tokens_per_rank, num_tokens_per_expert, is_token_in_rank, symmetric_buffer, rank_prefix_matrix,
+        channel_prefix_matrix, recv_channel_prefix_matrix, num_recv_tokens, num_recv_tokens_per_expert,
+        dispatch_plan, send_head, *td, ffts_addr, *static_cast<const ascend_deepep::notify_check::Config*>(checks_host));
+}
+
+// Explicit diagnostic test entry only; never called by a Buffer operation.
+// Both GM allocations and the UB tile hold 128 bytes. Modes 1/2 shrink ONLY
+// the guard's GM/UB capacity to 96 bytes, rejecting a valid 128-byte copy
+// before MTE is issued. One AIV owns the tile/output; no SHMEM or collective.
+extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void notify_address_check_test_kernel(
+    GM_ADDR input, GM_ADDR output, uint32_t mode)
+{
+    if ASCEND_IS_AIC { return; }
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> buffer;
+    pipe.InitBuffer(buffer, 128);
+    auto tile = buffer.Get<uint8_t>();
+    AscendC::GlobalTensor<uint8_t> source, target;
+    source.SetGlobalBuffer(input, 128);
+    target.SetGlobalBuffer(output, 128);
+    ascend_deepep::notify_check::Config config{};
+    config.enabled = 1;
+    config.world = 1;
+    config.call = 1;
+    config.regions[ascend_deepep::notify_check::RankCounts] = {
+        reinterpret_cast<uint64_t>(input), mode == 1 ? 96ULL : 128ULL};
+    config.regions[ascend_deepep::notify_check::RankPrefix] = {reinterpret_cast<uint64_t>(output), 128};
+    ascend_deepep::notify_check::Guard check(
+        config, reinterpret_cast<uint64_t>(tile.GetPhyAddr()), mode == 2 ? 96 : 128);
+    AscendC::DataCopyExtParams copy(1, 128, 0, 0, 0);
+    AscendC::DataCopyPadExtParams<uint8_t> pad(false, 0, 0, 0);
+    check.CopyPad(DEEPEP_NOTIFY_SITE, tile, source, copy, pad);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+    check.CopyPad(DEEPEP_NOTIFY_SITE, target, tile, copy);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+}
+
+extern "C" ASCEND_DEEPEP_EXPORT void notify_address_check_test_kernel_do(
+    void* stream, uint8_t* input, uint8_t* output, uint32_t mode)
+{
+    notify_address_check_test_kernel<<<1, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(128), stream>>>(input, output, mode);
 }
 
 extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void cached_notify_dispatch_kernel(
