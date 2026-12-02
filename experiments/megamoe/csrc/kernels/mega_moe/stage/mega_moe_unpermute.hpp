@@ -31,6 +31,8 @@ struct TokenUnpermuteConfig {
 };
 
 struct TokenUnpermuteScratch {
+    uint32_t sourceRowStride;
+    uint32_t firstColumn;
 #ifdef DEEPEP_MEGAMOE_ROCE
     static constexpr uint32_t outputJobs = 2U * BF16_DECODE_AICS - HIERARCHICAL_COMBINE_QPS;
     static constexpr uint32_t maxRows = (BF16_DECODE_MAX_TOKENS + outputJobs - 1U) / outputJobs;
@@ -87,7 +89,7 @@ __aicore__ inline void LoadMoeExpertInput(const TokenUnpermuteConfig& context, c
 {
     WaitFlag<HardEvent::V_MTE2>(event);
     if constexpr (CombineMode == COMBINE_NO_QUANT) {
-        DataCopy(dataInBf16, expandedX[expertInputIndex * common.tokenHiddenDim], common.tokenHiddenDim);
+        DataCopy(dataInBf16, expandedX[expertInputIndex * scratch.sourceRowStride], common.tokenHiddenDim);
         SetFlag<HardEvent::MTE2_V>(event);
         WaitFlag<HardEvent::MTE2_V>(event);
         Cast(dataInFp32, dataInBf16, RoundMode::CAST_NONE, common.tokenHiddenDim);
@@ -272,11 +274,12 @@ __aicore__ inline void AccumulateSharedExpertForToken(const MoeStageCommonConfig
         tokenGroupIndex);
     const auto sharedPolicy = SelectSharedExpertPolicy(params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4,
                                                        common.sharedExpertNum, common.tokenNum);
-    uint32_t gmm2NTilesPerGroup = Ops::Base::CeilDiv(common.tokenHiddenDim, sharedPolicy.gmm2TileN);
+    uint32_t gmm2NTilesPerGroup = Ops::Base::CeilDiv(scratch.sourceRowStride, sharedPolicy.gmm2TileN);
     WaitUntilGmFlagEquals(counterAddr, static_cast<int32_t>(gmm2NTilesPerGroup));
 
     GlobalTensor<bfloat16_t> sharedResult;
-    sharedResult.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.workspaceInfo.sharedExpertResultPtr));
+    sharedResult.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.workspaceInfo.sharedExpertResultPtr) +
+                                 scratch.firstColumn);
     int32_t accumulationItemIdx = localIdx * static_cast<int32_t>(common.topK + common.sharedExpertNum) +
                                   static_cast<int32_t>(common.topK + sharedExpertIdx);
     int32_t inputBufferIdx = accumulationItemIdx % bufferConfig.inputBufferCount;
@@ -287,7 +290,7 @@ __aicore__ inline void AccumulateSharedExpertForToken(const MoeStageCommonConfig
     WaitFlag<HardEvent::V_MTE2>(event);
     DataCopy(
         dataInBf16,
-        sharedResult[(static_cast<uint64_t>(sharedExpertIdx) * common.tokenNum + tokenIdx) * common.tokenHiddenDim],
+        sharedResult[(static_cast<uint64_t>(sharedExpertIdx) * common.tokenNum + tokenIdx) * scratch.sourceRowStride],
         common.tokenHiddenDim);
     SetFlag<HardEvent::MTE2_V>(event);
     WaitFlag<HardEvent::MTE2_V>(event);
@@ -442,14 +445,37 @@ __aicore__ inline MegaMoeUnpermuteBufferConfig CreateTokenUnpermuteBuffers(const
 
 // 原型：MegaMoe::Unpermute。执行当前 token 分区的完整 Unpermute 流水。
 template <uint8_t CombineMode, typename TopkWeightsType, bool TopkWeightsPrefetch, uint32_t Gmm1TileM>
-__aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common,
+__aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, const MoeStageCommonConfig& geometry,
                                        const Params& params, TokenUnpermuteScratch& scratch,
-                                       const MegaMoeUnpermuteBufferConfig& bufferConfig)
+                                       const MegaMoeUnpermuteBufferConfig& jobBufferConfig)
 {
     if constexpr (g_coreType == AIC) {
         return;
     }
+    auto common = geometry;
+    auto bufferConfig = jobBufferConfig;
+    scratch.sourceRowStride = geometry.tokenHiddenDim;
+    scratch.firstColumn = 0U;
     WorkRange tokenRange = TilingByJobContext(common.tokenNum, context.job.jobIndex, context.job.totalJobs, 1U);
+#ifndef DEEPEP_MEGAMOE_ROCE
+    // A single decode token otherwise leaves all but one output AIV idle.
+    // Each participating AIV owns disjoint, vector-aligned output columns.
+    constexpr uint32_t columnJobs = 8U;
+    if constexpr (CombineMode == COMBINE_NO_QUANT) {
+        if (common.tokenNum == 1U && context.job.totalJobs >= columnJobs &&
+            geometry.tokenHiddenDim % (128U * columnJobs) == 0U) {
+            if (context.job.jobIndex >= columnJobs) return;
+            tokenRange = {0U, 1U};
+            common.tokenHiddenDim = geometry.tokenHiddenDim / columnJobs;
+            scratch.firstColumn = context.job.jobIndex * common.tokenHiddenDim;
+            // All eight use the existing one-token configuration in their own UB.
+            auto oneToken = context;
+            oneToken.job.jobIndex = 0U;
+            bufferConfig =
+                CreateTokenUnpermuteBuffers<TopkWeightsType, CombineMode>(oneToken, geometry.tokenHiddenDim, scratch);
+        }
+    }
+#endif
     if (tokenRange.count == 0U) {
         return;
     }
@@ -495,9 +521,10 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
     int32_t jobLen = static_cast<int32_t>(tokenRange.count);
     int32_t jobOffset = static_cast<int32_t>(tokenRange.start);
     GlobalTensor<bfloat16_t> expandedX;
-    expandedX.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
+    expandedX.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr) +
+                              scratch.firstColumn);
     GlobalTensor<bfloat16_t> output;
-    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr) + scratch.firstColumn);
 
     constexpr TEventID outputBufferEvent = EVENT_ID0;
     SetFlag<HardEvent::MTE3_V>(outputBufferEvent);
