@@ -22,7 +22,7 @@ def test_qmma_plan_and_replay(tmp_path):
     from .run import main
 
     base = ["accuracy", "--operator", "quant_matmul_alltoall", "--dry-run", "--output", str(tmp_path)]
-    assert main([*base, "--run-id", "full", "--ep-size", "4"]) == 0
+    assert main([*base, "--run-id", "full", "--suite", "qmma", "--ep-size", "4"]) == 0
     manifest = tmp_path / "full" / "cases.json"
     cases = load_cases(manifest)
     assert len(cases) == 50
@@ -127,14 +127,14 @@ set(DEEPEP_SHMEM_HNS_1825_PI_ON_CHIP {doorbell_mode})
 function(add_sources flags)
     foreach(required IN ITEMS
             -DCATCCOS_SHMEM_WITH_QP=1
-            -DCATCCOS_HIERARCHICAL_GROUP_SIZE={group_size or '16'}
+            -DCATCCOS_HIERARCHICAL_GROUP_SIZE={group_size or "16"}
             -DACLSHMEMI_RDMA_K_BACKEND_HNS_1825=1
             -DACLSHMEMI_HNS_1825_PI_ON_CHIP={doorbell_mode})
         if(NOT required IN_LIST COMPILE_OPTIONS)
             message(FATAL_ERROR "Missing SDK compile option: ${{required}}")
         endif()
     endforeach()
-    if({timer or 'OFF'})
+    if({timer or "OFF"})
         if(NOT "-DENABLE_TIMER" IN_LIST COMPILE_OPTIONS)
             message(FATAL_ERROR "Missing QMMA timer instrumentation")
         endif()
@@ -142,7 +142,7 @@ function(add_sources flags)
         message(FATAL_ERROR "QMMA timer enabled in an OFF build")
     endif()
 endfunction()
-include("{(COMPONENT / 'csrc/quant_matmul_alltoall/ascend950/CMakeLists.txt').as_posix()}")
+include("{(COMPONENT / "csrc/quant_matmul_alltoall/ascend950/CMakeLists.txt").as_posix()}")
 """,
         encoding="utf-8",
     )
@@ -165,13 +165,15 @@ def test_qmma_rejects_invalid_build_group_size(tmp_path, group_size):
         f"""cmake_minimum_required(VERSION 3.19)
 function(add_sources flags)
 endfunction()
-include("{(COMPONENT / 'csrc/quant_matmul_alltoall/ascend950/CMakeLists.txt').as_posix()}")
+include("{(COMPONENT / "csrc/quant_matmul_alltoall/ascend950/CMakeLists.txt").as_posix()}")
 """,
         encoding="utf-8",
     )
     result = subprocess.run(
         [cmake, f"-DCATCCOS_HIERARCHICAL_GROUP_SIZE={group_size}", "-P", str(script)],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert result.returncode != 0
     assert "CATCCOS_HIERARCHICAL_GROUP_SIZE must be in [1, 32]" in result.stdout + result.stderr

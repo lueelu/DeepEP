@@ -239,6 +239,8 @@ def run_qmma(args, case, package, torch, dist, torch_npu):
     try:
         torch_npu.npu.set_device(local_rank)
         report["environment"] = environment(torch, torch_npu, package)
+        # 两种握手方式:设置了环境变量 QMMA_DIRECT_SHMEM(值为 "ip:port")时直接用它握手,
+        # 不需要 torch.distributed;否则建立 HCCL 进程组,由 init_qmma_group 借它广播 unique ID。
         direct_bootstrap = os.environ.get("QMMA_DIRECT_SHMEM", "")
         report["direct_shmem_bootstrap"] = direct_bootstrap or None
         if direct_bootstrap:
@@ -256,6 +258,7 @@ def run_qmma(args, case, package, torch, dist, torch_npu):
                 local_rank=local_rank,
                 heap_size=heap_size,
             )
+        # 生成输入与标准答案,然后调用算子(测试里 comm_interval 用默认值 0,即自动)。
         inputs, reference = make_qmma_inputs(torch, case, f"npu:{local_rank}", rank, block_rows=args.golden_block_rows)
         result = package.quant_matmul_alltoall(*inputs, format=case.format)
         accuracy = {"passed": True, "backend": "structured-cpu", "comparison": "exact-bf16"}
@@ -274,7 +277,7 @@ def run_qmma(args, case, package, torch, dist, torch_npu):
             passed = torch.tensor([int(accuracy["passed"])], dtype=torch.int32, device=f"npu:{local_rank}")
             dist.all_reduce(passed, op=dist.ReduceOp.MIN)
             all_ranks_passed = bool(passed.item())
-        # Destruction synchronizes all SHMEM ranks before freeing the symmetric output.
+        # 销毁通信域(集合操作,所有 rank 都要调),然后销毁进程组。
         package.destroy_qmma_group()
         if not direct_bootstrap:
             dist.destroy_process_group()

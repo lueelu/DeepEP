@@ -29,6 +29,7 @@ class UdmaConfig:
     members: tuple = ()
 
 
+# QMMA 通信域的配置快照。init_qmma_group 成功后创建一份,之后每次调用算子都会读取它。
 class QmmaConfig:
     """Process-local QMMA domain; the device kernel and tiling stay in CatCCOS."""
 
@@ -239,6 +240,9 @@ def udma_group(**kwargs) -> Iterator[UdmaConfig]:
                 destroy_udma_group()
 
 
+# 决定"控制面"张量(用来广播 unique ID 和状态标志)放在哪个设备上:
+#   HCCL 进程组:用 NPU(广播走 NPU 之间的 HCCL 通信);
+#   Gloo 进程组:用 CPU(Gloo 是 CPU 上的通信后端)。
 def _qmma_control_device(group, default_device):
     backend = str(torch.distributed.get_backend(group)).lower()
     if backend == "hccl":
@@ -265,7 +269,28 @@ def init_qmma_group(
     lanes: int = 1,
     heap_size: int = 1 << 30,
 ) -> QmmaConfig:
-    """Create the CatCCOS QMMA SHMEM domain collectively on its EP ranks."""
+    """初始化 QMMA 的通信域。这是集合操作,所有 rank 都要按相同的顺序调用。
+
+    两种握手方式(二选一):
+      1. 传 group(推荐):借用一个已初始化的 torch.distributed 进程组(HCCL 或 Gloo)。
+         rank 0 生成 SHMEM unique ID("入场暗号"),通过 broadcast 广播给所有 rank,
+         大家用同一个暗号加入同一个通信域。此时 rank / world_size 自动从 group 读取。
+      2. 不传 group:手动给出 rank、world_size 和 init_method("ip:port" 形式的握手地址)。
+         rank 0 在这个地址上监听,其他 rank 连上来交换握手信息。
+
+    参数:
+        group:        torch.distributed 的进程组;不能与 rank / world_size / init_method 同时给。
+        rank:         本 rank 在通信域里的编号(不传 group 时必填)。
+        world_size:   通信域的 rank 总数,范围 2~32(不传 group 时必填)。
+        local_rank:   本进程使用的 NPU 编号;默认取当前已绑定的 NPU(group 模式)或 rank。
+        init_method:  "ip:port" 握手地址(不传 group 时必填)。
+        lanes:        每对 rank 之间的队列对(QP)个数,范围 1~4。
+        heap_size:    对称堆大小(字节),默认 1 GiB。必须不小于算子形状所需的对称内存;
+                      测试框架用 qmma_cases.required_symmetric_bytes 按形状计算。
+
+    返回:
+        QmmaConfig:初始化后的配置(rank / world_size / lanes / heap_size)。
+    """
     global _qmma_anchor, _qmma_config
     if _qmma_config is not None:
         raise RuntimeError("QMMA group is already initialized")
@@ -306,6 +331,7 @@ def init_qmma_group(
     core = _require_qmma_native_core()
     native = torch.ops.deep_ep_ep_gmm_fused
     if group is not None:
+        # ---- 用进程组广播 unique ID ----
         control_device = _qmma_control_device(group, f"npu:{local_rank}")
         uid_size = native._qmma_unique_id_size()
         members = tuple(torch.distributed.get_process_group_ranks(group))
@@ -317,6 +343,7 @@ def init_qmma_group(
                 uid.copy_(torch.tensor(native._qmma_unique_id(), dtype=torch.int32, device=control_device))
             except Exception:
                 status.zero_()
+        # 先广播状态,再广播暗号:这样 root 失败时所有 rank 都能一起报错,而不是各自挂起等待。
         torch.distributed.broadcast(status, src=root, group=group)
         if not bool(status.item()):
             raise RuntimeError("QMMA root failed to create the SHMEM unique ID")
@@ -324,6 +351,7 @@ def init_qmma_group(
         unique_id = uid.cpu().tolist()
         anchor = torch.empty(0, dtype=torch.uint8, device=device)
     else:
+        # 手动模式不用 unique ID,由 C++ 按 "ip:port" 握手。
         unique_id = []
     if len(init_method.encode("utf-8")) >= 256:
         raise ValueError("init_method is too long")
@@ -331,6 +359,7 @@ def init_qmma_group(
         raise RuntimeError("A SHMEM runtime already exists in this process")
     torch_npu.npu.synchronize()
     try:
+        # 调用 C++ 的 _initialize_qmma(对应 QmmaRuntime::Initialize),真正建立通信域。
         native._initialize_qmma(anchor, rank, world_size, lanes, heap_size, init_method, unique_id)
     except Exception:
         try:
@@ -338,13 +367,17 @@ def init_qmma_group(
         except Exception:
             pass
         raise
+    # 记住锚点和配置,供之后的算子调用和 destroy 使用。
     _qmma_anchor = anchor
     _qmma_config = QmmaConfig(rank, world_size, lanes, heap_size)
     return _qmma_config
 
 
 def destroy_qmma_group() -> None:
-    """Collectively release the QMMA SHMEM domain."""
+    """
+    中文说明:销毁 QMMA 通信域。这是集合操作,所有 rank 都要调用。对应 C++ 的 QmmaRuntime::Destroy:
+    先等算子用过的流跑完,做一次全体 barrier,再释放对称内存并结束 SHMEM 运行时。
+    """
     global _qmma_anchor, _qmma_config
     if _qmma_config is None:
         return

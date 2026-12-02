@@ -225,7 +225,7 @@ QMMA 的 [50 个单卡形状](framework/qmma_cases.py)使用同一套 manifest�
 
 ```bash
 # 只生成用例、manifest 和执行计划，无需 NPU
-python -m experiments.ep_gmm_fused.tests.run accuracy --suite qmma --operator quant_matmul_alltoall --dry-run
+python -m experiments.ep_gmm_fused.tests.run accuracy --suite qmma --operator quant_matmul_alltoall --ep-size 8 --dry-run
 # 在单节点 8 卡 Ascend950 上执行全部 50 条
 python -m experiments.ep_gmm_fused.tests.run accuracy --suite qmma --operator quant_matmul_alltoall --ep-size 8
 # 单跑 EP8、BF16、M=17（默认 seed）
@@ -238,7 +238,7 @@ python -m experiments.ep_gmm_fused.tests.run accuracy --suite qmma --operator qu
 启动命令仍使用 torchrun，QMMA worker 不再创建 HCCL 进程组；各 rank 独立判定精度，
 销毁 QMMA 组时执行跨 rank 同步，最终报告仍要求所有 rank 通过。
 
-默认 EP8，可选 EP2/4/8/16/32。EP2/4/8/16 可在单节点执行，也支持双节点 2×2、2×4、2×8；
+使用 `--suite qmma` 生成用例时，须显式指定 `--ep-size`，可选 2/4/8/16/32。EP2/4/8/16 可在单节点执行，也支持双节点 2×2、2×4、2×8；
 EP32 使用双节点 2×16。EP 必须等于 `nnodes × nproc-per-node`。
 可用 `--category qmma_mxfp8`、`qmma_mxfp4`、`qmma_bf16_k3328`、
 `qmma_bf16_large_m` 或 `qmma_bf16_small_m` 选择形状组。case ID 根据格式与形状命名；用

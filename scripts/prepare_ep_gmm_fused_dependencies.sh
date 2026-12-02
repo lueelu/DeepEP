@@ -90,27 +90,8 @@ else
         echo "error: SHMEM source changed during the build; SDK identity was not recorded" >&2
         exit 1
     fi
-    PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}" "${PYTHON}" - \
-        "${SDK_DIR}" "${SHMEM_COMMIT}" "${SHMEM_DIR}" "${REPO_ROOT}/dependencies.lock.json" <<'PY'
-import json
-from pathlib import Path
-import sys
-
-from build_shmem import cann_version, rdma_build_mode
-from record_shmem_sdk import record
-
-sdk, revision, source, lock_path = sys.argv[1:]
-lock = json.loads(Path(lock_path).read_text())
-version = cann_version(lock["cann_version"])
-record(sdk, revision, build_info={
-    "cann_version": version["Version"],
-    "cann_timestamp": version.get("timestamp", "unknown"),
-    "target": lock["target"],
-    "source_patches": [],
-    "rdma_backend": "HNS_1825",
-    "hns_1825_pi_on_chip": rdma_build_mode(Path(source)),
-})
-PY
+    "${PYTHON}" "${SCRIPT_DIR}/record_shmem_sdk.py" --sdk "${SDK_DIR}" \
+        --revision "${SHMEM_COMMIT}" --build-source "${SHMEM_DIR}"
     "${PYTHON}" "${SCRIPT_DIR}/record_shmem_sdk.py" --sdk "${SDK_DIR}" --check
 fi
 

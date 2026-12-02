@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 from .framework.cases import generate, load_cases, save_cases
-from .framework.qmma_cases import QMMA, QMMA_EP_SIZES, validate_qmma_topology
+from .framework.qmma_cases import QMMA, validate_qmma_topology
 from .performance.metrics import summarize
 
 
@@ -136,10 +136,12 @@ def report_run(root, baseline=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("accuracy", "bench", "profile", "report"))
-    parser.add_argument("--suite", choices=("smoke", "model", "generalization", "all", "nightly", "qmma"))
+    parser.add_argument(
+        "--suite", choices=("smoke", "model", "generalization", "all", "nightly", "qmma"), default="smoke"
+    )
     parser.add_argument("--cases", help="saved schema_version=1 case manifest (exact replay)")
     parser.add_argument("--case-id")
-    parser.add_argument("--ep-size", type=int, choices=(1, *QMMA_EP_SIZES))
+    parser.add_argument("--ep-size", type=int, choices=(1, 2, 4, 8, 16, 32))
     parser.add_argument("--operator", choices=("alltoallv_gmm", "gmm_alltoallv", "composition", QMMA))
     parser.add_argument("--category", action="append", help="include category; repeat to select several")
     parser.add_argument("--exclude-category", action="append", default=[])
@@ -168,7 +170,6 @@ def main(argv=None):
     parser.add_argument("--master-addr", default="127.0.0.1")
     parser.add_argument("--master-port", type=int, default=29500)
     args = parser.parse_args(argv)
-    args.suite = args.suite or ("qmma" if args.operator == QMMA else "smoke")
     if args.mode == "bench":
         if args.pipes:
             parser.error("bench uses msprof op_summary; pipe selection is only supported by profile")
@@ -191,10 +192,7 @@ def main(argv=None):
     if args.cases:
         cases = load_cases(args.cases)
     elif args.suite == "qmma":
-        ep_size = 8 if args.ep_size is None else args.ep_size
-        if ep_size not in QMMA_EP_SIZES:
-            parser.error(f"QMMA requires EP in {QMMA_EP_SIZES}")
-        cases = generate("qmma", args.seed, qmma_ep_size=ep_size)
+        cases = generate("qmma", args.seed, qmma_ep_size=args.ep_size)
     else:
         cases = generate(args.suite, args.seed)
     from .framework.catalog import category, counts

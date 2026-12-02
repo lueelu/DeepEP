@@ -76,7 +76,13 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--revision", help="SDK provider's source revision attestation")
     mode.add_argument("--check", action="store_true", help="verify an existing SDK identity without modifying it")
-    parser.add_argument(
+    metadata = parser.add_mutually_exclusive_group()
+    metadata.add_argument(
+        "--build-source",
+        type=Path,
+        help="Read native build metadata from this SHMEM checkout after compilation",
+    )
+    metadata.add_argument(
         "--hns-1825-pi-on-chip",
         type=int,
         choices=(0, 1),
@@ -88,4 +94,19 @@ if __name__ == "__main__":
         if args.hns_1825_pi_on_chip is not None
         else None
     )
+    if args.build_source is not None:
+        if args.check:
+            parser.error("--build-source requires --revision")
+        from build_shmem import cann_version, rdma_build_mode, source_patches
+
+        lock = json.loads((Path(__file__).resolve().parents[1] / "dependencies.lock.json").read_text(encoding="utf-8"))
+        version = cann_version(lock["cann_version"])
+        build_info = {
+            "cann_version": version["Version"],
+            "cann_timestamp": version.get("timestamp", "unknown"),
+            "target": lock["target"],
+            "source_patches": source_patches(args.build_source),
+            "rdma_backend": "HNS_1825",
+            "hns_1825_pi_on_chip": rdma_build_mode(args.build_source),
+        }
     print(check(args.sdk) if args.check else record(args.sdk, args.revision, build_info=build_info))
