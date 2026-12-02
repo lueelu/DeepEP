@@ -32,7 +32,7 @@ def parser():
     result.add_argument("--perf-tail", type=int, default=50, help="Number of final in-graph Combine calls to summarize")
     result.add_argument("--timer", choices=["profiler"], default="profiler", help=argparse.SUPPRESS)
     result.add_argument("--clock-lead-us", type=int, default=200000)
-    result.add_argument("--clock-interval-us", type=int, default=1000)
+    result.add_argument("--clock-interval-us", type=int, default=5000)
     result.add_argument("--route", choices=["normal", "rank-hot"], default="normal",
                         help="rank-hot concentrates routes on the first K experts to exercise row tiling")
     result.add_argument("--exact-rows", action="store_true",

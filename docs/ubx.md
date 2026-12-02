@@ -162,7 +162,7 @@ python -m torch.distributed.run --nnodes=2 --nproc-per-node=16 \
 
 性能阶段默认不刷 L2，不开启 SuperKernel。预热 5 轮后，将 100 组设备时钟等待与 Combine
 录入同一张测量图。所有 rank 完成前序工作并汇合后，装入各自校准过的 deadline 表，
-整图 replay 一次，轮间默认间隔 1,000 µs。用例检查各 rank 的等待记录及跨 rank 放行裕量。
+整图 replay 一次，轮间默认间隔 5,000 µs。用例检查各 rank 的等待记录及跨 rank 放行裕量。
 默认 profiler 按顺序校验时钟与 Combine 一一对应，只取 `combine_put_jit` 的设备执行时间。
 先计算每轮所有 rank 的算术平均，再对最后 50 轮取均值（默认第 51–100 轮）。
 rank 0 写入 `summary.csv` 和 `bs-B-rank-mean.json`，后者保留全部逐轮均值和每个 rank
