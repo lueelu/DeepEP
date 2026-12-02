@@ -38,7 +38,11 @@ set(beta_include
 # binary compiled from the previous tree. Paths are stripped to stay
 # machine-independent; the flags themselves are hashed by DeepJIT separately.
 set(_mega_jit_identity "")
-file(GLOB_RECURSE _mega_jit_own CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/*")
+file(GLOB_RECURSE _mega_jit_own CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/*" "${CMAKE_CURRENT_SOURCE_DIR}/csrc_ep32/*")
+list(APPEND _mega_jit_own "${PROJECT_SOURCE_DIR}/csrc/common/megamoe_combine_config.hpp")
+if(NOT DEFINED DEEPEP_HNS_1825_SGID_INDEX)
+    set(DEEPEP_HNS_1825_SGID_INDEX 1)
+endif()
 file(GLOB_RECURSE _mega_jit_catlass CONFIGURE_DEPENDS
     "${CATLASS_ROOT}/include/*.h" "${CATLASS_ROOT}/include/*.hpp"
     "${CATLASS_ROOT}/examples/common/*.h" "${CATLASS_ROOT}/examples/common/*.hpp")
@@ -58,13 +62,15 @@ endif()
 string(SHA256 DEEPEP_MEGAMOE_JIT_SIGNATURE "${_mega_jit_identity}")
 message(STATUS "MegaMoE runtime kernel source identity: ${DEEPEP_MEGAMOE_JIT_SIGNATURE}")
 
-pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/forward.cpp csrc/kernel_launch.cpp csrc/jit/mega_moe_jit.cpp)
+pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/forward.cpp csrc/kernel_launch.cpp csrc/jit/mega_moe_jit.cpp csrc_ep32/forward.cpp)
+set_source_files_properties(csrc_ep32/forward.cpp PROPERTIES COMPILE_DEFINITIONS
+    "DEEPEP_MEGAMOE_ROCE=1;MegaMoeImpl=Ep32MegaMoeImpl;ACLSHMEMI_RDMA_K_BACKEND_HNS_1825=1;ACLSHMEMI_HNS_1825_PI_ON_CHIP=${DEEPEP_SHMEM_HNS_1825_PI_ON_CHIP}")
 set_target_properties(megamoe_ext PROPERTIES OUTPUT_NAME _C CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
     INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
-target_include_directories(megamoe_ext PRIVATE ${beta_include} ${TORCH_INCLUDE_DIRS} "${torch_npu_root}/include")
+target_include_directories(megamoe_ext PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/csrc" ${beta_include} ${TORCH_INCLUDE_DIRS} "${torch_npu_root}/include")
 separate_arguments(torch_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 target_compile_options(megamoe_ext PRIVATE ${torch_flags} -O2 -fstack-protector-strong)
-target_compile_definitions(megamoe_ext PRIVATE CATLASS_ARCH=3510
+target_compile_definitions(megamoe_ext PRIVATE CATLASS_ARCH=3510 DEEPEP_EP32_SGID=${DEEPEP_HNS_1825_SGID_INDEX}
     "DEEPEP_MEGAMOE_PI_ON_CHIP=${DEEPEP_SHMEM_HNS_1825_PI_ON_CHIP}"
     "DEEPEP_MEGAMOE_JIT_SIGNATURE=\"${DEEPEP_MEGAMOE_JIT_SIGNATURE}\"")
 if(DEEPEP_MEGAMOE_TIMER)

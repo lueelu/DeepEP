@@ -72,6 +72,8 @@ def resolve(name, source, csrc, backend, external_roots):
         candidate = base / name
         if candidate.is_file():
             resolved = candidate.resolve()
+            if resolved == csrc.parents[2] / "csrc/common/megamoe_combine_config.hpp":
+                return "kernels/megamoe_combine_config.hpp"
             if not resolved.is_relative_to(csrc):
                 return name
             # Candidates below csrc always live under the kernels/ include root.
@@ -118,6 +120,9 @@ def prepare(csrc, output, catlass, shmem):
             target.parent.mkdir(parents=True, exist_ok=True)
             text = path.read_text(encoding="utf-8")
             target.write_text(normalize_file(text, path, csrc, backend, external_roots), encoding="utf-8", newline="\n")
+        protocol = csrc.parents[2] / "csrc/common/megamoe_combine_config.hpp"
+        if protocol.is_file():
+            shutil.copyfile(protocol, view_root / "megamoe_combine_config.hpp")
         verify(view_root)
     print(f"Prepared device header views for {len(headers)} headers under {output}")
 

@@ -23,7 +23,11 @@ def load_config(name, bs_values=None):
         path = files(__package__).joinpath("configs", name + ".json")
     config = json.loads(path.read_text(encoding="utf-8"))
     required = {"schema_version", "model", "bs_values", "warmup", "iters", "seed"}
-    if not required <= set(config) or set(config) - required - {"alignment"} or config["schema_version"] != 1:
+    if (
+        not required <= set(config)
+        or set(config) - required - {"alignment", "activation_clamp", "shared_dtype", "weight_mode"}
+        or config["schema_version"] != 1
+    ):
         raise ValueError("Invalid config schema; see the packaged smoke.json")
     if set(config["model"]) - {"shared_intermediate_hidden", "shared_output_rounding", "activation_clamp", "topk_weights_type"} != {
         "hidden",
@@ -41,15 +45,16 @@ def load_config(name, bs_values=None):
     if bs_values is not None:
         config["bs_values"] = [int(part) for part in bs_values.split(",")]
     batches = config["bs_values"]
-    if (
-        not batches
-        or len(set(batches)) != len(batches)
-        or any(type(b) is not int or not 0 < b <= 65536 for b in batches)
-    ):
-        raise ValueError("BS values must be distinct integers in [1,65536]")
+    if not batches or any(type(b) is not int or not 0 < b <= 65536 for b in batches):
+        raise ValueError("BS values must be integers in [1,65536]")
     for name, minimum in (("warmup", 0), ("iters", 1), ("seed", 0)):
         if type(config[name]) is not int or config[name] < minimum:
             raise ValueError(f"Invalid {name}")
+    if config.get("shared_dtype", "fp4") not in ("fp4", "fp8") or config.get("weight_mode", "tensor") not in (
+        "tensor",
+        "list",
+    ):
+        raise ValueError("Unknown shared_dtype or weight_mode")
     config["alignment"] = alignment_config(config)
     return config
 
@@ -233,7 +238,7 @@ def main():
 def run(args, config, group):
     from .backend import select_backend
 
-    backend = select_backend(group)
+    backend = select_backend(group, max(config["bs_values"]), int(os.environ["LOCAL_WORLD_SIZE"]))
     urma = backend == "urma"
     import torch
     from .api import SymmBuffer, fp8_fp4_mega_moe, transform_weights_for_mega_moe
@@ -295,7 +300,7 @@ def run(args, config, group):
         timer_ranks=timer_ranks,
         host_coordination="tcpstore",
         backend=backend,
-        device_communication="shmem_mte_udma" if urma else "shmem_mte",
+        device_communication=("shmem_mte_udma" if urma else "shmem_mte_roce" if world == 32 and int(os.environ["LOCAL_WORLD_SIZE"]) == 16 else "shmem_mte"),
         api="fp8_fp4_mega_moe",
         numerical_contract=("ascend_pre_quant_route_weight_v1" if config["model"].get("topk_weights_type", 0) else "ascend_post_gmm2_route_weight_v1"),
         created_utc=datetime.now(timezone.utc).isoformat(),
@@ -325,16 +330,38 @@ def run(args, config, group):
         **{k: v for k, v in model.items() if k not in ("shared_intermediate_hidden", "shared_output_rounding", "activation_clamp")},
     )
 
-    def device_pair(pair):
+    def device_pair(pair, fp8=False):
         data, scale = pair
-        return (torch.from_numpy(data).npu(), torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu))
+        if fp8:
+            from .reference import fp4_to_fp8
+
+            data = torch.from_numpy(fp4_to_fp8(data)).npu().view(torch.float8_e4m3fn)
+        else:
+            data = torch.from_numpy(data).npu()
+        return (data, torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu))
 
     if args.timer and not buffer.timer_enabled:
         raise RuntimeError("Timer requires a W4A8 wheel built with DEEPEP_MEGAMOE_TIMER=ON")
     raw = make_weights(
         model["num_experts"] // world, model["hidden"], model["intermediate_hidden"], config["seed"] + rank
     )
-    prepared = transform_weights_for_mega_moe(*map(device_pair, raw))
+
+    def prepare(raw, shared=False):
+        from .weights import prepare_weights_for_mega_moe
+
+        pairs = tuple(device_pair(pair, shared and (urma or config.get("shared_dtype") == "fp8")) for pair in raw)
+        if config.get("weight_mode") == "list":
+            groups = [list(zip(w.unbind(), sf.unbind(), strict=True)) for w, sf in pairs]
+            owner = prepare_weights_for_mega_moe(*groups, shared=shared)
+            return owner.l1, owner.l2
+        if shared:
+            if model["num_shared_experts"] > 1:
+                owner = prepare_weights_for_mega_moe(*pairs, shared=True)
+                return owner.l1, owner.l2
+            pairs = tuple((w[0], sf[0]) for w, sf in pairs)
+        return transform_weights_for_mega_moe(*pairs)
+
+    prepared = prepare(raw)
     shared_raw, shared_kwargs = None, {}
     if model["num_shared_experts"]:
         shared_raw = make_weights(
@@ -343,16 +370,7 @@ def run(args, config, group):
             model.get("shared_intermediate_hidden", model["intermediate_hidden"]),
             config["seed"] + 100000,
         )
-
-        def shared_pair(pair):
-            if not urma:
-                return device_pair(pair)
-            from .reference import expand_fp4_to_fp8
-
-            data, scale = device_pair(expand_fp4_to_fp8(pair))
-            return data.view(torch.float8_e4m3fn), scale
-
-        shared = transform_weights_for_mega_moe(*map(shared_pair, shared_raw), shared=True)
+        shared = prepare(shared_raw, shared=True)
         shared_kwargs = dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1])
     cascade = None
     cascade_owned = False
@@ -370,8 +388,11 @@ def run(args, config, group):
         guard.prepare_per_call_alignment()
         manifest["alignment"] = guard.describe()
         (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    seen_bs: dict[int, int] = {}
     for bs in config["bs_values"]:
-        case = rank_dir / f"bs_{bs}"
+        repeat_idx = seen_bs.get(bs, 0)
+        seen_bs[bs] = repeat_idx + 1
+        case = rank_dir / (f"bs_{bs}" if repeat_idx == 0 else f"bs_{bs}_repeat{repeat_idx}")
         case.mkdir()
         x, ids, weights = inputs(config, rank, bs, args.routing, world=world)
         if args.input == "bf16":
@@ -379,13 +400,10 @@ def run(args, config, group):
         else:
             data, scale = quantize_input(x)
             buffer.x[:bs].copy_(torch.from_numpy(data).npu().view(torch.float8_e4m3fn))
-            buffer.x_sf[:bs].copy_(torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu))
+            buffer.x_sf[:bs].copy_(torch.from_numpy(scale).npu().view(torch.int16).reshape(bs, model["hidden"] // 64))
             activation = None
-        buffer.topk_idx[:bs].copy_(torch.from_numpy(ids))
+        buffer.topk_idx[:bs].copy_(torch.from_numpy(ids).to(torch.int64))
         buffer.topk_weights[:bs].copy_(torch.from_numpy(weights))
-        if not urma:
-            buffer.validate_inputs(bs, x=activation)
-        buffer.prepare(bs)
         result = torch.empty((bs, model["hidden"]), device="npu", dtype=torch.bfloat16)
 
         def call(timer=None, stats=None):
@@ -396,7 +414,7 @@ def run(args, config, group):
                 cumulative_local_expert_recv_stats=stats,
                 x=activation,
                 timer=timer,
-                activation_clamp=model.get("activation_clamp"),
+                activation_clamp=config.get("activation_clamp", model.get("activation_clamp")),
                 **shared_kwargs,
             )
 
@@ -408,8 +426,8 @@ def run(args, config, group):
             call()
             torch.npu.synchronize()
         resources = dict(
-            workspace_bytes=buffer.workspace_bytes,
-            symmetric_buffer_bytes=buffer.symmetric_buffer_bytes,
+            workspace_bytes=buffer._plan.workspace_bytes if buffer._plan is not None else 0,
+            symmetric_buffer_bytes=buffer.num_bytes,
             prepared_bs=bs,
             max_tokens=buffer.num_max_tokens_per_rank,
         )
@@ -474,10 +492,15 @@ def run(args, config, group):
                 )
                 other, other_counts = cascade.forward(
                     activation,
-                    buffer.topk_idx[:bs],
+                    buffer.topk_idx[:bs].to(torch.int32),
                     buffer.topk_weights[:bs],
                     input_kind=args.input,
-                    quantized=(buffer.x[:bs], buffer.x_sf[:bs]) if activation is None else None,
+                    quantized=(
+                        buffer.x[:bs],
+                        buffer.x_sf[:bs].view(torch.uint8).view(torch.float8_e8m0fnu).reshape(bs, model["hidden"] // 32),
+                    )
+                    if activation is None
+                    else None,
                 )
                 dual = compare_outputs(
                     result.float().cpu().numpy(),

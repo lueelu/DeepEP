@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from functools import lru_cache
 import importlib
 import threading
@@ -14,7 +15,7 @@ from deep_ep._runtime import integer, warn_unclosed
 from ._runtime import _MegaRuntime
 from deep_ep._native import npu_api, require_native
 from deep_ep._store import StoreGroup
-from .validation import check_routing, collective_check
+from .validation import collective_check
 from .numerics import normalize_clamp
 
 if TYPE_CHECKING:
@@ -33,7 +34,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 11:
+    if getattr(extension, "api_protocol", None) != 19:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     # Device code is compiled on demand from the sources bundled in the core
     # wheel, so bind the runtime compiler to that installation exactly once.
@@ -68,11 +69,15 @@ def _check_fp4_weight_format(weight, name):
         )
 
 
+_DEFAULT_TIMEOUT = 120
+
+
 class SymmBuffer:
     """Collective resource owner. All ranks construct/call/destroy in the same order.
 
     num_experts is global; intermediate_hidden is the post-SwiGLU width.
     This Beta supports nonempty, same-BS calls and one in-flight operation per buffer.
+    Use base to share one symmetric allocation and local Plan workspace across sequential configs.
     """
 
     def __init__(
@@ -86,9 +91,9 @@ class SymmBuffer:
         num_shared_experts: int = 0,
         mma_type: str = "fp8xfp4",
         activation: str = "swiglu",
+        base: SymmBuffer | None = None,
         *,
         ranks_per_node: int = 0,
-        timeout: int = 120,
         topk_weights_type: int = 0,
     ):
         import torch
@@ -99,7 +104,7 @@ class SymmBuffer:
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         from .backend import select_backend
 
-        self._backend_name = select_backend(group)
+        self._backend_name = select_backend(group, num_max_tokens_per_rank, ranks_per_node)
         urma = self._backend_name == "urma"
         error = None
         try:
@@ -111,11 +116,12 @@ class SymmBuffer:
             integer("num_shared_experts", num_shared_experts, 0, 1 if urma else 8)
             integer("world_size", size, 2, 128)
             integer("ranks_per_node", ranks_per_node, 0, size)
-            integer("timeout", timeout, 1, 300)
             integer("topk_weights_type", topk_weights_type, 0, 1)
             h_align, i_align = (256, 256) if urma else (64, 128)
             if hidden % h_align or intermediate_hidden % i_align:
                 raise ValueError(f"hidden must be divisible by {h_align}; intermediate_hidden by {i_align}")
+            if self._backend_name == "ep32" and (mma_type != "fp8xfp4" or topk_weights_type != 0):
+                raise ValueError("EP32 hierarchical decode requires FP8xFP4 with post-GMM2 routing weights")
             if urma and (size not in (4, 8, 16) or mma_type != "fp8xfp4"):
                 raise ValueError("URMA supports EP4/EP8/EP16 and routed FP8xFP4")
             if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8"}:
@@ -126,7 +132,15 @@ class SymmBuffer:
                 raise ValueError("Experts must divide EP, with at most 128 local experts")
             if ranks_per_node and size % ranks_per_node:
                 raise ValueError("ranks_per_node must divide EP (contiguous node-major ranks)")
-        except (TypeError, ValueError) as failure:
+            if base is not None:
+                if not isinstance(base, SymmBuffer) or base._destroyed or base._runtime is None:
+                    raise ValueError("Cannot reuse an invalid symmetric buffer")
+                base._runtime.ensure_alive()
+                if base._device != torch.device(f"npu:{npu_api().current_device()}"):
+                    raise ValueError("base buffer must belong to the current device")
+                if base.group is not group or base._backend_name != self._backend_name:
+                    raise ValueError("base buffer must share the same group and backend")
+        except (TypeError, ValueError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
         config = (
@@ -139,8 +153,8 @@ class SymmBuffer:
             mma_type,
             activation,
             ranks_per_node,
-            timeout,
             topk_weights_type,
+            base is not None,
         )
         collective_check(group, "configuration", error, config)
         ext = _extension()
@@ -149,47 +163,98 @@ class SymmBuffer:
                 size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, backend=self._backend_name, topk_weights_type=topk_weights_type
             )
         )
-        self._lock = threading.Lock()
+        if base is not None and self._backend_name != "ep32" and capacity > base.num_bytes:
+            raise ValueError(f"Requires {capacity} bytes, but the base buffer has {base.num_bytes}")
+        self._lock = base._lock if base is not None else threading.RLock()
         self._device = torch.device(f"npu:{npu_api().current_device()}")
         self._plan = self._plan_bs = None
         self._generation = 0
         self._failure = None
+        self._owners = set()
+        self._plan_options = {}
+        self._destroyed = False
+        self._base = base
+        self._owns_runtime = base is None
         self._world_size = size
         self.group, self.num_experts = group, num_experts
         self.num_max_tokens_per_rank, self.num_topk = num_max_tokens_per_rank, num_topk
         self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
         self.num_shared_experts, self.mma_type = num_shared_experts, mma_type
-        self.ranks_per_node = ranks_per_node
+        self.activation = activation
+        self.ranks_per_node = 16 if self._backend_name == "ep32" else ranks_per_node
         self.topk_weights_type = topk_weights_type
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
         error = None
         try:
-            self.allocate_inputs()
+            if self._backend_name == "ep32":
+                core = require_native("MegaMoE")
+                for field in ("combine_reduce_version", "combine_qps", "dispatch_qps", "dispatch_workers"):
+                    if getattr(ext, field) != getattr(core, "megamoe_" + field):
+                        raise RuntimeError("Incompatible EP32 transport protocol; reinstall the complete wheel")
+                _, controls, payload = ext._ep32_layout(num_experts // size, num_max_tokens_per_rank, num_topk, hidden)
+                # All views launch serially on the runtime stream. Each gets its own control records.
+                self._arena = base._arena if base is not None else {}
+                used = sorted((start, start + n) for start, n, _ in self._arena.values())
+                offset = 0
+                for start, end in used:
+                    if offset + controls <= start:
+                        break
+                    offset = end
+                budget = base.num_bytes if base is not None else capacity
+                reserved = max([payload] + [v[2] for v in self._arena.values()])
+                if max(offset + controls, used[-1][1] if used else 0) + reserved > budget:
+                    raise ValueError("EP32 private controls and shared payload exceed the base buffer capacity")
+                domain = next((d for d in range(64) if d not in self._arena), None)
+                if domain is None:
+                    raise ValueError("EP32 control domains exhausted")
+                self._plan_options = dict(private_offset=offset, domain=domain)
+                if base is not None:
+                    base._runtime.stream.synchronize()
+            self._allocate_inputs()
         except Exception as failure:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
-        collective_check(group, "input allocation", error)
-        self._runtime = _MegaRuntime(group, capacity, timeout, backend=self._backend_name)
+        collective_check(group, "input allocation", error, tuple(self._plan_options.items()))
+        if base is None:
+            self._runtime = _MegaRuntime(group, capacity, _DEFAULT_TIMEOUT, backend=self._backend_name)
+        else:
+            self._runtime = base._runtime
+        if self._backend_name == "ep32":
+            # Register every view's scratch requirement before its first eager or captured launch.
+            try:
+                with npu_api().stream(self._runtime.stream):
+                    self._prepare(num_max_tokens_per_rank)
+            except Exception as failure:
+                error = str(failure)
+            try:
+                collective_check(group, "EP32 plan", error)
+            except BaseException:
+                self._plan = None
+                if base is None:
+                    self._runtime.close()
+                self._destroyed = True
+                raise
+            self._arena[domain] = offset, controls, payload
+            self._runtime._ep32_views = getattr(self._runtime, "_ep32_views", 0) + 1
 
-    def allocate_inputs(self):
-        """Legacy idempotent helper. Inputs are already allocated by the constructor."""
+    def _allocate_inputs(self):
         import torch
 
-        if hasattr(self, "_runtime"):
-            self._runtime.ensure_alive()
-        if self.x is not None:
-            return self
         self.x = torch.empty(
             (self.num_max_tokens_per_rank, self.hidden), dtype=torch.float8_e4m3fn, device=self._device
         )
         self.x_sf = torch.empty(
-            (self.num_max_tokens_per_rank, self.hidden // 32), dtype=torch.float8_e8m0fnu, device=self._device
+            (self.num_max_tokens_per_rank, self.hidden // 64), dtype=torch.int16, device=self._device
         )
         self.topk_idx = torch.empty(
-            (self.num_max_tokens_per_rank, self.num_topk), dtype=torch.int32, device=self._device
+            (self.num_max_tokens_per_rank, self.num_topk), dtype=torch.int64, device=self._device
         )
         self.topk_weights = torch.empty_like(self.topk_idx, dtype=torch.float32)
-        return self
+
+    def _ensure_alive(self):
+        if self._destroyed or self._runtime is None:
+            raise RuntimeError("Buffer runtime has been destroyed")
+        self._runtime.ensure_alive()
 
     def _prepare(self, bs):
         integer("BS", bs, 1, self.num_max_tokens_per_rank)
@@ -213,38 +278,16 @@ class SymmBuffer:
             runtime.native.capacity,
             backend=self._backend_name,
             topk_weights_type=self.topk_weights_type,
+            **self._plan_options,
+            **({"base_plan": self._base._plan} if self._plan_options and self._base is not None else {}),
         )
         # The plan owns capacity for num_max_tokens_per_rank; each forward
         # supplies its active BS without retiring the device workspace.
         self._plan_bs = self.num_max_tokens_per_rank
 
-    def prepare(self, bs: int) -> SymmBuffer:
-        """Collectively prepare/reuse one BS before timing; all ranks must call together."""
-        error = None
-        with self._lock:
-            try:
-                self._runtime.ensure_alive()
-                integer("BS", bs, 1, self.num_max_tokens_per_rank)
-            except Exception as failure:
-                error = str(failure)
-            collective_check(self.group, "prepare", error, bs)
-            try:
-                runtime = self._runtime
-                runtime.stream.wait_stream(npu_api().current_stream(runtime.device))
-                with npu_api().stream(runtime.stream):
-                    self._prepare(bs)
-            except Exception as failure:
-                error = str(failure)
-            collective_check(self.group, f"prepare BS={bs}", error)
-        return self
-
     @property
-    def workspace_bytes(self) -> int:
-        """Prepared local scratch only; excludes symmetric heap, inputs and weights."""
-        return self._plan.workspace_bytes if self._plan is not None else 0
-
-    @property
-    def symmetric_buffer_bytes(self) -> int:
+    def num_bytes(self) -> int:
+        self._ensure_alive()
         return self._runtime.native.capacity
 
     @property
@@ -253,59 +296,33 @@ class SymmBuffer:
 
     def allocate_timer(self) -> Tensor:
         """Fresh zeroed device trace; pass only to a separate diagnostic invocation."""
-        self._runtime.ensure_alive()
+        self._ensure_alive()
         if not self.timer_enabled:
             raise RuntimeError("W4A8 timer requires DEEPEP_MEGAMOE_TIMER=ON")
         return _extension().allocate_timer(self.x, backend=self._backend_name)
 
-    def validate_inputs(self, bs: int, *, x: Tensor | None = None) -> None:
-        """Collective, synchronizing routing scan. Run after filling inputs, outside timing."""
-        error = None
-        try:
-            import torch
-
-            self._runtime.ensure_alive()
-            integer("BS", bs, 1, self.num_max_tokens_per_rank)
-            for name, tensor, dtype, shape in (
-                ("topk_idx", self.topk_idx, torch.int32, (self.num_max_tokens_per_rank, self.num_topk)),
-                ("topk_weights", self.topk_weights, torch.float32, (self.num_max_tokens_per_rank, self.num_topk)),
-            ):
-                if tensor.device != self._device or tensor.dtype != dtype or tuple(tensor.shape) != shape:
-                    raise ValueError(f"{name} must retain its buffer dtype/device/shape")
-            if x is None:
-                for name, tensor, dtype, shape in (
-                    ("x", self.x, torch.float8_e4m3fn, (self.num_max_tokens_per_rank, self.hidden)),
-                    ("x_sf", self.x_sf, torch.float8_e8m0fnu, (self.num_max_tokens_per_rank, self.hidden // 32)),
-                ):
-                    if (
-                        tensor.device != self._device
-                        or tensor.dtype != dtype
-                        or tuple(tensor.shape) != shape
-                        or not tensor.is_contiguous()
-                    ):
-                        raise ValueError(f"{name} must retain its buffer dtype/device/contiguous shape")
-            if x is not None and (
-                x.dtype != torch.bfloat16 or x.device != self._device or tuple(x.shape) != (bs, self.hidden)
-            ):
-                raise ValueError("x override must be BF16 [BS,H] on the buffer device")
-            check_routing(
-                self.topk_idx[:bs].cpu().tolist(),
-                self.topk_weights[:bs].cpu().tolist(),
-                self.num_experts,
-                self.num_topk,
-            )
-        except Exception as failure:
-            error = str(failure)
-        collective_check(self.group, "input preflight", error, (bs, x is not None))
-
     def destroy(self):
         with self._lock:
-            self._runtime.close()
+            if self._destroyed:
+                return
+            close = self._owns_runtime
+            if self._backend_name == "ep32":
+                self._runtime.stream.synchronize()
+                del self._arena[self._plan_options["domain"]]
+                self._runtime._ep32_views -= 1
+                close = self._runtime._ep32_views == 0
+            if close and self._runtime is not None:
+                self._runtime.close()
+            self._owners.clear()
+            self._destroyed = True
+            self._runtime = None
+            self._base = None
             self._plan = self._plan_bs = None
             self.x = self.x_sf = self.topk_idx = self.topk_weights = None
 
     def __del__(self):
-        warn_unclosed(self)
+        if getattr(self, "_owns_runtime", False):
+            warn_unclosed(self)
 
 
 def _interleave_gate_up_128(tensor):
@@ -317,6 +334,10 @@ def _interleave_gate_up_128(tensor):
         .contiguous()
         .reshape((experts, columns, *tail))
     )
+
+
+class _SharedFp8Pair(tuple):
+    """A shared GMM1 pair with its alternate gate/up layout for EP32."""
 
 
 class _RoutedWeightPair(tuple):
@@ -335,22 +356,82 @@ class _RoutedWeightPair(tuple):
 
 
 def transform_weights_for_mega_moe(
-    l1_weights: WeightPair, l2_weights: WeightPair, activation: str = "swiglu", *, shared: bool = False
+    l1_weights: WeightPair, l2_weights: WeightPair, activation: str = "swiglu"
 ) -> tuple[WeightPair, WeightPair]:
     """Convert raw Ascend packed weights to NZ once, without quantizing again.
 
-    Raw inputs use [gate | up]. Routed FP4 GMM1 prepares both planar Prefill and
-    [gate128, up128] Decode layouts. Keep the returned l1 pair intact and immutable;
-    the API selects its layout by actual BS without a timed conversion. Pass shared=True for
-    shared experts, whose GMM1 remains planar. FP8 and GMM2 keep their layout.
-    This is not the CUDA UTCCP transform. Old prepared FP4 routed weights must
-    be regenerated from raw ND inputs; do not transform prepared NZ twice.
+    Raw inputs use [gate | up]. 3D inputs [E, N, K/2] are routed weights (FP4 GMM1
+    prepares both planar Prefill and [gate128, up128] Decode layouts; keep the
+    returned l1 pair intact and immutable). 2D inputs [N, K] / [N, K/2] are shared
+    expert weights (aligned with DeepGEMM-Ascend) and retain their planar layout.
+    Scales accept packed int16 [..., N, K/64], E8M0 [..., N, K/64, 2], or packed
+    int32 [..., N, K/128].
     """
     import torch
-    import torch_npu
+    from .weights import _expert_group, prepare_weights_for_mega_moe
 
     if activation != "swiglu":
         raise NotImplementedError("Only SwiGLU is supported")
+    if _expert_group(l1_weights) is not None or _expert_group(l2_weights) is not None:
+        owner = prepare_weights_for_mega_moe(l1_weights, l2_weights)
+        return owner.l1, owner.l2
+
+    def _weight_pair(value, name):
+        if isinstance(value, torch.Tensor):
+            return value, None
+        if isinstance(value, tuple) and len(value) == 2 and value[1] is None and isinstance(value[0], torch.Tensor):
+            return value[0], None
+        return _pair(value, name)
+
+    w1, s1 = _weight_pair(l1_weights, "l1_weights")
+    w2, s2 = _weight_pair(l2_weights, "l2_weights")
+    if w1.ndim != w2.ndim or w1.ndim not in (2, 3):
+        raise ValueError("Both projections must be 3D routed weights or 2D shared weights")
+    if w1.dtype == torch.bfloat16 or w2.dtype == torch.bfloat16:
+        if w1.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16:
+            raise ValueError("Both projections must have the same weight dtype")
+        if w1.ndim != 2 or s1 is not None or s2 is not None:
+            raise ValueError("BF16 weights must be 2D shared tensors without scales")
+        if w1.device.type != "npu" or w2.device != w1.device:
+            raise ValueError("Move weights to the same NPU before preparing")
+        return (w1.contiguous(), None), (w2.contiguous(), None)
+    if s1 is None or s2 is None:
+        raise TypeError("Non-BF16 weights must be (data, scale) tensor pairs")
+    if w1.ndim == 3:
+        return _transform_nd_pairs((w1, s1), (w2, s2), shared=False, single_expert=False)
+    first, second = _transform_nd_pairs((w1.unsqueeze(0), s1.unsqueeze(0)), (w2.unsqueeze(0), s2.unsqueeze(0)),
+                                        shared=True, single_expert=True)
+
+    def unbatch(pair, original):
+        weight, scale = pair
+        return getattr(weight, "_megamoe_nz_owner", original), scale.squeeze(0)
+
+    if isinstance(first, _SharedFp8Pair):
+        planar = _SharedFp8Pair(unbatch(first.planar, w1))
+        planar.ep32 = first
+        first = planar
+    else:
+        first = unbatch(first, w1)
+    return first, unbatch(second, w2)
+
+
+def _transform_nd_pairs(l1_weights, l2_weights, *, shared, single_expert):
+    import torch
+    import torch_npu
+
+    from .weights import _format_class, _fp4_cast
+
+    def packed_nz(weight):
+        if not single_expert:
+            return _fp4_cast(weight, 29)
+        physical = weight[0].contiguous()
+        if physical.storage_offset():
+            physical = physical.clone()
+        owner = _fp4_cast(physical, 29)
+        logical = owner.unsqueeze(0)
+        logical._megamoe_nz_owner = owner
+        return logical
+
     transformed = []
     for name, value in (("l1_weights", l1_weights), ("l2_weights", l2_weights)):
         weight, scale = _pair(value, name)
@@ -360,6 +441,8 @@ def transform_weights_for_mega_moe(
             raise ValueError(f"{name}: weights must be [E,N,K] or packed [E,N,K/2]")
         if weight.dtype in {torch.int8, torch.uint8} and torch_npu.get_npu_format(weight) in (29, 50):
             raise ValueError(f"{name}: prepare from raw ND weights, not already converted NZ weights")
+        if any(_format_class(t) != 2 for t in (weight, scale)):
+            raise ValueError(f"{name}: raw weights and scales require linear ND storage")
         if weight.dtype == torch.int8:
             weight = weight.view(torch.uint8)  # 重解释 FP4 的位模式，不能做数值类型转换。
         if weight.dtype not in {torch.uint8, torch.float8_e4m3fn}:
@@ -368,6 +451,10 @@ def transform_weights_for_mega_moe(
         expected = (*weight.shape[:2], k // 64, 2)
         if k % 64:
             raise ValueError(f"{name}: K must be divisible by 64")
+        if scale.dtype == torch.int16 and tuple(scale.shape) == (*weight.shape[:2], k // 64):
+            scale = scale.contiguous().view(torch.uint8).view(torch.float8_e8m0fnu).reshape(expected)
+        if scale.dtype == torch.uint8:
+            scale = scale.view(torch.float8_e8m0fnu)
         if scale.dtype == torch.int32 and tuple(scale.shape) == (*weight.shape[:2], k // 128) and k % 128 == 0:
             # 仅接受逻辑行优先、尚未做 CUDA UTCCP 重排的 packed E8M0。
             scale = scale.contiguous().view(torch.uint8).view(torch.float8_e8m0fnu).reshape(expected)
@@ -380,28 +467,31 @@ def transform_weights_for_mega_moe(
                     raise ValueError("Routed FP4 GMM1 requires gate/up widths divisible by 128")
                 # 两种布局一次准备；独立存储并启用版本计数，禁止原地修改后两份权重失配。
                 with torch.inference_mode(False):
-                    planar_weight = torch_npu.npu_format_cast(
-                        weight, 29, customize_dtype=torch.float8_e4m3fn, input_dtype=torch_npu.float4_e2m1fn_x2
-                    )
+                    planar_weight = packed_nz(weight)
                     planar_scale = scale.view(torch.uint8).clone().view(torch.float8_e8m0fnu)
                     weight = _interleave_gate_up_128(weight)
                     scale = _interleave_gate_up_128(scale.view(torch.uint8)).view(torch.float8_e8m0fnu)
-                    weight = torch_npu.npu_format_cast(
-                        weight, 29, customize_dtype=torch.float8_e4m3fn, input_dtype=torch_npu.float4_e2m1fn_x2
-                    )
+                    weight = packed_nz(weight)
                     _check_fp4_weight_format(planar_weight, name)
                     _check_fp4_weight_format(weight, name)
                     transformed.append(_RoutedWeightPair((weight, scale), (planar_weight, planar_scale)))
                 continue
             # uint8 只是两个 FP4 的存储载体；FP8 布局参数不能代替输入的 FP4 类型声明。
-            weight = torch_npu.npu_format_cast(
-                weight,
-                29,
-                customize_dtype=torch.float8_e4m3fn,
-                input_dtype=torch_npu.float4_e2m1fn_x2,
-            )
+            weight = packed_nz(weight)
             _check_fp4_weight_format(weight, name)
-        transformed.append((weight, scale))
+        if shared and weight.dtype == torch.float8_e4m3fn and name == "l1_weights":
+            if weight.shape[1] % 256:
+                raise ValueError("shared FP8 GMM1 requires 128-column gate/up blocks")
+            planar = weight, scale
+            weight = _interleave_gate_up_128(weight.view(torch.uint8)).view(torch.float8_e4m3fn)
+            scale = _interleave_gate_up_128(scale.view(torch.uint8)).view(torch.float8_e8m0fnu)
+            fused = _SharedFp8Pair((weight, scale))
+            fused.planar = planar
+            transformed.append(fused)
+        else:
+            transformed.append((weight, scale))
+    if transformed[0][0].dtype != transformed[1][0].dtype:
+        raise ValueError("Both projections must have the same weight dtype")
     return tuple(transformed)
 
 
@@ -441,7 +531,19 @@ def mega_moe(
     )
 
 
-def _run(
+def _run(x, topk_idx, topk_weights, l1_weights, l2_weights, sym_buffer, **options):
+    from .weights import WeightHandle
+
+    owners = {handle.owner for handle in (l1_weights, options.get("shared_l1_weights")) if isinstance(handle, WeightHandle)}
+    if not owners:
+        return _run_locked(x, topk_idx, topk_weights, l1_weights, l2_weights, sym_buffer, **options)
+    with ExitStack() as stack:
+        for owner in sorted(owners, key=id):
+            stack.enter_context(owner._lock)
+        return _run_locked(x, topk_idx, topk_weights, l1_weights, l2_weights, sym_buffer, **options)
+
+
+def _run_locked(
     x,
     topk_idx,
     topk_weights,
@@ -461,28 +563,89 @@ def _run(
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
     data, scales = _pair(x, "x") if isinstance(x, tuple) else (x, None)
+    from .weights import WeightHandle
+
+    managed_routed = isinstance(l1_weights, WeightHandle)
+    owners = []
+    tables = []
+
+    def resolve(l1, l2, shared):
+        if not isinstance(l1, WeightHandle) and not isinstance(l2, WeightHandle):
+            tables.append(None)
+            return l1, l2
+        if (
+            not isinstance(l1, WeightHandle)
+            or l1 is not l1.owner.l1
+            or l2 is not l1.owner.l2
+            or l1.owner.shared != shared
+        ):
+            raise ValueError("Supply both prepared handles from the same owner")
+        owner = l1.owner
+        size = sym_buffer.num_shared_experts if shared else sym_buffer.num_experts // sym_buffer.group.size()
+        if size != owner.count:
+            raise ValueError("Expert count differs from prepared owner")
+        fused = sym_buffer._backend_name == "urma" or data.shape[0] <= _extension().small_batch_max_tokens
+        pair1, pair2, table = owner.select(fused, address_tables=sym_buffer._backend_name == "ep32")
+        tables.append(table)
+        owners.append(owner)
+        return pair1, pair2
+
+    l1_weights, l2_weights = resolve(l1_weights, l2_weights, False)
+    shared_l1_weights, shared_l2_weights = resolve(shared_l1_weights, shared_l2_weights, True)
     w1, s1 = _pair(l1_weights, "l1_weights")
     w2, s2 = _pair(l2_weights, "l2_weights")
     shared = (None, None, None, None)
     if (shared_l1_weights is None) != (shared_l2_weights is None):
         raise ValueError("Supply both shared weight pairs, or neither")
     if shared_l1_weights is not None:
-        sw1, ss1 = _pair(shared_l1_weights, "shared_l1_weights")
-        sw2, ss2 = _pair(shared_l2_weights, "shared_l2_weights")
+        if sym_buffer._backend_name == "ep32" and hasattr(shared_l1_weights, "ep32"):
+            shared_l1_weights = shared_l1_weights.ep32
+
+        def _shared_pair(value, name):
+            if isinstance(value, torch.Tensor):
+                return value, None
+            if isinstance(value, tuple) and len(value) == 2 and value[1] is None and isinstance(value[0], torch.Tensor):
+                return value[0], None
+            return _pair(value, name)
+
+        sw1, ss1 = _shared_pair(shared_l1_weights, "shared_l1_weights")
+        sw2, ss2 = _shared_pair(shared_l2_weights, "shared_l2_weights")
+        if sw2.ndim == 2 and sw1.ndim == 3:
+            sw2 = sw2.reshape((1, *sw2.shape))
+            if ss2 is not None:
+                ss2 = ss2.reshape((1, *ss2.shape))
+        if sw1.ndim == 2:
+            if sym_buffer.num_shared_experts != 1:
+                raise ValueError("2D shared weights require num_shared_experts=1")
+            sw1 = sw1.reshape((1, *sw1.shape))
+            if ss1 is not None:
+                ss1 = ss1.reshape((1, *ss1.shape))
+            sw2 = sw2.reshape((1, *sw2.shape))
+            if ss2 is not None:
+                ss2 = ss2.reshape((1, *ss2.shape))
+        if (sym_buffer._backend_name == "ep32" and sw1.dtype == torch.float8_e4m3fn
+                and not isinstance(shared_l1_weights, _SharedFp8Pair)):
+            # Plain upstream FP8 pairs are planar. Prepared pairs already own this layout.
+            sw1 = _interleave_gate_up_128(sw1.view(torch.uint8)).view(sw1.dtype)
+            ss1 = _interleave_gate_up_128(ss1.view(torch.uint8)).view(ss1.dtype)
         shared = (sw1, sw2, ss1, ss2)
     clamp = normalize_clamp(activation_clamp)
     b = sym_buffer
     urma = b._backend_name == "urma"
-    if urma and scales is None:
-        raise TypeError("URMA input requires (FP8 E4M3, E8M0 scales)")
+    if scales is not None and scales.dtype == torch.int16 and tuple(scales.shape) == (data.shape[0], b.hidden // 64):
+        scales = scales.contiguous().view(torch.uint8).view(torch.float8_e8m0fnu).reshape((data.shape[0], b.hidden // 32))
     if data.ndim != 2 or not 0 < data.shape[0] <= b.num_max_tokens_per_rank or data.shape[1] != b.hidden:
         raise ValueError("x must be nonempty [BS,H] within the buffer capacity")
+    if out is not None and tuple(out.shape) != tuple(data.shape):
+        raise ValueError("out shape must match x within the buffer capacity")
     if data.device != b._device:
         raise ValueError("x must be on the buffer's creating device")
     expected = (b.num_experts // b.group.size(), b.intermediate_hidden * 2)
+    if tables[0] is not None:
+        expected = (1, expected[1])
     if tuple(w1.shape[:2]) != expected or tuple(topk_idx.shape) != (data.shape[0], b.num_topk):
         raise ValueError("Weight/routing shapes do not match the buffer configuration")
-    if (shared[0].shape[0] if shared[0] is not None else 0) != b.num_shared_experts:
+    if tables[1] is None and (shared[0].shape[0] if shared[0] is not None else 0) != b.num_shared_experts:
         raise ValueError("Shared expert count does not match the buffer configuration")
     expected_dtype = torch.uint8 if b.mma_type == "fp8xfp4" else torch.float8_e4m3fn
     if w1.dtype != expected_dtype:
@@ -493,7 +656,7 @@ def _run(
         if isinstance(l1_weights, _RoutedWeightPair):
             prepared_inputs = (*l1_weights, *l1_weights._planar)
             w1, s1 = l1_weights.select(fused)
-        elif urma or not fused:
+        elif (urma or not fused) and not managed_routed:
             raise ValueError(
                 "Prefill requires both prepared GMM1 layouts; call transform_weights_for_mega_moe "
                 "on raw ND weights and keep its returned l1 pair intact"
@@ -506,8 +669,14 @@ def _run(
         if tensor is not None
     ):
         raise ValueError("out must not overlap any input or timer storage")
-    if topk_idx.dtype != torch.int32:
-        raise TypeError("topk_idx must be int32; convert explicitly before timing")
+    for owner in owners:
+        if any(
+            t is not None and t.untyped_storage().data_ptr() in owner.storage_bases
+            for t in (data, scales, topk_idx, topk_weights, out, timer, cumulative_stats)
+        ):
+            raise ValueError("call tensors overlap prepared expert storage")
+    if topk_idx.dtype not in (torch.int64, torch.int32):
+        raise TypeError("topk_idx must be int64 or int32; convert explicitly before timing")
     if w1.dtype == torch.uint8:
         for name, weight in (
             ("l1_weights", w1),
@@ -520,12 +689,12 @@ def _run(
                     import torch_npu
 
                     if (
-                        weight.dtype != torch.float8_e4m3fn
+                        weight.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
                         or not weight.is_contiguous()
                         or torch_npu.get_npu_format(weight) != 2
                     ):
-                        raise ValueError("URMA shared weights require contiguous ND FP8 E4M3")
-                else:
+                        raise ValueError("URMA shared weights require contiguous ND FP8 E4M3 or BF16")
+                elif weight.dtype == torch.uint8:
                     _check_fp4_weight_format(weight, name)
     if cumulative_stats is not None:
         stats = cumulative_stats
@@ -542,20 +711,23 @@ def _run(
             if t is not None
         ):
             raise ValueError("Cumulative stats must not alias inputs, output or timer")
-    runtime = b._runtime
     with b._lock:
-        runtime.ensure_alive()
+        b._ensure_alive()
+        runtime = b._runtime
         if b._failure is not None:
             raise RuntimeError(f"MegaMoE buffer failed; restart the distributed job: {b._failure}")
         caller = npu_api().current_stream(runtime.device)
-        runtime.stream.wait_stream(caller)
+        if caller != runtime.stream:
+            runtime.stream.wait_stream(caller)
         # 同一 owner 的调用串行进入专属流，禁止不同流覆盖仍在使用的对称空间。
         with npu_api().stream(runtime.stream):
             try:
                 b._prepare(data.shape[0])
                 b._generation += 1
+                b._owners.update(owners)
                 result = b._plan.forward(
-                    data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out, b._generation, clamp
+                    data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out, b._generation, clamp,
+                    *(tables if any(table is not None for table in tables) else ()),
                 )
             except Exception as error:
                 if urma:
@@ -566,7 +738,8 @@ def _run(
             if cumulative_stats is not None:
                 cumulative_stats.add_(result[1])
                 cumulative_stats.record_stream(runtime.stream)
-        caller.wait_stream(runtime.stream)
+        if caller != runtime.stream:
+            caller.wait_stream(runtime.stream)
         for tensor in result:
             tensor.record_stream(caller)
         return result
@@ -601,7 +774,7 @@ def fp8_fp4_mega_moe(
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
     import torch
 
-    sym_buffer._runtime.ensure_alive()
+    sym_buffer._ensure_alive()
     if y.ndim != 2 or y.dtype != torch.bfloat16:
         raise ValueError("y must be BF16 [BS,H]")
     bs = y.shape[0]

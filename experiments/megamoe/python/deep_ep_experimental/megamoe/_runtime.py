@@ -11,4 +11,5 @@ class _MegaRuntime(Runtime):
 
     def __init__(self, group, capacity, timeout=120, *, backend="mte"):
         self._megamoe_backend = backend
+        self._ranks_per_node = 16 if backend == "ep32" else 0
         super().__init__(group, capacity, timeout)

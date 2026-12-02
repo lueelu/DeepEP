@@ -42,9 +42,25 @@ struct DirectReorderWork {
     PackBatch<S>& pack;
     uint32_t core;
     UbRoutedActivation& activation;
+    bool hasPending = false;
+    uint32_t pendingFragment = 0U;
+    uint32_t pendingSlot = 0U;
+    uint32_t nextSlot = 0U;
+    __aicore__ inline void FlushPending()
+    {
+        if (!hasPending) return;
+        if (pendingSlot == 0U)
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID2);
+        else
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID3);
+        auto* done = reinterpret_cast<__gm__ int32_t*>(a.gmm2Done + static_cast<uint64_t>(pendingFragment) * kFlagBytes);
+        AscendC::AtomicAdd(done, 1);
+        hasPending = false;
+    }
     template <class TimerT>
     __aicore__ inline void Activate(const RoutedCompletionItem& item, TimerT& timer)
     {
+        FlushPending();
         activation.Run<S>(a, item.fragment, item.group, item.tile, timer);
     }
     __aicore__ inline void Before()
@@ -52,9 +68,19 @@ struct DirectReorderWork {
         pack.Close();
     }
     template <class TimerT>
-    __aicore__ inline void Reorder(const RoutedCompletionItem& item, TimerT& timer)
+    __aicore__ inline uint32_t ReorderAsync(const RoutedCompletionItem& item, TimerT& timer)
     {
-        ReorderGmm2Tile<S>(a, item.fragment, item.group, item.tile, timer);
+        const uint32_t slot = nextSlot;
+        nextSlot ^= 1U;
+        ReorderGmm2TileAsync<S>(a, item.fragment, item.group, item.tile, slot, timer);
+        return slot;
+    }
+    __aicore__ inline void CommitPrevAndTrack(uint32_t group, uint32_t slot)
+    {
+        FlushPending();
+        pendingFragment = group;
+        pendingSlot = slot;
+        hasPending = true;
     }
 };
 struct CooperativeNoWait {
@@ -315,7 +341,11 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
     UbRoutedActivation activation;
     activation.template Init<S>(a);
     const uint32_t comm = CommunicationWorkers<S>(), helpers = S::kCubeCores - comm;
-    uint32_t nextPack = kPackStartupRounds;
+    // In S1 (shared expert) mode, offload all steady-state Pack rounds from comm AIV1s
+    // onto non-comm AIV1 helpers when helpers >= comm (EP4/EP8 on 28/32 AIC, EP16 on 32 AIC;
+    // keeps all-AIV1 Pack on 28-AIC EP16 where helpers=13 < comm=15).
+    const bool offloadCommPack = (a.sharedExperts != 0U) && (helpers >= comm);
+    uint32_t nextPack = (offloadCommPack && peer.Active()) ? a.config.packRoundCount : kPackStartupRounds;
     uint32_t nextGather = peer.Active() ? UINT32_MAX : core - comm;
     bool ready = false, packDone = false;
     DirectReorderWork<S> directReorder{a, pack, core, activation};
@@ -323,7 +353,10 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
         bool progress = false;
         // A bounded Pack quantum each turn, never a Pack-until-empty loop.
         if (!packDone && nextPack < a.config.packRoundCount) {
-            PackOneRound<S>(a, nextPack++, core, S::kCubeCores, pack);
+            if (offloadCommPack)
+                PackOneRound<S>(a, nextPack++, core - comm, helpers, pack);
+            else
+                PackOneRound<S>(a, nextPack++, core, S::kCubeCores, pack);
             progress = true;
         }
         if (!packDone && nextPack >= a.config.packRoundCount) {
@@ -353,13 +386,17 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
         if (ready) progress = (ConsumeIssuedReorders(completion, directReorder, timer) != 0U) || progress;
         if (ready && packDone) progress = peer.TryCombine(true) || progress;
         incoming.Poll();
+        if (!progress && directReorder.hasPending) {
+            directReorder.FlushPending();
+            progress = true;
+        }
         if (ready && !progress && !shared.Done()) {
             pack.Close();
             CooperativeNoWait before;
             progress = shared.TryOne(before);
         }
-        if (ready && packDone && peer.Done() && completion.Done() && nextGather >= a.config.fragmentCount &&
-            shared.Done())
+        if (ready && packDone && peer.Done() && completion.Done() && !directReorder.hasPending &&
+            nextGather >= a.config.fragmentCount && shared.Done())
             break;
         if (!progress) {
             const uint64_t tick = GetSystemCycle();
@@ -367,6 +404,7 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
             }
         }
     }
+    directReorder.FlushPending();
     pack.Close();
     if (!a.sharedExperts) peer.FinishRouted(incoming);
     if (!peer.Active()) timer.CoarseEnd(CoarsePhase::Activation);
