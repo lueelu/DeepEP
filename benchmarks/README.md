@@ -9,6 +9,8 @@ Modified by Joyce_An 2026
 
 HT 和 LL 有独立的设备正确性与 kernel 测量入口，运行方式见[测试说明](../tests/README.md)，统计口径见[性能说明](../docs/performance.md)。
 
+比较单层 MoE 中通信与计算串行、双流执行的耗时，见 [MoE overlap benchmark](moe_overlap/README.md)。
+
 ## 无设备运行
 
 从仓库根目录使用 Python 3.11+，无需 Torch、NumPy 或 NPU：
