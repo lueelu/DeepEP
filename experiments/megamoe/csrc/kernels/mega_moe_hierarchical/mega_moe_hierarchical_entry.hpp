@@ -17,8 +17,7 @@
 using namespace AscendC;
 
 template <uint8_t GroupedMode, bool EarlyWeights, bool FuseGateUp = false>
-__schedmode__(1) __global__
-    __mix__(1, 2) void mega_moe_hierarchical_kernel(
+__aicore__ inline void mega_moe_hierarchical_kernel(
         GM_ADDR context, GM_ADDR x, GM_ADDR x_scales, GM_ADDR topk_ids, GM_ADDR topk_weights, GM_ADDR weight1,
         GM_ADDR weight2, GM_ADDR weight_scales1, GM_ADDR weight_scales2, GM_ADDR shared_weight1, GM_ADDR shared_weight2,
         GM_ADDR shared_weight_scales1, GM_ADDR shared_weight_scales2, GM_ADDR y, GM_ADDR expert_token_nums,
