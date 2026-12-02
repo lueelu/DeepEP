@@ -2,8 +2,7 @@
 
 # AllToAll MatMul Torch 接口
 
-本接口复用 CatCCOS `6331f052b5dcce22080cafc7b82e207fadd23440`（PR !258）的
-`ascend950_alltoall_matmul_fused`，支持 BF16 和 MXFP8，FP32 累加、BF16 输出。
+提供 Ascend950 上的 AllToAll → MatMul 融合算子，支持 BF16 和 MXFP8，FP32 累加、BF16 输出。
 调用者直接传入 NPU Tensor；无需专家路由或调用 DeepEP dispatch/combine。
 资源由本仓统一 Session 管理，一个进程同时只拥有一个 SHMEM 域。
 
@@ -11,16 +10,14 @@
 
 使用本分支的标准 wheel 构建，启用 `DEEPEP_BUILD_EP_GMM_FUSED=ON`。顶层构建要求
 固定版本的 HNS_1825 SHMEM SDK，PI-on-chip 模式从 SDK 身份读取；本接口不增加另一套 SDK。
-先按[构建指南](../../docs/build.md)准备 SDK、Torch/torch_npu 和 CatCCOS 依赖。
-已有 CatCCOS 旧版本目录时，准备脚本会报错；请提供一个干净的、上述提交的 checkout，
-以及该提交固定的 `3rdparty/catlass` 子模块。
+先按[构建指南](../../docs/build.md)准备 CANN、Torch/torch_npu 和构建依赖，
+再运行依赖准备脚本，并将脚本输出的 `export` 命令复制到当前终端。
 
 ```bash
 export DEEPEP_NPU_ARCH=Ascend950
 export DEEPEP_BUILD_EP_GMM_FUSED=ON
-export CATCCOS_SOURCE_PATH=/path/to/catccos-at-6331f05
-export SHMEM_SOURCE_PATH=/path/to/locked/shmem
-export SHMEM_ROOT=/path/to/verified/hns1825-sdk
+bash scripts/prepare_ep_gmm_fused_dependencies.sh
+# 将脚本末尾输出的 export 命令复制到当前终端，再执行：
 export EP_GMM_FUSED_ALLTOALL_GROUP_SIZE=8
 python -m pip install -v --no-build-isolation --no-deps .
 ```
@@ -131,51 +128,3 @@ torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 
 改为 `--dtype mxfp8` 即验证 MXFP8。这里两个 rank 组恰好分别部署在两台机器；
 传输选择仍然依据 rank 分组。
-
-## 当前验证记录
-
-2026-12-02，在两台 Linux x86_64 / Ascend950 UBX 上验收。Torch / torch_npu 均为 2.12.0，
-CANN 均为 9.2.T101（节点 A 编译时间戳 `20261114_020025358`，节点 B 为 `20261124_020025536`），
-HNS 1825 固件为 30.5.2.18。使用固定 SHMEM 1.8.0、PI-on-chip=1，以及同一份 `group_size=8` wheel。
-SDK 和完整 wheel 已在节点 A 重建；节点 B 安装相同 wheel，并通过原生扩展加载检查。
-
-以下单机 8 卡、同组 UDMA 用例，所有 rank 均通过独立 CPU 参考的完整输出校验：
-
-| dtype | M | N | K | window_rows | ring_slots |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| BF16 | 529 | 512 | 2048 | 512 | 4 |
-| MXFP8 | 529 | 512 | 2048 | 512 | 4 |
-| BF16 | 1057 | 528 | 2048 | 256 | 2 |
-| BF16 | 529 | 528 | 2056 | 512 | 4 |
-| MXFP8 | 1041 | 528 | 512 | 256 | 2 |
-| MXFP8 | 1041 | 512 | 1024 | 512 | 3 |
-| MXFP8 | 1041 | 512 | 1536 | 256 | 2 |
-| MXFP8 | 1041 | 512 | 6144 | 512 | 4 |
-
-以下两机各 8 卡、共 16 个 rank 的用例，同组 UDMA、跨组 RDMA，
-也均通过全部 16 个 rank 的完整输出校验：
-
-| dtype | M | N | K | window_rows | ring_slots |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| BF16 | 529 | 512 | 4096 | 512 | 4 |
-| MXFP8 | 529 | 512 | 4096 | 512 | 4 |
-| BF16 | 1057 | 528 | 4096 | 256 | 2 |
-| MXFP8 | 1057 | 528 | 1024 | 256 | 2 |
-
-后两项使用 5 个窗口、2 个槽，覆盖跨组 RDMA 的槽复用、credit 回收和尾窗。
-
-每个精度用例同时覆盖自动分配输出、`out=`、临时输入、当前 stream 的生产/消费、
-切换 stream、连续异步提交和多轮复用。另已通过：
-
-- 同一 8 卡作业先销毁 BF16 域，再创建不同形状的 MXFP8 域；重复初始化、嵌套上下文、
-  显式生命周期，以及错误分组、错误形状、输出重叠、梯度输入的拒绝与后续正常调用。
-- 原有 `alltoallv_gmm`、`gmm_alltoallv` 及其组合，在 EP2 / EP8 各 3 个小规模精度用例，共 6 项。
-- Torch 2.12 环境下，已安装扩展的 6 项 Tensor/Meta 契约测试。
-
-此前 Torch 2.13 环境的完整构建与 135 项构建/打包、27 项 CPU/ATen 回归、6 项 Meta 测试也已通过。
-这些记录用于接口正确性验收；示例计时包含屏障与 Torch 提交，未据此宣称相对原 C++ 算子的性能变化。
-
-部署问题单独记录：最初节点因 RoCE `NO-CARRIER` 无法初始化拓扑；更换节点后已完成上述设备验证。
-节点 A 的单机 16 卡尝试在物理 NPU 12 创建 RDMA QP 时遇到驱动 `DlHalResAddrMapV2` 失败，
-尚未进入融合 kernel；因此单机 16 卡、`group_size=8` 的该次尝试不能计为通过。
-两机各使用物理 NPU 0～7 的验证已避开该设备，并实际完成跨组 RDMA。
