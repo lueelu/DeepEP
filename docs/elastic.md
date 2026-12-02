@@ -5,13 +5,13 @@ Modified by Joyce_An 2026
 
 # Elastic dispatch / combine
 
-`ElasticBuffer` 通过 `dispatch()` 分发 token，通过 `combine()` 归并专家输出。两者使用匹配的 `EPHandle`。本页说明前反向通信约定及当前运行约束；资源生命周期见 [API 指南](api.md)，设备运行命令见[测试入口](../tests/README.md)。
+`ElasticBuffer` 通过 `dispatch()` 分发 token，通过 `combine()` 归并专家输出。两者使用匹配的 `EPHandle`。前向与反向、路径选择、工作区和随机路由各节适用于 Atlas 950 SuperPoD（华为云 A5 1D PoD，`mesh_clos`）。全 Clos 的 Direct UDMA 用法在后文单列。 [资源生命周期](api.md) · [测试入口](../tests/README.md)
 
 记 P 为 EP rank 数，B/T 为每 rank 实际 token 数，M 为 token 容量上限，H 为 hidden，K 为 top-k，E 为全局专家数，R 为本 rank 的有效接收行数。
 
 ## 前向与反向通信
 
-首页的 [Dispatch/Combine 示例](../README.md#dispatchcombine-示例) 给出高吞吐和低时延配置，共用前向调用，并仅在训练时调用反向。统一模型接口约定为 dispatch 返回接收数据、对应的路由权重和 handle，模型侧完成专家计算并应用一次权重，combine 归并专家输出。下述专家计数及反向用法用于 HT 训练。
+A5 的 HT 与 LL 都使用 `dispatch()` 和 `combine()`，但权重应用位置不同。HT 由模型侧乘权，LL 由 Combine 使用 handle 保存的权重。下述专家计数及反向用法用于 HT 训练。 [HT 前向示例](../README.md#高吞吐-prefill) · [LL 前向示例](../README.md#低时延-decode)
 
 HT 接收行按专家分组，`handle.num_recv_tokens_per_expert_list` 给出各本地专家的行数；专家输出保持该行顺序。FP8 dispatch 后的专家输出也使用 BF16。
 
@@ -19,7 +19,7 @@ HT 在 EP8/16 默认使用 rank 去重，同一 token 在同一 rank 的专家�
 
 反向调用传入对应前向 Dispatch 返回的 handle：Combine 的反向用 `dispatch(grad_out, handle=handle)` 分发梯度；专家反向之后，用 `combine(grad_recv_x, handle, topk_weights=grad_recv_weights)` 返回输入梯度和路由权重梯度。
 
-首页的 `local_experts_forward/backward` 是模型提供的示例函数，不是 DeepEP 接口。专家计算、参数梯度及 `expert_ctx` 由模型管理；通信接口不提供内置 autograd。LL 暂不支持该反向流程。
+专家计算、参数梯度及中间激活由模型管理。通信接口不提供内置 autograd，LL 暂不支持该反向流程。
 
 ## 路径选择
 
@@ -84,7 +84,7 @@ LL 按容量上限 M 选择传输路径：M≤32 不执行 server 级去重，32
 
 | 项目 | 约束 |
 | --- | --- |
-| EP、token | P=16/32/64/128，`0 < B ≤ M ≤ 256` |
+| EP、token | P=16/32/64/128/256，`0 < B ≤ M ≤ 256` |
 | 容量 | 构造时显式 `num_bytes=8 << 30`，各 rank 相同 |
 | 输入 | BF16/FP16 `[B,H]`，或 FP8 E4M3FN payload 与 scales 元组 |
 | 路由 | int64 `topk_idx [B,K]`；必须传入 FP32 `topk_weights [B,K]` |
@@ -121,7 +121,7 @@ FP8 输出为 payload 与同 dtype scales 的元组。LL 的 `expert_recv_counts
 
 combine 接受与 handle 行数一致的连续 BF16/FP16 专家输出，返回 `(out, None, event)`，out 为同 dtype `[B,H]`。精确 R 路径无需扩容至 C；FP8 dispatch 后的专家输出仍须为 BF16/FP16。
 
-LL handle 的 combine 沿用 LL 路径。设备用例见 [LL 系统测试](../tests/elastic/test_ep_low_latency.py)。
+LL Combine 从 handle 读取 dispatch 时提供的权重，并对专家输出乘权归并。模型侧传入未乘权的专家输出，调用 `combine()` 时省略 `topk_weights`。 [LL 系统测试](../tests/README.md#ll-正确性与性能)
 
 ## 工作区与输出所有权
 
@@ -147,6 +147,10 @@ random 仅指随机路由，hidden/权重仍使用确定性精度输入，不代
 单独使用 random 时按实际路由计算容量；dispatch 的 `--route all` 还包含 hotspot，保留全局热点容量要求。
 其他路由和运行方式见[测试说明](../tests/README.md)。
 
+
+## 灵衢全 Clos 的 Direct UDMA
+
+全 Clos 的 V2 支持 BF16/FP8 payload 和展开或非展开布局。非展开按源 token 与目标 rank 去重，同一个目标 rank 上的多个专家共享接收行。fresh dispatch 生成与该 Buffer 绑定的 handle，cached dispatch 传回同一个 handle 并省略 `topk_idx`，维持原路由和输入形状。 [BF16 最小示例](../README.md#灵衢全-clos-组网) · [构造和默认值](machine_backends.md#direct-初始化参数)
 
 ### Global Clos 的 Notify 计数回传
 
@@ -176,26 +180,21 @@ UDMA 路径的 `combine()` 支持两个可选关键字参数：
 - `reduce_num_sms=0`：最终 Reduce kernel 的 AIV 核数。
 
 两者分别回退到 `num_sms`；如果 `num_sms` 也为 0，则使用 dispatch handle
-记录的核数。例如 `num_sms=48, combine_num_sms=16, reduce_num_sms=8` 表示
-通信用 16 核、最终归并用 8 核；只指定 `combine_num_sms=16` 时，Reduce
-仍使用原 `num_sms`，不会跟着变为 16 核。Dispatch、cached dispatch、handle
-布局与展开后的预聚合保持原行为。原 `num_sms` 仍须与 handle 的核数一致，
-独立控核请使用新增参数。所有 rank 应使用相同配置。
+记录的核数。`num_sms` 显式指定时必须等于 handle 中的值。fresh dispatch 用 8 核时，cached dispatch 和 combine 省略 `num_sms` 即沿用这 8 核。`combine_num_sms=8, reduce_num_sms=48` 将 UDMA 通信设为 8 核、最终归约设为 48 核。仅设置其中一个时，另一个沿用解析后的 `num_sms`。这些选项不改变 dispatch 路由布局或展开后的预聚合。所有 rank 应使用相同配置。
 
-显式核数必须为正偶数，不超过设备 AIV 数及实现上限 64。通信核数还必须满足
-所选 peer/worker/QP 策略的资源预算。逻辑 channel 数不要求整除通信核数。
+显式核数必须为正偶数，不超过设备 AIV 数及实现上限 64。通信核数至少为 8，还须满足所选 peer/worker/QP 策略的资源预算。逻辑 channel 数不要求整除通信核数。
 默认两个参数均为 0 时保持原行为；MTE 路径仍要求与 dispatch 核数一致，
 实验性 aggregate pipeline 的通信核数也仍须与 dispatch channel 数一致。
 
 ```python
 out, out_weights, event = buffer.combine(
     expert_output, handle,
-    combine_num_sms=16,
-    reduce_num_sms=8,
+    combine_num_sms=8,
+    reduce_num_sms=48,
 )
 ```
 
-已有精度入口 `tests/clos/source/test_v1_v2_shared_backend.py` 的 V2 模式新增
+公开精度入口 `tests/clos/source/test_v1_v2_shared_backend.py` 的 V2 模式支持
 `--combine-num-sms` 和 `--reduce-num-sms`，可在同一 dispatch handle 上验证
 带/不带权重、bias、cached dispatch 和事件依赖。运行 NPU 用例前须按目标
 EP 和通信核数选择合法的 peer 策略。
