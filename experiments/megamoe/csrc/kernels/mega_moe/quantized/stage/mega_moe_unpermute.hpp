@@ -344,7 +344,8 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
     }
     if constexpr (!HasSharedOutput) {
         const uint32_t tile = prefixBytes / ((common.topK + 1U) * common.tokenHiddenDim * sizeof(bfloat16_t));
-        if (oneBatch && (tile >= 2U || (tile == 1U && range.count == 1U))) {
+        // For wide rows, a multi-tile job benefits from the existing ping-pong DMA schedule.
+        if (oneBatch && (range.count <= tile || tile >= 4U)) {
             UnpermuteRoutedTile(range, common.tokenHiddenDim, common.topK, Min(tile, range.count),
                                 scratch.topKWeightsTensor, input, output);
             return true;
