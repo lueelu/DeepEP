@@ -30,14 +30,18 @@ __aicore__ inline void WaitPackInverseReady(const Arguments& args)
     WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
 }
 
+constexpr uint64_t kReduceMaskedDependency = ~uint64_t{0};
+
 // The data pipeline has not submitted a token yet: low UB is temporary ID
 // scratch. Only the final dependency array survives initialization, at its
 // existing non-overlapping metadata offset. Each route slot stays distinct,
-// including repeated expert choices for one token.
+// including repeated expert choices for one token. Masked routes (topk_idx == -1,
+// i.e. unsigned expert >= S::kExperts) set inverse[i] = -1 and skip dependencies.
 template <class S>
 __aicore__ inline void BuildReduceDependencies(const Arguments& args, uint64_t firstRoute, uint32_t routes,
                                                AscendC::LocalTensor<int64_t>& inverse,
-                                               AscendC::LocalTensor<uint64_t>& dependencies)
+                                               AscendC::LocalTensor<uint64_t>& dependencies,
+                                               bool buildDeps = true)
 {
     using namespace AscendC;
     GlobalTensor<uint8_t> ids;
@@ -52,13 +56,19 @@ __aicore__ inline void BuildReduceDependencies(const Arguments& args, uint64_t f
     const uint32_t wordStride = args.topkIdBytes / sizeof(uint32_t);
     for (uint32_t i = 0U; i < routes; ++i) {
         const uint32_t expert = words.GetValue(i * wordStride);
-        const uint32_t peer = expert / S::kLocalExperts;
-        const uint64_t row = static_cast<uint64_t>(inverse.GetValue(i));
-        uint64_t dependency;
-        // Unitflag self is protected by the final Reorder CV, not AIC GMM2.
-        const uint64_t peerRow = row - info->outgoing[peer * S::kLocalExperts];
-        dependency = uint64_t(peer) * args.config.maxPeerChunks + peerRow / args.config.cvRows;
-        dependencies.SetValue(i, dependency);
+        if (expert >= S::kExperts) {
+            inverse.SetValue(i, int64_t{-1});
+            if (buildDeps) dependencies.SetValue(i, kReduceMaskedDependency);
+            continue;
+        }
+        if (buildDeps) {
+            const uint32_t peer = expert / S::kLocalExperts;
+            const uint64_t row = static_cast<uint64_t>(inverse.GetValue(i));
+            // Unitflag self is protected by the final Reorder CV, not AIC GMM2.
+            const uint64_t peerRow = row - info->outgoing[peer * S::kLocalExperts];
+            const uint64_t dependency = uint64_t(peer) * args.config.maxPeerChunks + peerRow / args.config.cvRows;
+            dependencies.SetValue(i, dependency);
+        }
     }
 }
 
@@ -138,6 +148,7 @@ __aicore__ inline bool TryReduceToken(const Arguments& args, AscendC::LocalTenso
     constexpr uint32_t expectedSelfTiles = (ReduceUbContract::hidden + kComputeTileN - 1U) / kComputeTileN;
     for (uint32_t slot = 0U; slot < ReduceUbContract::topk; ++slot) {
         const uint64_t dependency = dependencies.GetValue(firstRoute + slot);
+        if (dependency == kReduceMaskedDependency) continue;
         const bool self = (dependency & kReduceSelfDependency) != 0U;
         const uint32_t index = static_cast<uint32_t>(dependency & ~kReduceSelfDependency);
         auto& cache = self ? selfCache : remoteCache;
@@ -214,10 +225,14 @@ public:
             const uint32_t route = token * Ub::topk + topk;
             const uint32_t slot = submitted_ % Ub::inputs;
             const auto event = static_cast<TEventID>(slot);
-            const uint64_t row = static_cast<uint64_t>(inverse_.GetValue(route));
-            routes_.SetValue(slot, route);
+            const int64_t rawRow = inverse_.GetValue(route);
             WaitFlag<HardEvent::V_MTE2>(event);
-            DataCopy(inputs_[slot * Ub::hidden], returned_[row * Ub::hidden], Ub::hidden);
+            if (rawRow >= 0) {
+                routes_.SetValue(slot, route);
+                DataCopy(inputs_[slot * Ub::hidden], returned_[static_cast<uint64_t>(rawRow) * Ub::hidden], Ub::hidden);
+            } else {
+                routes_.SetValue(slot, route | (uint32_t{1} << 31U));
+            }
             SetFlag<HardEvent::MTE2_V>(event);
             ++submitted_;
         }
@@ -228,20 +243,28 @@ public:
         using namespace AscendC;
         const uint32_t slot = consumed_ % Ub::inputs;
         const auto event = static_cast<TEventID>(slot);
-        const uint32_t route = routes_.GetValue(slot);
+        const uint32_t rawRoute = routes_.GetValue(slot);
+        const bool masked = (rawRoute & (uint32_t{1} << 31U)) != 0U;
+        const uint32_t route = rawRoute & ~(uint32_t{1} << 31U);
         const uint32_t topk = route % Ub::topk;
         const float weight = applyRouteWeight_ ? weights_.GetValue(route) : 1.0F;
         LocalTensor<Element> input = inputs_[slot * Ub::hidden];
         LocalTensor<float> term = terms_[slot * Ub::hidden];
         WaitFlag<HardEvent::MTE2_V>(event);
-        Cast(term, input, RoundMode::CAST_NONE, Ub::hidden);
-        PipeBarrier<PIPE_V>();
-        if (topk == 0U) {
-            Muls(accumulator_, term, weight, Ub::hidden);
+        if (masked) {
+            if (topk == 0U) {
+                Duplicate<float>(accumulator_, 0.0F, Ub::hidden);
+            }
         } else {
-            Muls(term, term, weight, Ub::hidden);
+            Cast(term, input, RoundMode::CAST_NONE, Ub::hidden);
             PipeBarrier<PIPE_V>();
-            Add(accumulator_, accumulator_, term, Ub::hidden);
+            if (topk == 0U) {
+                Muls(accumulator_, term, weight, Ub::hidden);
+            } else {
+                Muls(term, term, weight, Ub::hidden);
+                PipeBarrier<PIPE_V>();
+                Add(accumulator_, accumulator_, term, Ub::hidden);
+            }
         }
         SetFlag<HardEvent::V_MTE2>(event);
         if (topk == Ub::topk - 1U) {
@@ -322,7 +345,7 @@ __aicore__ inline void Reduce(const Arguments& args, uint32_t worker, TraceSink&
 
     SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-    if (!allInputsReady) BuildReduceDependencies<S>(args, firstRoute, owned * Ub::topk, inverseUb, dependenciesUb);
+    BuildReduceDependencies<S>(args, firstRoute, owned * Ub::topk, inverseUb, dependenciesUb, !allInputsReady);
     for (uint32_t word = 0U; word < Ub::issuedBytes / 4U; ++word) issued.SetValue(word, 0U);
     if (!allInputsReady) {
         for (uint32_t word = 0U; word < Ub::remoteCacheBytes / 4U; ++word) remoteCache.SetValue(word, 0U);
@@ -441,6 +464,61 @@ __simd_vf__ inline void ReduceTokenVF(__ubuf__ bfloat16_t* buf, __ubuf__ const f
     }
 }
 
+// Masked variant of ReduceTokenVF for tokens with one or more topk_idx == -1 slots.
+template <uint32_t TopK, bool FuseShared, bool ApplyWeight>
+__simd_vf__ inline void ReduceTokenMaskedVF(__ubuf__ bfloat16_t* buf, __ubuf__ const float* weights,
+                                            uint32_t activeMask, uint32_t cols, uint32_t stride)
+{
+    constexpr uint32_t kVec = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_bfloat16_t zero_bf16;
+    asc_duplicate_scalar(zero_bf16, static_cast<bfloat16_t>(0.0f));
+    float w[TopK];
+    if constexpr (ApplyWeight) {
+        #pragma unroll
+        for (uint32_t r = 0U; r < TopK; ++r) w[r] = weights[r];
+    }
+    auto* out_ptr = buf;
+    for (uint32_t c = 0U; c < cols; c += kVec) {
+        vector_float sum0, sum1;
+        asc_duplicate_scalar(sum0, 0.0f);
+        asc_duplicate_scalar(sum1, 0.0f);
+        #pragma unroll
+        for (uint32_t r = 0U; r < TopK; ++r) {
+            if ((activeMask & (1U << r)) == 0U) continue;
+            vector_bfloat16_t val;
+            vector_float v0, v1;
+            asc_loadalign(val, buf + r * stride + c);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(v0),
+                      reinterpret_cast<vector_bfloat16_t&>(v1), zero_bf16, val);
+            if constexpr (ApplyWeight) {
+                asc_mul_scalar(v0, v0, w[r], mask_b32);
+                asc_mul_scalar(v1, v1, w[r], mask_b32);
+            }
+            asc_add(sum0, sum0, v0, mask_b32);
+            asc_add(sum1, sum1, v1, mask_b32);
+        }
+        if constexpr (FuseShared) {
+            vector_bfloat16_t val;
+            vector_float v0, v1;
+            asc_loadalign(val, buf + TopK * stride + c);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(v0),
+                      reinterpret_cast<vector_bfloat16_t&>(v1), zero_bf16, val);
+            asc_add(sum0, sum0, v0, mask_b32);
+            asc_add(sum1, sum1, v1, mask_b32);
+        }
+        vector_bfloat16_t out0, out1;
+        asc_float2bfloat16_rn(out0, sum0, mask_b32, ASC_POSITION_EVEN);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(out_ptr),
+                            reinterpret_cast<vector_float&>(out0), mask_b32);
+        out_ptr += kVec / 2U;
+        asc_float2bfloat16_rn(out1, sum1, mask_b32, ASC_POSITION_EVEN);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(out_ptr),
+                            reinterpret_cast<vector_float&>(out1), mask_b32);
+        out_ptr += kVec / 2U;
+    }
+}
+
 // Metadata placed at the tail of UB so [0, payloadEnd) is contiguous for 2-stage
 // ping-pong BF16 staging (and temporary topkId scratch during BuildReduceDependencies).
 struct ReduceUbContract {
@@ -500,6 +578,7 @@ __aicore__ inline bool GenericTryReduceToken(const Arguments& args, AscendC::Loc
     constexpr uint32_t expectedSelfTiles = (S::kHidden + kComputeTileN - 1U) / kComputeTileN;
     for (uint32_t slot = 0U; slot < TopK; ++slot) {
         const uint64_t dependency = dependencies.GetValue(firstRoute + slot);
+        if (dependency == kReduceMaskedDependency) continue;
         const bool self = (dependency & kReduceSelfDependency) != 0U;
         const uint32_t index = static_cast<uint32_t>(dependency & ~kReduceSelfDependency);
         auto& cache = self ? selfCache : remoteCache;
@@ -577,10 +656,14 @@ public:
             const auto ev = static_cast<TEventID>(stage);
             LocalTensor<Element>& buf = stage == 0U ? stage0_ : stage1_;
             WaitFlag<HardEvent::MTE3_MTE2>(ev);
+            uint32_t activeMask = 0U;
             for (uint32_t topk = 0U; topk < TopK; ++topk) {
                 const uint32_t route = token * TopK + topk;
-                const uint64_t row = static_cast<uint64_t>(inverse_.GetValue(route));
-                DataCopy(buf[topk * kChunkCols], returned_[row * stride_ + col], cols);
+                const int64_t rawRow = inverse_.GetValue(route);
+                if (rawRow >= 0) {
+                    activeMask |= (uint32_t{1} << topk);
+                    DataCopy(buf[topk * kChunkCols], returned_[static_cast<uint64_t>(rawRow) * stride_ + col], cols);
+                }
             }
             if constexpr (FuseShared) {
                 DataCopy(buf[TopK * kChunkCols], sharedOut_[(firstToken_ + token) * stride_ + col], cols);
@@ -592,6 +675,7 @@ public:
             pendingToken_ = token;
             pendingCol_ = col;
             pendingCols_ = cols;
+            pendingMask_ = activeMask;
         }
     }
 
@@ -604,7 +688,13 @@ public:
         WaitFlag<HardEvent::MTE2_V>(ev);
         auto* bufPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(buf.GetPhyAddr());
         auto* wPtr = reinterpret_cast<__ubuf__ const float*>(weights_.GetPhyAddr()) + pendingToken_ * TopK;
-        asc_vf_call<ReduceTokenVF<TopK, FuseShared, S::kWeightsType == 0U>>(bufPtr, wPtr, pendingCols_, kChunkCols);
+        constexpr uint32_t kFullMask = (uint32_t{1} << TopK) - 1U;
+        if (pendingMask_ == kFullMask) {
+            asc_vf_call<ReduceTokenVF<TopK, FuseShared, S::kWeightsType == 0U>>(bufPtr, wPtr, pendingCols_, kChunkCols);
+        } else {
+            asc_vf_call<ReduceTokenMaskedVF<TopK, FuseShared, S::kWeightsType == 0U>>(bufPtr, wPtr, pendingMask_,
+                                                                                     pendingCols_, kChunkCols);
+        }
         SetFlag<HardEvent::V_MTE3>(ev);
         WaitFlag<HardEvent::V_MTE3>(ev);
         DataCopy(output_[(firstToken_ + pendingToken_) * stride_ + pendingCol_], buf[0], pendingCols_);
@@ -636,6 +726,7 @@ private:
     uint32_t pendingToken_ = 0U;
     uint32_t pendingCol_ = 0U;
     uint32_t pendingCols_ = 0U;
+    uint32_t pendingMask_ = 0U;
     AscendC::GlobalTensor<Element> returned_;
     AscendC::GlobalTensor<Element> output_;
     AscendC::GlobalTensor<Element> sharedOut_;
@@ -686,7 +777,7 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
         }
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        if (!allInputsReady) BuildReduceDependencies<S>(args, firstRoute, owned * TopK, inverseUb, dependenciesUb);
+        BuildReduceDependencies<S>(args, firstRoute, owned * TopK, inverseUb, dependenciesUb, !allInputsReady);
     }
     for (uint32_t word = 0U; word < Ub::issuedBytes / 4U; ++word) issued.SetValue(word, 0U);
     if (!allInputsReady) {
