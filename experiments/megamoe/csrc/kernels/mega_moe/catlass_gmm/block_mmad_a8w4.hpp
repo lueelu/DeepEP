@@ -15,6 +15,7 @@
 
 #include "resource.hpp"
 #include "a8w4_k_plan.hpp"
+#include "weight_copy_plan.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/coord.hpp"
 #include "catlass/numeric_size.hpp"
@@ -30,7 +31,7 @@ namespace Catlass::Gemm::Block {
 
 // Based on CATLASS example 74. Only AIV0 produces the complete L1 B tile.
 template <class DispatchPolicy_, class L1TileShape_, class L0TileShape_, class ElementA_, class ElementB_,
-          class ElementC_, class ElementBias_, class TileCopy_,
+          class ElementC_, class ElementBias_, class TileCopy_, bool PackedWeight = true,
           class TileMmad_ =
               Gemm::Tile::TileMmadTla<typename DispatchPolicy_::ArchTag, ElementA_, typename TileCopy_::LayoutTagL1A>>
 struct MegaMoeBlockMmadA8W4 {
@@ -525,7 +526,7 @@ public:
             }
         }
         // copy block out
-        copyL0CToDst.params.scale = 64;
+        copyL0CToDst.params.scale = MegaMoeImpl::GmmKernel::WeightFixScale(PackedWeight);
         if constexpr (!ENABLE_UNIT_FLAG) {
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0CEventList[l0CListId]);
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0CEventList[l0CListId]);

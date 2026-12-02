@@ -70,6 +70,8 @@ def buffer(monkeypatch):
     b.ranks_per_node = 0
     b.gmm1_save_type = "bf16"
     b.mma_type = "bf16xbf16"
+    b.variable_token_counts = False
+    b._graph_plans = {}
     b._plan = b._plan_key = b._plan_bs = None
     b._runtime = object.__new__(api._MegaRuntime)
     b._runtime.closed = True

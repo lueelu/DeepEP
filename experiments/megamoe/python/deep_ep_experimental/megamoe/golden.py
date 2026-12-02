@@ -47,6 +47,10 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         routing=routing,
         check_tokens=check_tokens,
         numerical_contract="ascend_post_gmm2_route_weight_v1",
+        weight_storage=dict(
+            routed="FP8_E4M3" if config.get("weight_format", "fp4") == "fp8" else "FP4_E2M1",
+            shared="FP8_E4M3" if config.get("shared_weight_bits", 8) == 8 else "FP4_E2M1",
+        ),
     )
 
 
@@ -130,6 +134,7 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     if any(not 0 <= rank < spec["world"] for rank in ranks):
         raise ValueError("Golden source rank exceeds EP size")
     model, bs, world = spec["model"], spec["bs"], spec["world"]
+    routed_bits = 8 if spec["weight_format"] == "fp8" else 4
     local = model["num_experts"] // world
     selected = token_indices(bs, spec["check_tokens"])
     counts = np.zeros(model["num_experts"], dtype=np.int64)
@@ -158,7 +163,7 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
                 model["hidden"],
                 model["intermediate_hidden"],
                 config["seed"] + owner,
-                weight_format=spec["weight_format"],
+                weight_bits=routed_bits,
             )
             for expert in needed:
                 token, slot = np.where(ids == owner * local + expert)
@@ -166,13 +171,20 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
                 yield token, weights[token, slot], pair
         shared = model["num_shared_experts"]
         if shared:
-            raw = make_weights(shared, model["hidden"], model["intermediate_hidden"], config["seed"] + 100000)
+            raw = make_weights(
+                shared,
+                model["hidden"],
+                model["intermediate_hidden"],
+                config["seed"] + 100000,
+                weight_bits=config.get("shared_weight_bits", 8),
+            )
             for expert in range(shared):
                 yield np.arange(len(x)), None, tuple((data[expert], scale[expert]) for data, scale in raw)
 
     def forward(job):
         token, route_weight, pair = job
-        w1, w2 = map(unpack_weight, pair)
+        bits = config.get("shared_weight_bits", 8) if route_weight is None else routed_bits
+        w1, w2 = (unpack_weight(projection, weight_bits=bits) for projection in pair)
         result = np.empty((len(token), model["hidden"]), dtype=np.float32)
         for start in range(0, len(token), chunk_tokens):
             stop = start + chunk_tokens

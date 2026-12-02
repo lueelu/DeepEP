@@ -7,19 +7,20 @@ import math
 from deep_ep._store import StoreGroup
 
 
-def check_routing(indices, weights, num_experts, num_topk):
+def check_routing(indices, weights, num_experts, num_topk, *, allow_invalid=True):
     """Validate CPU lists obtained from the actual input tensors."""
     if len(indices) != len(weights):
         raise ValueError("Routing IDs and weights have different BS")
     for token, (ids, probs) in enumerate(zip(indices, weights)):
         if len(ids) != num_topk or len(probs) != num_topk:
             raise ValueError(f"token={token}: routing width must equal top-k={num_topk}")
-        if any(type(expert) is not int or not -1 <= expert < num_experts for expert in ids):
-            raise ValueError(f"token={token}: expert IDs must be -1 or in [0,{num_experts})")
-        active = [(expert, weight) for expert, weight in zip(ids, probs) if expert != -1]
-        if len({expert for expert, _ in active}) != len(active):
+        low = -1 if allow_invalid else 0
+        if any(type(expert) is not int or not low <= expert < num_experts for expert in ids):
+            raise ValueError(f"token={token}: expert IDs must be in [{low},{num_experts})")
+        valid = [expert for expert in ids if expert >= 0]
+        if len(set(valid)) != len(valid):
             raise ValueError(f"token={token}: duplicate expert IDs are unsupported")
-        if any(not math.isfinite(value) for _, value in active):
+        if any(not math.isfinite(value) for expert, value in zip(ids, probs) if expert != -1):
             raise ValueError(f"token={token}: route weights must be finite")
 
 
