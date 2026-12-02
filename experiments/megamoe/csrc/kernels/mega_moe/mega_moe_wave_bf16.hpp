@@ -725,9 +725,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CrossRankSyncInWorldSize
 {
     MegaMoeTrainTimerWaitScope timerWait(g_coreType == AscendC::AIV ? timer_ : nullptr,
                                          MegaMoeTrainTimer::AIV_SYNC_WAIT);
-    Bf16CrossRankSyncInWorldSize<true>(bf16WinRankAddr, params_.peermemInfo.ptrBase,
-                                       MegaMoeBF16Impl::kPeerSyncCountOffset, rankId_, worldSize_,
-                                       {aivCoreIdx_, blockAivNum_});
+    Bf16CrossRankSyncInWorldSize(bf16WinRankAddr, params_.peermemInfo.ptrBase, MegaMoeBF16Impl::kPeerSyncCountOffset,
+                                 rankId_, worldSize_, {aivCoreIdx_, blockAivNum_});
 }
 
 template <typename TopkWeightT>

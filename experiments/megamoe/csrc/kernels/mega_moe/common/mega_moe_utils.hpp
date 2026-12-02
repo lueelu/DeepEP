@@ -648,7 +648,6 @@ __aicore__ inline void AdvanceInputEpochLocally(GM_ADDR rankSyncInWorldPtr, cons
 }
 
 // BF16 publishes the next local epoch after every AIV has completed the peer handshake.
-template <bool AllowPeerAdvance = false>
 __aicore__ inline void Bf16CrossRankSyncInWorldSize(GM_ADDR const* rankWindows, GM_ADDR localWindow,
                                                     uint64_t counterOffset, uint32_t rankId, uint32_t worldSize,
                                                     const AivJobContext& job)
@@ -663,13 +662,9 @@ __aicore__ inline void Bf16CrossRankSyncInWorldSize(GM_ADDR const* rankWindows, 
         auto* remote = reinterpret_cast<__gm__ int32_t*>(rankWindows[peer]) + rankId * INT_CACHELINE;
         WriteGmByPassDCache(remote, next);
         auto* arrival = arrivals + peer * INT_CACHELINE;
-        if constexpr (AllowPeerAdvance) {
-            // A peer can publish the following epoch before we observe this one.
-            // It must receive our next arrival before it can advance again.
-            while (static_cast<uint32_t>(ReadGmByPassDCache(arrival)) - static_cast<uint32_t>(next) > 1U) {
-            }
-        } else {
-            GmSignalWaitBarrier(arrival, next);
+        // A peer can publish the following epoch before we observe this one.
+        // It must receive our next arrival before it can advance again.
+        while (static_cast<uint32_t>(ReadGmByPassDCache(arrival)) - static_cast<uint32_t>(next) > 1U) {
         }
     }
     PipeBarrier<PIPE_ALL>();
