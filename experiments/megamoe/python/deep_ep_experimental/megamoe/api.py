@@ -455,7 +455,6 @@ class SymmBuffer:
                 self.topk_weights[:bs].cpu().tolist(),
                 self.num_experts,
                 self.num_topk,
-                allow_invalid=self.variable_token_counts,
             )
         except Exception as failure:
             error = str(failure)

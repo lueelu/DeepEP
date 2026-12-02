@@ -139,6 +139,7 @@ private:
     TupleShape problemShape_{};
 
     GM_ADDR tokenPerExpertCurRankAddr_;
+    uint32_t activeSourceRows_;
 
     GlobalTensor<int32_t> preSumBeforeRankWorkSpace_;
     GlobalTensor<int32_t> tokenPerExpertWin_;
@@ -316,8 +317,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::PrepareDispatchInputs(TP
             MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_GATHER_TOPK_WEIGHTS);
             needsFallback = !MegaMoeBF16Routing::TryGatherTopkWeights<TopkWeightT>(
                 pipe, params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx,
-                params_.peermemInfo.ptrRoutedTopkWeights, static_cast<uint64_t>(m_) * topK_, aivCoreIdx_, blockAivNum_,
-                true);
+                params_.peermemInfo.ptrRoutedTopkWeights, static_cast<uint64_t>(m_) * topK_, activeSourceRows_,
+                aivCoreIdx_, blockAivNum_, true);
         }
     }
     FirstBuffInit(&pipe);
@@ -631,7 +632,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights(
     if constexpr (g_coreType == AscendC::AIC) {
         return;
     }
-    const int64_t totalRoutes = static_cast<int64_t>(m_) * topK_;
+    const int64_t totalRoutes = activeSourceRows_;
     const int64_t routesPerCore = Ops::Base::CeilDiv(totalRoutes, static_cast<int64_t>(blockAivNum_));
     const int64_t indexBase = static_cast<int64_t>(aivCoreIdx_) * routesPerCore;
     const int64_t elements = indexBase >= totalRoutes                  ? 0
@@ -707,7 +708,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Unpermute()
     }
     int32_t coreLen, coreOffset;
     MegaMoeImpl::TilingByCore(m_, coreLen, coreOffset, 1);
-    if (MegaMoeBF16Routing::TryUnpermute<TopkWeightT>(params_.workspaceInfo.expandedRowIdxGather,
+    if (activeSourceRows_ == m_ * topK_ &&
+        MegaMoeBF16Routing::TryUnpermute<TopkWeightT>(params_.workspaceInfo.expandedRowIdxGather,
                                                       params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_, coreOffset,
                                                       coreLen, Catlass::Arch::Ascend950::UB_SIZE, params_.probsGmAddr,
                                                       params_.tilingData->routeWeightBeforeGmm2 == 0U)) {
@@ -715,7 +717,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Unpermute()
     }
     MegaMoeBF16Routing::UnpermuteByHiddenChunk<TopkWeightT>(
         params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_, coreOffset,
-        coreLen, params_.probsGmAddr, params_.tilingData->routeWeightBeforeGmm2 == 0U);
+        coreLen, params_.probsGmAddr, params_.tilingData->routeWeightBeforeGmm2 == 0U, activeSourceRows_);
 }
 
 template <typename TopkWeightT>
@@ -774,10 +776,11 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
     {
         MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_INIT_ROUTING);
         if constexpr (g_coreType == AscendC::AIV) {
-            InitBf16Routes(params_.expertIdxGmAddr, params_.aGmAddr, params_.peermemInfo.sourceTokens,
-                           params_.peermemInfo.routeIndices, tokenPerExpertCurRankAddr_,
-                           params_.workspaceInfo.expandedRowIdx, params_.workspaceInfo.expandedRowIdxGather, m_ * topK_,
-                           topK_, k_, worldSize_ * expertPerRank_, aivCoreIdx_, blockAivNum_);
+            activeSourceRows_ = InitBf16Routes(
+                params_.expertIdxGmAddr, params_.aGmAddr, params_.peermemInfo.sourceTokens,
+                params_.peermemInfo.routeIndices, tokenPerExpertCurRankAddr_, params_.workspaceInfo.expandedRowIdx,
+                params_.workspaceInfo.expandedRowIdxGather, params_.workspaceInfo.ptrSumBeforeRank, m_ * topK_, topK_,
+                k_, worldSize_ * expertPerRank_, aivCoreIdx_, blockAivNum_);
         }
     }
 

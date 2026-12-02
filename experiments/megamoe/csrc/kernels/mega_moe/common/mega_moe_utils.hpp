@@ -657,11 +657,15 @@ __aicore__ inline void Bf16CrossRankSyncInWorldSize(GM_ADDR const* rankWindows, 
     }
     auto* arrivals = reinterpret_cast<__gm__ int32_t*>(localWindow);
     auto* counter = reinterpret_cast<__gm__ int32_t*>(localWindow + counterOffset) + job.jobIndex * INT_CACHELINE;
-    const int32_t next = *counter + 1;
+    const int32_t next = static_cast<int32_t>(static_cast<uint32_t>(*counter) + 1U);
     for (uint32_t peer = job.jobIndex; peer < worldSize; peer += job.totalJobs) {
         auto* remote = reinterpret_cast<__gm__ int32_t*>(rankWindows[peer]) + rankId * INT_CACHELINE;
         WriteGmByPassDCache(remote, next);
-        GmSignalWaitBarrier(arrivals + peer * INT_CACHELINE, next);
+        auto* arrival = arrivals + peer * INT_CACHELINE;
+        // A peer can publish the following epoch before we observe this one.
+        // It must receive our next arrival before it can advance again.
+        while (static_cast<uint32_t>(ReadGmByPassDCache(arrival)) - static_cast<uint32_t>(next) > 1U) {
+        }
     }
     PipeBarrier<PIPE_ALL>();
     SyncAll<true>();
