@@ -43,7 +43,6 @@ __aicore__ inline void LoadUnpermuteIds(const Params& params, LocalTensor<int32_
     GlobalTensor<int32_t> source;
     source.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
     DataCopyPad(ids, source[first], {1U, count * uint32_t(sizeof(int32_t)), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
-    SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID1>();
 }
 
 // 加载并转换一批 top-k 权重。
@@ -53,6 +52,7 @@ __aicore__ inline void LoadTokenUnpermuteWeights(const MoeStageCommonConfig& com
                                                  int32_t batchTokenOffset, int32_t batchTokenCount)
 {
     if (params.tilingData->topkWeightsPrefetch != 0U) {
+        SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID1>();
         // pre-quant路径已在SwiGLU中应用过，所有Combine实现都必须避免重复加权。
         Duplicate(scratch.topKWeightsTensor, 1.0F, batchTokenCount * common.topK);
         SetFlag<HardEvent::V_S>(EVENT_ID0);
@@ -302,9 +302,17 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
     }
     // A masked slot has no Combine writeback. Select the sparse accumulation
     // before queuing any dense reads or modifying the ping-pong event state.
+    const bool oneBatch = range.count <= static_cast<uint32_t>(buffers.tokensPerBatch);
     for (uint32_t batch = 0; batch < range.count; batch += buffers.tokensPerBatch) {
-        const uint32_t items = Min(static_cast<uint32_t>(buffers.tokensPerBatch), range.count - batch) * common.topK;
+        const uint32_t count = Min(static_cast<uint32_t>(buffers.tokensPerBatch), range.count - batch);
+        const uint32_t items = count * common.topK;
         LoadUnpermuteIds(params, scratch.expertIds, uint64_t(range.start + batch) * common.topK, items);
+        // Both DMA reads share MTE2. The weight loader also orders the preceding IDs before scalar access.
+        if (oneBatch) {
+            LoadTokenUnpermuteWeights<float>(common, params, scratch, range.start, batch, count);
+        } else {
+            SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID1>();
+        }
         for (uint32_t i = 0; i < items; ++i)
             if (scratch.expertIds.GetValue(i) == -1) return false;
     }
@@ -320,7 +328,7 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
     uint32_t sequence = 0U;
     for (uint32_t batch = 0; batch < range.count; batch += buffers.tokensPerBatch) {
         const uint32_t count = Min(static_cast<uint32_t>(buffers.tokensPerBatch), range.count - batch);
-        LoadTokenUnpermuteWeights<float>(common, params, scratch, range.start, batch, count);
+        if (!oneBatch) LoadTokenUnpermuteWeights<float>(common, params, scratch, range.start, batch, count);
         for (uint32_t local = 0; local < count; ++local) {
             const uint64_t token = range.start + batch + local;
             if constexpr (HasSharedOutput) {
@@ -359,8 +367,10 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
             }
         }
         // 下一批会覆写同一权重区，必须保证本批VF已经读完权重；不排空输出MTE3。
-        SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
-        WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
+        if (batch + count < range.count) {
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
+        }
     }
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
