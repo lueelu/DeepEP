@@ -626,19 +626,19 @@ __aicore__ inline void UpdateMoeExpertGmm2GlobalBuffer(const GmmExecutionConfig&
     uint64_t gmm1OutputDim = static_cast<uint64_t>(Get<N_VALUE>(expertContext.problemShape));
     gmmAddrInfo.expertTokenCount = static_cast<uint32_t>(Get<M_VALUE>(expertContext.problemShape));
     uint64_t tokenHiddenDim = static_cast<uint64_t>(Get<K_VALUE>(expertContext.problemShape));
-    uint64_t globalTokenStartIndex = static_cast<uint64_t>(expertContext.globalTokenStartIndex) + rowOffsetInExpert;
+    int64_t globalTokenStartIndex = expertContext.globalTokenStartIndex + rowOffsetInExpert;
+    const uint64_t payloadRow = static_cast<uint64_t>(globalTokenStartIndex + workspace.waveRowDelta);
     uint32_t expertMGroupOffset = rowOffsetInExpert / L1_TILE_M_256;
     uint64_t activationOutputWidth = gmm1OutputDim / ACTIVATION_N_HALF;
     uint64_t activationScaleWidth =
         Ops::Base::CeilDiv(activationOutputWidth, static_cast<uint64_t>(MXFP_DIVISOR_SIZE)) * MXFP_MULTI_BASE_SIZE;
 
-    gmmAddrInfo.gmm2OutGlobal = workspace.gmm2MmadResPtr + globalTokenStartIndex * tokenHiddenDim * sizeof(bfloat16_t);
+    gmmAddrInfo.gmm2OutGlobal = workspace.gmm2MmadResPtr + payloadRow * tokenHiddenDim * sizeof(bfloat16_t);
     gmmAddrInfo.metaInfoGlobal = workspace.metaInfoPtr + globalTokenStartIndex * META_INFO_SIZE * sizeof(int32_t);
-    gmmAddrInfo.aGlobal = workspace.activationQuantDataPtr + globalTokenStartIndex * activationOutputWidth /
-                                                                 activationOutputElementsPerByte *
-                                                                 sizeof(ActivationOutType);
+    gmmAddrInfo.aGlobal = workspace.activationQuantDataPtr +
+                          payloadRow * activationOutputWidth / activationOutputElementsPerByte * sizeof(ActivationOutType);
     gmmAddrInfo.aScaleGlobal =
-        workspace.activationQuantScalePtr + globalTokenStartIndex * activationScaleWidth * sizeof(QuantScaleType);
+        workspace.activationQuantScalePtr + payloadRow * activationScaleWidth * sizeof(QuantScaleType);
     gmmAddrInfo.bGlobal =
         GetExpertWeightAddr<WeightType>(weights.weight2, gmmConfig.isPerExpertWeightTensor, expertContext.expertIdx,
                                         static_cast<uint64_t>(expertContext.expertIdx) * tokenHiddenDim *
@@ -761,7 +761,7 @@ __aicore__ inline void RunTokenCombineSlice(const MoeStageCommonConfig& common, 
     if (GetSubBlockIdx() != 1U || rowCount == 0U) {
         return;
     }
-    uint64_t globalRowStart = static_cast<uint64_t>(expertContext.globalTokenStartIndex) + rowStart;
+    int64_t globalRowStart = expertContext.globalTokenStartIndex + rowStart;
     WorkRange owned = GetWaveCombineOwnedRange(job, rowCount, globalRowStart);
     if (owned.count == 0U) {
         return;
@@ -772,8 +772,9 @@ __aicore__ inline void RunTokenCombineSlice(const MoeStageCommonConfig& common, 
                                               : (common.tokenNum <= W4A8_SMALL_BATCH_MAX_TOKENS
                                                      ? InitWaveCombineBuffers(common, scratch)
                                                      : InitWaveCombineBuffers<false, 2U>(common, scratch));
+    const uint64_t payloadRow = static_cast<uint64_t>(globalRowStart + params.workspaceInfo.waveRowDelta);
     GM_ADDR sliceOutput =
-        params.workspaceInfo.gmm2MmadResPtr + globalRowStart * common.tokenHiddenDim * sizeof(bfloat16_t);
+        params.workspaceInfo.gmm2MmadResPtr + payloadRow * common.tokenHiddenDim * sizeof(bfloat16_t);
     uint32_t localSequence = 0U;
     uint32_t& rowSequence = persistentSequence != nullptr ? *persistentSequence : localSequence;
     timer.SetSlice(expertContext.expertIdx, rowStart, rowCount);

@@ -11,6 +11,7 @@
 
 #include <acl/acl.h>
 #include "check.hpp"
+#include "csrc/kernels/common/mega_moe_wave_math.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_tiling.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_schedule_policy.hpp"
@@ -60,7 +61,7 @@ void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, u
 OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, uint32_t topk, uint32_t local_experts,
                                 uint32_t world, uint32_t max_tokens, uint32_t max_recv, bool is_a8w4,
                                 uint32_t shared_experts, uint32_t ranks_per_node, const PlatformInfo& platform,
-                                bool route_weight_before_quant, bool variable_token_counts)
+                                bool route_weight_before_quant, bool variable_token_counts, bool enable_wave_ring)
 {
     static_assert(sizeof(MegaMoeOptimizedTilingData) == 224, "Optimized MegaMoE tiling ABI changed");
     auto tiling = std::make_shared<MegaMoeOptimizedTilingData>();
@@ -86,6 +87,11 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     t.activationAlpha = 1.0F;
     t.activationBeta = 1.0F;
     t.mGroupsPerWave = optimized::CalcWaveMGroupsPerWave(is_a8w4, bs, hidden_dim, h, platform.aic);
+    const uint32_t rows_per_wave = t.mGroupsPerWave * optimized::L1_TILE_M_256;
+    if (enable_wave_ring && is_a8w4 && bs > optimized::W4A8_SMALL_BATCH_MAX_TOKENS &&
+        MegaMoeImpl::WaveScratchRows(max_recv, rows_per_wave) < max_recv) {
+        t.scratchWaveSlots = MegaMoeImpl::kWaveScratchSlots;
+    }
     t.numMaxTokensPerRank = max_tokens;
     t.dispatchRanksPerNode = ranks_per_node;
     t.variableTokenCounts = variable_token_counts ? 1U : 0U;
@@ -108,6 +114,7 @@ void Plan::enable_compute_replay()
     TORCH_CHECK(optimized_available() && tiling_.groupedMatmulMode == optimized::GROUPED_MATMUL_MODE_A8W4 &&
                     tiling_.sharedExpertNum == 0,
                 "Compute replay requires the optimized W4A8 kernel with no shared experts");
+    TORCH_CHECK(optimized_tiling_->scratchWaveSlots == 0, "Compute replay requires the full routed workspace");
     TORCH_CHECK(replay_counts_.defined(), "Compute replay requires a complete priming forward first");
     ASCEND_DEEPEP_CHECK_ACL(aclrtSynchronizeDevice());
     compute_replay_ = true;

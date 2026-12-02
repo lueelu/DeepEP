@@ -390,11 +390,12 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     int64_t expertOffset = expertContext.expertIdx;
     gmmAddrInfo.expertTokenCount = static_cast<uint32_t>(Get<M_VALUE>(expertContext.problemShape));
     int64_t globalTokenStartIndex = expertContext.globalTokenStartIndex + rowOffsetInExpert;
+    const int64_t payloadRow = globalTokenStartIndex + workspace.waveRowDelta;
     uint32_t expertMGroupOffset = rowOffsetInExpert / L1_TILE_M_256;
     int64_t scaleK = Ops::Base::CeilDiv(k, static_cast<int64_t>(MXFP_DIVISOR_SIZE)) * MXFP_MULTI_BASE_SIZE;
 
     if constexpr (EnableA8W4) {
-        gmmAddrInfo.gmm1OutGlobal = workspace.gmm1MmadResPtr + globalTokenStartIndex * n * sizeof(bfloat16_t);
+        gmmAddrInfo.gmm1OutGlobal = workspace.gmm1MmadResPtr + payloadRow * n * sizeof(bfloat16_t);
     }
 
     gmmAddrInfo.metaInfoGlobal = workspace.metaInfoPtr + globalTokenStartIndex * META_INFO_SIZE * sizeof(int32_t);
@@ -402,8 +403,8 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
                                        expertOffset * syncLayout.activationFlagSlotCountPerExpert +
                                        static_cast<uint64_t>(expertMGroupOffset) * INT_CACHELINE;
     gmmAddrInfo.aGlobal =
-        workspace.dispatchRevDataPtr + globalTokenStartIndex * k / ActivationElementsPerByte * sizeof(ActivationType);
-    gmmAddrInfo.aScaleGlobal = workspace.dispatchRevScalePtr + globalTokenStartIndex * scaleK * sizeof(QuantScaleType);
+        workspace.dispatchRevDataPtr + payloadRow * k / ActivationElementsPerByte * sizeof(ActivationType);
+    gmmAddrInfo.aScaleGlobal = workspace.dispatchRevScalePtr + payloadRow * scaleK * sizeof(QuantScaleType);
     gmmAddrInfo.bGlobal = GetExpertWeightAddr<ActivationType>(
         weights.weight1, gmmConfig.isPerExpertWeightTensor, expertContext.expertIdx,
         static_cast<uint64_t>(expertContext.expertIdx) * n * k / weightElementsPerByte);
@@ -419,8 +420,8 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
             int64_t scaleN = Ops::Base::CeilDiv(n / ACTIVATION_N_HALF, static_cast<int64_t>(MXFP_DIVISOR_SIZE)) *
                              MXFP_MULTI_BASE_SIZE;
             AscendC::Coord<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t> vecBaseOffset{
-                globalTokenStartIndex * n / ACTIVATION_N_HALF / outputElementsPerByte,
-                globalTokenStartIndex * scaleN,
+                payloadRow * n / ACTIVATION_N_HALF / outputElementsPerByte,
+                payloadRow * scaleN,
                 expertOffset * syncLayout.activationFlagSlotCountPerExpert / INT_CACHELINE + expertMGroupOffset,
                 0L,
                 0L,

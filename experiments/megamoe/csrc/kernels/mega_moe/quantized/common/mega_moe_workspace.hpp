@@ -50,6 +50,8 @@ struct WorkspaceInfo {
     GM_ADDR flagRoutedFfnDonePtr{nullptr};
     GM_ADDR flagSharedActivationDonePtr{nullptr};
     GM_ADDR flagSharedGmm1DonePtr{nullptr};
+    GM_ADDR scratchReleased{nullptr};
+    int64_t waveRowDelta{0};
     int64_t flagResetElementCount{0};
 
     int64_t workspaceSize;
@@ -63,24 +65,27 @@ private:
     HOST_DEVICE void InitializeWorkspaceLayout(GM_ADDR base, const MegaMoeOptimizedTilingData* tilingData,
                                                uint32_t serverNum)
     {
+        const int64_t payloadRows = tilingData->scratchWaveSlots != 0
+                                        ? static_cast<int64_t>(tilingData->scratchWaveSlots) *
+                                              tilingData->mGroupsPerWave * L1_TILE_M_256
+                                        : tilingData->maxOutputSize;
         workspaceSize = 0;
         dispatchRevDataPtr = base;
-        workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->maxOutputSize * tilingData->h, ALIGN_512);
+        workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * payloadRows * tilingData->h, ALIGN_512);
         dispatchRevScalePtr = base + workspaceSize;
 
         int64_t dispatchScaleElementsPerToken =
             Ops::Base::CeilDiv(static_cast<int64_t>(tilingData->h), static_cast<int64_t>(MXFP_DIVISOR_SIZE)) *
             MXFP_MULTI_BASE_SIZE;
-        workspaceSize +=
-            Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->maxOutputSize * dispatchScaleElementsPerToken, ALIGN_512);
+        workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * payloadRows * dispatchScaleElementsPerToken, ALIGN_512);
 
         activationQuantDataPtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(
-            SIZE_INT_8 * tilingData->maxOutputSize * tilingData->hiddenDim / ACTIVATION_N_HALF, ALIGN_512);
+            SIZE_INT_8 * payloadRows * tilingData->hiddenDim / ACTIVATION_N_HALF, ALIGN_512);
 
         activationQuantScalePtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(
-            SIZE_INT_8 * tilingData->maxOutputSize * tilingData->hiddenDim / ACTIVATION_N_HALF / MXFP_SCALE_GROUP_NUM,
+            SIZE_INT_8 * payloadRows * tilingData->hiddenDim / ACTIVATION_N_HALF / MXFP_SCALE_GROUP_NUM,
             ALIGN_512);
 
         expertRevTokenNumsPtr = base + workspaceSize;
@@ -157,6 +162,10 @@ private:
             flagSharedGmm1DonePtr = base + workspaceSize;
             workspaceSize += coreFlagBytes;
         }
+        if (tilingData->scratchWaveSlots != 0) {
+            scratchReleased = base + workspaceSize;
+            workspaceSize += static_cast<int64_t>(tilingData->scratchWaveSlots) * INT_CACHELINE * SIZE_INT_32;
+        }
         flagResetElementCount = (workspaceSize - flagRegionBeginOffset) / SIZE_INT_32;
 
         // W4 Dispatch 跨激活保留 cumsum；Activation 会覆盖对应 UB，
@@ -174,23 +183,18 @@ private:
                              tilingData->aicNum;
         }
         if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4) {
-            // gmm1MmadRes：GMM1 matmul 输出，布局为 maxOutputSize × hiddenDim 个 BF16。
+            // gmm1MmadRes：GMM1 matmul 输出，布局为 payloadRows × hiddenDim 个 BF16。
             gmm1MmadResPtr = base + workspaceSize;
-            workspaceSize += SIZE_BF_16 * tilingData->maxOutputSize * tilingData->hiddenDim;
+            workspaceSize += SIZE_BF_16 * payloadRows * tilingData->hiddenDim;
         }
-        // gmm2MmadRes：GMM2 matmul 输出，布局为 maxOutputSize × h 个 BF16；
-        // 保持原 MTE 布局：W4/A8W8 都预留整段结果容量，不引入新的 ring 复用协议。
+        // gmm2MmadRes：GMM2 matmul 输出，布局为 payloadRows × h 个 BF16。
         {
             if (useMteWaveCombine) {
                 workspaceSize = Ops::Base::CeilAlign(workspaceSize, static_cast<int64_t>(ALIGN_512));
             }
             gmm2MmadResPtr = base + workspaceSize;
-            // MTE wave 路径为每个 MoE token 行分配独立的 [H] BF16
-            // 区域，生命周期覆盖整个 kernel。它不是 batch 或 ring slot，
-            // 因此 AIC 推进游标前不需要等待 consumer ACK。
-            int64_t gmm2OutputBytes = static_cast<int64_t>(SIZE_BF_16) *
-                                      static_cast<int64_t>(tilingData->maxOutputSize) *
-                                      static_cast<int64_t>(tilingData->h);
+            // 循环槽等本波 Combine 写回结束才可覆盖；默认每个逻辑行有独立地址。
+            int64_t gmm2OutputBytes = SIZE_BF_16 * payloadRows * tilingData->h;
             workspaceSize += useMteWaveCombine ? Ops::Base::CeilAlign(gmm2OutputBytes, static_cast<int64_t>(ALIGN_512))
                                                : gmm2OutputBytes;
         }

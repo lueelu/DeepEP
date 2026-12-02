@@ -5,7 +5,9 @@
 #include "plan_optimized.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
+#include <string_view>
 #include <utility>
 
 #include <acl/acl.h>
@@ -16,6 +18,7 @@
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/common/mega_moe_workspace.hpp"
 #include "kernels/mega_moe/mc2_common/mc2_moe_context.hpp"
+#include "kernels/mega_moe/quantized/mega_moe_optimized_tiling.hpp"
 #include "plan_quantized_buffers.hpp"
 
 namespace deepep::megamoe {
@@ -218,11 +221,19 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling_);
     int64_t workspace_bytes = info.workspaceSize;
     if (optimized_shape && symmetric_bytes >= optimized_required) {
+        const char* wave_slots = std::getenv("DEEPEP_MEGAMOE_EXPERIMENT_WAVE_SLOTS");
+        const bool enable_wave_ring = local_rank < 0 && wave_slots != nullptr && std::string_view(wave_slots) == "8";
         auto optimized = MakeOptimizedPlan(
             tiling_.bs, tiling_.h, tiling_.hiddenDim, tiling_.topK, tiling_.moeExpertPerRank, tiling_.epWorldSize,
             tiling_.numMaxTokensPerRank, tiling_.maxOutputSize, is_a8w4, tiling_.sharedExpertNum,
-            tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts);
-        workspace_bytes = std::max(workspace_bytes, optimized.workspace_bytes);
+            tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts, enable_wave_ring);
+        if (optimized.tiling->scratchWaveSlots != 0) {
+            // Only the optimized entry understands the compact routed workspace layout.
+            requires_optimized_ = true;
+            workspace_bytes = optimized.workspace_bytes;
+        } else {
+            workspace_bytes = std::max(workspace_bytes, optimized.workspace_bytes);
+        }
         optimized_tiling_ = std::move(optimized.tiling);
     }
     TORCH_CHECK(!requires_optimized_ || optimized_available(),
