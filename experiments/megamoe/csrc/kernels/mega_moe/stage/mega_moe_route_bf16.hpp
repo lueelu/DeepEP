@@ -39,7 +39,7 @@ __aicore__ inline void ForEachSourceToken(GlobalTensor<int32_t> routeIds, LocalT
     }
 }
 
-constexpr uint32_t kBatch = 4096;
+constexpr uint32_t kBatch = 8192;
 
 struct CompactScratch {
     LocalTensor<int32_t> ids;
@@ -47,6 +47,15 @@ struct CompactScratch {
     LocalTensor<int32_t> routes;
     LocalTensor<uint8_t> mask;
 };
+
+__aicore__ inline void StoreRoutes(GlobalTensor<int32_t>& rows, LocalTensor<int32_t> routes, uint32_t first,
+                                   uint32_t count)
+{
+    if (count == 0) return;
+    SyncFunc<HardEvent::V_MTE3>();
+    DataCopyPad(rows[first], routes, {1U, count * 4U, 0U, 0U, 0U});
+    SyncFunc<HardEvent::MTE3_V>();
+}
 
 // The first pass publishes source counts. The second places each stable list in
 // its exact expert interval without reserving a worst-case list per expert.
@@ -63,11 +72,7 @@ __aicore__ inline uint32_t ScanExpert(CompactScratch& ub, GlobalTensor<int32_t>&
         const uint32_t found = CompactExpertRoutes(ub.routes, ub.ids, ub.indices, ub.mask, expert, n);
         SyncFunc<HardEvent::V_S>();
         if constexpr (Store) {
-            if (found != 0) {
-                SyncFunc<HardEvent::V_MTE3>();
-                DataCopyPad(rows[firstRow + count], ub.routes, {1U, found * 4U, 0U, 0U, 0U});
-                SyncFunc<HardEvent::MTE3_V>();
-            }
+            StoreRoutes(rows, ub.routes, firstRow + count, found);
         }
         count += found;
         SyncFunc<HardEvent::V_MTE2>();
@@ -112,20 +117,28 @@ __aicore__ inline uint32_t InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR so
         pipe.InitBuffer(storage, 3 * kBatch * sizeof(int32_t) + kBatch / 8);
         auto data = storage.Get<int32_t>();
         CompactScratch scratch{data, data[kBatch], data[2 * kBatch], data[3 * kBatch].ReinterpretCast<uint8_t>()};
+        uint32_t ownedRows = 0;
         for (int32_t e = owned.begin; e < owned.begin + owned.count; ++e) {
-            WriteGmByPassDCache(counts + e, static_cast<int32_t>(ScanExpert<false>(scratch, ids, rows, e, items, 0)));
+            const uint32_t count = ScanExpert<false>(scratch, ids, rows, e, items, 0);
+            ownedRows += count;
+            WriteGmByPassDCache(counts + e, static_cast<int32_t>(count));
         }
         SyncAll();
         uint32_t firstRow = 0;
         if (owned.count > 0) {
             for (int32_t e = 0; e < owned.begin; ++e) firstRow += ReadGmByPassDCache(counts + e);
         }
-        for (int32_t e = owned.begin; e < owned.begin + owned.count; ++e) {
-            firstRow += ScanExpert<true>(scratch, ids, rows, e, items, firstRow);
-        }
         // The rank-prefix workspace is first consumed after input preparation.
         if (owned.count && owned.begin + owned.count == experts)
-            WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(countScratch), static_cast<int32_t>(firstRow));
+            WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(countScratch),
+                                static_cast<int32_t>(firstRow + ownedRows));
+        if (owned.count == 1 && items <= kBatch) {
+            // The count pass already left this expert's complete, stable route list in UB.
+            StoreRoutes(rows, scratch.routes, firstRow, ownedRows);
+        } else {
+            for (int32_t e = owned.begin; e < owned.begin + owned.count; ++e)
+                firstRow += ScanExpert<true>(scratch, ids, rows, e, items, firstRow);
+        }
         PipeBarrier<PIPE_ALL>();
         SyncAll();
         pipe.Destroy();
