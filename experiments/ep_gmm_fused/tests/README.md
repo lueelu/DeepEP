@@ -298,6 +298,8 @@ Event 调优结果见 `comparison.txt`，正式 msprof 结果见对应该 run �
 同一份 `selected-cases.json` 也可交给 `accuracy` 模式复测选中配置的 BF16 数值。
 
 EP16 的四个 GLM shape 已保存为 `experiments/ep_gmm_fused/tests/cases/glm_ep16.json`。
+四项均为 M65536、288 专家：正向 K4096/N2048 或 N4096（导出开启），
+反向 K2048 或 K4096/N4096。`balanced_source_rotated_v1` 路由保证每个 rank 恰好收发 M 行。
 在上面的 torchrun 调优命令末尾加上以下参数，即可测量这四项：
 
 ```bash

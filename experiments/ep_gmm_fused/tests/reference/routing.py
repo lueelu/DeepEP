@@ -49,6 +49,14 @@ def token_order(case, source):
 def special_route(case):
     s = case.scenario or {}
     p, e = case.ep_size, case.local_experts
+    if s.get("category") == "balanced_source_rotated_v1":
+        # Rotate remainder experts by destination rank: each source sends M
+        # rows and every destination receives M even when M % (EP * E) != 0.
+        if case.route != "balanced":
+            raise ValueError("balanced_source_rotated_v1 requires balanced routing")
+        counts = np.full(p * e, case.m // (p * e), dtype=np.int64)
+        counts[:case.m % (p * e)] += 1
+        return np.stack([np.roll(counts, source * e) for source in range(p)])
     if "top_k" in s:
         return np.stack([np.bincount(assignments(case, source).reshape(-1), minlength=p * e) for source in range(p)])
     if s.get("category") == "segment_boundary":

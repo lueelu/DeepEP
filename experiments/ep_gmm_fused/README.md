@@ -105,10 +105,12 @@ CPU 构建回归位于 `tests/runtime/test_ep_gmm_fused_build.py`，由根目录
 例如，EP128 的 32 核卡按 32 核启动，36 核卡按 36 核启动。
 
 EP 大于 8 时，`torchrun` 的完整 WORLD 组会按每台机器连续分配的 rank 识别多机拓扑并启用双 QP，
-包括 EP16、EP32、EP64 和 EP128。单机 EP8 的路径和已有 tiling 保持原有行为。
+包括 EP16、EP32、EP64 和 EP128。EP8 及以下的调用、导出、显式 tiling 与调优空间保持原有行为。
 其他启动器可用 `DEEPEP_UDMA_RANKS_PER_NODE` 显式指定每个节点的连续 rank 数，设为 0 可恢复原路径。
 所有 rank 应使用同一设置。启用后每个 rank 的对称工作区包含 512 MiB 数据和 4 KiB 控制区。
-正向非导出路径按专家聚合来自不同 rank 的行，跨机连续行通过两个 QP 按 3:1 PUT。
+正向路径（包括 `output_all_to_allv=True`）按专家聚合来自不同 rank 的行，
+跨机连续行通过两个 QP 按 3:1 PUT。导出与聚合计算只读同一 staging 布局；
+导出完成的 AIV 汇合和计算完成的 AIC credit 共同保护缓冲槽复用。
 反向默认使用双阶段聚合流水，跨机 GET 同样按 3:1 分段。路径选择不限定 M/K/N 或具体专家数；
 数据类型、专家容量、对称工作区、UB 和编译 tile 等必要约束仍由原有校验负责。
 `DEEPEP_LARGE_EP_PIPELINE_CHUNKS=0` 可关闭反向聚合流水，1、2、4 可选择流水分块数。
@@ -117,19 +119,27 @@ EP 大于 8 时，`torchrun` 的完整 WORLD 组会按每台机器连续分配�
 
 ### 多机默认 tiling
 
-与 EP8 一样，实测 shape 使用内置 profile，其余 shape 使用通用聚合 profile。
-EP16、288 个专家的 GLM 用例采用以下 2026-12-01 Event 调优结果；四项均为
-M=65664、N=4096，M0/N0/K0=256/256/256、workspace_stages=2。
+EP>8 在已识别的多机拓扑上统一使用聚合/双 QP 路径；是否导出、M/K/N 和专家数都不是优化路径开关。
+命中下表的 shape 使用内置 profile，其他 shape 使用通用聚合 profile，并按工作区容量调整 staging。
+`output_all_to_allv` 只控制是否返回分发结果及相应的导出 worker；导出搜索保留编译支持的
+2/3 个缓冲槽和 M-split，M-split 在聚合后的专家任务网格上生效。显式 `tiling=` 仍可覆盖默认参数。
 
-| 算子 | K | stage_rows | local_copy_tile_rows | self_copy_cores | 通信参数 |
-|---|---:|---:|---:|---:|---|
-| alltoallv_gmm | 2048 | 1024 | 16 | 1 | comm_block_m=64 |
-| alltoallv_gmm | 4096 | 512 | 8 | 2 | comm_block_m=128 |
-| gmm_alltoallv | 2048 / 4096 | 256 | 4 | 1 | comm_interval=1 |
+EP16、288 个专家的 GLM 用例采用以下 2026-12-02 Event 调优结果；四项均为
+M=65536、M0/N0/K0=256/256/256、workspace_stages=2。
 
-反向两项沿用通用聚合 profile。此前 G=7/14、正向 K3584/N3072或6144、
+| 算子 | K | N | stage_rows | local_copy_tile_rows | self_copy_cores | 通信参数 | 实测 MFU |
+|---|---:|---:|---:|---:|---:|---|---:|
+| alltoallv_gmm | 4096 | 2048 | 512 | 8 | 4 | comm_block_m=32 | 78.846% |
+| alltoallv_gmm | 4096 | 4096 | 512 | 8 | 4 | comm_block_m=32 | 85.922% |
+| gmm_alltoallv | 2048 | 4096 | 256 | 4 | 1 | comm_interval=1 | 84.603% |
+| gmm_alltoallv | 4096 | 4096 | 256 | 4 | 1 | comm_interval=1 | 89.245% |
+
+正向实测启用导出，`export_core_count=16`、`m_split=1`；不导出时复用同一几何参数并设
+`export_core_count=0`，该模式的性能尚未单独复测。反向两项沿用通用聚合 profile。
+测量采用 BF16、每来源旋转余数的均衡路由，各 rank 收发均为 65536 行；取每轮最慢 rank 的
+NPU Event 时间、5 轮中位数，峰值 432 TFLOPS/rank。完整 BF16 数值验收仍待执行。
+此前 G=7/14、正向 K3584/N3072或6144、
 反向 K3072或6144/N3584 的八个用例也使用该通用路径，不需要单独打开 shape 开关。
-这些 GLM 参数已做性能测量，完整 BF16 数值验收仍待执行。
 
 新增 shape 可直接使用通用 profile 或传入 `tiling=`。要固化新的测量结果，在对应 Host 的
 `SelectTiling` 增加命名 profile，并同步 Python `_tiling.py`，无需更改运行时入口。

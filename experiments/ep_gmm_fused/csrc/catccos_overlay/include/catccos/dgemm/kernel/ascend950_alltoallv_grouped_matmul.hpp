@@ -298,8 +298,10 @@ public:
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIC>(Params const& params)
     {
-        if constexpr (USE_GM_SCHEDULER && USE_UDMA_PEER_SERIAL_SCHEDULE && !EXPORT_ALLTOALLV) {
+        if constexpr (USE_GM_SCHEDULER && USE_UDMA_PEER_SERIAL_SCHEDULE) {
             if (params.ranksPerNode != 0) {
+                // Aggregation and export both read the existing staging layout.
+                // Export's AIV join and the AIC credit still protect slot reuse.
                 RunAic<true>(params);
                 return;
             }
@@ -362,11 +364,17 @@ public:
                     const uint32_t n = params.problemShape.n();
                     const uint32_t k = params.problemShape.k();
                     const uint32_t nTiles = CeilDiv(n, L1_TILE_N);
-                    const uint32_t tasks = CeilDiv(rows, L1_TILE_M) * nTiles;
+                    const uint32_t mTiles = CeilDiv(rows, L1_TILE_M);
+                    const uint32_t tasks = mTiles * nTiles;
                     uint32_t task = nextTask;
                     for (; task < tasks; task += AscendC::GetBlockNum()) {
-                        const uint32_t first = task / nTiles * L1_TILE_M;
-                        const uint32_t column = task % nTiles * L1_TILE_N;
+                        MatrixCoord tileCoord{task / nTiles, task % nTiles};
+                        if constexpr (BlockMmadScheduler::M_SPLIT > 1) {
+                            tileCoord = MatrixSwizzle<BlockMmadScheduler::M_SPLIT, 0>::GetCoord(
+                                MatrixCoord{mTiles, nTiles}, task);
+                        }
+                        const uint32_t first = tileCoord.row() * L1_TILE_M;
+                        const uint32_t column = tileCoord.column() * L1_TILE_N;
                         const uint32_t tileM = Min(L1_TILE_M, rows - first);
                         const uint32_t tileN = Min(L1_TILE_N, n - column);
                         const auto window = map.Slice(first, tileM);
@@ -481,6 +489,7 @@ public:
             auto const& gmSymmetric = gmSymmetricList[stageIdx];
             uint32_t completionPeerIdx = 0;
             int32_t completedBlocks = 0;
+            bool completionUsesStriped = false;
 
             // 预计本轮过后，当前 rank 将累计收到多少 token
             receiveAccum += scheduler.GetActualReceiveAccum(commIdx);
@@ -702,7 +711,7 @@ public:
                                     auto layoutCommDst = layoutTagSymmetric.GetTileLayout(actualCommShape);
 
                                     const uint32_t columns = actualCommShape.column();
-                                    const bool striped = !EXPORT_ALLTOALLV &&
+                                    const bool striped =
                                         Comm::Tile::UseStripedPeer(rankIdx, dstRankIdx, params.ranksPerNode) &&
                                         layoutCommSrc.stride(0) == columns && layoutCommDst.stride(0) == columns;
                                     if (striped) {
@@ -720,6 +729,7 @@ public:
                                         static_cast<int32_t>(Numel(CeilDiv(actualCommShape, blockShape)));
                                     if constexpr (EXPORT_ALLTOALLV) {
                                         completedBlocks = peerCompletedBlocks;
+                                        completionUsesStriped = striped;
                                     } else {
                                         if (striped) {
                                             Comm::Tile::FinishStripedPeer(dstRankIdx);
@@ -738,10 +748,12 @@ public:
                             // signal before this worker proceeds to its next peer;
                             // the final peer retains the existing loop-end drain.
                             if (completedBlocks > 0 && dstRankIdx + peerStride < rankSize) {
-                                blockRemoteCopy.CompleteForSignal();
+                                Comm::Tile::CompleteExportPeer(blockRemoteCopy, completionPeerIdx,
+                                                               completionUsesStriped, false);
                                 aclshmemx_signal_op(syncCommFinish, completedBlocks, ACLSHMEM_SIGNAL_ADD,
                                                     completionPeerIdx);
                                 completedBlocks = 0;
+                                completionUsesStriped = false;
                             }
                         }
                     }
@@ -752,7 +764,8 @@ public:
                 // not make the remote stage consumable by the export path.
                 if constexpr (EXPORT_ALLTOALLV) {
                     if (isCommWorker) {
-                        blockRemoteCopy.FinalizeBlockLoop();
+                        Comm::Tile::CompleteExportPeer(blockRemoteCopy, completionPeerIdx,
+                                                       completionUsesStriped, true);
                     }
                     if (completedBlocks > 0) {
                         aclshmemx_signal_op(syncCommFinish, completedBlocks, ACLSHMEM_SIGNAL_ADD, completionPeerIdx);

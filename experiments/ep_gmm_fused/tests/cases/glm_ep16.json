@@ -2,11 +2,55 @@
   "schema_version": 1,
   "cases": [
     {
-      "case_id": "8ffb953abb69e041",
+      "case_id": "81aef7870305e93d",
       "operator": "alltoallv_gmm",
       "ep_size": 16,
       "local_experts": 18,
-      "m": 65664,
+      "m": 65536,
+      "k": 4096,
+      "n": 2048,
+      "route": "balanced",
+      "x_data": "normal",
+      "w_data": "normal",
+      "seed": 20261201,
+      "route_device": "npu",
+      "preallocate": true,
+      "export": true,
+      "explicit_received": true,
+      "tiling": null,
+      "expected_error": null,
+      "scenario": {
+        "category": "balanced_source_rotated_v1"
+      }
+    },
+    {
+      "case_id": "e116bdc0c04ed2cc",
+      "operator": "alltoallv_gmm",
+      "ep_size": 16,
+      "local_experts": 18,
+      "m": 65536,
+      "k": 4096,
+      "n": 4096,
+      "route": "balanced",
+      "x_data": "normal",
+      "w_data": "normal",
+      "seed": 20261201,
+      "route_device": "npu",
+      "preallocate": true,
+      "export": true,
+      "explicit_received": true,
+      "tiling": null,
+      "expected_error": null,
+      "scenario": {
+        "category": "balanced_source_rotated_v1"
+      }
+    },
+    {
+      "case_id": "b37225da38b95047",
+      "operator": "gmm_alltoallv",
+      "ep_size": 16,
+      "local_experts": 18,
+      "m": 65536,
       "k": 2048,
       "n": 4096,
       "route": "balanced",
@@ -19,14 +63,16 @@
       "explicit_received": true,
       "tiling": null,
       "expected_error": null,
-      "scenario": null
+      "scenario": {
+        "category": "balanced_source_rotated_v1"
+      }
     },
     {
-      "case_id": "073d8c2715d7d9ff",
-      "operator": "alltoallv_gmm",
+      "case_id": "808361fdb4666e8f",
+      "operator": "gmm_alltoallv",
       "ep_size": 16,
       "local_experts": 18,
-      "m": 65664,
+      "m": 65536,
       "k": 4096,
       "n": 4096,
       "route": "balanced",
@@ -39,47 +85,9 @@
       "explicit_received": true,
       "tiling": null,
       "expected_error": null,
-      "scenario": null
-    },
-    {
-      "case_id": "4ee266c3daba328d",
-      "operator": "gmm_alltoallv",
-      "ep_size": 16,
-      "local_experts": 18,
-      "m": 65664,
-      "k": 2048,
-      "n": 4096,
-      "route": "balanced",
-      "x_data": "normal",
-      "w_data": "normal",
-      "seed": 20261201,
-      "route_device": "npu",
-      "preallocate": true,
-      "export": false,
-      "explicit_received": true,
-      "tiling": null,
-      "expected_error": null,
-      "scenario": null
-    },
-    {
-      "case_id": "87985b3fb5b30842",
-      "operator": "gmm_alltoallv",
-      "ep_size": 16,
-      "local_experts": 18,
-      "m": 65664,
-      "k": 4096,
-      "n": 4096,
-      "route": "balanced",
-      "x_data": "normal",
-      "w_data": "normal",
-      "seed": 20261201,
-      "route_device": "npu",
-      "preallocate": true,
-      "export": false,
-      "explicit_received": true,
-      "tiling": null,
-      "expected_error": null,
-      "scenario": null
+      "scenario": {
+        "category": "balanced_source_rotated_v1"
+      }
     }
   ]
 }

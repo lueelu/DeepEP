@@ -50,7 +50,7 @@ def run_case(case, args, package, tiles, config, torch, npu, dist, aic_cores):
     shape = dict(m=case.m, n=case.n, k=case.k)
     op = tiles.ALL_TO_ALLV if case.operator == "alltoallv_gmm" else tiles.GROUPED_MATMUL
     spec = dict(operator=op, shape=shape, expert_num=case.local_experts * case.ep_size, world_size=case.ep_size,
-                output_all_to_allv=False, workspace_bytes=config.workspace_data_bytes,
+                output_all_to_allv=case.export, workspace_bytes=config.workspace_data_bytes,
                 ranks_per_node=config.ranks_per_node, pipeline_chunks=config.pipeline_chunks)
     universe = tiles.candidates_for_case(spec, strategy="exhaustive", max_candidates=None, aic_cores=aic_cores)
     if not universe or universe[0] != tiles.default_tiling(spec, aic_cores=aic_cores):
@@ -130,8 +130,8 @@ def main():
     if not 8 < world <= 128:
         parser.error("multi-node tuning requires 8 < world_size <= 128")
     cases = load_cases(args.cases) if args.cases else list(matched_cases(world))
-    if any(case.ep_size != world or case.operator == "composition" or case.export for case in cases):
-        parser.error("cases must match the launched EP size and use one fused operator without export")
+    if any(case.ep_size != world or case.operator == "composition" for case in cases):
+        parser.error("cases must match the launched EP size and use one fused operator")
     npu = torch_npu.npu
     npu.set_device(local)
     dist.init_process_group("gloo", timeout=timedelta(minutes=30))
@@ -164,12 +164,12 @@ def main():
                 ep_size=world, aic_cores_per_rank=aic_cores, metric="median_of_max_rank_npu_event_us_per_call",
                 accuracy_checked=False, cases=measured), indent=2) + "\n")
             lines = [f"EP{world} NPU Event, {aic_cores} AIC/card, {args.peak_tflops:g} peak TFLOPS/card, accuracy not checked.",
-                     "Operator           K     N   G    grid    final  default MFU   tuned MFU   delta pp   global TFLOPS   p50 ms"]
+                     "Operator           K     N   G export    grid    final  default MFU   tuned MFU   delta pp   global TFLOPS   p50 ms"]
             for row in measured:
                 c = row["case"]
                 coverage = f"{row['screened_count']}/{row['legal_grid_count']}"
                 lines.append(f"{c['operator']:<15} {c['k']:4}  {c['n']:4}  {c['local_experts']:2}  "
-                             f"{coverage:>6} {row['finalists_count']:7} {row['default_mfu_percent']:11.3f}% "
+                             f"{str(c['export']):>5} {coverage:>6} {row['finalists_count']:7} {row['default_mfu_percent']:11.3f}% "
                              f"{row['selected_mfu_percent']:10.3f}% {row['gain_pp']:+9.3f} "
                              f"{row['selected_global_tflops']:15.1f} {row['selected_p50_us']/1000:8.3f}")
             text = "\n".join(lines)

@@ -58,4 +58,21 @@ void FinishStripedPeer(uint32_t peer)
     aclshmemx_udma_qp_quiet(peer, 1);
 }
 
+// Direct striped PUTs bypass CommBlock's pending-copy tracking. Before publishing
+// a receive counter, drain both explicit QPs as well as the ordinary block loop.
+// Intermediate peers keep the MTE event loop open; the last peer closes it once.
+template <class CommBlock>
+CATLASS_DEVICE
+void CompleteExportPeer(CommBlock& block, uint32_t peer, bool striped, bool finalizeLoop)
+{
+    if (finalizeLoop) {
+        block.FinalizeBlockLoop();
+    }
+    if (striped) {
+        FinishStripedPeer(peer);
+    } else if (!finalizeLoop) {
+        block.CompleteForSignal();
+    }
+}
+
 }  // namespace Catccos::Comm::Tile

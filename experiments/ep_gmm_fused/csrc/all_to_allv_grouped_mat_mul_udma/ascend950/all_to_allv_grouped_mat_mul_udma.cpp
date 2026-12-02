@@ -73,11 +73,11 @@ struct TilingProfile {
 constexpr TilingProfile kDefaultTiling{KernelVariant::kM0_128, 128, 256, 256, 10, 64, 64, 1, 16, 1280, 2, 32, 1, 0, 1};
 constexpr TilingProfile kLargeEpAggregateTiling{
     KernelVariant::kM0_256N0_256, 256, 256, 256, 1, 64, 64, 1, 16, 256, 2, 4, 1, 0, 1};
-// EP16 / 288 experts, 2026-12-01 NPU Event search. Full BF16 validation is pending.
-constexpr TilingProfile kM65664K2048N4096Tiling{
-    KernelVariant::kM0_256N0_256, 256, 256, 256, 4, 64, 64, 1, 16, 1024, 2, 16, 1, 0, 1};
-constexpr TilingProfile kM65664K4096N4096Tiling{
-    KernelVariant::kM0_256N0_256, 256, 256, 256, 2, 64, 128, 1, 16, 512, 2, 8, 1, 0, 2};
+// EP16 / 288 experts, M65536 K4096 N2048/4096, 2026-12-02 Event winners.
+// Measured with export; reuse the geometry without export, disabling only its
+// copy workers. Non-export performance and full BF16 validation are pending.
+constexpr TilingProfile kGlmM65536K4096Tiling{
+    KernelVariant::kM0_256N0_256, 256, 256, 256, 2, 32, 32, 1, 16, 512, 2, 8, 1, 16, 4};
 constexpr TilingProfile kM131072K2048N1024NonExportTiling{
     KernelVariant::kM0_128, 128, 256, 256, 12, 128, 128, 4, 4, 1536, 2, 64, 1, 0, 1};
 constexpr TilingProfile kM131072K2048N1024ExportTiling{
@@ -142,15 +142,16 @@ TilingProfile SelectTiling(uint32_t m, uint32_t k, uint32_t n, uint32_t worldSiz
         return outputAllToAllV ? kM131072K2048N512ExportTiling : kM131072K2048N512NonExportTiling;
     }
     TilingProfile result = kDefaultTiling;
-    if (worldSize > 8 && ranksPerNode != 0 && !outputAllToAllV) {
-        // Topology selects aggregation; measured shapes only specialize its tiling.
+    if (worldSize > 8 && ranksPerNode != 0) {
+        // Topology enables aggregation for both output modes. Shape matching
+        // specializes the geometry without restricting the optimized path.
         result = kLargeEpAggregateTiling;
-        if (worldSize == 16 && expertNum == 288 && m == 65664 && n == 4096) {
-            if (k == 2048) {
-                result = kM65664K2048N4096Tiling;
-            } else if (k == 4096) {
-                result = kM65664K4096N4096Tiling;
-            }
+        if (worldSize == 16 && expertNum == 288 && m == 65536 && k == 4096 &&
+            (n == 2048 || n == 4096)) {
+            result = kGlmM65536K4096Tiling;
+        }
+        if (!outputAllToAllV) {
+            result.exportCoreCount = 0;
         }
         const uint64_t alignedK = TilingValidation::CeilDiv(k, 256) * 256;
         if (2ULL * result.m0 * worldSize * alignedK * sizeof(uint16_t) > dataBytes) {
@@ -381,8 +382,8 @@ at::Tensor AllToAllVGroupedMatMulUdmaImpl(
     const uint32_t k = static_cast<uint32_t>(k64);
     const uint32_t n = static_cast<uint32_t>(n64);
     const uint32_t receivedRows = static_cast<uint32_t>(receivedRows64);
-    const uint32_t ranksPerNode =
-        worldSize > 8 && !allToAllVOutputOptional.has_value() ? runtime.RanksPerNode() : 0;
+    // Export is a second reader of staging, not a different communication topology.
+    const uint32_t ranksPerNode = worldSize > 8 ? runtime.RanksPerNode() : 0;
     const uint64_t dataBytes = runtime.SymmetricDataBytes();
     const auto hardware = TilingHardware(x);
     const uint32_t blockDim = static_cast<uint32_t>(hardware[0]);

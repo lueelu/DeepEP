@@ -214,12 +214,12 @@ def validate_tiling(
 
 
 def _uses_aggregate_path(case):
+    # Topology selects the optimized path, independently of export and shape.
     # Older saved search specs record the workspace but not the node layout.
     striped = case.get("ranks_per_node", case.get("workspace_bytes", WORKSPACE_BYTES) == LARGE_EP_WORKSPACE_BYTES)
     return (
         case["world_size"] > 8
         and striped > 0
-        and not case.get("output_all_to_allv", False)
         and (case["operator"] == ALL_TO_ALLV
              or (case["operator"] == GROUPED_MATMUL and case.get("pipeline_chunks", -1) != 0))
     )
@@ -236,12 +236,10 @@ def default_tiling(case, *, aic_cores=None):
     if _uses_aggregate_path(case):
         values = ([256, 256, 256, 64, 256, 2, 4, 1, 0, 1] if operator == ALL_TO_ALLV
                   else [256, 256, 256, 1, 4, 256, 2, 1])
-        if operator == ALL_TO_ALLV and case["world_size"] == 16 and case["expert_num"] == 288 and m == 65664 and n == 4096:
-            # Same EP16 GLM Event winners as the native launcher; other shapes use the aggregate fallback.
-            if k == 2048:
-                values = [256, 256, 256, 64, 1024, 2, 16, 1, 0, 1]
-            elif k == 4096:
-                values = [256, 256, 256, 128, 512, 2, 8, 1, 0, 2]
+        if (operator == ALL_TO_ALLV and case["world_size"] == 16 and case["expert_num"] == 288
+                and m == 65536 and k == 4096 and n in (2048, 4096)):
+            # Geometry measured with export; only export workers depend on the mode.
+            values = [256, 256, 256, 32, 512, 2, 8, 1, 16 if export else 0, 4]
         columns = _aligned(k, 256) if operator == ALL_TO_ALLV else n
         capacity = case.get("workspace_bytes", WORKSPACE_BYTES) // (4 * case["world_size"] * columns)
         if capacity < values[0]:
@@ -343,6 +341,12 @@ def default_search_space(case, *, aic_cores=None):
         result.update(stage_rows=list(range(128, max_rows + 1, 128)), workspace_stages=[2], self_copy_cores=[1, 2, 4, 8])
         if operator == ALL_TO_ALLV:
             result.update(comm_block_m=[32, 64, 128], local_copy_tile_rows=[2, 4, 8, 16], m_split=[1], export_core_count=[0])
+            if case.get("output_all_to_allv", False):
+                # Keep the measured export search dimensions. These describe
+                # compiled kernels and copy workers, not a different data path.
+                result.update(stage_rows=[512, 1024, 1280, 1536, 2048, 3072, 4096],
+                              workspace_stages=[2, 3], local_copy_tile_rows=[8, 16, 32, 64],
+                              m_split=[1, 2, 4], export_core_count=[0, 8, 16, 24, 32])
         else:
             result.update(comm_interval=[1], local_copy_tile_rows=[1, 2, 4, 8])
         return result
