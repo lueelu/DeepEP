@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 
 from .timer.__main__ import parse_ranks
+from .golden import MASKED_ROUTES, ROUTING_PATTERNS
 from .performance import alignment_config, collect_profile, enqueue_batch, flush_l2_before_call, summarize_rounds
 
 
@@ -128,7 +129,7 @@ def inputs(config, rank, bs, routing="balanced", *, world):
         raise ValueError("Invalid rank, BS or top-k for input generation")
     rng = np.random.default_rng(config["seed"] + rank * 1009 + bs)
     x = bf16(rng.normal(0, 0.2, (bs, model["hidden"])).astype(np.float32))
-    if routing == "balanced":
+    if routing == "balanced" or routing in MASKED_ROUTES:
         # Enumerate destinations rank-first, then advance the local expert. Each source
         # takes its own slice of the global [token, top-k] route stream.
         local_experts = model["num_experts"] // world
@@ -147,6 +148,16 @@ def inputs(config, rank, bs, routing="balanced", *, world):
     if routing == "random":
         weights = 2 * weights - 1  # 精度覆盖负权重；不能隐含依赖概率非负。
     weights /= np.abs(weights).sum(axis=1, keepdims=True)
+    if routing == "masked":
+        pattern = (np.arange(bs) + rank) % 5
+        ids[pattern == 0] = -1
+        ids[pattern == 1, 0] = -1
+        ids[pattern == 2, -1] = -1
+        ids[pattern == 3, 1::2] = -1
+    elif routing == "all_masked" or (routing == "rank_masked" and rank == 0):
+        ids.fill(-1)
+    if routing in MASKED_ROUTES:
+        weights[ids == -1] = np.nan
     return x, ids.astype(np.int32), weights
 
 
@@ -200,9 +211,10 @@ def main():
     parser.add_argument("--bs-values", help="Only model config override, e.g. 96,4096")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
     parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument("--id-dtype", choices=("int64", "int32"), default="int64")
     parser.add_argument(
         "--routing",
-        choices=("balanced", "random", "skewed", "random-balanced"),
+        choices=ROUTING_PATTERNS,
         default="balanced",
         help="Reproducible accuracy stress pattern; record the same pattern for performance comparisons",
     )
@@ -254,6 +266,7 @@ def run(args, config, group):
             config,
             args.mode,
             args.input,
+            args.id_dtype,
             args.routing,
             args.timer,
             args.timer_ranks,
@@ -262,8 +275,6 @@ def run(args, config, group):
             bool(getattr(args, "dual_reference", False)),
         ),
     )
-    if urma and args.input != "fp8":
-        raise ValueError("URMA currently supports --input fp8; BF16 input remains a MTE capability")
     timer_ranks = args.timer_ranks if args.timer_ranks is not None else list(range(min(world, 8)))
     if any(value >= world for value in timer_ranks):
         raise ValueError("timer rank exceeds EP world size")
@@ -292,6 +303,7 @@ def run(args, config, group):
     manifest = dict(
         config=config,
         input=args.input,
+        id_dtype=args.id_dtype,
         mode=args.mode,
         routing=args.routing,
         ep_size=world,
@@ -329,6 +341,8 @@ def run(args, config, group):
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
         **{k: v for k, v in model.items() if k not in ("shared_intermediate_hidden", "shared_output_rounding", "activation_clamp")},
     )
+    if args.id_dtype == "int32":
+        buffer.topk_idx = torch.empty_like(buffer.topk_idx, dtype=torch.int32)
 
     def device_pair(pair, fp8=False):
         data, scale = pair
@@ -402,7 +416,7 @@ def run(args, config, group):
             buffer.x[:bs].copy_(torch.from_numpy(data).npu().view(torch.float8_e4m3fn))
             buffer.x_sf[:bs].copy_(torch.from_numpy(scale).npu().view(torch.int16).reshape(bs, model["hidden"] // 64))
             activation = None
-        buffer.topk_idx[:bs].copy_(torch.from_numpy(ids).to(torch.int64))
+        buffer.topk_idx[:bs].copy_(torch.from_numpy(ids).to(buffer.topk_idx.dtype))
         buffer.topk_weights[:bs].copy_(torch.from_numpy(weights))
         result = torch.empty((bs, model["hidden"]), device="npu", dtype=torch.bfloat16)
 
@@ -418,6 +432,23 @@ def run(args, config, group):
                 **shared_kwargs,
             )
 
+        if args.mode == "accuracy" and args.routing in MASKED_ROUTES:
+            # Check every output element, including shared-only rows. Dirty the same
+            # plan with nonzero returns between the zero-weight oracle and masked run.
+            _, dense_ids, dense_weights = inputs(config, rank, bs, "balanced", world=world)
+            buffer.topk_idx[:bs].copy_(torch.from_numpy(dense_ids))
+            zero_weights = dense_weights.copy()
+            zero_weights[ids == -1] = 0
+            buffer.topk_weights[:bs].copy_(torch.from_numpy(zero_weights))
+            call()
+            expected = result.clone()
+            buffer.topk_weights[:bs].copy_(torch.from_numpy(dense_weights))
+            call()
+            buffer.topk_idx[:bs].copy_(torch.from_numpy(ids))
+            buffer.topk_weights[:bs].copy_(torch.from_numpy(weights))
+            call()
+            error = None if torch.equal(result, expected) else f"rank={rank} BS={bs}: masked output differs"
+            collective_check(group, "full masked/zero-weight output", error)
         if urma:
             # Shared dimensions are inferred by native forward. Allocate its
             # workspace before profiling, using the same public call as MTE.

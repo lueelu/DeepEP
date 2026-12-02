@@ -109,9 +109,12 @@ __aicore__ inline void AccumulateMoeExpertsForToken(const TokenUnpermuteConfig& 
                                                     const MoeStageCommonConfig& common, TokenUnpermuteScratch& scratch,
                                                     int32_t tokenIdx, int32_t localIdx,
                                                     const GlobalTensor<bfloat16_t>& expandedX,
-                                                    const MegaMoeUnpermuteBufferConfig& bufferConfig)
+                                                    const MegaMoeUnpermuteBufferConfig& bufferConfig,
+                                                    uint32_t validSlots = ~uint32_t{0})
 {
+    bool first = true;
     for (int32_t expertIdx = 0; expertIdx < static_cast<int32_t>(common.topK); ++expertIdx) {
+        if ((validSlots & (uint32_t{1} << expertIdx)) == 0U) continue;
         int32_t accumulationItemIdx = localIdx * static_cast<int32_t>(common.topK + common.sharedExpertNum) + expertIdx;
         int32_t inputBufferIdx = accumulationItemIdx % bufferConfig.inputBufferCount;
         TEventID event = static_cast<TEventID>(inputBufferIdx);
@@ -125,7 +128,7 @@ __aicore__ inline void AccumulateMoeExpertsForToken(const TokenUnpermuteConfig& 
         SetFlag<HardEvent::S_V>(event);
         WaitFlag<HardEvent::S_V>(event);
         PipeBarrier<PIPE_V>();
-        if (expertIdx == 0) {
+        if (first) {
             if constexpr (TopkWeightsPrefetch) {
                 DataCopy(scratch.dataResFp32Tensor, dataInFp32, common.tokenHiddenDim);
             } else {
@@ -141,7 +144,12 @@ __aicore__ inline void AccumulateMoeExpertsForToken(const TokenUnpermuteConfig& 
             Add(scratch.dataResFp32Tensor, scratch.dataResFp32Tensor, dataInFp32, common.tokenHiddenDim);
             PipeBarrier<PIPE_V>();
         }
+        first = false;
         SetFlag<HardEvent::V_MTE2>(event);
+    }
+    if (first) {
+        Duplicate(scratch.dataResFp32Tensor, 0.0F, common.tokenHiddenDim);
+        PipeBarrier<PIPE_V>();
     }
 }
 
@@ -292,6 +300,36 @@ __aicore__ inline void AccumulateSharedExpertForToken(const MoeStageCommonConfig
     SetFlag<HardEvent::V_MTE2>(event);
 }
 
+// One FP32 input slot holds 16 x K<=32 route IDs even for int64 (H>=1024).
+// Snapshot before recycling the slot for expert data; no extra UB or change to tiling.
+constexpr uint32_t UNPERMUTE_MASK_ROWS = 16U;
+__aicore__ inline void LoadUnpermuteRouteMasks(const Params& params, TokenUnpermuteScratch& scratch,
+                                               const MegaMoeUnpermuteBufferConfig& config, uint32_t token,
+                                               uint32_t rows, uint32_t topK, uint32_t* masks)
+{
+#ifdef DEEPEP_EP32_INT64_IDS
+    constexpr uint32_t wordsPerId = 2U;
+#else
+    constexpr uint32_t wordsPerId = 1U;
+#endif
+    auto ids = scratch.dataResFp32Tensor[config.fp32SlotElementCount].template ReinterpretCast<int32_t>();
+    GlobalTensor<int32_t> source;
+    source.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    DataCopyPad(ids, source[static_cast<uint64_t>(token) * topK * wordsPerId],
+                {1U, rows * topK * wordsPerId * 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+    SyncFuncStatic<HardEvent::MTE2_S, EVENT_ID0>();
+    for (uint32_t row = 0; row < rows; ++row) {
+        uint32_t mask = 0U;
+        for (uint32_t slot = 0; slot < topK; ++slot) {
+            if (ids.GetValue((row * topK + slot) * wordsPerId) != -1) mask |= uint32_t{1} << slot;
+        }
+        masks[row] = mask;
+    }
+    SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID0>();
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+}
+
 template <uint8_t CombineMode, typename TopkWeightsType, bool TopkWeightsPrefetch, uint32_t Gmm1TileM>
 __aicore__ inline void ProcessTokenUnpermuteBatch(
     const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common, const Params& params,
@@ -306,20 +344,26 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
     for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.inputBufferCount; ++bufferIdx) {
         SetFlag<HardEvent::V_MTE2>(static_cast<TEventID>(bufferIdx));
     }
+    uint32_t masks[UNPERMUTE_MASK_ROWS];
     for (int32_t localIdx = 0; localIdx < batchTokenCount; ++localIdx) {
         int32_t tokenIdx = jobOffset + batchTokenOffset + localIdx;
 #ifdef DEEPEP_MEGAMOE_ROCE
         if (UseHierarchicalCombineReduction(params.tilingData)) {
             AccumulateHierarchicalReducedToken(context, common, params, scratch, tokenIdx, localIdx, expandedX,
                                                bufferConfig);
-        } else {
-            AccumulateMoeExpertsForToken<CombineMode, TopkWeightsPrefetch>(context, common, scratch, tokenIdx, localIdx,
-                                                                           expandedX, bufferConfig);
-        }
-#else
-        AccumulateMoeExpertsForToken<CombineMode, TopkWeightsPrefetch>(context, common, scratch, tokenIdx, localIdx,
-                                                                       expandedX, bufferConfig);
+        } else
 #endif
+        {
+            const uint32_t row = localIdx % UNPERMUTE_MASK_ROWS;
+            if (row == 0U) {
+                const uint32_t remaining = batchTokenCount - localIdx;
+                LoadUnpermuteRouteMasks(params, scratch, bufferConfig, tokenIdx,
+                                        remaining < UNPERMUTE_MASK_ROWS ? remaining : UNPERMUTE_MASK_ROWS, common.topK,
+                                        masks);
+            }
+            AccumulateMoeExpertsForToken<CombineMode, TopkWeightsPrefetch>(context, common, scratch, tokenIdx, localIdx,
+                                                                           expandedX, bufferConfig, masks[row]);
+        }
         for (uint32_t sharedExpertIdx = 0; sharedExpertIdx < common.sharedExpertNum; ++sharedExpertIdx) {
             AccumulateSharedExpertForToken<Gmm1TileM>(common, params, scratch, tokenIdx, localIdx, sharedExpertIdx,
                                                       bufferConfig);

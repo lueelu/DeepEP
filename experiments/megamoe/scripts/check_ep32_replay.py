@@ -27,14 +27,15 @@ def digest(arrays):
     return h.hexdigest()
 
 
-def input_at(folder, config, kind, rank, step, bs):
+def input_at(folder, config, kind, rank, step, bs, routing="balanced"):
     if folder:
         fields = ("bf16", "ids", "coeff") if kind == "bf16" else ("x", "scale", "ids", "coeff")
         with np.load(folder / f"input_{step}.npz") as data:
             return tuple(data[k] for k in fields)
     sample = dict(config, seed=config["seed"] + 65537 * step)
-    x, ids, coeff = inputs(sample, rank, bs, "balanced", world=WORLD)
-    ids = (ids + step) % config["model"]["num_experts"]
+    x, ids, coeff = inputs(sample, rank, bs, routing, world=WORLD)
+    valid = ids >= 0
+    ids[valid] = (ids[valid] + step) % config["model"]["num_experts"]
     if kind == "bf16":
         return (x.view(np.uint32) >> 16).astype(np.uint16), ids, coeff
     return *quantize_input(x), ids, coeff
@@ -79,20 +80,20 @@ def profile(torch, case, dest, bs):
 
 
 class DeviceCase:
-    def __init__(self, buffer, config, kind, group, routed, shared):
+    def __init__(self, buffer, config, kind, group, routed, shared, routing="balanced"):
         import torch
 
         self.buf, self.config, self.kind, self.group = buffer, config, kind, group
-        self.routed, self.shared = routed, shared
+        self.routed, self.shared, self.routing = routed, shared, routing
         self.y = torch.empty_like(buffer.x, dtype=torch.bfloat16)
         self.x = torch.empty_like(self.y) if kind == "bf16" else None
         self.counts = torch.empty(buffer.num_experts // WORLD, device=self.y.device, dtype=torch.int32)
 
-    def install(self, bs, step, folder=None, target=None):
+    def install(self, bs, step, folder=None, target=None, routing=None):
         import torch
 
         buf = self.buf if target is None else target
-        sample = input_at(folder, self.config, self.kind, self.group.rank(), step, bs)
+        sample = input_at(folder, self.config, self.kind, self.group.rank(), step, bs, routing or self.routing)
         *features, ids, coeff = map(torch.from_numpy, sample)
         if self.x is None:
             buf.x[:bs].copy_(features[0].view(torch.float8_e4m3fn))
@@ -112,7 +113,7 @@ class DeviceCase:
                          cumulative_local_expert_recv_stats=self.counts if stats else None)
 
     def expected_counts(self, ids):
-        hist = np.bincount(ids.ravel(), minlength=self.buf.num_experts)
+        hist = np.bincount(ids[ids >= 0], minlength=self.buf.num_experts)
         total = np.sum(self.group.all_gather(hist.tolist(), "physical routes"), axis=0)
         return np.split(total, WORLD)[self.group.rank()]
 
@@ -126,7 +127,7 @@ class DeviceCase:
 def workspace(args, config, group, torch):
     rank = group.rank()
     main = SymmBuffer(group, **config["model"], num_max_tokens_per_rank=256 if args.mode == "stress" else 96)
-    model = dict(config["model"], num_experts=384, num_topk=3)
+    model = dict(config["model"], num_experts=128 if args.experts == 384 else 384, num_topk=3)
     draft = SymmBuffer(group, **model, base=main, num_max_tokens_per_rank=36)
     needs = [b._plan.workspace_bytes for b in (main, draft)]
     stream = main._runtime.stream
@@ -154,7 +155,7 @@ def workspace(args, config, group, torch):
             cfg = dict(config, model=model)
             routed, rh = weights(None, cfg, rank, "routed", torch)
             results[f"weights/{buf.num_experts}"] = rh + sh
-            return DeviceCase(buf, cfg, "bf16", group, routed, shared)
+            return DeviceCase(buf, cfg, "bf16", group, routed, shared, args.routing)
 
         small, large = make(draft, model), make(main, config["model"])
         start = memory("before_forward")
@@ -183,7 +184,10 @@ def workspace(args, config, group, torch):
             large.routed.update_experts([0, 1], *([v[k] for v in views] for k in ("l1", "l2")),
                                         planar_l1=[v["planar_l1"] for v in views], input_layout="prepared", replace=True)
             updated = run_step(large, 96, 0)
-            if run_step(large, 96, 0, graph) != updated or updated == results["96/0"]:
+            ids = large.buf.topk_idx[:96]
+            local_experts = large.buf.num_experts // WORLD
+            affected = bool(((ids >= 0) & (ids % local_experts < 2)).any().item())
+            if run_step(large, 96, 0, graph) != updated or (updated != results["96/0"]) != affected:
                 raise ValueError("Captured routed weight update differs from eager")
             del graph
             report["graph"] = results
@@ -219,11 +223,17 @@ def run(args, config, group, torch):
     opts = dict(ranks_per_node=16, num_max_tokens_per_rank=bs, **config["model"])
     root = SymmBuffer(group, **opts)
     buf = SymmBuffer(group, base=root, **opts)
-    case = DeviceCase(buf, config, kind, group, routed, shared)
+    if args.id_dtype == "int32":
+        for view in (root, buf):
+            view.topk_idx = view.topk_idx.to(torch.int32)
+    case = DeviceCase(buf, config, kind, group, routed, shared, args.routing)
     y, x, stats = case.y, case.x, case.counts
     stream = buf._runtime.stream
     torch.npu.synchronize()
     with torch.npu.stream(stream):
+        if args.routing != "balanced":
+            case.install(bs, 0, routing="balanced")
+            case.forward(bs, stats=False)
         first = case.install(bs, 0, folder)
         if meta and digest(first) != meta["hashes"][0]:
             raise ValueError("Fixed input bank checksum mismatch")
@@ -235,16 +245,24 @@ def run(args, config, group, torch):
         schedule = "bf16_decode_active" if multi_batch else "bf16_bs96_active"
         batches = BF16_DECODE_BATCHES if multi_batch else (96,)
         expected_active = kind == "bf16" and bs in batches and (args.experts == 416 or not args.baseline_b78fd2c)
-        plan = dict(protocol=ext.combine_reduce_version, dispatch_qps=ext.dispatch_qps, combine_qps=ext.combine_qps,
-                    wave=buf._plan.effective_wave, bf16_decode_active=getattr(buf._plan, schedule), extension=ext.__file__)
+        plan = dict(
+            backend=buf._backend_name,
+            routing=args.routing,
+            id_dtype=str(buf.topk_idx.dtype),
+            protocol=ext.combine_reduce_version,
+            dispatch_qps=ext.dispatch_qps,
+            combine_qps=ext.combine_qps,
+            wave=buf._plan.effective_wave,
+            bf16_decode_active=getattr(buf._plan, schedule),
+            extension=ext.__file__,
+        )
         (dest / "plan.json").write_text(json.dumps(plan))
-        if (plan["protocol"], plan["dispatch_qps"], plan["combine_qps"], plan["wave"], plan["bf16_decode_active"]) != (
-            5, 8, 24, 5, expected_active
-        ):
+        checked = ("backend", "protocol", "dispatch_qps", "combine_qps", "wave", "bf16_decode_active")
+        if tuple(plan[key] for key in checked) != ("ep32", 5, 8, 24, 5, expected_active):
             raise ValueError(f"Unexpected schedule: {plan}")
         if args.mode == "perf":
-            if buf.timer_enabled or kind != "bf16":
-                raise ValueError("Performance comparison requires a BF16 bank and timer-off wheel")
+            if buf.timer_enabled:
+                raise ValueError("Performance comparison requires a timer-off wheel")
             profile(torch, case, dest, bs)
         else:
             if folder:
@@ -253,7 +271,7 @@ def run(args, config, group, torch):
                 if digest((gy, gc)) != meta["golden_sha256"]:
                     raise ValueError("Invalid bank golden")
             else:
-                spec = golden.contract(config, WORLD, bs, kind, "balanced", 0)
+                spec = golden.contract(config, WORLD, bs, kind, args.routing, 0)
                 gy, gc, _ = golden.load(args.golden, spec, rank)
             case.install(bs, 0, folder, target=root)
             case.forward(bs, target=root)
@@ -323,19 +341,27 @@ def main():
     parser.add_argument("--bs", type=int, choices=(*BF16_DECODE_BATCHES, 128), default=96)
     parser.add_argument("--baseline-b78fd2c", action="store_true", help="Expect the E384 fallback on the original wheel")
     parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument("--routing", choices=("balanced", *getattr(golden, "MASKED_ROUTES", ())), default="balanced")
+    parser.add_argument("--id-dtype", choices=("int32", "int64"), default="int64")
     parser.add_argument("--bank", type=Path, help="Existing fixed input bank, overrides generated inputs")
     for key in ("golden", "reference", "out"):
         parser.add_argument("--" + key, type=Path)
     args = parser.parse_args()
+    if args.bank and args.routing != "balanced":
+        parser.error("Masked routes require generated inputs; fixed banks contain their own routes")
     config = dict(load_config("ep32_bs96", str(args.bs)), shared_fixture="native-fp8")
     config["model"]["num_experts"] = args.experts
     if args.mode == "golden":
         if not args.golden:
             parser.error("golden requires --golden")
-        golden.prepare(config, WORLD, args.bs, list(range(WORLD)), args.golden, input_kind=args.input)
+        golden.prepare(
+            config, WORLD, args.bs, list(range(WORLD)), args.golden, input_kind=args.input, routing=args.routing
+        )
         return
-    if args.mode in ("small", "stress", "graph") and (args.input != "bf16" or args.bs != 96 or args.experts != 416 or args.bank):
-        parser.error("Workspace modes use the fixed 416/384-expert BF16 fixture")
+    if args.mode in ("small", "stress", "graph") and (
+        args.input != "bf16" or args.bs != 96 or args.bank or args.id_dtype != "int64"
+    ):
+        parser.error("Workspace modes require generated BF16 inputs, int64 IDs and --bs 96")
     needs_golden = args.mode in ("eager", "fixed", "replay") and not (args.bank or args.golden)
     if not args.out or needs_golden or (args.mode == "replay" and not args.reference):
         parser.error("Specify --out, --bank or --golden for accuracy, and --reference for replay")
