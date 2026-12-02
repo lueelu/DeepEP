@@ -79,7 +79,6 @@ public:
 
 private:
     using SendMaskBufferConfig = MegaMoeSendMaskBufferConfig;
-    using UnpermuteBufferConfig = MegaMoeUnpermuteBufferConfig;
 
     __aicore__ inline void InitInputPrepareConfigs();
     __aicore__ inline void InitSyncWorkspaceConfigs(int32_t dispatchFlagSlotsPerExpert,
@@ -92,7 +91,6 @@ protected:
     __aicore__ inline void SendAndQuantBuffInit();
     __aicore__ inline void DispatchBuffInit();
     __aicore__ inline void InitQuantTokenBufferConfig();
-    __aicore__ inline UnpermuteBufferConfig InitTokenUnpermuteBuffers();
     __aicore__ inline void ProcessInputPreparationStage();
     __aicore__ inline void WaitForLocalInput();
     __aicore__ inline void ProcessInputRouteHandshake();
@@ -191,7 +189,6 @@ protected:
     TokenDispatchScratch<ActivationType> tokenDispatchScratch_;
     WaveCombineScratch waveCombineScratch_;
     WaveCombineBufferConfig waveCombineBuffers_{};
-    TokenUnpermuteScratch tokenUnpermuteScratch_;
     MegaMoeOptimizedImpl::ExceptionDumpEngine exceptionDump_;
     OptimizedAscendTimerDevice timer_;
     __gm__ MegaMoeOptimizedImpl::GmmLoopCount* gmmLoopCount_{nullptr};
@@ -477,15 +474,6 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::SendAndQuantBuffInit()
     uint32_t sendCntAccAddr = routeRingAddr + routeRingBytes;
     sendMaskScratch_.sendCntAccTensor =
         LocalTensor<int32_t>(TPosition::VECCALC, sendCntAccAddr, sendCntAccSize / sizeof(int32_t));
-}
-
-// 在普通模板内构造 Unpermute 使用的 UB 视图，并返回当前 AIV 对应的 buffer 配置。
-template <TemplateMegaMoeTypeClass>
-__aicore__ inline typename MegaMoe<TemplateMegaMoeTypeFunc>::UnpermuteBufferConfig
-MegaMoe<TemplateMegaMoeTypeFunc>::InitTokenUnpermuteBuffers()
-{
-    return CreateTokenUnpermuteBuffers<TopkWeightsType, COMBINE_NO_QUANT>(
-        tokenUnpermuteConfig_, commonConfig_.tokenHiddenDim, tokenUnpermuteScratch_);
 }
 
 template <TemplateMegaMoeTypeClass>
@@ -844,10 +832,9 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessOutputStage()
         CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
         timer_.End(OptimizedAscendTimer::AIV_FINAL_CROSS_RANK_WAIT);
         exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::UNPERMUTE);
-        MegaMoeUnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
         timer_.Start(OptimizedAscendTimer::AIV_UNPERMUTE);
-        UnpermuteTokens<COMBINE_NO_QUANT, TopkWeightsType, false, GMM1_TILE_M>(
-            tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
+        UnpermuteTokens<COMBINE_NO_QUANT, TopkWeightsType, false, GMM1_TILE_M>(tokenUnpermuteConfig_, commonConfig_,
+                                                                               params_);
         timer_.End(OptimizedAscendTimer::AIV_UNPERMUTE);
     }
 }

@@ -245,17 +245,13 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
  *   [bf16Scale  ] 仅量化 combine 时存在，Align32(ceil(H/32)·2B·扩展系数)
  *   [fp32Scale  ] 仅量化 combine 时存在，Align32(ceil(H/32)·4B·扩展系数)
  */
-template <typename TopkWeightsType, int32_t CombineQuantMode>
+template <typename TopkWeightsType>
 __aicore__ inline MegaMoeUnpermuteBufferConfig CreateTokenUnpermuteBuffers(const TokenUnpermuteConfig& context,
-                                                                           uint32_t tokenHiddenDim,
                                                                            TokenUnpermuteScratch& scratch)
 {
     MegaMoeUnpermuteBufferConfig bufferConfig = context.job.jobIndex < context.fullTokenChunkJobCount
                                                     ? context.fullTokenChunkConfig
                                                     : context.tailTokenChunkConfig;
-
-    uint32_t bf16ScaleBufAlign = 0U;
-    uint32_t fp32ScaleBufAlign = 0U;
 
     uint32_t bf16SlotBytes = bufferConfig.bf16SlotElementCount * sizeof(bfloat16_t);
     uint32_t fp32SlotBytes = bufferConfig.fp32SlotElementCount * sizeof(float);
@@ -420,8 +416,7 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
 // 原型：MegaMoe::Unpermute。执行当前 token 分区的完整 Unpermute 流水。
 template <uint8_t CombineMode, typename TopkWeightsType, bool TopkWeightsPrefetch, uint32_t Gmm1TileM>
 __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common,
-                                       const Params& params, TokenUnpermuteScratch& scratch,
-                                       const MegaMoeUnpermuteBufferConfig& bufferConfig)
+                                       const Params& params)
 {
     if constexpr (g_coreType == AIC) {
         return;
@@ -430,6 +425,8 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
     if (tokenRange.count == 0U) {
         return;
     }
+    TokenUnpermuteScratch scratch;
+    const auto bufferConfig = CreateTokenUnpermuteBuffers<TopkWeightsType>(context, scratch);
     int32_t jobLen = static_cast<int32_t>(tokenRange.count);
     int32_t jobOffset = static_cast<int32_t>(tokenRange.start);
     GlobalTensor<bfloat16_t> expandedX;
