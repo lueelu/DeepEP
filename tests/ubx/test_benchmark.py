@@ -83,3 +83,14 @@ def test_clock_windows_cover_the_last_rank_before_first_release():
     benchmark.check_clock_windows([[(1, 4), (6, 10)], [(2, 3), (7, 9)]])
     with pytest.raises(ValueError, match="wait 2"):
         benchmark.check_clock_windows([[(1, 4), (6, 10)], [(2, 3), (11, 12)]])
+
+def test_multiple_shapes_share_a_run_and_separate_output_directories(tmp_path):
+    args = benchmark.parser().parse_args(["--shape", "3840", "384", "--shape", "4096", "640",
+                                         "--tokens", "1", "32", "256", "--output", str(tmp_path)])
+    cases = benchmark.benchmark_cases(args, 16)
+    assert len(cases) == 6
+    assert cases[0] == (3840, 384, tmp_path / "h3840-e384", 1)
+    assert cases[-1] == (4096, 640, tmp_path / "h4096-e640", 256)
+    args.shape.append(args.shape[0])
+    with pytest.raises(ValueError, match="Duplicate"):
+        benchmark.benchmark_cases(args, 16)

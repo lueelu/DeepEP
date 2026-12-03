@@ -22,7 +22,7 @@ using namespace AscendC;
 // 输出地址与MTE3完成事件交给M5继续使用；退出本类不表示所有远端消费已经完成。
 // Recv-core M4 scans type/routing metadata per destination server. Its output
 // addresses and completion events remain live through the M5 handoff.
-template <uint32_t Group>
+template <uint32_t Group, bool SplitLocal = false>
 class ServerDedupPartial {
 public:
     __aicore__ inline void Init(const __gm__ UbxDispatch::CommArgs* args, TPipe* pipe, LocalTensor<uint8_t> scratch,
@@ -81,6 +81,12 @@ public:
         types_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(types));
     }
 
+    __aicore__ inline void SetClearSource(LocalTensor<float> zeros)
+    {
+        clearSource_ = zeros;
+        deferClear_ = true;
+    }
+
     __aicore__ inline uint32_t Process()
     {
         // Must precede output-flag initialization: the snapshot aliases those
@@ -119,6 +125,8 @@ public:
     }
 
 private:
+    LocalTensor<float> clearSource_;
+    bool deferClear_ = false;
     __aicore__ inline void LoadReadyMetadata(uint32_t task)
     {
         if (readyCached_) {
@@ -165,6 +173,11 @@ private:
             }
             done_.SetValue(task, 0);
         }
+        if constexpr (SplitLocal) {
+            // Retire earlier Vector users once. Each later snapshot follows
+            // the V_S decision that finished reading the previous flags.
+            if (count) UbxTransport::Sync<HardEvent::V_MTE2>(7U);
+        }
         uint32_t completed = 0U;
         while (completed < count) {
             for (uint32_t task = 0; task < count; ++task) {
@@ -204,7 +217,7 @@ private:
     __aicore__ inline bool MembersArrived(uint32_t source, uint32_t token, uint32_t members)
     {
         const uint32_t flags = members * blocks_;
-        UbxTransport::Sync<HardEvent::V_MTE2>(7U);
+        if constexpr (!SplitLocal) UbxTransport::Sync<HardEvent::V_MTE2>(7U);
         DataCopy(flags_, MemberFlags(source, token), {uint16_t(flags), 1U, 15U, 0U});
         UbxTransport::Sync<HardEvent::MTE2_V>(7U);
         ReduceSum<float>(sumFlags_, flags_, work_, 1U, flags, 1U);
@@ -214,12 +227,27 @@ private:
 
     __aicore__ inline void ClearMemberFlags(uint32_t count)
     {
-        Duplicate(flags_, 0.0f, k_ * blocks_ * 8U);
-        UbxTransport::Sync<HardEvent::V_MTE3>(7U);
+        auto zeros = flags_;
+        if constexpr (SplitLocal) {
+            if (deferClear_) zeros = clearSource_;
+        }
+        Duplicate(zeros, 0.0f, k_ * blocks_ * 8U);
+        if constexpr (SplitLocal) {
+            UbxTransport::Sync<HardEvent::V_S>(7U);
+            UbxTransport::Sync<HardEvent::S_MTE3>(7U);
+        } else {
+            UbxTransport::Sync<HardEvent::V_MTE3>(7U);
+        }
         for (uint32_t task = 0; task < count; ++task) {
             LoadReadyMetadata(task);
             auto flags = MemberFlags(uint32_t(table2Ub_.GetValue(0U)), uint32_t(table2Ub_.GetValue(1U)));
-            DataCopyPad(flags, flags_, {uint16_t(table3Ub_.GetValue(0U) * blocks_), 32U, 0U, 480U, 0U});
+            DataCopyPad(flags, zeros, {uint16_t(table3Ub_.GetValue(0U) * blocks_), 32U, 0U, 480U, 0U});
+        }
+        if constexpr (SplitLocal) {
+            if (deferClear_) {
+                SetFlag<HardEvent::MTE3_S>(7U);
+                return;
+            }
         }
         UbxTransport::Sync<HardEvent::MTE3_S>(7U);
     }

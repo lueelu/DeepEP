@@ -29,5 +29,29 @@ COMBINE_RETURN_INLINE uint32_t CombineDirectServer(uint32_t servers, uint32_t ow
     return CombineReturnServer<Group>(servers, own, visit);
 }
 
+// Single-host hierarchical PUT. Leave the existing multi-host order intact.
+COMBINE_RETURN_INLINE constexpr bool CombineSplitLocal(uint32_t group, uint32_t world, bool dedup)
+{
+    return group == 4U && world == 16U && dedup;
+}
+
+COMBINE_RETURN_INLINE constexpr uint32_t CombineFmCores(uint32_t senders)
+{
+    return senders - senders / 4U;
+}
+
+COMBINE_RETURN_INLINE uint32_t CombineLocalDirectGroup(uint32_t own, uint32_t visit, bool clos)
+{
+    // In the four-group half order, step 1 is always the local group.
+    return clos ? CombineReturnServer<4U>(4U, own, visit + uint32_t(visit >= 1U)) : own;
+}
+
+COMBINE_RETURN_INLINE constexpr uint32_t CombineLocalFinalIndex(uint32_t core, uint32_t senders, uint32_t receivers)
+{
+    // Reducers in reverse physical order, followed by the Clos senders.
+    return core >= senders ? senders + receivers - 1U - core
+                           : receivers + core - CombineFmCores(senders);
+}
+
 #undef COMBINE_RETURN_INLINE
 }  // namespace UbxCombine

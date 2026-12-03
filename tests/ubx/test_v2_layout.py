@@ -202,6 +202,48 @@ int main() {
             assert(next == rows);
         }
     }
+    using namespace UbxCombine;
+    static_assert(CombineSplitLocal(4, 16, true));
+    static_assert(!CombineSplitLocal(4, 16, false) && !CombineSplitLocal(4, 8, true));
+    static_assert(!CombineSplitLocal(16, 32, true) && !CombineSplitLocal(4, 32, true));
+    for (unsigned own = 0; own < 4; ++own) {
+        assert(CombineLocalDirectGroup(own, 0, false) == own);
+        unsigned seen = 1U << own;
+        for (unsigned visit = 0; visit < 3; ++visit)
+            seen |= 1U << CombineLocalDirectGroup(own, visit, true);
+        assert(seen == 15U);
+    }
+    for (unsigned cores = 16; cores <= 64; cores += 2) {
+        const unsigned recv = EpCombineRecvCoreCount(cores), senders = cores - recv;
+        const unsigned fm = CombineFmCores(senders), participants = cores - fm;
+        for (unsigned bs = 1; bs <= 256; ++bs) {
+            std::vector<unsigned> owners(bs);
+            for (unsigned core = fm; core < cores; ++core) {
+                const auto index = CombineLocalFinalIndex(core, senders, recv);
+                assert(index < participants);
+                const auto range = EpCombineSenderRows(bs, index, participants);
+                if (index >= bs) assert(range.count == 0);
+                for (unsigned t = range.start; t < range.start + range.count; ++t) ++owners[t];
+            }
+            for (auto count : owners) assert(count == 1);
+        }
+    }
+    for (unsigned ub : {192U*1024, 216U*1024, maxUb})
+        for (unsigned h : {3584U, 3840U, 4096U})
+            for (unsigned rows : {0U, 8U, 256U, 2048U, 10001U, 16384U, 32768U}) {
+                auto plan = PlanPutRows(rows,256,h,8,28,ub);
+                auto shared = plan.receive;
+                const auto zeros = EpCombineM5FlagBytes(h,8);
+                assert(plan.lanes && shared.totalBytes <= ub);
+                if (rows != plan.rows || zeros > ub - shared.totalBytes) continue;
+                shared.scratchBytes -= zeros;
+                for (unsigned n = 0; n <= shared.outputLanes * 2; ++n) {
+                    const auto m5 = EpCombineM5Layout(shared,n);
+                    assert(m5.inputLanes);
+                    for (unsigned lane = 0; lane < m5.inputLanes; ++lane)
+                        assert(m5.inputOffsets[lane] + shared.inputBytes <= shared.scratchBytes);
+                }
+            }
     // Both orders visit every group exactly once and preserve the relative order
     // of other groups. This includes the interleaved large-world traversal.
     for (unsigned groups : {1U, 2U, 4U, 8U, 16U}) {

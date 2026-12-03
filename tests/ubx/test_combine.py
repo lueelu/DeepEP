@@ -24,6 +24,8 @@ def parser():
     result.add_argument("--hidden", type=int, default=3584)
     result.add_argument("--topk", type=int, default=8)
     result.add_argument("--experts", type=int, default=384)
+    result.add_argument("--shape", type=int, nargs=2, action="append", metavar=("HIDDEN", "EXPERTS"),
+                        help="Repeat to run multiple shapes on one buffer, overriding --hidden and --experts")
     result.add_argument("--capacity", type=int, default=256)
     result.add_argument("--dtype", choices=["bf16", "fp16"], default="bf16")
     result.add_argument("--seed", type=int, default=0)
@@ -42,6 +44,19 @@ def parser():
     )
     result.add_argument("--output", type=Path, required=True)
     return result
+
+
+def benchmark_cases(args, world):
+    shapes = [tuple(pair) for pair in args.shape] if args.shape else [(args.hidden, args.experts)]
+    if len(shapes) != len(set(shapes)):
+        raise ValueError("Duplicate benchmark shape")
+    cases = []
+    for hidden, experts in shapes:
+        if hidden < 4 or not 1 <= args.topk <= 16 or not world <= experts <= 1024 or experts % world:
+            raise ValueError("Require H>=4, K=1..16, EP<=E<=1024 and E divisible by EP")
+        output = args.output / f"h{hidden}-e{experts}" if args.shape else args.output
+        cases.extend((hidden, experts, output, bs) for bs in args.tokens)
+    return cases
 
 
 def rank_mean_report(gathered, tail):
@@ -228,8 +243,7 @@ def main(argv=None):
     world, rank, local = (int(os.environ[key]) for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"))
     if int(os.environ["LOCAL_WORLD_SIZE"]) != 16 or world not in (16, 32, 64, 128, 256):
         raise ValueError("Use the Dispatch topology: 16 participating ranks per host")
-    if args.hidden < 4 or not 1 <= args.topk <= 16 or not world <= args.experts <= 1024 or args.experts % world:
-        raise ValueError("Require H>=4, K=1..16, EP<=E<=1024 and E divisible by EP")
+    cases = benchmark_cases(args, world)
     if not os.environ.get("DEEPEP_SHMEM_ENDPOINT"):
         raise ValueError("Set DEEPEP_SHMEM_ENDPOINT to this job's bootstrap endpoint")
 
@@ -258,8 +272,8 @@ def main(argv=None):
     for key in ("clock_align_samples", "clock_align_warmup_samples", "clock_align_timeout_secs",
                 "clock_align_calibration_windows", "clock_align_calibration_gap_secs"):
         setattr(args, key, clock_options.get_default(key))
-    rank_dir = args.output / f"rank-{rank}"
-    rank_dir.mkdir(parents=True, exist_ok=False)
+    for output in dict.fromkeys(out for _, _, out, _ in cases):
+        (output / f"rank-{rank}").mkdir(parents=True, exist_ok=False)
     buffer = deep_ep.ElasticBuffer(
         group=dist.group.WORLD,
         num_bytes=8 << 30,
@@ -278,7 +292,10 @@ def main(argv=None):
         )
     dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16
     with torch.no_grad():
-        for args.case_id, bs in enumerate(args.tokens):
+        for args.case_id, (args.hidden, args.experts, args.output, bs) in enumerate(cases):
+            rank_dir = args.output / f"rank-{rank}"
+            if args.shape and rank == 0 and bs == args.tokens[0]:
+                print(f"H={args.hidden} E={args.experts}", flush=True)
             args.num_tokens = bs
             if args.route == "rank-hot":
                 routes = [[list(range(args.topk)) for _ in range(bs)] for _ in range(world)]
