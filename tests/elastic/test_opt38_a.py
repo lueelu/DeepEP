@@ -172,25 +172,34 @@ def main():
         dist.barrier()
 
         failures = []
-        for index in range(total):
+        correctness_end = args.correctness
+        warmup_end = args.correctness + args.warmup
+        for index in range(correctness_end):
             buffer.dispatch_opt38_a_submit(sets[index], index, args.ub_policy, synchronize=False)
-            if plan[index]["phase"] == "correctness":
-                torch.npu.synchronize()
-                errors = verify(index)
-                if index == 0:
-                    snap = buffer.opt38a_snapshot(0)
-                    if not torch.equal(snap["mirror"], exp_mirror):
-                        errors.append("mirror")
-                    if not torch.equal(snap["dense"], exp_dense):
-                        errors.append("paired_dense")
-                if errors:
-                    failures.append({"index": index, "errors": errors})
+            torch.npu.synchronize()
+            errors = verify(index)
+            if index == 0:
+                snap = buffer.opt38a_snapshot(0)
+                if not torch.equal(snap["mirror"], exp_mirror):
+                    errors.append("mirror")
+                if not torch.equal(snap["dense"], exp_dense):
+                    errors.append("paired_dense")
+            if errors:
+                failures.append({"index": index, "errors": errors})
+        for index in range(correctness_end, warmup_end):
+            buffer.dispatch_opt38_a_submit(sets[index], index, args.ub_policy, synchronize=False)
         torch.npu.synchronize()
-        for index in range(total):
-            if plan[index]["phase"] != "correctness":
-                errors = verify(index)
-                if errors:
-                    failures.append({"index": index, "errors": errors})
+        for index in range(correctness_end, warmup_end):
+            errors = verify(index)
+            if errors:
+                failures.append({"index": index, "errors": errors})
+        for index in range(warmup_end, total):
+            buffer.dispatch_opt38_a_submit(sets[index], index, args.ub_policy, synchronize=False)
+        torch.npu.synchronize()
+        for index in range(warmup_end, total):
+            errors = verify(index)
+            if errors:
+                failures.append({"index": index, "errors": errors})
 
         output_flag = torch.tensor([0 if failures else 1], dtype=torch.int32, device="npu")
         dist.all_reduce(output_flag, op=dist.ReduceOp.MIN)
