@@ -1,17 +1,15 @@
 # Copyright (c) 2026, Lu Lu
 # Modified by SimpleBrightMan 2026
 
-"""MegaMoE backend dispatch policy (range-based EP/BS selection with automatic MTE fallback)."""
+"""MegaMoE backend dispatch policy (Roofline-calibrated EP/shape/BS selection with automatic MTE fallback)."""
 
 from __future__ import annotations
 
+import math
 import os
 
-# Inclusive per-EP BS ranges [min_bs, max_bs] routed to URMA by default.
-# EP4 with BS in [512, 16384] uses URMA; EP8 and all unlisted EP sizes use MTE.
-URMA_BS_RANGES: dict[int, tuple[int, int]] = {
-    4: (512, 16384),
-}
+# Maximum per-rank BS supported by URMA symmetric layouts.
+URMA_MAX_BS: int = 16384
 
 
 def get_backend_override() -> str | None:
@@ -32,6 +30,25 @@ def _board_supports_udma() -> bool:
         return True
     # 0x6C is PCIe-only (mesh_pcie) without UDMA; POD/UBX boards support MTE+UDMA.
     return product != 0x6C
+
+
+def urma_min_bs(world: int, intermediate: int, topk: int, num_shared_experts: int = 0) -> int | None:
+    """Roofline-calibrated minimum per-rank BS where URMA outperforms MTE.
+
+    Communication-to-compute ratio scales inversely with effective intermediate width
+    I_eff = I * (1 + 0.15 * S). URMA amortizes its fixed route/pack/CV overhead once
+    total routed tokens (BS * K) reach:
+      - EP4: 4.0 * I_eff
+      - EP8: 4.0 * I_eff * max(1.0, I_eff / 1792.0) ** 3
+
+    Returns None for EP sizes without a calibrated performance crossover (e.g. EP16),
+    which stay on MTE unless MTE cannot support the shape or exceeds its 1 GiB SHMEM limit.
+    """
+    if world not in (4, 8) or intermediate <= 0 or topk <= 0 or num_shared_experts < 0:
+        return None
+    i_eff = float(intermediate) * (1.0 + 0.15 * float(num_shared_experts))
+    scale = 1.0 if world == 4 else max(1.0, i_eff / 1792.0) ** 3
+    return math.ceil(4.0 * i_eff * scale / float(topk))
 
 
 def urma_config_supported(
@@ -113,11 +130,9 @@ def select_session_backend(
         return "mte"
     if override == "urma":
         return "urma"
-    bs_range = URMA_BS_RANGES.get(world)
-    if bs_range is not None:
-        min_bs, max_bs = bs_range
-        if max_tokens >= min_bs and min_bs <= max_bs:
-            return "urma"
+    min_bs = urma_min_bs(world, intermediate, topk, num_shared_experts)
+    if min_bs is not None and min_bs <= URMA_MAX_BS and max_tokens >= min_bs:
+        return "urma"
     # If MTE cannot run this shape (e.g. intermediate > 4096, hidden < 1024, or >1GiB SHMEM) while URMA can, use URMA.
     if not mte_config_supported(
         world, num_experts, max_tokens, topk, hidden, intermediate, mma_type, num_shared_experts
@@ -159,13 +174,17 @@ def select_call_backend(
     if override == "urma":
         return "urma"
     world = sym_buffer.group.size()
-    bs_range = URMA_BS_RANGES.get(world)
-    if bs_range is None:
+    min_bs = urma_min_bs(
+        world,
+        getattr(sym_buffer, "intermediate_hidden", 0),
+        getattr(sym_buffer, "num_topk", 0),
+        getattr(sym_buffer, "num_shared_experts", 0),
+    )
+    if min_bs is None or min_bs > URMA_MAX_BS:
         return "mte"
-    min_bs, max_bs = bs_range
     # Under variable_token_counts, ranks have independent local BS values and cannot do
     # a host collective on the hot/graph path; decide uniformly from buffer capacity.
     effective_bs = sym_buffer.num_max_tokens_per_rank if sym_buffer.variable_token_counts else bs
-    if min_bs <= effective_bs <= max_bs:
+    if min_bs <= effective_bs <= URMA_MAX_BS:
         return "urma"
     return "mte"

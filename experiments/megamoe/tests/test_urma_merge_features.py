@@ -41,13 +41,30 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
     monkeypatch.delenv("DEEPEP_MEGAMOE_BACKEND", raising=False)
     ext = _mock_ext()
 
-    assert backend_mod.URMA_BS_RANGES == {4: (512, 16384)}
+    # Verify Roofline-calibrated minimum BS across representative shapes (EP4, EP8, EP16):
+    # model_1 (I=1536, K=8, S=1): EP4 -> 884, EP8 -> 884
+    assert backend_mod.urma_min_bs(4, 1536, 8, 1) == 884
+    assert backend_mod.urma_min_bs(8, 1536, 8, 1) == 884
+    # deepseek_v4_1 (I=2304, K=6, S=1): EP4 -> 1767, EP8 -> 5710
+    assert backend_mod.urma_min_bs(4, 2304, 6, 1) == 1767
+    assert backend_mod.urma_min_bs(8, 2304, 6, 1) == 5710
+    # deepseek_v4_pro (I=3072, K=6, S=0): EP4 -> 2048, EP8 -> 10318
+    assert backend_mod.urma_min_bs(4, 3072, 6, 0) == 2048
+    assert backend_mod.urma_min_bs(8, 3072, 6, 0) == 10318
+    # deepseek_v4_pro_shared1 (I=3072, K=6, S=1): EP4 -> 2356, EP8 -> 18051 (>16384 -> MTE until 1GiB limit)
+    assert backend_mod.urma_min_bs(4, 3072, 6, 1) == 2356
+    assert backend_mod.urma_min_bs(8, 3072, 6, 1) > backend_mod.URMA_MAX_BS
+    # EP16 returns None (conservative MTE unless exceeding MTE bounds/SHMEM)
+    assert backend_mod.urma_min_bs(16, 1536, 8, 1) is None
 
-    # EP4 max_tokens=4096 -> URMA-capable session; EP8 max_tokens=4096 -> MTE session
-    assert backend_mod.select_session_backend(ext, 4, 32, 4096, 8, 4096, 1536, "fp8xfp4", 1) == "urma"
-    assert backend_mod.select_session_backend(ext, 8, 32, 4096, 8, 4096, 1536, "fp8xfp4", 1) == "mte"
-    # EP4 max_tokens=256 (<512) -> MTE session (unless overridden)
-    assert backend_mod.select_session_backend(ext, 4, 32, 256, 8, 4096, 1536, "fp8xfp4", 1) == "mte"
+    # Session selection follows Roofline thresholds:
+    assert backend_mod.select_session_backend(ext, 4, 352, 4096, 8, 4096, 1536, "fp8xfp4", 1) == "urma"
+    assert backend_mod.select_session_backend(ext, 8, 352, 4096, 8, 4096, 1536, "fp8xfp4", 1) == "urma"
+    assert backend_mod.select_session_backend(ext, 4, 352, 512, 8, 4096, 1536, "fp8xfp4", 1) == "mte"
+    assert backend_mod.select_session_backend(ext, 8, 384, 4096, 6, 7168, 3072, "fp8xfp4", 0) == "mte"
+    assert backend_mod.select_session_backend(ext, 8, 384, 8192, 6, 7168, 3072, "fp8xfp4", 1) == "mte"
+    assert backend_mod.select_session_backend(ext, 4, 384, 1024, 6, 7168, 3072, "fp8xfp4", 0) == "mte"
+    assert backend_mod.select_session_backend(ext, 4, 384, 4096, 6, 7168, 3072, "fp8xfp4", 0) == "urma"
 
     # Automatic fallbacks at session level (no error raised):
     # 1. fp8xfp8 routed A8W8
@@ -65,23 +82,42 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
     assert backend_mod.select_session_backend(ext, 2, 32, 4096, 8, 4096, 1536, "fp8xfp4", 0) == "mte"
     assert backend_mod.select_session_backend(ext, 32, 64, 4096, 8, 4096, 1536, "fp8xfp4", 0) == "mte"
 
-    # Per-call BS dispatch on an EP4 URMA-capable buffer:
+    # Per-call BS dispatch on an EP4 URMA-capable buffer (model_1: min_bs=884):
     torch = pytest.importorskip("torch")
     buf = SimpleNamespace(
         _urma_capable=True,
         _mte_capable=True,
         group=SimpleNamespace(size=lambda: 4),
         num_max_tokens_per_rank=4096,
+        intermediate_hidden=1536,
+        num_topk=8,
+        num_shared_experts=1,
         variable_token_counts=False,
     )
-    for bs in (1, 16, 64, 256, 511):
+    for bs in (1, 16, 64, 256, 512, 883):
         assert backend_mod.select_call_backend(buf, bs) == "mte"
-    for bs in (512, 1024, 4096, 16384):
+    for bs in (884, 1024, 4096, 16384):
         assert backend_mod.select_call_backend(buf, bs) == "urma"
-    # Shared A8W4 (uint8) and compute_replay fall back to MTE even at BS >= 512:
+    # Shared A8W4 (uint8) and compute_replay fall back to MTE even at BS >= min_bs:
     assert backend_mod.select_call_backend(buf, 1024, shared_dtype=torch.uint8) == "mte"
     assert backend_mod.select_call_backend(buf, 1024, shared_dtype=torch.float8_e4m3fn) == "urma"
     assert backend_mod.select_call_backend(buf, 1024, compute_replay=True) == "mte"
+
+    # EP4 deepseek_v4_pro (I=3072, K=6, S=0: min_bs=2048): BS=512/1024 stay MTE, BS>=2048 go URMA
+    buf_ds_ep4 = SimpleNamespace(
+        _urma_capable=True,
+        _mte_capable=True,
+        group=SimpleNamespace(size=lambda: 4),
+        num_max_tokens_per_rank=8192,
+        intermediate_hidden=3072,
+        num_topk=6,
+        num_shared_experts=0,
+        variable_token_counts=False,
+    )
+    assert backend_mod.select_call_backend(buf_ds_ep4, 512) == "mte"
+    assert backend_mod.select_call_backend(buf_ds_ep4, 1024) == "mte"
+    assert backend_mod.select_call_backend(buf_ds_ep4, 2048) == "urma"
+    assert backend_mod.select_call_backend(buf_ds_ep4, 4096) == "urma"
 
     # Variable token counts decides uniformly from num_max_tokens_per_rank so ranks never mismatch:
     buf.variable_token_counts = True
@@ -90,39 +126,43 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
 
     # Piercing overrides:
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "urma")
-    assert backend_mod.select_session_backend(ext, 8, 32, 4096, 8, 4096, 1536, "fp8xfp4", 1) == "urma"
+    assert backend_mod.select_session_backend(ext, 8, 384, 4096, 6, 7168, 3072, "fp8xfp4", 1) == "urma"
     assert backend_mod.select_call_backend(buf, 16) == "urma"
     # Even with DEEPEP_MEGAMOE_BACKEND=urma, unsupported fp8xfp8 or shared uint8 falls back cleanly to MTE:
     assert backend_mod.select_session_backend(ext, 4, 32, 4096, 8, 4096, 1536, "fp8xfp8", 0) == "mte"
-    assert backend_mod.select_call_backend(buf, 512, shared_dtype=torch.uint8) == "mte"
+    assert backend_mod.select_call_backend(buf, 1024, shared_dtype=torch.uint8) == "mte"
 
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
-    assert backend_mod.select_session_backend(ext, 4, 32, 4096, 8, 4096, 1536, "fp8xfp4", 1) == "mte"
+    assert backend_mod.select_session_backend(ext, 4, 352, 4096, 8, 4096, 1536, "fp8xfp4", 1) == "mte"
     assert backend_mod.select_call_backend(buf, 1024) == "mte"
 
-    # MTE 1 GiB SHMEM overflow fallback on EP8 in auto mode (while piercing 'mte' stays 'mte'):
+    # MTE 1 GiB SHMEM overflow fallback on EP8 deepseek_v4_pro_shared1 in auto mode (while piercing 'mte' stays 'mte'):
     monkeypatch.delenv("DEEPEP_MEGAMOE_BACKEND", raising=False)
 
     def _mock_buffer_size(world, local_experts, tokens, topk, hidden, req_opt=False, backend="mte", pre_quant=False):
-        if backend == "mte" and tokens > 15720:
+        if backend == "mte" and tokens > 11304:
             raise RuntimeError("MegaMoE legacy SHMEM needs 1119879168 bytes, limit is 1073741824")
         return 512 << 20
 
     ext.buffer_size = _mock_buffer_size
-    assert backend_mod.select_session_backend(ext, 8, 384, 16384, 6, 5120, 2304, "fp8xfp4", 1) == "urma"
+    assert backend_mod.select_session_backend(ext, 8, 384, 16384, 6, 7168, 3072, "fp8xfp4", 1) == "urma"
     buf_ep8 = SimpleNamespace(
         _urma_capable=True,
         _mte_capable=True,
-        _mte_max_tokens=15720,
+        _mte_max_tokens=11304,
         group=SimpleNamespace(size=lambda: 8),
         num_max_tokens_per_rank=16384,
+        intermediate_hidden=3072,
+        num_topk=6,
+        num_shared_experts=1,
         variable_token_counts=False,
     )
+    assert backend_mod.select_call_backend(buf_ep8, 4096) == "mte"
     assert backend_mod.select_call_backend(buf_ep8, 8192) == "mte"
-    assert backend_mod.select_call_backend(buf_ep8, 12288) == "mte"
+    assert backend_mod.select_call_backend(buf_ep8, 12288) == "urma"
     assert backend_mod.select_call_backend(buf_ep8, 16384) == "urma"
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
-    assert backend_mod.select_session_backend(ext, 8, 384, 16384, 6, 5120, 2304, "fp8xfp4", 1) == "mte"
+    assert backend_mod.select_session_backend(ext, 8, 384, 16384, 6, 7168, 3072, "fp8xfp4", 1) == "mte"
     assert backend_mod.select_call_backend(buf_ep8, 16384) == "mte"
 
 
