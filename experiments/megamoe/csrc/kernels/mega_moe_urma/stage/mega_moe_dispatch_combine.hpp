@@ -345,7 +345,7 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
     // onto non-comm AIV1 helpers when helpers >= comm (EP4/EP8 on 28/32 AIC, EP16 on 32 AIC;
     // keeps all-AIV1 Pack on 28-AIC EP16 where helpers=13 < comm=15).
     const bool offloadCommPack = (a.sharedExperts != 0U) && (helpers >= comm);
-    uint32_t nextPack = (offloadCommPack && peer.Active()) ? a.config.packRoundCount : kPackStartupRounds;
+    uint32_t nextPack = (offloadCommPack && peer.Active()) ? UINT32_MAX : kPackStartupRounds;
     uint32_t nextGather = peer.Active() ? UINT32_MAX : core - comm;
     bool ready = false, packDone = false;
     DirectReorderWork<S> directReorder{a, pack, core, activation};
@@ -359,7 +359,9 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
                 PackOneRound<S>(a, nextPack++, core, S::kCubeCores, pack);
             progress = true;
         }
-        if (!packDone && nextPack >= a.config.packRoundCount) {
+        // Wait for AcquireRouteSummary() (ready == true) before closing out Pack so a
+        // transient pre-summary packRoundCount=0 can never permanently skip Pack rounds.
+        if (ready && !packDone && nextPack >= a.config.packRoundCount) {
             pack.Close();
             MarkPackWorkerComplete(a);
             packDone = true;
