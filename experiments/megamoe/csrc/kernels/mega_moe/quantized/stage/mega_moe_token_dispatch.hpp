@@ -137,11 +137,13 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
 
     // 与DS相同，DMA进行时由Scalar直接写路由metadata；保留原256B/row ABI，单独隔离协议收益。
     // 该行只有一个owner；真正发布ready前会等待payload写出并执行DDR barrier。
+    const int32_t topkSlot = topkIndex % static_cast<int32_t>(params.tilingData->topK);
+    scratch.metaInfoTensor.SetValue(bufferIdx * INT32_PER_256B + TOPK_INDEX, topkSlot);
     auto route = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) +
                  static_cast<uint64_t>(copyIdx) * INT32_PER_256B;
     WriteGmByPassDCache(route + RANK_ID, remoteRankIdx);
     WriteGmByPassDCache(route + TOKEN_ID, tokenIndex);
-    WriteGmByPassDCache(route + TOPK_INDEX, topkIndex % static_cast<int32_t>(params.tilingData->topK));
+    WriteGmByPassDCache(route + TOPK_INDEX, topkSlot);
 }
 
 // copyIdx 是 workspace 绝对行号；待写行可能来自上一个 peer，不能再读取已复用的 route-index 缓冲。
@@ -161,11 +163,13 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     LocalTensor<ActivationType> tokenScaleBuffer = GetDispatchCopyBuffer(context, scratch, bufferIdx);
     if (params.tilingData->topkWeightsPrefetch != 0U) {
         // payload与权重随同一个MTE2完成；Scalar读UB前需要自己的完成边界。
+        // 注意：Fetch 刚通过 WriteGmByPassDCache 写出 TOPK_INDEX，尚未经过 DSB_DDR，
+        // 不可立即 ReadGmByPassDCache 回读同一 GM 地址，应直接读取同槽 UB 缓存的 topkSlot。
         SetFlag<HardEvent::MTE2_S>(eventId);
         WaitFlag<HardEvent::MTE2_S>(eventId);
         auto metadata = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) +
                         static_cast<uint64_t>(copyIdx) * META_INFO_SIZE;
-        const int32_t slot = ReadGmByPassDCache(metadata + TOPK_INDEX);
+        const int32_t slot = scratch.metaInfoTensor.GetValue(bufferIdx * INT32_PER_256B + TOPK_INDEX);
         auto bits = tokenScaleBuffer[context.quantTokenAlignBytes + context.quantScaleAlignBytes]
                         .template ReinterpretCast<int32_t>();
         WriteGmByPassDCache(metadata + WEIGHT_INDEX, bits.GetValue(slot));

@@ -221,7 +221,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::InitGmmConfigs()
 {
     gmmExecutionConfig_ = {.blockJob = {.jobIndex = blockIdx_, .totalJobs = blockNum_},
                            .groupedMatmulMode = params_.tilingData->groupedMatmulMode,
-                           .isPerExpertWeightTensor = params_.tilingData->isPerExpertWeightTensor};
+                           .isPerExpertWeightTensor = params_.tilingData->isPerExpertWeightTensor,
+                           .isSharedPerExpertWeightTensor = params_.tilingData->sharedWeightList};
     waveCombineJob_ = {.jobIndex = blockIdx_, .totalJobs = blockNum_};
 }
 

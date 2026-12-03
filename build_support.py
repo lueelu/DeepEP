@@ -318,7 +318,12 @@ def build_configuration(environment=None):
         if not manifest.is_file():
             raise RuntimeError("SHMEM SDK has no deepep-sdk.json")
         sdk = json.loads(manifest.read_text(encoding="utf-8"))
-        validate_shmem_sdk(manifest.parent, lock["shmem"])
+        expected_shmem = (
+            lock["shmem_urma"]
+            if "shmem_urma" in lock and sdk.get("revision") == lock["shmem_urma"]["revision"]
+            else lock["shmem"]
+        )
+        validate_shmem_sdk(manifest.parent, expected_shmem)
     except (OSError, ValueError, TypeError, RuntimeError) as exc:
         if megamoe_enabled or shmem_metadata_mode(manifest.parent) == "dynamic":
             raise
@@ -455,6 +460,39 @@ class VariantBuild(ConfiguredBuild):
         super().finalize_options()
 
 
+def bundle_kernel_sources(destination, configuration):
+    if not configuration.get("megamoe", {}).get("enabled", False):
+        return
+    kernel_src = destination / "_kernel_src"
+    if kernel_src.exists():
+        shutil.rmtree(kernel_src)
+    shmem_source = Path(configuration["SHMEM_ROOT"])
+    for sub in ("include", "src"):
+        source = shmem_source / sub
+        if source.is_dir():
+            shutil.copytree(source, kernel_src / "shmem" / sub, dirs_exist_ok=True)
+    catlass = Path(configuration["CATLASS_ROOT"])
+    for sub in ("include", "examples/common"):
+        source = catlass / sub
+        if not source.is_dir():
+            raise RuntimeError(f"MegaMoE runtime compilation requires CATLASS at {source}")
+        shutil.copytree(source, kernel_src / "megamoe" / "catlass" / sub, dirs_exist_ok=True)
+    checked_run(
+        [
+            sys.executable,
+            ROOT / "experiments/megamoe/scripts/prepare_jit_headers.py",
+            "--csrc",
+            ROOT / "experiments/megamoe/csrc",
+            "--catlass",
+            catlass,
+            "--shmem",
+            shmem_source,
+            "--output",
+            kernel_src / "megamoe",
+        ]
+    )
+
+
 def publish_source_native(destination):
     """Expose a complete build to imports from the checkout, without mixing wheels.
 
@@ -479,6 +517,8 @@ def publish_source_native(destination):
         if not (destination / ".libs" / name).is_file():
             raise RuntimeError(f"Incomplete native build: {destination / '.libs' / name}")
     names.append(".libs")
+    if (destination / "_kernel_src").is_dir():
+        names.append("_kernel_src")
     anchor = package / ".native-build"
     storage = ROOT / "build" / "source-native"
     if anchor.exists() and not anchor.is_symlink():
@@ -496,7 +536,7 @@ def publish_source_native(destination):
     storage.mkdir(parents=True, exist_ok=True)
     snapshot = Path(tempfile.mkdtemp(prefix="build-", dir=storage)).resolve()
     for name in names:
-        if name == ".libs":
+        if name in {".libs", "_kernel_src"}:
             shutil.copytree(destination / name, snapshot / name)
         else:
             shutil.copy2(destination / name, snapshot / name)
@@ -504,7 +544,9 @@ def publish_source_native(destination):
     # the previous snapshot until the anchor is atomically replaced.
     for name in names:
         if name not in managed:
-            (package / name).symlink_to(Path(".native-build") / name, target_is_directory=name == ".libs")
+            (package / name).symlink_to(
+                Path(".native-build") / name, target_is_directory=name in {".libs", "_kernel_src"}
+            )
     pending = snapshot / "anchor"
     pending.symlink_to(os.path.relpath(snapshot, package), target_is_directory=True)
     os.replace(pending, anchor)
@@ -596,6 +638,7 @@ class CMakeBuild(build_ext):
         info["compiler"] = json.loads((directory / "compiler-info.json").read_text())
         info.update(json.loads((directory / "capabilities.json").read_text(encoding="utf-8")))
         info["shmem_runtime"] = bundle_shmem_runtime(configuration["SHMEM_ROOT"], destination)
+        bundle_kernel_sources(destination, configuration)
         (destination / "_build_info.json").write_text(
             json.dumps(info, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )

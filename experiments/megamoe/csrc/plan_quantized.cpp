@@ -3,6 +3,7 @@
 
 #include "plan.hpp"
 #include "plan_optimized.hpp"
+#include "plan_urma.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -13,6 +14,7 @@
 #include "shmem.h"
 #include "csrc/runtime/session.hpp"
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
+#include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/common/mega_moe_workspace.hpp"
 #include "kernels/mega_moe/mc2_common/mc2_moe_context.hpp"
@@ -176,13 +178,33 @@ void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world)
     }
 }
 
+Plan::~Plan() = default;
+
+void Plan::warmup_jit(uint32_t shared_mode)
+{
+    if (urma_plan_) {
+        urma_plan_->warmup_jit(shared_mode);
+    }
+}
+
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
-           bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint)
-    : ffts_(ffts)
+           bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, const std::string& backend,
+           c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate)
+    : backend_name_(backend), ffts_(ffts)
 {
+    TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
     CheckTensor(example, 2, "plan input");
+    if (backend == "urma") {
+        TORCH_CHECK(local_rank == -1, "URMA does not support local compute replay");
+        urma_plan_ = std::make_unique<UrmaPlan>(example, example.size(0), intermediate, topk, experts, world,
+                                                max_tokens, shared_experts, shared_intermediate, ffts,
+                                                symmetric_address, symmetric_bytes, route_weight_before_quant,
+                                                variable_token_counts, workspace_hint);
+        workspace_ = urma_plan_->workspace_tensor();
+        return;
+    }
     TORCH_CHECK(example.size(0) > 0 && example.size(0) <= max_tokens && max_tokens <= 65536,
                 "Plan BS must be in [1, max_tokens], max_tokens <= 65536");
     TORCH_CHECK(intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
@@ -239,6 +261,14 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     workspace_ = workspace_hint.has_value() && workspace_hint->numel() >= bytes
                      ? *workspace_hint
                      : torch::empty({bytes}, example.options().dtype(torch::kUInt8));
+    if (context_hint.has_value() && context_hint->defined() && local_rank < 0) {
+        CheckTensor(*context_hint, 1, "context_hint");
+        TORCH_CHECK(context_hint->device() == example.device() && context_hint->scalar_type() == torch::kUInt8 &&
+                        context_hint->numel() == static_cast<int64_t>(sizeof(Mc2Aclnn::Mc2MoeContext)),
+                    "context_hint must be a valid Mc2MoeContext tensor on the plan device");
+        context_ = *context_hint;
+        return;
+    }
     context_ = torch::empty({static_cast<int64_t>(sizeof(Mc2Aclnn::Mc2MoeContext))}, workspace_.options());
 
     // peer 地址和 context 只在准备阶段解析，不在每次 forward 中重新分配、同步拷贝。
@@ -258,8 +288,12 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
 }
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
-                    bool require_optimized)
+                    bool require_optimized, const std::string& backend, bool route_weight_before_quant)
 {
+    TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
+    if (backend == "urma") {
+        return urma_buffer_size(world, experts, tokens, topk, hidden, route_weight_before_quant);
+    }
     const auto legacy_bytes = LegacyBufferSize(world, experts, tokens, topk, hidden);
     const auto limit = Session::kMegaMoeCapacityLimit;
     TORCH_CHECK(legacy_bytes <= limit, "MegaMoE legacy SHMEM needs ", legacy_bytes, " bytes, limit is ", limit);
@@ -269,6 +303,55 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
     }
     TORCH_CHECK(!require_optimized, "MegaMoE optimized SHMEM needs ", optimized_bytes, " bytes, limit is ", limit);
     return legacy_bytes;
+}
+
+int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
+                            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
+                            bool route_weight_before_quant, bool variable_token_counts, bool include_urma,
+                            int64_t shared_intermediate)
+{
+    const PlatformInfo platform = GetPlatformInfo();
+    int64_t max_bytes = 0;
+    const bool mte_supported = hidden >= 1024 && hidden <= 8192 && hidden % 64 == 0 && intermediate >= 256 &&
+                               intermediate <= 4096 && intermediate % 128 == 0 && shared_experts >= 0 &&
+                               shared_experts <= 8 && max_tokens <= 65536;
+    if (mte_supported) {
+        MegaMoeTilingData tiling = MakeTiling(max_tokens, hidden, intermediate * 2, topk, experts, world, max_tokens,
+                                              is_a8w4, shared_experts, platform);
+        tiling.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
+        const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling);
+        int64_t mte_ws = info.workspaceSize;
+        if (!is_a8w4 || hidden % 256 == 0) {
+            auto optimized = MakeOptimizedPlan(tiling.bs, tiling.h, tiling.hiddenDim, tiling.topK,
+                                               tiling.moeExpertPerRank, tiling.epWorldSize, tiling.numMaxTokensPerRank,
+                                               tiling.maxOutputSize, is_a8w4, tiling.sharedExpertNum,
+                                               tiling.dispatchRanksPerNode, platform, route_weight_before_quant,
+                                               variable_token_counts);
+            mte_ws = std::max(mte_ws, optimized.workspace_bytes);
+        }
+        const int64_t reserve = static_cast<int64_t>(platform.system_workspace) + kReservedWorkspaceBytes;
+        max_bytes = std::max(max_bytes, mte_ws + reserve);
+    }
+    if (include_urma && urma_shape_supported(world, experts, max_tokens, topk, hidden, intermediate, is_a8w4,
+                                             shared_experts)) {
+        max_bytes = std::max(max_bytes,
+                             urma_workspace_bytes(world, intermediate, topk, max_tokens, hidden, shared_experts,
+                                                  shared_intermediate, experts, route_weight_before_quant, platform));
+    }
+    return max_bytes;
+}
+
+torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend)
+{
+#ifndef DEEPEP_MEGAMOE_TIMER
+    TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before allocating timer");
+#endif
+    CheckTensor(example, 2, "timer example");
+    TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE timer backend: ", backend);
+    if (backend == "urma") {
+        return allocate_urma_timer(example);
+    }
+    return torch::zeros({AscendTimer::TOTAL_BUFFER_SIZE}, example.options().dtype(torch::kInt64));
 }
 
 }  // namespace deepep::megamoe
