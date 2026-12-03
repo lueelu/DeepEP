@@ -33,15 +33,6 @@
 #include "catlass/gemm/gemm_type.hpp"
 #include "catlass/layout/layout.hpp"
 
-// ============================================================================
-// QuantMatmulAllToAll 配置(评审与增量设计 §4/§5 + 设计文档 v2.2)
-//
-// MXFP8/MXFP4 沿用量化 MmadMx 路径;BF16 使用普通 MmadPingpong,TileCopy
-// 不带 MX scale。三种输入共享同一个融合 Kernel 和传输/调度逻辑。
-// 同机和跨机都使用 QuantMatmulAllToAll 融合 Kernel;
-// UDMA/RoCE PUT 直接写入对端对称输出 Y,没有 RX 中转复制。
-// ============================================================================
-
 template <class ElementA, class LayoutA, class ElementB, class LayoutB, class ElementAScale, class LayoutAScale,
           class ElementBScale, class LayoutBScale, class ElementC, class LayoutC, uint32_t M0_, uint32_t N0_,
           uint32_t K0_>

@@ -7,7 +7,6 @@ Modified by Joyce_An 2026
 
 Ascend950 上的通算融合算子：`alltoallv_gmm`（AllToAllV → GMM）、
 `gmm_alltoallv`（GMM → AllToAllV）和 `quant_matmul_alltoall`（QMMA，支持 MXFP8/MXFP4/BF16）。
-QMMA 的编译、单机和双机启动步骤见[操作指南](tests/README.md#qmma-操作指南)。
 
 本目录包含内核、Host、Python API 和设备验证工具。根构建按 `DEEPEP_BUILD_EP_GMM_FUSED`
 选择完整实验单元。Linux/CANN 原生构建、
@@ -59,12 +58,6 @@ DEEPEP_BUILD_EP_GMM_FUSED=ON CATCCOS_HIERARCHICAL_GROUP_SIZE=8 ENABLE_TIMER=ON \
   python -m build --wheel --no-isolation
 ```
 
-直接配置 CMake 时，在原有命令后追加 `-DCATCCOS_HIERARCHICAL_GROUP_SIZE=8 -DENABLE_TIMER=ON`。
-这两项会记录在构建信息中，修改任一项会使用不同的原生构建缓存。
-QMMA 的 Host 拓扑判断、barrier 和 Device 调度使用相同的分组大小；仍最多双机、总计 32 rank。
-计时开启后，运行算子时 CSV 写入当前工作目录的 `output_timer/`，原始时间线位于其 `data/` 子目录。
-RDMA 后端和 doorbell 模式继续沿用共用 SHMEM SDK 的设置。
-
 更新代码后重新编译，再安装生成的 wheel，无需先卸载。
 查询安装用 `python -m pip show ascend-deepep`，卸载用 `python -m pip uninstall ascend-deepep`。
 请先激活目标 Conda/venv；使用本次生成的实际 wheel 文件名，避免通配符选中多个旧版本。
@@ -85,7 +78,7 @@ fi
 `python -m pip show ascend-deepep` 与 `python -I -m pip show ascend-deepep`；
 后者忽略当前目录、`PYTHONPATH` 和用户级包目录，不作为日常必需参数。
 
-根构建固定 CatCCOS（`cann/catccos`）提交 `766b9e2a0d41b3a302a5e97a81d8493bc2f91acf` 及其 CATLASS gitlink，
+根构建固定 CatCCOS提交 `766b9e2a0d41b3a302a5e97a81d8493bc2f91acf` 及其 CATLASS gitlink，
 SHMEM 沿用主线 [dependencies.lock.json](../../dependencies.lock.json) 固定的提交。
 `SHMEM_SOURCE_PATH` 为同一提交的干净源码，提供 device 私有头；`SHMEM_ROOT` 为已记录身份的外部 SDK。
 `CATCCOS_SOURCE_PATH` 可显式指定；提交不匹配、源码脏或子模块不匹配时停止。

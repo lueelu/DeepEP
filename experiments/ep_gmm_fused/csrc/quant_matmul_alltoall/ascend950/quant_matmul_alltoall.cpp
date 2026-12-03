@@ -296,18 +296,6 @@ uint64_t SelectHeapBytes(uint64_t required)
     return rounded;
 }
 
-// ============================================================================
-// QmmaRuntime:QMMA 通信域的"大管家"(进程级单例)
-// ----------------------------------------------------------------------------
-// 一个进程只能有一个 SHMEM 通信域,所以这里做成单例(整个进程共用同一个对象)。它掌管:
-//   - SHMEM 的初始化与销毁(Initialize / Destroy / Poison)
-//   - 对称内存主工作区:首次按需申请,之后只要够大就复用(EnsureWorkspace)
-//   - barrier 工作区:第一次用时申请一次,之后复用(EnsureBarrierWorkspace)
-//   - 两个计数器:epoch(每次调用算子 +1)和 barrierEpoch(每次 barrier +1)
-//   - 流的记录:换流时先等旧流跑完,避免两条流同时使用同一块对称内存(RecordStream)
-// 所有会改状态的公开方法都先拿 mutex_,保证多线程调用时不会同时动 SHMEM。
-// 一旦清理失败就调用 Poison 把整个运行时标记为"不可再用",之后必须重启分布式任务。
-// ============================================================================
 class QmmaRuntime {
 public:
     // 获取全局唯一的实例。C++ 保证函数内的局部静态变量只会被构造一次,且线程安全。
@@ -542,11 +530,7 @@ public:
     }
 
     // 算子结束后的全体 barrier("出门前点到")。注意它与 Kernel 内部 Ready 握手的分工:
-    //   Kernel 结尾的 WaitAll 只保证"所有对端发给本卡的数据已经到齐"。它只管自己收齐,并不知道别的 rank
-    //   是否也已经跑完(慢的 rank 可能还在等第三方的数据)。
-    //   这里再做一次 barrier,得到的是"集体完成边界":所有 rank 的 Kernel 都已结束,任何 rank 才从算子返回。
-    //   对称工作区是跨调用复用的,有了这个边界,就不怕某个 rank 返回后马上复用或释放工作区时别的 rank 还在用。
-    void FinalBarrier()
+   void FinalBarrier()
     {
         std::lock_guard<std::mutex> lock(mutex_);
         EnsureInitialized();
@@ -718,16 +702,12 @@ uint32_t CheckedUint32(int64_t value, const char* name)
 }
 
 // 从输入张量的形状推出逻辑问题 (m, n, k)。
-//   MXFP8 / BF16:A 是 [m, k],B 是 [k, n],张量形状就是逻辑形状。
-//   MXFP4     :两个 4 位浮点打包在 1 个字节里,张量的"列数"只有逻辑上的一半,所以要乘 2 还原。
-// 同时顺便检查:format 合法、ep_size 在支持范围内、a 和 b 都是二维、b 的行数等于 k。
 ProblemShape InferShape(const at::Tensor& a, const at::Tensor& b, int64_t format, int64_t epSize)
 {
     TORCH_CHECK(format >= 0 && format <= 2, "format must be 0 (MXFP8), 1 (MXFP4), or 2 (BF16)");
     TORCH_CHECK(epSize >= 2 && epSize <= kMaxWorldSize, "ep_size must be in [2, ", kMaxWorldSize, "]");
     TORCH_CHECK(a.dim() == 2 && b.dim() == 2, "a and b must be two-dimensional");
     TORCH_CHECK(a.size(1) > 0 && b.size(1) > 0, "packed input widths must be positive");
-    // format == 1(MXFP4)时列数要乘 2;其余格式直接用张量的列数。
     const int64_t k = format == 1 ? a.size(1) * 2 : a.size(1);
     const int64_t n = format == 1 ? b.size(1) * 2 : b.size(1);
     TORCH_CHECK(b.size(0) == k, "b's first dimension must equal k");
@@ -735,7 +715,6 @@ ProblemShape InferShape(const at::Tensor& a, const at::Tensor& b, int64_t format
 }
 
 // 张量必须落在 NPU 上,并且内存连续。
-// PrivateUse1 是 PyTorch 给"NPU 这类私有后端"分配的设备类型编号:torch_npu 就是把 NPU 注册成 PrivateUse1。
 void CheckNpuTensor(const at::Tensor& tensor, const char* name)
 {
     TORCH_CHECK(tensor.defined() && tensor.device().type() == c10::DeviceType::PrivateUse1, name,
@@ -743,18 +722,7 @@ void CheckNpuTensor(const at::Tensor& tensor, const char* name)
     TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
 }
 
-// 逐项检查输入是否满足 Kernel 的要求:
-//   1. a、b 在同一块 NPU 上,数据类型相同
-//   2. BF16 格式:a、b 必须是 BF16,且不能传缩放系数
-//   3. MX 格式  :a、b 每个元素只占 1 字节(MXFP8 本来就是 1 字节;MXFP4 是 2 个打包成 1 字节),
-//                 必须同时给 a_scale 和 b_scale,并且它们与输入在同一块 NPU 上。
-//                 缩放系数的形状 —— MX 规定"K 方向每 32 个连续元素共享一个缩放系数",所以一共
-//                 groups = ceil(k / 32) 组,再补齐成偶数 paddedGroups:
-//                   a_scale: [m, paddedGroups]          (按行排)
-//                   b_scale: [paddedGroups / 2, n, 2]   (相邻两组放在最后一维)
-//   4. k 是 32 的倍数(一个缩放组正好 32 个元素)
-//   5. n 能被 ep_size 整除,且每卡分到的列数 q 是 tileN 的整数倍(BF16 为 128,MX 为 256),
-//      这样每张卡那一块列恰好由整数个 tile 铺满,tile 不会跨 rank 边界
+// 逐项检查输入是否满足 Kernel 的要求
 void CheckInputs(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>& aScale,
                  const c10::optional<at::Tensor>& bScale, int64_t format, const ProblemShape& shape, int64_t epSize)
 {
@@ -797,9 +765,6 @@ void CheckOutput(const at::Tensor& output, const at::Tensor& a, const ProblemSha
 }
 
 // 决定本次使用的 comm_interval。
-//   用户传了正数:直接用。
-//   用户传 0(默认,表示"自动"):按 m 每 256 行取 1,最少 1、最多 32。
-//   例:m = 1000 -> ceil(1000 / 256) = 4;m = 100000 -> 32(封顶)。
 uint32_t ResolveInterval(uint32_t m, int64_t requested)
 {
     TORCH_CHECK(requested >= 0 && requested <= std::numeric_limits<uint32_t>::max(),
@@ -809,9 +774,6 @@ uint32_t ResolveInterval(uint32_t m, int64_t requested)
 }
 
 // 把所有与拓扑、对齐、内存容量有关的条件再查一遍:通过返回 nullptr,否则返回错误描述。
-// 做成"返回字符串"而不是直接抛异常,是为了让调用方把它和其他信息拼在一起报错。
-// 最后一项最关键:用精简版 MakeLaunchArgs 构造参数包,算出本次形状需要的对称内存大小,
-// 再与初始化时申请的堆大小比较 —— 超了就说明用户在 init 时 heap_size 给小了。
 const char* Validate(uint32_t format, const ProblemShape& shape, uint32_t worldSize, uint32_t lanes, uint32_t interval,
                      uint32_t aicNum, uint64_t heapBytes)
 {
@@ -836,9 +798,6 @@ const char* Validate(uint32_t format, const ProblemShape& shape, uint32_t worldS
 }
 
 // Python 入口 _initialize_qmma 的实现。
-//   device_anchor:一个空的 NPU 张量,唯一作用是"告诉 C++ 用哪块卡" —— 下面的 OptionalDeviceGuard
-//                 会把当前设备切到这块卡,保证后面的 NPU 查询和初始化都发生在正确的卡上。
-//   uid          :Python 侧传来的 int 列表,这里逐个检查范围(0~255)后还原成字节。
 void InitializeQmma(const at::Tensor& deviceAnchor, int64_t rank, int64_t worldSize, int64_t lanes, int64_t heapSize,
                     const std::string& endpoint, const std::vector<int64_t>& uid)
 {
@@ -994,15 +953,7 @@ at::Tensor QuantMatmulAllToAllOutMeta(const at::Tensor& a, const at::Tensor& b, 
 
 }  // namespace
 
-// ============================================================================
-// 算子注册:把上面的 C++ 函数暴露给 Python
-// ----------------------------------------------------------------------------
-// TORCH_LIBRARY_FRAGMENT(命名空间, m):在 torch.ops.<命名空间> 下登记算子的"签名"。
-// 签名字符串里的类型写法:
-//   Tensor = 张量;Tensor? = 可选张量(可以不传);int / str = 整数 / 字符串;int[] = 整数列表
-//   -> () 表示没有返回值;Tensor(a!) 表示"会原地修改第 8 个参数 out"并把它返回
-// 以下划线开头的 4 个是内部函数,只给 Python 侧的 init_qmma_group / destroy_qmma_group 使用。
-// ============================================================================
+
 TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 {
     // 初始化 QMMA 通信域(见 InitializeQmma)。

@@ -5,16 +5,6 @@ Modified by zhu-mingzhe71 2026
 
 # EP_GMM_FUSED 验证工程
 
-`tests` 下各部分用途：`framework/cases.py` 和 `framework/catalog.py` 生成可复现的 case 与用例分类，
-`framework/worker.py` 在各 rank 执行设备测试；`reference/` 生成参考结果并逐元素校验，
-`test_regressions.py` 则在 CPU 上检查 Python/C++ 参数校验、tiling 预算和 Tensor 契约。
-`scheduling_cases.json` 专门覆盖固定 tiling、缓冲复用和路由形态。
-`accuracy` 验证输出正确性，`bench` 采集 kernel 耗时，`profile` 采集设备时间线，`report` 汇总已有结果。
-
-`alltoallv_gmm`（`all_to_allv_grouped_mat_mul_udma`）先按路由把输入发给专家所在的 rank，再做分组矩阵乘。
-`gmm_alltoallv`（`grouped_mat_mul_all_to_allv_udma`）先做各专家的分组矩阵乘，再将结果发回源 rank。
-`composition` 将两者串起来，验证分发后的布局和回传的行顺序能对上。
-
 从仓库根运行。设备 worker 会排除当前仓库的两个包源码路径，
 从当前 Python 环境的同一份 `ascend-deepep` wheel 加载 `deep_ep` 和 `deep_ep_experimental.ep_gmm_fused`。
 无需切换工作目录或创建临时软链接。该规则对 accuracy、bench 和 profile 一致生效。
