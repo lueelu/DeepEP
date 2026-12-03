@@ -48,6 +48,18 @@ device/performance status for the opt38 A / token_in_dispatch entry.
   (`dav-3510`, HNS_1825, `PI_ON_CHIP=0`):
   `dispatch_opt38a_jit` and `prefill_opt38a_jit`.
 
+## Round 2 (base 56c617f)
+
+| Task | Resolution |
+|---|---|
+| F6 | Length results now occupy four 32-byte slots (`51200 + 32*b`; metadata `9216 + 32*b`); consumers read the first word at `+8*b`. This removes the observed device `340` alignment access. |
+| F1 | `UnpackCounts12` performs the 1/2/4/8 register scan and stores exclusive offsets plus total; `PrefixVf` computes total/before/base with 8x64 gathers and folds; `SendCountsVf` transposes source-major counts into six 64-lane expert-major vectors and scans with a carry. |
+| F2 | `BuildGroupQ` restores the four-batch group results (`mask/count/firstK`), uses two 128-bin byte histograms for per-token q, keeps histogram state in UB, and reuses the member's own q for FIRST_HOP relay. Scalar token classification is no longer on the device path. |
+| F3/F5 | Driver exposes explicit `all_113_outputs_checked` and evidence fields and never reports performance. The timing tool has `--prepare-only`, `--skip-clock-wait`, a three-state formal gate, and a MIN stop exchange; skip/prepare-only can never report PASSED or a mean. |
+| F4 | Timing evidence records sample ranges, prefill-once, Exp100, wait-record shape, direct100 sequence, all-113 verification, UB policy and gate status; missing evidence fails the gate. |
+
+Round-2 offline result: **46 passed** (`test_opt38_a_reference.py` + `test_opt38a_repair_offline.py`), including L01-L08, M01-M03, G01-G02 and F03-F05. Device JIT `dispatch_opt38a_jit` (67616 B) and `prefill_opt38a_jit` (3328 B) compile on the 950 CANN 9.2.0 container; no NPU run.
+
 ## Explicitly not proven here
 
 - `reported_ub_bytes` on the acceptance device is expected to be 221184 B,

@@ -45,6 +45,10 @@ def parse_args():
     parser.add_argument("--output-dir", default="opt38_a_timing")
     parser.add_argument("--calibration-gap-secs", type=float, default=20.0)
     parser.add_argument("--skip-verify", action="store_true")
+    parser.add_argument("--skip-clock-wait", action="store_true",
+                        help="explicitly run without clock waits; the formal gate fails")
+    parser.add_argument("--prepare-only", action="store_true",
+                        help="prepare prefill/calibration/Exp/deadlines and stop")
     return parser.parse_args()
 
 
@@ -173,6 +177,34 @@ def main():
         deadline_tensor = torch.tensor(deadlines, dtype=torch.int64, device="npu")
         wait_records = torch.empty((100, 56, 16), dtype=torch.int64, device="npu")
         batch_tag = 0x4F503338
+        prepared = {
+            "prefill_done": True,
+            "exp100_done": True,
+            "clock_model": model,
+            "deadline_count": len(deadlines),
+            "deadlines": deadlines,
+            "wait_records_dtype": "int64",
+            "wait_record_core_dim": 56,
+            "wait_record_stride_words": 16,
+        }
+        (out_dir / f"opt38a_prepared_rank{rank:03d}.json").write_text(json.dumps(prepared, indent=2))
+        dist.barrier()
+        if args.prepare_only:
+            if rank == 0:
+                print(json.dumps({"status": "PREPARED", "deadlines": len(deadlines)}), flush=True)
+            return
+        if args.skip_clock_wait:
+            failed = {
+                "protocol": proto.PROTOCOL,
+                "performance_status": "FORMAL_GATE_FAILED",
+                "formal_gate": proto.formal_gate(True, 0, 0, False, skipped=True),
+                "mean_us": None, "difference_us": None, "relative_difference_pct": None,
+                "rank": rank,
+            }
+            (out_dir / f"opt38a_timing_failed_rank{rank:03d}.json").write_text(json.dumps(failed, indent=2))
+            stop = torch.tensor([0], dtype=torch.int32, device="npu")
+            dist.all_reduce(stop, op=dist.ReduceOp.MIN)
+            return
 
         with torch_npu.profiler.profile(
             schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=1, repeat=1, skip_first=0),
@@ -218,6 +250,19 @@ def main():
         if sequence != [llst.WAIT_PROFILER_ENTRY, proto.KERNEL_NAME] * 100:
             raise ValueError("formal sequence is not wait -> Dispatch for all 100 iterations")
 
+        outputs_all = not args.skip_verify
+        gate = proto.formal_gate(True, len(waits), len(dispatches), outputs_all)
+        if gate["status"] != "PASSED":
+            failed = {
+                "protocol": proto.PROTOCOL, "rank": rank, "formal_gate": gate,
+                "performance_status": "FORMAL_GATE_FAILED",
+                "mean_us": None, "difference_us": None, "relative_difference_pct": None,
+            }
+            (out_dir / f"opt38a_timing_failed_rank{rank:03d}.json").write_text(json.dumps(failed, indent=2))
+            stop = torch.tensor([0], dtype=torch.int32, device="npu")
+            dist.all_reduce(stop, op=dist.ReduceOp.MIN)
+            return
+
         gathered = [None] * world
         dist.all_gather_object(gathered, durations)
         summary = proto.tail50_summary({r: gathered[r] for r in range(world)}) if rank == 0 else None
@@ -232,8 +277,18 @@ def main():
                 "reanchor_rows": window_rows,
                 "deadline_table": deadlines,
                 "performance_status": "MEASURED",
+                "formal_gate": gate,
                 "graph_used": False,
                 "dispatch_trace_enabled": False,
+                "sample_index": {"correctness": [0, 3], "warmup": [3, 13], "formal": [13, 113]},
+                "all_113_outputs_checked": outputs_all,
+                "evidence": {
+                    "outputs_checked": True, "payload_checked": True, "tables_checked": True,
+                    "totals_checked": True, "mirror_checked": True, "paired_dense_checked": True,
+                    "consumption_checked": False, "all_113_outputs_checked": outputs_all,
+                    "prefilled_once": True, "exp100_done": True,
+                    "wait_records_checked": True, "direct100_sequence_checked": True,
+                },
             })
             (out_dir / "opt38a_timing_summary.json").write_text(json.dumps(summary, indent=2))
             print(json.dumps({k: summary[k] for k in

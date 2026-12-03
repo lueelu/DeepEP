@@ -221,6 +221,44 @@ def parse_profile_events(events: list[dict], kernel_name: str = KERNEL_NAME,
     return {"count": len(selected), "durations_us": [item["us"] for item in selected]}
 
 
+def formal_gate(prepared: bool, waits: int, dispatches: int, outputs_all: bool,
+                skipped: bool = False, exception: str | None = None) -> dict:
+    """Three-state formal gate: PASSED only with complete prepared evidence."""
+    if exception:
+        return {"status": "EXCEPTION", "detail": exception}
+    if skipped:
+        return {"status": "FORMAL_GATE_FAILED", "detail": "clock wait skipped"}
+    if not prepared:
+        return {"status": "FORMAL_GATE_FAILED", "detail": "prepared evidence missing"}
+    if waits != 100:
+        return {"status": "FORMAL_GATE_FAILED", "detail": f"waits={waits}"}
+    if dispatches != 100:
+        return {"status": "FORMAL_GATE_FAILED", "detail": f"dispatches={dispatches}"}
+    if not outputs_all:
+        return {"status": "OUTPUT_FAILURE", "detail": "113-sample verification failed"}
+    return {"status": "PASSED", "detail": ""}
+
+
+def stop_exchange(ok_by_rank: dict[int, bool]) -> dict:
+    """All-rank stop handshake: any stop makes every rank stop; none is pass."""
+    stopped = [rank for rank, ok in ok_by_rank.items() if not ok]
+    return {
+        "stopped": bool(stopped),
+        "stopped_ranks": stopped,
+        "status": "STOP" if stopped else "PASS",
+    }
+
+
+REQUIRED_EVIDENCE = (
+    "outputs_checked", "payload_checked", "tables_checked", "totals_checked",
+    "mirror_checked", "paired_dense_checked", "all_113_outputs_checked",
+)
+
+
+def evidence_missing(evidence: dict) -> list[str]:
+    return [name for name in REQUIRED_EVIDENCE if not evidence.get(name, False)]
+
+
 def error_state(outputs_ok: bool, chain_ok: bool, runtime_ok: bool = True) -> str:
     if not runtime_ok:
         return "RUNTIME_FAILURE"
@@ -229,6 +267,33 @@ def error_state(outputs_ok: bool, chain_ok: bool, runtime_ok: bool = True) -> st
     if not chain_ok:
         return "CONSUMPTION_FAILURE"
     return "OK"
+
+
+def inclusive_scan_reference(values: list[int]) -> list[int]:
+    total = 0
+    out = []
+    for value in values:
+        total += value
+        out.append(total)
+    return out
+
+
+def prefix_reference(counts_by_source: list[list[int]], source: int) -> dict:
+    totals = [sum(counts_by_source[s][a] for s in range(32)) for a in range(12)]
+    before = [sum(counts_by_source[s][a] for s in range(source)) for a in range(12)]
+    base = [sum(totals[:a]) for a in range(12)]
+    return {"total": totals, "before": before, "base": base}
+
+
+def group_reference(ids: list[int], source: int) -> dict:
+    masks, counts, first = [], [], []
+    for token in range(32):
+        remote = [k for k in range(8)
+                  if (ids[token * 8 + k] // 12) // 16 != source // 16]
+        masks.append(sum(1 << k for k in remote))
+        counts.append(len(remote))
+        first.append(remote[0] if len(remote) > 1 else 0)
+    return {"masks": masks, "counts": counts, "firstK": first}
 
 
 def route_q_reference(ids: list[int]) -> list[int]:
@@ -259,7 +324,7 @@ UB_REGIONS_SENDER = {
     "packed": (49280, 49344),
     "totals": (49408, 49504),
     "selected": (50176, 51200),
-    "lengths": (51200, 51456),
+    "lengths": (51200, 51328),
     "count_record": (51456, 51520),
     "jobs": (51840, 53888),
     "identities": (54016, 62208),
@@ -276,7 +341,7 @@ UB_REGIONS_META = {
     "ids_weights": (0, 2048),
     "seen": (6144, 6208),
     "selected": (8192, 9216),
-    "lengths": (9216, 9472),
+    "lengths": (9216, 9344),
     "rows": (12288, 12352),
     "hist_acc": (12288, 12544),
     "hist_dense": (12544, 13312),

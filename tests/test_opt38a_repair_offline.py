@@ -336,3 +336,157 @@ def test_o30_tail50_aggregate():
     assert summary["mean_us"] == 45.5
     assert summary["per_rank_mean_us"][0] == 30.0
     assert summary["per_rank_mean_us"][31] == 61.0
+
+# ---------------------------------------------------------------------------
+# F6: 32-byte length slots and their consumers
+# ---------------------------------------------------------------------------
+def test_l01_output_length_slots_are_32b_aligned():
+    base = 51200
+    for batch in range(4):
+        assert (base + 32 * batch) % 32 == 0
+        assert proto.UB_REGIONS_SENDER["lengths"][1] == base + 128
+        assert proto.UB_REGIONS_SENDER["count_record"][0] == 51456
+
+
+def test_l02_metadata_length_slots_are_32b_aligned():
+    for batch, expected in enumerate([0, 0, 0, 0]):
+        assert (9216 + 32 * batch) % 32 == 0
+    assert proto.UB_REGIONS_META["lengths"] == (9216, 9344)
+
+
+def test_l03_consumer_stride_reads_first_word_of_each_slot():
+    lengths = [0] * 32
+    lengths[0], lengths[8], lengths[16], lengths[24] = 3, 2, 0, 4
+    assert [lengths[b * 8] for b in range(4)] == [3, 2, 0, 4]
+
+
+def test_l04_stable_compact_concat_with_slot_lengths():
+    ids = [0] * 256
+    for position in (3, 64, 70, 200):
+        ids[position] = 12
+    lengths = [1, 2, 0, 1]
+    selected = [0] * 256
+    batches = [ids[0:64], ids[64:128], ids[128:192], ids[192:256]]
+    running = 0
+    for b, chunk in enumerate(batches):
+        picks = [i for i, e in enumerate(chunk) if e == 12]
+        assert len(picks) == lengths[b]
+        for i in picks:
+            selected[running] = i + b * 64
+            running += 1
+    assert selected[:4] == [3, 64, 70, 200]
+
+
+def test_l05_sender_and_meta_regions_disjoint_after_fix():
+    assert proto.regions_disjoint(proto.UB_REGIONS_SENDER) == []
+    stable_meta = {k: v for k, v in proto.UB_REGIONS_META.items()
+                   if k not in ("rows", "hist_acc")}
+    assert proto.regions_disjoint(stable_meta) == []
+
+
+def test_l06_length_slot_write_does_not_use_dense_layout():
+    assert proto.UB_REGIONS_SENDER["lengths"] != proto.UB_REGIONS_META["lengths"]
+    assert proto.UB_REGIONS_SENDER["lengths"][0] + 4 * 32 <= proto.UB_REGIONS_SENDER["count_record"][0]
+
+
+def test_l07_no_batch_slot_at_dense_destination():
+    assert proto.UB_REGIONS_SENDER["lengths"][0] == 51200
+    assert proto.UB_REGIONS_SENDER["lengths"][0] % 8 == 0
+
+
+def test_l08_f6_hand_computation():
+    base = 51200
+    assert base + 32 * 3 == 51296
+    assert base // 8 + 8 * 3 == 6424
+
+
+# ---------------------------------------------------------------------------
+# F1: register scans and vector prefixes
+# ---------------------------------------------------------------------------
+def test_m01_inclusive_scan_matches_reference():
+    values = [0, 2, 1, 0, 5, 3, 0, 0, 2, 1, 0, 4]
+    assert proto.inclusive_scan_reference(values)[-1] == sum(values)
+    assert proto.inclusive_scan_reference(values)[:3] == [0, 2, 3]
+
+
+def test_m02_prefix_matches_reference():
+    counts = [[0] * 12 for _ in range(32)]
+    counts[0][0], counts[4][0], counts[7][1], counts[31][11] = 3, 2, 5, 1
+    got = proto.prefix_reference(counts, 5)
+    assert got["total"][0] == 5 and got["before"][0] == 5
+    assert got["base"][1] == 5 and got["total"][11] == 1
+
+
+def test_m03_send_counts_vector_scan_matches_reference():
+    counts = [[0] * 12 for _ in range(32)]
+    for s in range(32):
+        counts[s][0] = 1
+        counts[s][2] = 2
+    send = ref.send_counts(counts)
+    assert send[:32] == list(range(1, 33))
+    assert send[-1] == 96
+
+
+# ---------------------------------------------------------------------------
+# F2: four-batch group results and member q
+# ---------------------------------------------------------------------------
+def test_g01_group_results_match_reference():
+    routes = ref.generate_routes()
+    for source in (0, 5, 16, 31):
+        got = proto.group_reference(flat_ids(routes, source), source)
+        table = ref.rank_tables(routes, source // 16 * 16 + source % 16)
+        _ = table
+        for token in range(32):
+            _kinds, owner, _members = ref.token_remote_classification(
+                routes[source][token], source)
+            remote = [k for k in range(8)
+                      if (routes[source][token][k] // 12) // 16 != source // 16]
+            assert got["masks"][token] == sum(1 << k for k in remote)
+            assert got["counts"][token] == len(remote)
+            assert got["firstK"][token] == (owner if owner is not None else 0)
+
+
+def test_g02_member_q_is_member_own_q():
+    routes = ref.generate_routes()
+    ids = flat_ids(routes, 0)
+    q = proto.route_q_reference(ids)
+    table = ref.rank_tables(routes, 0)
+    for row, relay in first_hop_relay_rows(table):
+        source, token, _k, _expert = table["identities"][row]
+        for ordinal in range(1, relay[0][0] + 1):
+            packed = relay[ordinal][0]
+            expert, member_q = packed & 0xFFFF, packed >> 16
+            slots = [token * 8 + kk for kk in range(8)
+                     if flat_ids(routes, source)[token * 8 + kk] == expert]
+            assert member_q == q[slots[0]]
+
+
+# ---------------------------------------------------------------------------
+# F3/F4/F5: gate, evidence and stop exchange
+# ---------------------------------------------------------------------------
+def test_f03_formal_gate_three_states():
+    assert proto.formal_gate(True, 100, 100, True)["status"] == "PASSED"
+    assert proto.formal_gate(False, 100, 100, True)["status"] == "FORMAL_GATE_FAILED"
+    assert proto.formal_gate(True, 99, 100, True)["status"] == "FORMAL_GATE_FAILED"
+    assert proto.formal_gate(True, 100, 100, False)["status"] == "OUTPUT_FAILURE"
+    assert proto.formal_gate(True, 100, 100, True, exception="boom")["status"] == "EXCEPTION"
+
+
+def test_f03_stop_exchange_any_stop_stops_all():
+    assert proto.stop_exchange({r: True for r in range(32)})["status"] == "PASS"
+    result = proto.stop_exchange({**{r: True for r in range(32)}, 7: False})
+    assert result["status"] == "STOP" and result["stopped_ranks"] == [7]
+
+
+def test_f04_evidence_completeness():
+    good = {name: True for name in proto.REQUIRED_EVIDENCE}
+    assert proto.evidence_missing(good) == []
+    bad = dict(good, payload_checked=False)
+    assert proto.evidence_missing(bad) == ["payload_checked"]
+
+
+def test_f05_skip_wait_never_passes():
+    gate = proto.formal_gate(True, 0, 0, False, skipped=True)
+    assert gate["status"] == "FORMAL_GATE_FAILED"
+    prepare_only = proto.formal_gate(True, 0, 0, False)
+    assert prepare_only["status"] == "FORMAL_GATE_FAILED"

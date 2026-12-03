@@ -238,6 +238,8 @@ def main():
         if not chain_ok:
             raise RuntimeError("opt38 A actual-table consumption chain failed")
 
+        payload_checked = not args.skip_payload
+        all_113 = payload_checked and total == 113 and not failures
         status = {
             "protocol": proto.PROTOCOL,
             "geometry": {"EP": 32, "R": 16, "B": 32, "H": ref.H, "K": ref.K, "E": ref.E},
@@ -254,9 +256,24 @@ def main():
             "consumption": chain_stats,
             "device_status": "COMPLETED",
             "performance_status": "NOT_RUN",
+            "formal_gate": "NOT_REQUESTED",
             "mean_us": None,
             "difference_us": None,
             "relative_difference_pct": None,
+            "all_113_outputs_checked": all_113,
+            "sample_index": {"correctness": [0, args.correctness],
+                             "warmup": [args.correctness, args.correctness + args.warmup],
+                             "formal": [args.correctness + args.warmup, total]},
+            "evidence": {
+                "outputs_checked": True,
+                "payload_checked": payload_checked,
+                "tables_checked": True,
+                "totals_checked": True,
+                "mirror_checked": True,
+                "paired_dense_checked": True,
+                "consumption_checked": not args.no_consumption,
+                "all_113_outputs_checked": all_113,
+            },
             "input_fingerprints": ref.input_fingerprints(routes),
         }
         (out_dir / f"opt38a_rank{rank:03d}.json").write_text(json.dumps(status, indent=2))
