@@ -101,11 +101,14 @@ inline void prefill_opt38a(void* comm_args, int64_t ffts_val, int num_samples, v
     jit->launch(kernels.prefill, prefill_options, comm_args, ffts_val, num_samples);
 }
 
+// The caller owns the UB policy. The historical A launcher used the device
+// query value as the dynamic launch request and did not reject on the explicit
+// user-address ceiling; strict vs reference selection lives in the binding.
 inline void launch_opt38a(void* topk_in, void* dense_in, void* expand_x, void* out_scales,
                           void* identities, void* totals, void* meta, void* comm_args,
                           int rank, int sample, int64_t ffts_val, int num_ub_bytes, void* stream)
 {
-    EP_HOST_ASSERT(num_ub_bytes >= 237760);
+    EP_HOST_ASSERT(num_ub_bytes > 0);
     auto& kernels = opt38a_kernels();
 
     deep_jit::ascend::LaunchOptions dispatch_options;

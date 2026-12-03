@@ -1,17 +1,17 @@
 # Copyright (c) 2026
-"""Device driver for the opt38 A / token_in_dispatch reproduction.
+"""Device driver for the opt38 A / token_in_dispatch reproduction (PR75 repair).
 
 Run with torchrun on two hosts (16 ranks each), RDMA LL backend, 8 GiB
 symmetric workspace:
 
     DEEPEP_LL_BACKEND=rdma torchrun --nproc-per-node 16 test_opt38_a.py \
-        --ep-size 32 --group-backend hccl
+        --ep-size 32 --group-backend hccl [--ub-policy reference]
 
-The driver generates the exact section-5 inputs, runs the frozen 113-sample
-lifecycle (3 correctness + 10 warmup + 100 measured), verifies every sample's
-six tables and outputs against the offline reference, runs the actual-table
-weighted consumption chain on rank 0, and records per-call event timings.
-It is a script, not a pytest module.
+Lifecycle: exactly one batch of 113 fresh samples (3 correctness + 10 warmup +
+100 formal). Inputs/outputs are preallocated before timing; the submit path
+only prepares native Dispatch calls. Every sample's outputs and six tables are
+verified; sample 0 also snapshots the full mirror and paired dense inbox and
+runs the actual-table weighted consumption chain on rank 0.
 """
 
 from __future__ import annotations
@@ -30,33 +30,32 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from deep_ep.utils import opt38a_reference as ref  # noqa: E402
+from deep_ep.utils import opt38a_protocol as proto  # noqa: E402
+
+POLICY_CODE = {"strict": 0, "reference": 1}
 
 
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--ep-size", type=int, default=32)
     parser.add_argument("--num-bytes", type=int, default=8 * 1024 ** 3)
-    parser.add_argument("--seed", type=int, default=0, help="route seed offset")
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--correctness", type=int, default=3)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--measured", type=int, default=100)
     parser.add_argument("--group-backend", default="hccl")
+    parser.add_argument("--ub-policy", choices=("strict", "reference"), default="strict")
     parser.add_argument("--output-dir", default="opt38_a_run")
     parser.add_argument("--skip-payload", action="store_true",
-                        help="skip the 29 MiB FP8 output comparison on correctness samples")
+                        help="correctness-only debug mode; does not produce a valid perf result")
     parser.add_argument("--no-consumption", action="store_true")
-    parser.add_argument("--skip-timing", action="store_true")
     return parser.parse_args()
 
 
-def upload(byte_data):
+def upload(byte_data, dtype=__import__("torch").uint8):
     import torch
 
-    return torch.frombuffer(bytearray(byte_data), dtype=torch.uint8).npu()
-
-
-def tensor_bytes(tensor):
-    return tensor.detach().cpu().numpy().tobytes()
+    return torch.frombuffer(bytearray(byte_data), dtype=dtype).npu()
 
 
 def main():
@@ -67,144 +66,198 @@ def main():
     import torch.distributed as dist
     from deep_ep.backends.mesh_clos.elastic import ElasticBuffer
     from deep_ep._runtime import runtime_of
+    from deep_ep._native import require_native
 
-    rank = int(os.environ.get("RANK", 0))
-    world = int(os.environ.get("WORLD_SIZE", 1))
+    rank = int(os.environ["RANK"])
+    world = int(os.environ["WORLD_SIZE"])
+    local_rank = int(os.environ.get("LOCAL_RANK", rank % 16))
     if world != 32:
         raise SystemExit("opt38 A requires WORLD_SIZE=32")
-
     os.environ["DEEPEP_LL_BACKEND"] = "rdma"
+    torch.npu.set_device(local_rank)
     dist.init_process_group(args.group_backend, init_method="env://", rank=rank, world_size=world)
+
     out_dir = Path(args.output_dir)
     if rank == 0:
         out_dir.mkdir(parents=True, exist_ok=True)
 
     routes = ref.generate_routes(seed_offset=args.seed)
+    expected = ref.rank_tables(routes, rank)
+    rows = expected["total_rows"]
     topk_bytes = ref.topk_input_bytes(routes, rank)
     dense_bytes = ref.dense_input_bytes(rank)
-    expected = ref.rank_tables(routes, rank)
-    expected_meta = ref.pack_tables(expected)
-    expected_ids = ref.identity_bytes(expected)
-    expected_totals = struct.pack("<12q", *expected["totals"])
-    expected_out = None if args.skip_payload else ref.output_bytes(routes, expected)
-    expected_scales = None if args.skip_payload else ref.output_scales_bytes(expected)
 
-    buffer = ElasticBuffer(
-        rank=rank, world_size=world, num_bytes=args.num_bytes, explicitly_destroy=True
-    )
-    runtime = runtime_of(buffer)
+    # Device-side expected artifacts (built once, outside timing).
+    exp_meta = upload(ref.pack_tables(expected))
+    exp_ids = upload(ref.identity_bytes(expected), torch.int32).view(rows, 4)
+    exp_out = (upload(ref.output_bytes(routes, expected)).view(rows, ref.H)
+               if not args.skip_payload else None)
+    exp_scales = (upload(ref.output_scales_bytes(expected), torch.int32).view(rows, ref.SCALE_GROUPS)
+                  if not args.skip_payload else None)
+    exp_totals = torch.tensor(expected["totals"], dtype=torch.int64, device="npu")
+    mirror_bytes = b"".join(ref.topk_input_bytes(routes, s) for s in range(32))
+    exp_mirror = upload(mirror_bytes)
+    exp_dense = upload(ref.dense_input_bytes(proto.paired_source(rank)))
+
+    buffer = None
     try:
         total = args.correctness + args.warmup + args.measured
-        if total > 113:
-            raise SystemExit("opt38 A supports at most 113 fresh samples per batch")
-        dist.barrier()
-        buffer.prefill_opt38_a(total)
-        dist.barrier()
-        errors = []
-        samples = []
-        first_artifacts = None
-        for index in range(total):
-            topk = upload(topk_bytes)
-            dense = upload(dense_bytes)
-            tensors = buffer.dispatch_opt38_a(topk, dense, index, synchronize=True)
-            rows = expected["total_rows"]
-            meta = tensor_bytes(tensors["metadata"])
-            full_identities = tensor_bytes(tensors["identities"])
-            identities = full_identities[:rows * 16]
-            totals = tensor_bytes(tensors["expert_totals"])
-            local_errors = []
-            if meta != expected_meta:
-                local_errors.append("metadata")
-                actual = ref.unpack_tables(meta, identities)
-                for field in ("descriptor", "send_counts", "token_type", "destination", "relay",
-                              "source_mask", "source_weights_bits"):
-                    if actual[field] != expected[field]:
-                        local_errors.append("metadata." + field)
-            if identities != expected_ids:
-                local_errors.append("identities")
-            if totals != expected_totals:
-                local_errors.append("expert_totals")
-            if index < args.correctness and not args.skip_payload:
-                if tensor_bytes(tensors["output"])[:rows * ref.H] != expected_out:
-                    local_errors.append("output_fp8")
-                if tensor_bytes(tensors["output_scales"])[:rows * ref.SCALE_GROUPS * 4] != expected_scales:
-                    local_errors.append("output_scales")
-            samples.append({"index": index, "errors": local_errors})
-            if local_errors:
-                errors.append({"index": index, "errors": local_errors})
-            if index == 0:
-                first_artifacts = (meta, full_identities)
+        plan = proto.lifecycle_plan(args.correctness, args.warmup, args.measured)
+        buffer = ElasticBuffer(group=dist.group.WORLD, num_bytes=args.num_bytes, explicitly_destroy=True)
+        runtime = runtime_of(buffer)
+        if runtime.device != local_rank:
+            raise RuntimeError(f"opt38 A local device mismatch: {runtime.device} != {local_rank}")
 
-        flag = torch.tensor([1 if errors else 0], dtype=torch.int32, device="npu")
-        dist.all_reduce(flag)
-        if int(flag.item()) != 0:
-            raise RuntimeError(f"rank {rank} correctness failed: {errors[:3]}")
+        # R2: negotiate one UB policy and audit value across all ranks.
+        audit = buffer.opt38a_ub_audit(args.ub_policy)
+        audit_vec = torch.tensor([
+            int(audit["reported_ub_bytes"]), int(audit["explicit_ub_end"]),
+            int(bool(audit["strict_allowed"])), POLICY_CODE[args.ub_policy],
+        ], dtype=torch.int32, device="npu")
+        lo = audit_vec.clone()
+        hi = audit_vec.clone()
+        dist.all_reduce(lo, op=dist.ReduceOp.MIN)
+        dist.all_reduce(hi, op=dist.ReduceOp.MAX)
+        if not torch.equal(lo, hi):
+            raise RuntimeError(f"opt38 A ranks disagree on UB audit/policy: {lo.tolist()} vs {hi.tolist()}")
+        strict_flag = audit_vec[2].clone()
+        dist.all_reduce(strict_flag, op=dist.ReduceOp.MIN)
+        if args.ub_policy == "strict" and int(strict_flag.item()) == 0:
+            audit["status"] = "UB_VALIDATION_PENDING"
+            if rank == 0:
+                print(json.dumps({"status": audit["status"], "audit": audit}), flush=True)
+            raise SystemExit(3)
+        if int(strict_flag.item()) == 0:
+            audit["status"] = "REFERENCE_UNPROVEN"
+
+        native = require_native("opt38 A driver")
+        if runtime.low_latency_comm_args is None:
+            runtime.low_latency_comm_args = buffer._upload_low_latency(
+                native.low_latency_comm_args(runtime.native), torch.device("npu", runtime.device)
+            )
+        comm_args = runtime.low_latency_comm_args
+
+        def make_set():
+            return {
+                "topk_input": upload(topk_bytes),
+                "dense_input": upload(dense_bytes),
+                "output": torch.empty((8192, 3584), dtype=torch.float8_e4m3fn, device="npu"),
+                "output_scales": torch.empty((8192, 28), dtype=torch.int32, device="npu"),
+                "identities": torch.empty((8192, 4), dtype=torch.int32, device="npu"),
+                "expert_totals": torch.empty((12,), dtype=torch.int64, device="npu"),
+                "metadata": torch.full((658080,), 0xA5, dtype=torch.uint8, device="npu"),
+                "comm_args": comm_args,
+            }
+
+        sets = [make_set() for _ in range(total)]
+
+        def verify(index):
+            tensors = sets[index]
+            errors = []
+            if not torch.equal(tensors["metadata"], exp_meta):
+                errors.append("metadata")
+            if not torch.equal(tensors["identities"][:rows], exp_ids):
+                errors.append("identities")
+            if not torch.equal(tensors["expert_totals"], exp_totals):
+                errors.append("expert_totals")
+            if not args.skip_payload:
+                if not torch.equal(tensors["output"].view(torch.uint8)[:rows], exp_out):
+                    errors.append("output_fp8")
+                if not torch.equal(tensors["output_scales"][:rows], exp_scales):
+                    errors.append("output_scales")
+            return errors
+
+        dist.barrier()
+        buffer.prefill_opt38_a(total, args.ub_policy)
+        dist.barrier()
+
+        failures = []
+        for index in range(total):
+            buffer.dispatch_opt38_a_submit(sets[index], index, args.ub_policy, synchronize=False)
+            if plan[index]["phase"] == "correctness":
+                torch.npu.synchronize()
+                errors = verify(index)
+                if index == 0:
+                    snap = buffer.opt38a_snapshot(0)
+                    if not torch.equal(snap["mirror"], exp_mirror):
+                        errors.append("mirror")
+                    if not torch.equal(snap["dense"], exp_dense):
+                        errors.append("paired_dense")
+                if errors:
+                    failures.append({"index": index, "errors": errors})
+        torch.npu.synchronize()
+        for index in range(total):
+            if plan[index]["phase"] != "correctness":
+                errors = verify(index)
+                if errors:
+                    failures.append({"index": index, "errors": errors})
+
+        output_flag = torch.tensor([0 if failures else 1], dtype=torch.int32, device="npu")
+        dist.all_reduce(output_flag, op=dist.ReduceOp.MIN)
+        outputs_ok = int(output_flag.item()) == 1
 
         chain_stats = None
+        chain_ok = True
         if not args.no_consumption:
-            # Gather every rank's actual six tables + identities.
             width = ref.META_BYTES + 8192 * 16
-            local = torch.frombuffer(bytearray(first_artifacts[0] + first_artifacts[1]),
-                                     dtype=torch.uint8).npu()
+            # Gather the device's actual six tables and identities, never golden.
+            local = torch.cat([
+                sets[0]["metadata"],
+                sets[0]["identities"].view(torch.uint8).reshape(-1),
+            ]).contiguous()
             gathered = [torch.empty(width, dtype=torch.uint8, device="npu") for _ in range(world)]
             dist.all_gather(gathered, local)
-            chain_ok = 1
+            local_chain_ok = 1
             if rank == 0:
                 tables = {}
                 for r in range(world):
                     raw = gathered[r].detach().cpu().numpy().tobytes()
                     tables[r] = ref.unpack_tables(raw[:ref.META_BYTES], raw[ref.META_BYTES:])
                 chain_stats = ref.consumption_chain(tables, routes)
-                ok = all(chain_stats[k] == v for k, v in ref.EXPECTED_CONSUMPTION.items())
-                chain_ok = 1 if ok and chain_stats["max_error"] <= 1e-6 else 0
-                if not chain_ok:
-                    print(f"consumption chain failed: {chain_stats}", flush=True)
-            chain_flag = torch.tensor([chain_ok], dtype=torch.int32, device="npu")
-            dist.all_reduce(chain_flag)
-            if int(chain_flag.item()) != 1:
-                raise RuntimeError(f"consumption chain failed on rank 0: {chain_stats}")
+                local_chain_ok = int(
+                    all(chain_stats[k] == v for k, v in ref.EXPECTED_CONSUMPTION.items())
+                    and chain_stats["max_error"] <= 1e-6
+                )
+            chain_flag = torch.tensor([local_chain_ok], dtype=torch.int32, device="npu")
+            dist.all_reduce(chain_flag, op=dist.ReduceOp.MIN)
+            chain_ok = int(chain_flag.item()) == 1
             dist.barrier()
 
-        timings = []
-        if not args.skip_timing and args.measured > 0:
-            start_index = args.correctness + args.warmup
-            for index in range(start_index, total):
-                topk = upload(topk_bytes)
-                dense = upload(dense_bytes)
-                start = torch.npu.Event(enable_timing=True)
-                end = torch.npu.Event(enable_timing=True)
-                with torch.npu.stream(runtime.stream):
-                    start.record()
-                    live = buffer.dispatch_opt38_a(topk, dense, index, synchronize=False)
-                    end.record()
-                end.synchronize()
-                del live
-                timings.append(start.elapsed_time(end) * 1000.0)  # event timing, us
-            dist.barrier()
+        state = proto.error_state(outputs_ok, chain_ok)
+        if not outputs_ok:
+            raise RuntimeError(f"rank {rank} opt38 A output failures: {failures[:3]}")
+        if not chain_ok:
+            raise RuntimeError("opt38 A actual-table consumption chain failed")
 
-        tail = timings[-50:] if len(timings) >= 50 else timings
-        result = {
+        status = {
+            "protocol": proto.PROTOCOL,
+            "geometry": {"EP": 32, "R": 16, "B": 32, "H": ref.H, "K": ref.K, "E": ref.E},
+            "sample_count": total,
+            "correctness_count": args.correctness,
+            "warmup_count": args.warmup,
+            "formal_count": args.measured,
+            "graph_used": False,
+            "dispatch_trace_enabled": False,
+            "ub_policy": args.ub_policy,
+            "ub_audit": audit,
             "rank": rank,
-            "samples": total,
-            "errors": errors,
+            "output_state": state,
             "consumption": chain_stats,
-            "event_us": {
-                "raw": timings,
-                "tail50_mean": statistics.fmean(tail) if tail else None,
-            },
-            "measurement_note": "event timing covers the timed Dispatch task only; prefill is "
-                                "done once before the batch and excluded. The section 24.5 "
-                                "formal protocol still needs the device profiler taskDuration "
-                                "of dispatch_opt38a_jit plus the Exp100 batch prefix.",
+            "device_status": "COMPLETED",
+            "performance_status": "NOT_RUN",
+            "mean_us": None,
+            "difference_us": None,
+            "relative_difference_pct": None,
+            "input_fingerprints": ref.input_fingerprints(routes),
         }
+        (out_dir / f"opt38a_rank{rank:03d}.json").write_text(json.dumps(status, indent=2))
         if rank == 0:
-            (out_dir / "summary_rank000.json").write_text(json.dumps(result, indent=2))
-            print(json.dumps({k: result[k] for k in ("rank", "samples", "consumption")}, indent=2))
-        else:
-            (out_dir / f"summary_rank{rank:03d}.json").write_text(json.dumps(result, indent=2))
+            print(json.dumps({k: status[k] for k in ("output_state", "ub_policy", "consumption")},
+                             indent=2), flush=True)
     finally:
         try:
-            buffer.destroy()
+            if buffer is not None:
+                buffer.destroy()
         finally:
             dist.destroy_process_group()
 

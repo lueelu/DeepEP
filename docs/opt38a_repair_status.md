@@ -1,0 +1,61 @@
+# opt38 A PR75 repair status (R1-R22)
+
+This file records the repair mapping, offline evidence and the explicit
+device/performance status for the opt38 A / token_in_dispatch entry.
+
+## Version
+
+- Base: `lueelu/DeepEP:feat/roce-support` at `76fe4b0`
+- PR: #75 (`feat/opt38a-token-in-dispatch`)
+- Device status: **NOT_RUN / AWAITING_VALIDATION**
+- Performance status: **N/A** (no device Duration has been produced here)
+
+## R-task mapping
+
+| Task | Implementation |
+|---|---|
+| R1 | `Context.pairedRank = (rank+16)%32`; every top-k/dense PUT and matching Quiet now uses that same peer and QP. `other` remains only a host base / assigned-source index. |
+| R2 | `opt38a_ub_audit` reports `reported_ub_bytes`, `launch_ub_bytes` and `explicit_ub_end=237760`; `strict` refuses an unproven ceiling, `reference` reproduces the historical device-query launch request. Both native entries take the selected policy. |
+| R3 | Driver binds `LOCAL_RANK` explicitly, constructs `ElasticBuffer(group=...)`, removes explicit rank/world, and propagates output/consumption failures with MIN reductions. |
+| R4 | `dispatch_opt38_a_submit` accepts preallocated tensors only; the driver keeps 113 independent sets. Metadata is `0xA5`-filled and only valid rows are overwritten. |
+| R5 | Device main path uses `asc_frequency_histogram_bin0` + register gather/unpack, `asc_squeeze` stable compact, `route_q` for general q. |
+| R6 | Counters are read once into the packed UB, totals/before/base come from that copy; core 0 emits the inclusive 384-entry prefix and descriptor. |
+| R7 | Three immutable frames per round; round 1 drains before reuse, round 2 stays pending until after row planning/retry. |
+| R8 | Packet and count reads start together; ready packets persist; only missing packets are re-probed; row planning starts as soon as counts are ready. |
+| R9 | 256 independent 32-byte identity slots at `[54016,62208)`; one scalar-to-MTE3 ordering point replaces per-row waits. |
+| R10 | Paired/owner publishers send IDs first, overlap the weights load, then send weights; owner and FIRST_HOP are separate roles. |
+| R11 | Remote metadata uses verified IDs + `route_q` (member q is the member's own q), loads weights only for blocks that need FIRST_HOP, and can prefetch counts. |
+| R12 | `SubmitTable` issues per-expert 4B/12B strided bursts plus a contiguous relay range, with no per-expert scratch copy or drain. |
+| R13 | Shifted LOCAL tables are submitted before the remote plan/retry and confirmed just before the final remote output. |
+| R14 | Core roles 0..55, including 0/37/54/55 and both sender rounds, are kept; core 54 validates the complete 64 KiB mirror. |
+| R15 | Driver and timing tool execute each of the 113 fresh samples exactly once; prefill runs once before the batch. |
+| R16 | `tests/elastic/opt38a_timing.py` reuses `ll_clock_model` and the native clock-wait table, runs the Exp100 prefix and direct100 sequence, and extracts `dispatch_opt38a_jit` only. |
+| R17 | Driver verifies all 113 sample outputs/tables/totals, snapshots mirror + paired dense, and runs the actual-table weighted consumption chain. |
+| R19 | `tests/test_opt38a_repair_offline.py` implements O01-O30; `tests/test_opt38_a_reference.py` keeps the four fingerprints and the 8192/4119/1004/3069 chain. |
+
+## Offline evidence
+
+- `python -m pytest tests/test_opt38_a_reference.py tests/test_opt38a_repair_offline.py -q`: **29 passed**.
+- Exact section-5 fingerprints: top-k, rank-0 identities, rank-0 FP8 output and rank-0 scales all match.
+- Actual-table consumption chain: 8192 rows / LOCAL 4119 / FIRST_HOP 1004 / TERMINAL 3069 / inverse 3069 / 1024 source tokens, max error `0.0`.
+- Device packing model (route_q + compact + packed publish) matches the reference for all 32 ranks.
+
+## Compile evidence (compile only; no NPU execution)
+
+- Ascend950 CANN 9.2.0 container: host wheel build succeeded
+  (`ascend_deepep-0.1.0.dev5-cp312-cp312-linux_aarch64.whl`).
+- Both JIT entries compiled with bisheng from the final source
+  (`dav-3510`, HNS_1825, `PI_ON_CHIP=0`):
+  `dispatch_opt38a_jit` and `prefill_opt38a_jit`.
+
+## Explicitly not proven here
+
+- `reported_ub_bytes` on the acceptance device is expected to be 221184 B,
+  below the explicit 237760 B contract; `strict` therefore returns
+  `UB_VALIDATION_PENDING` unless the acceptance environment proves otherwise.
+  `reference` is only for the external acceptance flow.
+- No device run, correctness sample, profiler Duration or tail50 aggregate has
+  been produced in this workspace. `mean_us`, `difference_us` and
+  `relative_difference_pct` must remain N/A until the acceptance run.
+- The timing tool and driver are implemented but have not been executed on an
+  NPU here.

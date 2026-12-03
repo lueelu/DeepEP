@@ -5,6 +5,7 @@
 #include <climits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include <deep_ep/common/compiled.hpp>
 #include <deep_ep/layout/ep/token.hpp>
@@ -413,13 +414,58 @@ void bind_low_latency(py::module_& module)
     // Fixed-shape opt38 A / token_in_dispatch experiment entry. It is a
     // separate kernel from dispatch_low_latency: 32 ranks, 16 per host,
     // B=32, H=3584, K=8, E=384, 56 AIV cores and the frozen A GM/UB layout.
-    module.def("prefill_opt38_a", [](Session& session, py::object comm_args, int num_samples,
-                                     uintptr_t stream_address) {
+    // Fixed A explicit user-address ceiling and the two audited policies.
+    // strict: refuse unless the device query already covers the ceiling.
+    // reference: reproduce the historical A launch request (device query value)
+    //            and leave UB legality to the external acceptance step.
+    auto opt38a_ub = [](const std::string& policy) {
+        constexpr int64_t kExplicitUbEnd = 237760;
+        const int64_t reported = deep_ep::jit_num_ubuf_bytes_per_vec_core();
+        if (policy != "strict" && policy != "reference")
+            throw std::invalid_argument("opt38 A ub_policy must be strict or reference");
+        const bool proven = reported >= kExplicitUbEnd;
+        if (policy == "strict" && !proven)
+            throw std::runtime_error(
+                "opt38 A UB validity pending: reported=" + std::to_string(reported) +
+                " B, explicit_ub_end=" + std::to_string(kExplicitUbEnd) +
+                " B; use ub_policy=reference only after environment validation");
+        if (reported <= 0)
+            throw std::runtime_error("opt38 A cannot query the per-AIV UB value");
+        return std::pair<int64_t, bool>{reported, proven};
+    };
+    auto opt38a_policy = [](const std::string& policy, const char* what) {
+        if (policy != "strict" && policy != "reference")
+            throw std::invalid_argument(std::string(what) + " ub_policy must be strict or reference");
+        return policy;
+    };
+    module.def("opt38a_ub_audit", [](const std::string& policy) {
+        constexpr int64_t kExplicitUbEnd = 237760;
+        if (policy != "strict" && policy != "reference")
+            throw std::invalid_argument("opt38 A ub_policy must be strict or reference");
+        const int64_t reported = deep_ep::jit_num_ubuf_bytes_per_vec_core();
+        const bool proven = reported >= kExplicitUbEnd;
+        py::dict result;
+        result["protocol"] = "opt38a-ub-audit-v1";
+        result["reported_ub_bytes"] = reported;
+        result["launch_ub_bytes"] = reported;
+        result["explicit_ub_end"] = kExplicitUbEnd;
+        result["cores"] = 56;
+        result["policy"] = policy;
+        result["strict_allowed"] = proven;
+        result["reference_allowed"] = true;
+        result["status"] = proven ? "OK" : "UB_VALIDATION_PENDING";
+        return result;
+    });
+    module.def("prefill_opt38_a", [opt38a_ub, opt38a_policy](Session& session, py::object comm_args,
+                                                            int num_samples, uintptr_t stream_address,
+                                                            const std::string& ub_policy) {
+        opt38a_policy(ub_policy, "prefill_opt38_a");
         if (session.combine_only() || !session.ll_rdma() || !stream_address ||
             num_samples < 1 || num_samples > 113)
             throw std::invalid_argument("Invalid opt38 A prefill configuration");
         if (session.world() != 32 || session.ll_rdma_qps() < 56)
             throw std::invalid_argument("opt38 A requires 32 ranks and at least 56 RoCE QPs");
+        (void)opt38a_ub(ub_policy);
         auto* args = tensor(comm_args, {sizeof(deep_ep::comm::CommArgs)}, "uint8");
         session.workspace();
         py::gil_scoped_release release;
@@ -427,7 +473,10 @@ void bind_low_latency(py::module_& module)
                                 reinterpret_cast<void*>(stream_address));
     });
 
-    module.def("dispatch_opt38_a", [](Session& session, py::dict tensors, int sample, uintptr_t stream_address) {
+    module.def("dispatch_opt38_a", [opt38a_ub, opt38a_policy](Session& session, py::dict tensors, int sample,
+                                                              uintptr_t stream_address,
+                                                              const std::string& ub_policy) {
+        opt38a_policy(ub_policy, "dispatch_opt38_a");
         if (session.combine_only() || !session.ll_rdma())
             throw std::invalid_argument("opt38 A requires the LL RDMA session");
         if (session.world() != 32)
@@ -438,9 +487,8 @@ void bind_low_latency(py::module_& module)
             throw std::invalid_argument("opt38 A requires at least 56 RoCE QPs");
         if (!stream_address)
             throw std::invalid_argument("opt38 A requires a stream");
-        const int64_t ub = deep_ep::jit_num_ubuf_bytes_per_vec_core();
-        if (ub < 237760)
-            throw std::runtime_error("opt38 A requires at least 237760 B of per-AIV UB");
+        const auto [ub, proven] = opt38a_ub(ub_policy);
+        (void)proven;
         auto get = [&](const char* name, Shape shape, const char* type) {
             return tensor(tensors[name], shape, type);
         };
@@ -458,6 +506,29 @@ void bind_low_latency(py::module_& module)
                                comm_args, session.rank(), sample,
                                int64_t(shmemx_get_ffts_config()), int(ub),
                                reinterpret_cast<void*>(stream_address));
+    });
+
+    // Diagnostic snapshot of this rank's fresh top-k mirror and paired dense
+    // inbox. Runs outside the timed Dispatch; only the two valid ranges are
+    // copied, using the same local mapping/bias as the kernel.
+    module.def("opt38a_snapshot", [](Session& session, py::dict tensors, int sample,
+                                     uintptr_t stream_address) {
+        if (!session.ll_rdma() || !stream_address || sample < 0 || sample > 112)
+            throw std::invalid_argument("Invalid opt38 A snapshot configuration");
+        uint8_t* mirror = tensor(tensors["mirror"], {65536}, "uint8");
+        uint8_t* dense = tensor(tensors["dense"], {118272}, "uint8");
+        session.workspace();
+        auto* local = static_cast<uint8_t*>(session.workspace());
+        if (session.capacity() == (8ULL << 30))
+            local += uint64_t(session.rank()) * 1024U;
+        const uint64_t t = (16ULL << 20) + 67584ULL * uint64_t(sample);
+        const uint64_t v = (128ULL << 20) + 118272ULL * uint64_t(sample);
+        auto stream = reinterpret_cast<aclrtStream>(stream_address);
+        if (aclrtMemcpyAsync(mirror, 65536, local + t, 65536,
+                             ACL_MEMCPY_DEVICE_TO_DEVICE, stream) != 0 ||
+            aclrtMemcpyAsync(dense, 118272, local + v, 118272,
+                             ACL_MEMCPY_DEVICE_TO_DEVICE, stream) != 0)
+            throw std::runtime_error("opt38 A snapshot copy failed");
     });
 
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,

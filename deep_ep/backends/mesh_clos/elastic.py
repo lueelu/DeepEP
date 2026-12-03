@@ -571,7 +571,33 @@ class ElasticBuffer:
             runtime.notify_inflight = None
             return (out, out_scales) if scales is not None else out, None, None, result, event
 
-    def prefill_opt38_a(self, num_samples):
+    def opt38a_snapshot(self, sample_index, synchronize=True):
+        """Copy this rank's fresh mirror and paired dense inbox for verification."""
+        import torch
+
+        runtime = runtime_of(self)
+        native, npu = require_native("ElasticBuffer.opt38a_snapshot"), npu_api()
+        if type(sample_index) is not int or not 0 <= sample_index <= 112:
+            raise ValueError("opt38 A sample_index must be in [0,112]")
+        device = torch.device("npu", runtime.device)
+        tensors = {
+            "mirror": torch.empty((65536,), dtype=torch.uint8, device=device),
+            "dense": torch.empty((118272,), dtype=torch.uint8, device=device),
+        }
+        with runtime.notify_lock:
+            with npu.stream(runtime.stream):
+                native.opt38a_snapshot(runtime.native, tensors, sample_index,
+                                       runtime.stream.npu_stream)
+            if synchronize:
+                torch.npu.synchronize()
+        return tensors
+
+    def opt38a_ub_audit(self, policy="strict"):
+        """Return the audited reported/launch/explicit UB values for opt38 A."""
+        native = require_native("ElasticBuffer.opt38a_ub_audit")
+        return dict(native.opt38a_ub_audit(policy))
+
+    def prefill_opt38_a(self, num_samples, ub_policy="strict"):
         """Fill all fresh opt38 A receive slots with the arrival sentinel.
 
         Must run once before the 113-sample batch, while no rank is sending.
@@ -592,11 +618,69 @@ class ElasticBuffer:
                         torch.device("npu", runtime.device),
                     )
                 native.prefill_opt38_a(
-                    runtime.native, runtime.low_latency_comm_args, num_samples, runtime.stream.npu_stream
+                    runtime.native, runtime.low_latency_comm_args, num_samples,
+                    runtime.stream.npu_stream, ub_policy
                 )
             torch.npu.synchronize()
 
-    def dispatch_opt38_a(self, topk_input, dense_input, sample_index, synchronize=True):
+    def dispatch_opt38_a_submit(self, tensors, sample_index, ub_policy="strict", synchronize=False):
+        """Submit one preallocated opt38 A Dispatch without allocation/fill/H2D."""
+        import torch
+
+        runtime = runtime_of(self)
+        native, npu = require_native("ElasticBuffer.dispatch_opt38_a"), npu_api()
+        if runtime.world_size != 32 or runtime.ll_backend != "rdma":
+            raise ValueError("opt38 A requires 32 ranks with DEEPEP_LL_BACKEND=rdma")
+        if type(sample_index) is not int or not 0 <= sample_index <= 112:
+            raise ValueError("opt38 A sample_index must be in [0,112]")
+        if not isinstance(tensors, dict):
+            raise ValueError("opt38 A preallocated tensors must be a dict")
+        required = ("topk_input", "dense_input", "output", "output_scales", "identities",
+                    "expert_totals", "metadata", "comm_args")
+        device = None
+        for name in required:
+            value = tensors.get(name)
+            if not isinstance(value, torch.Tensor) or not value.is_contiguous():
+                raise ValueError(f"opt38 A tensor {name} must be a contiguous tensor")
+            if str(value.device).split(":")[0] != "npu":
+                raise ValueError(f"opt38 A tensor {name} must be on the NPU")
+            if device is None:
+                device = value.device
+            elif value.device != device:
+                raise ValueError("opt38 A tensors must share one NPU device")
+        expected = {
+            "topk_input": (torch.uint8, (2048,)),
+            "dense_input": (torch.uint8, (118272,)),
+            "output": (torch.float8_e4m3fn, (8192, 3584)),
+            "output_scales": (torch.int32, (8192, 28)),
+            "identities": (torch.int32, (8192, 4)),
+            "expert_totals": (torch.int64, (12,)),
+            "metadata": (torch.uint8, (658080,)),
+        }
+        for name, (dtype, shape) in expected.items():
+            value = tensors[name]
+            if value.dtype != dtype or tuple(value.shape) != shape:
+                raise ValueError(f"opt38 A tensor {name} has the wrong dtype or shape")
+        with runtime.notify_lock:
+            if runtime.notify_failed:
+                raise RuntimeError("A previous communication launch failed; restart the distributed job")
+            with npu.stream(runtime.stream):
+                retained = tuple(tensors.values())
+                runtime.notify_inflight = retained
+                for value in retained:
+                    value.record_stream(runtime.stream)
+                try:
+                    native.dispatch_opt38_a(
+                        runtime.native, tensors, sample_index, runtime.stream.npu_stream, ub_policy
+                    )
+                except Exception:
+                    runtime.notify_failed = True
+                    raise
+            if synchronize:
+                torch.npu.synchronize()
+            runtime.notify_inflight = None
+
+    def dispatch_opt38_a(self, topk_input, dense_input, sample_index, synchronize=True, ub_policy="strict"):
         """Fixed-shape opt38 A / token_in_dispatch experiment entry.
 
         ``topk_input`` is the packed 2048 B record (256 int32 ids then 256
@@ -650,7 +734,7 @@ class ElasticBuffer:
                     value.record_stream(runtime.stream)
                 try:
                     native.dispatch_opt38_a(
-                        runtime.native, tensors, sample_index, runtime.stream.npu_stream
+                        runtime.native, tensors, sample_index, runtime.stream.npu_stream, ub_policy
                     )
                 except Exception:
                     runtime.notify_failed = True
