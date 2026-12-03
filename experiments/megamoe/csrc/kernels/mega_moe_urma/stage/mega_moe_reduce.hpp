@@ -32,16 +32,17 @@ __aicore__ inline void WaitPackInverseReady(const Arguments& args)
 
 constexpr uint64_t kReduceMaskedDependency = ~uint64_t{0};
 
-// The data pipeline has not submitted a token yet: low UB is temporary ID
-// scratch. Only the final dependency array survives initialization, at its
-// existing non-overlapping metadata offset. Each route slot stays distinct,
-// including repeated expert choices for one token. Masked routes (topk_idx == -1,
-// i.e. unsigned expert >= S::kExperts) set inverse[i] = -1 and skip dependencies.
+// Single-pass Reduce metadata initialization in low UB before the data pipeline
+// submits any token. Mask normalization (setting inverse[i] = -1 for topk_idx == -1,
+// i.e. unsigned expert >= S::kExperts) is unconditional so stale reduceIndex values
+// from prior epochs are never read; building per-route dependencies is optional
+// (skipped when allInputsReady is already true). Each route slot stays distinct,
+// including repeated expert choices for one token.
 template <class S>
-__aicore__ inline void BuildReduceDependencies(const Arguments& args, uint64_t firstRoute, uint32_t routes,
-                                               AscendC::LocalTensor<int64_t>& inverse,
-                                               AscendC::LocalTensor<uint64_t>& dependencies,
-                                               bool buildDeps = true)
+__aicore__ inline void PrepareReduceMetadata(const Arguments& args, uint64_t firstRoute, uint32_t routes,
+                                             AscendC::LocalTensor<int64_t>& inverse,
+                                             AscendC::LocalTensor<uint64_t>& dependencies,
+                                             bool buildDependencies = true)
 {
     using namespace AscendC;
     GlobalTensor<uint8_t> ids;
@@ -58,10 +59,10 @@ __aicore__ inline void BuildReduceDependencies(const Arguments& args, uint64_t f
         const uint32_t expert = words.GetValue(i * wordStride);
         if (expert >= S::kExperts) {
             inverse.SetValue(i, int64_t{-1});
-            if (buildDeps) dependencies.SetValue(i, kReduceMaskedDependency);
+            if (buildDependencies) dependencies.SetValue(i, kReduceMaskedDependency);
             continue;
         }
-        if (buildDeps) {
+        if (buildDependencies) {
             const uint32_t peer = expert / S::kLocalExperts;
             const uint64_t row = static_cast<uint64_t>(inverse.GetValue(i));
             // Unitflag self is protected by the final Reorder CV, not AIC GMM2.
@@ -345,7 +346,7 @@ __aicore__ inline void Reduce(const Arguments& args, uint32_t worker, TraceSink&
 
     SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-    BuildReduceDependencies<S>(args, firstRoute, owned * Ub::topk, inverseUb, dependenciesUb, !allInputsReady);
+    PrepareReduceMetadata<S>(args, firstRoute, owned * Ub::topk, inverseUb, dependenciesUb, !allInputsReady);
     for (uint32_t word = 0U; word < Ub::issuedBytes / 4U; ++word) issued.SetValue(word, 0U);
     if (!allInputsReady) {
         for (uint32_t word = 0U; word < Ub::remoteCacheBytes / 4U; ++word) remoteCache.SetValue(word, 0U);
@@ -397,6 +398,39 @@ __aicore__ inline void Reduce(const Arguments& args, uint32_t worker, TraceSink&
 
 namespace MegaMoeUrma::GenericReduce {
 
+__simd_callee__ inline void UnpackBf16ToFp32(vector_float& v0, vector_float& v1, vector_bfloat16_t zero_bf16,
+                                             vector_bfloat16_t val)
+{
+    asc_intlv(reinterpret_cast<vector_bfloat16_t&>(v0), reinterpret_cast<vector_bfloat16_t&>(v1), zero_bf16, val);
+}
+
+template <typename MaskT>
+__simd_callee__ inline void AccumulateSharedBf16(vector_float& sum0, vector_float& sum1,
+                                                 __ubuf__ bfloat16_t* shared_ptr, vector_bfloat16_t zero_bf16,
+                                                 MaskT mask_b32)
+{
+    vector_bfloat16_t val;
+    vector_float v0, v1;
+    asc_loadalign(val, shared_ptr);
+    UnpackBf16ToFp32(v0, v1, zero_bf16, val);
+    asc_add(sum0, sum0, v0, mask_b32);
+    asc_add(sum1, sum1, v1, mask_b32);
+}
+
+template <typename MaskT>
+__simd_callee__ inline void StoreFp32PairAsBf16(__ubuf__ bfloat16_t*& out_ptr, vector_float sum0, vector_float sum1,
+                                                MaskT mask_b32)
+{
+    constexpr uint32_t kHalfVec = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t) / 2U;
+    vector_bfloat16_t out0, out1;
+    asc_float2bfloat16_rn(out0, sum0, mask_b32, ASC_POSITION_EVEN);
+    asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(out_ptr), reinterpret_cast<vector_float&>(out0), mask_b32);
+    out_ptr += kHalfVec;
+    asc_float2bfloat16_rn(out1, sum1, mask_b32, ASC_POSITION_EVEN);
+    asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(out_ptr), reinterpret_cast<vector_float&>(out1), mask_b32);
+    out_ptr += kHalfVec;
+}
+
 // Register-fused BF16->FP32->BF16 reduction VF: zero intermediate FP32 UB buffer,
 // in-place BF16 overwrite into row 0 of buf, allowing full H=4096 2-stage ping-pong.
 template <uint32_t TopK, bool FuseShared, bool ApplyWeight>
@@ -421,8 +455,7 @@ __simd_vf__ inline void ReduceTokenVF(__ubuf__ bfloat16_t* buf, __ubuf__ const f
             vector_bfloat16_t val;
             vector_float v0, v1;
             asc_loadalign_postupdate(val, in_ptr, stride);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(v0),
-                      reinterpret_cast<vector_bfloat16_t&>(v1), zero_bf16, val);
+            UnpackBf16ToFp32(v0, v1, zero_bf16, val);
             if constexpr (ApplyWeight) {
                 if (r == 0U) {
                     asc_mul_scalar(sum0, v0, w[0], mask_b32);
@@ -444,23 +477,9 @@ __simd_vf__ inline void ReduceTokenVF(__ubuf__ bfloat16_t* buf, __ubuf__ const f
             }
         }
         if constexpr (FuseShared) {
-            vector_bfloat16_t val;
-            vector_float v0, v1;
-            asc_loadalign(val, in_ptr);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(v0),
-                      reinterpret_cast<vector_bfloat16_t&>(v1), zero_bf16, val);
-            asc_add(sum0, sum0, v0, mask_b32);
-            asc_add(sum1, sum1, v1, mask_b32);
+            AccumulateSharedBf16(sum0, sum1, in_ptr, zero_bf16, mask_b32);
         }
-        vector_bfloat16_t out0, out1;
-        asc_float2bfloat16_rn(out0, sum0, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(out_ptr),
-                            reinterpret_cast<vector_float&>(out0), mask_b32);
-        out_ptr += kVec / 2U;
-        asc_float2bfloat16_rn(out1, sum1, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(out_ptr),
-                            reinterpret_cast<vector_float&>(out1), mask_b32);
-        out_ptr += kVec / 2U;
+        StoreFp32PairAsBf16(out_ptr, sum0, sum1, mask_b32);
     }
 }
 
@@ -489,8 +508,7 @@ __simd_vf__ inline void ReduceTokenMaskedVF(__ubuf__ bfloat16_t* buf, __ubuf__ c
             vector_bfloat16_t val;
             vector_float v0, v1;
             asc_loadalign(val, buf + r * stride + c);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(v0),
-                      reinterpret_cast<vector_bfloat16_t&>(v1), zero_bf16, val);
+            UnpackBf16ToFp32(v0, v1, zero_bf16, val);
             if constexpr (ApplyWeight) {
                 asc_mul_scalar(v0, v0, w[r], mask_b32);
                 asc_mul_scalar(v1, v1, w[r], mask_b32);
@@ -499,28 +517,14 @@ __simd_vf__ inline void ReduceTokenMaskedVF(__ubuf__ bfloat16_t* buf, __ubuf__ c
             asc_add(sum1, sum1, v1, mask_b32);
         }
         if constexpr (FuseShared) {
-            vector_bfloat16_t val;
-            vector_float v0, v1;
-            asc_loadalign(val, buf + TopK * stride + c);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(v0),
-                      reinterpret_cast<vector_bfloat16_t&>(v1), zero_bf16, val);
-            asc_add(sum0, sum0, v0, mask_b32);
-            asc_add(sum1, sum1, v1, mask_b32);
+            AccumulateSharedBf16(sum0, sum1, buf + TopK * stride + c, zero_bf16, mask_b32);
         }
-        vector_bfloat16_t out0, out1;
-        asc_float2bfloat16_rn(out0, sum0, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(out_ptr),
-                            reinterpret_cast<vector_float&>(out0), mask_b32);
-        out_ptr += kVec / 2U;
-        asc_float2bfloat16_rn(out1, sum1, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(out_ptr),
-                            reinterpret_cast<vector_float&>(out1), mask_b32);
-        out_ptr += kVec / 2U;
+        StoreFp32PairAsBf16(out_ptr, sum0, sum1, mask_b32);
     }
 }
 
 // Metadata placed at the tail of UB so [0, payloadEnd) is contiguous for 2-stage
-// ping-pong BF16 staging (and temporary topkId scratch during BuildReduceDependencies).
+// ping-pong BF16 staging (and temporary topkId scratch during PrepareReduceMetadata).
 struct ReduceUbContract {
     static constexpr uint32_t topk = 8U;
     static constexpr uint32_t readyGateEvent = 6U;
@@ -777,7 +781,7 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
         }
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        BuildReduceDependencies<S>(args, firstRoute, owned * TopK, inverseUb, dependenciesUb, !allInputsReady);
+        PrepareReduceMetadata<S>(args, firstRoute, owned * TopK, inverseUb, dependenciesUb, !allInputsReady);
     }
     for (uint32_t word = 0U; word < Ub::issuedBytes / 4U; ++word) issued.SetValue(word, 0U);
     if (!allInputsReady) {

@@ -37,7 +37,22 @@ def _np_bf16(arr: np.ndarray):
     return torch.from_numpy(((u32 + 0x7FFF + ((u32 >> 16) & 1)) >> 16).astype(np.uint16)).view(torch.bfloat16)
 
 
-def _cpu_golden_rank(x_fp32, topk_idx, topk_w, all_raw_routed, shared_raw):
+def _shared_bf16_reference(x_bf16_f32: np.ndarray, sw1: np.ndarray, sw2: np.ndarray) -> np.ndarray:
+    """Reference for A16W16 BF16 shared expert (no MXFP8 intermediate quantization)."""
+    first = x_bf16_f32 @ sw1.T
+    gate, up = np.split(first, 2, axis=-1)
+    act = gate / (1.0 + np.exp(np.clip(-gate, -80, 80))) * up
+    return act @ sw2.T
+
+
+def _cpu_golden_rank(
+    x_fp32,
+    topk_idx,
+    topk_w,
+    all_raw_routed,
+    shared_raw=None,
+    shared_bf16=None,
+):
     """Compute exact CPU reference for one rank, naturally skipping topk_idx == -1."""
     out = np.zeros_like(x_fp32, dtype=np.float32)
     local_e = all_raw_routed[0][0][0].shape[0]
@@ -49,6 +64,9 @@ def _cpu_golden_rank(x_fp32, topk_idx, topk_w, all_raw_routed, shared_raw):
         sl1 = unpack_weight(shared_raw[0])[0]
         sl2 = unpack_weight(shared_raw[1])[0]
         out += expert_forward(x_fp32, sl1, sl2)
+    elif shared_bf16 is not None:
+        x_sh, sw1, sw2 = shared_bf16
+        out += _shared_bf16_reference(x_sh, sw1, sw2)
     return out
 
 
@@ -200,16 +218,13 @@ def _worker(rank: int, world: int, port: int):
             max_zero_err = float(np.abs(got[all_masked_rows]).max())
             assert max_zero_err == 0.0, f"[{name}] rank {rank}: all-masked S=0 row not zero ({max_zero_err})!"
 
-        if shared_mode == "bf16":
-            x_sh = x_bf16_arg.float().cpu().numpy()
-            ref = _cpu_golden_rank(x_deq, routes, wts, all_raw, None)
-            sw1_np, sw2_np = shared_bf16_np
-            first = x_sh @ sw1_np.T
-            gate, up = np.split(first, 2, axis=-1)
-            act = gate / (1.0 + np.exp(np.clip(-gate, -80, 80))) * up
-            ref += act @ sw2_np.T
-        else:
-            ref = _cpu_golden_rank(x_deq, routes, wts, all_raw, shared_raw)
+        # Check CPU golden on every rank via unified reference entry
+        shared_bf16_input = (
+            (x_bf16_arg.float().cpu().numpy(), shared_bf16_np[0], shared_bf16_np[1])
+            if shared_mode == "bf16"
+            else None
+        )
+        ref = _cpu_golden_rank(x_deq, routes, wts, all_raw, shared_raw=shared_raw, shared_bf16=shared_bf16_input)
 
         metrics = error_metrics(got, ref)
         if float(np.abs(ref).max()) == 0.0:
