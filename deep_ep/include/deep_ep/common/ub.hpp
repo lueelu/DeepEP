@@ -221,6 +221,33 @@ __simd_vf__ inline void GatherWords(__ubuf__ uint32_t* dst, __ubuf__ uint32_t* s
     }
 }
 
+// Extract two words from each 32B record with one load per eight-record group.
+// Smooth count uses this to read C (word 1) and Q (word 2) together instead of
+// loading the same record group twice through two single-field calls.
+__simd_vf__ inline void GatherWords2(__ubuf__ uint32_t* dstA, __ubuf__ uint32_t* dstB,
+                                     __ubuf__ uint32_t* src, uint32_t records,
+                                     int32_t wordA, int32_t wordB)
+{
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t index = asc_arange(0), sevens;
+    asc_duplicate_scalar(sevens, int32_t(7), all);
+    asc_and(index, index, sevens, all);
+    asc_mul_scalar(index, index, 8, all);
+    vector_int32_t indexA, indexB;
+    asc_add_scalar(indexA, index, wordA, all);
+    asc_add_scalar(indexB, index, wordB, all);
+    for (uint32_t i = 0; i < records; i += 8U) {
+        vector_uint32_t input, outA, outB;
+        asc_loadalign(input, src + i * 8U);
+        asc_gather(outA, input, (vector_uint32_t&)indexA);
+        asc_gather(outB, input, (vector_uint32_t&)indexB);
+        uint32_t active = records - i < 8U ? records - i : 8U;
+        const auto mask = asc_update_mask_b32(active);
+        asc_storealign(dstA + i, outA, mask);
+        asc_storealign(dstB + i, outB, mask);
+    }
+}
+
 template <bool Floating>
 __simd_vf__ inline void Sum(__ubuf__ uint32_t* out, __ubuf__ uint32_t* src, uint32_t words)
 {
