@@ -19,6 +19,7 @@ from ._store import StoreGroup
 from ._backend_lock import LOCK as _LOCK
 
 _OWNER = None
+_PUT_ROUTE_TAG = 0x50555431  # Dispatch FIRST_HOP wire tag PUT1
 
 
 class _MegaMoEProfile(NamedTuple):
@@ -211,6 +212,9 @@ class Runtime:
                             if getattr(native, "shmem_sdk_matches", False) else 0,
                         ]
                     )
+                has_put_route = (
+                    self.ll_backend == "rdma" and getattr(native, "low_latency_put_route_tag", None) == _PUT_ROUTE_TAG
+                )
                 local_values.append(
                     int(udma)
                     + 2 * int(combine_only)
@@ -219,7 +223,8 @@ class Runtime:
                     + 16 * int(debug_collectives)
                     + 32 * int(self.ll_backend == "rdma")
                     + 64 * int(profile is not None and profile.peer_access_check)
-                    + 128 * int(self.use_roce)
+                    # Bit 5 distinguishes LL RDMA from MegaMoE. Keep each protocol's existing wire value.
+                    + 128 * int(self.use_roce or has_put_route)
                     + ((int(getattr(native, "megamoe_combine_qps", 0)) << 8) if self.use_roce else 0)
                 )
                 if store_group:
@@ -243,7 +248,7 @@ class Runtime:
                 if any(value[-1] != values[0][-1] for value in values):
                     raise ValueError(
                         "Ranks disagree on MTE/URMA/RDMA runtime engines, QP configuration, page size, "
-                        "debug_collectives or MegaMoE backend profile"
+                        "debug_collectives, RoCE PUT protocol or MegaMoE backend profile"
                     )
                 if self._megamoe:
                     if any(value[7] != values[0][7] for value in values):
