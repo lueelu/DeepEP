@@ -705,7 +705,8 @@ class ElasticBuffer:
         selects fresh notify AIVs/logical channels (default 32 for UDMA
         peer dispatch). None inherits cached channels; zero explicitly follows
         num_sms for fresh calls. Independent counts require UDMA
-        peer scheduling. Cached calls cannot change the routing layout.
+        peer scheduling. Cached calls cannot change the routing layout; their
+        synchronization-only notify kernel always launches eight AIVs.
         """
 
         host_timing = None

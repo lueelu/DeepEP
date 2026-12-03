@@ -59,9 +59,12 @@ void LaunchNotifyDispatchKernel(torch::Tensor num_tokens_per_rank, torch::Tensor
 
 void LaunchCachedNotifyDispatchKernel(const ascend_deepep::DispatchTilingData& tiling, uint64_t ffts_addr)
 {
+    // Cached notify only synchronizes ranks; it does not process routing channels.
+    // Keep its waiting footprint independent of payload and logical channel counts.
+    constexpr uint32_t kCachedNotifyAivs = 8;
     aclrtStream stream = GetCurrentAclStream();
     cached_notify_dispatch_kernel_do(
-        tiling.block_dim, stream, reinterpret_cast<uint8_t*>(const_cast<ascend_deepep::DispatchTilingData*>(&tiling)),
+        kCachedNotifyAivs, stream, reinterpret_cast<uint8_t*>(const_cast<ascend_deepep::DispatchTilingData*>(&tiling)),
         ffts_addr);
 }
 
