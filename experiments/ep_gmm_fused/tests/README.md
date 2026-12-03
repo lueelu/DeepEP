@@ -204,8 +204,9 @@ case ID 根据完整配置生成；默认 seed=20260920 时，原 6 个 EP8 回�
 
 ## QuantMatmulAllToAll
 
-QMMA 的 [50 个单卡形状](framework/qmma_cases.py)使用同一套 manifest、筛选、torchrun 和报告流程。
-`qmma` 是独立的精度套件；`all` 仍指两个 GMM 算子的 smoke、model 和 generalization。
+QMMA 的 [50 个单卡形状](framework/qmma_cases.py)由独立的 [精度入口](qmma_run.py)和
+[每 rank 执行脚本](framework/qmma_worker.py)运行，共用原有的 manifest、torchrun 和报告流程。
+原有 `tests.run accuracy --suite qmma` 命令仍可用。
 所有 M/N/K 都是单卡逻辑大小：每个源 rank 输入 `A[M,K]` 和相同的 `B[K,N]`，
 目标只接收其 `N/EP` 列，输出为按源 rank 顺序拼接的 BF16 `[EP*M,N/EP]`。
 覆盖 MXFP8、MXFP4 各 10 条，BF16 的 K=3328 大 M、K=4096 大 M 和小 M 各 10 条。
@@ -215,12 +216,11 @@ QMMA 的 [50 个单卡形状](framework/qmma_cases.py)使用同一套 manifest�
 
 ```bash
 # 只生成用例、manifest 和执行计划，无需 NPU
-python -m experiments.ep_gmm_fused.tests.run accuracy --suite qmma --operator quant_matmul_alltoall --ep-size 8 --dry-run
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 8 --dry-run
 # 在单节点 8 卡 Ascend950 上执行全部 50 条
-python -m experiments.ep_gmm_fused.tests.run accuracy --suite qmma --operator quant_matmul_alltoall --ep-size 8
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 8
 # 单跑 EP8、BF16、M=17（默认 seed）
-python -m experiments.ep_gmm_fused.tests.run accuracy --suite qmma --operator quant_matmul_alltoall \
-  --ep-size 8 --case-id bf16-k4096-small-m17
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 8 --case-id bf16-k4096-small-m17
 ```
 
 默认通过 HCCL 进程组交换 SHMEM unique ID。设置 `QMMA_DIRECT_SHMEM=<rank0-IP>:<独立端口>`
@@ -228,7 +228,7 @@ python -m experiments.ep_gmm_fused.tests.run accuracy --suite qmma --operator qu
 启动命令仍使用 torchrun，QMMA worker 不再创建 HCCL 进程组；各 rank 独立判定精度，
 销毁 QMMA 组时执行跨 rank 同步，最终报告仍要求所有 rank 通过。
 
-使用 `--suite qmma` 生成用例时，须显式指定 `--ep-size`，可选 2/4/8/16/32。EP2/4/8/16 可在单节点执行，也支持双节点 2×2、2×4、2×8；
+生成 QMMA 用例时，须显式指定 `--ep-size`，可选 2/4/8/16/32。EP2/4/8/16 可在单节点执行，也支持双节点 2×2、2×4、2×8；
 EP32 使用双节点 2×16。EP 必须等于 `nnodes × nproc-per-node`。
 可用 `--category qmma_mxfp8`、`qmma_mxfp4`、`qmma_bf16_k3328`、
 `qmma_bf16_large_m` 或 `qmma_bf16_small_m` 选择形状组。case ID 根据格式与形状命名；用
@@ -239,8 +239,7 @@ EP32 使用双节点 2×16。EP 必须等于 `nnodes × nproc-per-node`。
 `NODE_RANK` 分别为 0 和 1；`MASTER_ADDR` 是 rank 0 的地址：
 
 ```bash
-python -m experiments.ep_gmm_fused.tests.run accuracy --suite qmma --operator quant_matmul_alltoall \
-  --ep-size 32 --nnodes 2 --nproc-per-node 16 --node-rank "$NODE_RANK" \
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 32 --nnodes 2 --nproc-per-node 16 --node-rank "$NODE_RANK" \
   --master-addr "$MASTER_ADDR" --master-port 29500 --run-id qmma-ep32-two-node \
   --case-id mxfp8-m10000 --output /shared/deepep-validation
 ```
@@ -301,12 +300,10 @@ python -m pip install --force-reinstall --no-deps dist/qmma-g8/实际文件名.w
 
 ```bash
 # 单机 8 卡，先确认计划；删掉 --dry-run 后执行。
-python -m experiments.ep_gmm_fused.tests.run accuracy --suite qmma --operator quant_matmul_alltoall \
-  --ep-size 8 --nproc-per-node 8 --case-id mxfp8-m10000 --timeout 1800 --dry-run
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 8 --nproc-per-node 8 --case-id mxfp8-m10000 --timeout 1800 --dry-run
 
 # 全部 50 条；也可加 --category qmma_bf16_small_m 等分类筛选。
-python -m experiments.ep_gmm_fused.tests.run accuracy --suite qmma --operator quant_matmul_alltoall \
-  --ep-size 8 --nproc-per-node 8 --timeout 1800
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 8 --nproc-per-node 8 --timeout 1800
 ```
 
 每个进程使用逻辑设备 `LOCAL_RANK`。选卡时可在启动前设置
@@ -324,16 +321,14 @@ python -m experiments.ep_gmm_fused.tests.run accuracy --suite qmma --operator qu
 
 ```bash
 # 节点 0
-python -m experiments.ep_gmm_fused.tests.run accuracy --suite qmma --operator quant_matmul_alltoall \
-  --ep-size 16 --nnodes 2 --nproc-per-node 8 --node-rank 0 --master-addr 192.0.2.10 \
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 16 --nnodes 2 --nproc-per-node 8 --node-rank 0 --master-addr 192.0.2.10 \
   --run-id qmma-2x8-first --output /shared/deepep-validation \
   --case-id mxfp8-m10000 --timeout 1800
 ```
 
 ```bash
 # 节点 1；run ID 和输出目录与节点 0 完全一致。
-python -m experiments.ep_gmm_fused.tests.run accuracy --suite qmma --operator quant_matmul_alltoall \
-  --ep-size 16 --nnodes 2 --nproc-per-node 8 --node-rank 1 --master-addr 192.0.2.10 \
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 16 --nnodes 2 --nproc-per-node 8 --node-rank 1 --master-addr 192.0.2.10 \
   --run-id qmma-2x8-first --output /shared/deepep-validation \
   --case-id mxfp8-m10000 --timeout 1800
 ```
@@ -369,7 +364,7 @@ export QMMA_DIRECT_SHMEM=192.0.2.10:29601
 两节点结束后可重新汇总共享目录：
 
 ```bash
-python -m experiments.ep_gmm_fused.tests.run report \
+python -m experiments.ep_gmm_fused.tests.qmma_run report \
   --output /shared/deepep-validation/qmma-2x8-first
 ```
 

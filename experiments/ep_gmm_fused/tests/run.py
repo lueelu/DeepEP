@@ -14,8 +14,9 @@ import signal
 import subprocess
 import sys
 
+from . import qmma_run
 from .framework.cases import generate, load_cases, save_cases
-from .framework.qmma_cases import QMMA, validate_qmma_topology
+from .framework.qmma_cases import QMMA
 from .performance.metrics import summarize
 
 
@@ -192,10 +193,13 @@ def main(argv=None):
     if args.cases:
         cases = load_cases(args.cases)
     elif args.suite == "qmma":
-        cases = generate("qmma", args.seed, qmma_ep_size=args.ep_size)
+        try:
+            cases = qmma_run.generate_cases(args)
+        except ValueError as error:
+            parser.error(str(error))
     else:
         cases = generate(args.suite, args.seed)
-    from .framework.catalog import category, counts
+    from .framework.catalog import category
 
     cases = [
         c
@@ -212,17 +216,8 @@ def main(argv=None):
         parser.error("case selection is empty")
     qmma_selection = [c for c in cases if c.operator == QMMA]
     if qmma_selection:
-        if args.mode != "accuracy":
-            parser.error("QMMA cases support only accuracy")
-        if args.bootstrap != "group":
-            parser.error("QMMA requires group bootstrap")
         try:
-            for case in qmma_selection:
-                validate_qmma_topology(
-                    ep_size=case.ep_size,
-                    nnodes=args.nnodes,
-                    nproc_per_node=args.nproc_per_node,
-                )
+            qmma_run.validate_cases(args, qmma_selection, bootstrap=args.bootstrap)
         except ValueError as error:
             parser.error(str(error))
     if args.mode != "accuracy" and any(c.expected_error for c in cases):
@@ -233,6 +228,12 @@ def main(argv=None):
         parser.error("sequences and rejection contracts are accuracy-only")
     if args.mode == "profile" and any(c.operator == "composition" for c in cases):
         parser.error("profile one fused operator at a time with --operator")
+    return run_cases(args, parser, cases, baseline=args.baseline)
+
+
+def run_cases(args, parser, cases, *, baseline=None):
+    from .framework.catalog import category, counts
+
     run_id = args.run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     if Path(run_id).name != run_id or run_id in (".", ".."):
         parser.error("run-id must be a simple directory name")
@@ -280,29 +281,34 @@ def main(argv=None):
             f"--master_port={args.master_port}",
             "--max_restarts=0",
             "-m",
-            "experiments.ep_gmm_fused.tests.framework.worker",
-            "--case",
-            str(case_file),
-            "--output",
-            str(directory),
-            "--mode",
-            "capture" if args.mode == "profile" else args.mode,
-            "--bootstrap",
-            args.bootstrap,
-            "--timeout",
-            str(args.timeout),
-            "--warmup",
-            str(args.warmup),
-            "--iterations",
-            str(args.iterations),
-            "--batches",
-            str(args.batches),
         ]
-        command += ["--golden-backend", args.golden_backend, "--golden-block-rows", str(args.golden_block_rows)]
-        if args.reference_cache:
-            command += ["--reference-cache", str(Path(args.reference_cache).resolve())]
-        if profiler_config:
-            command += ["--profiler-config", str(profiler_config)]
+        if case.operator == QMMA:
+            command += qmma_run.worker_args(args, case_file, directory)
+        else:
+            command += [
+                "experiments.ep_gmm_fused.tests.framework.worker",
+                "--case",
+                str(case_file),
+                "--output",
+                str(directory),
+                "--mode",
+                "capture" if args.mode == "profile" else args.mode,
+                "--bootstrap",
+                args.bootstrap,
+                "--timeout",
+                str(args.timeout),
+                "--warmup",
+                str(args.warmup),
+                "--iterations",
+                str(args.iterations),
+                "--batches",
+                str(args.batches),
+            ]
+            command += ["--golden-backend", args.golden_backend, "--golden-block-rows", str(args.golden_block_rows)]
+            if args.reference_cache:
+                command += ["--reference-cache", str(Path(args.reference_cache).resolve())]
+            if profiler_config:
+                command += ["--profiler-config", str(profiler_config)]
         selections.append(
             {
                 "case_id": case.case_id,
@@ -341,7 +347,7 @@ def main(argv=None):
             )
     finally:
         if args.node_rank == 0:
-            result = report_run(root, args.baseline)
+            result = report_run(root, baseline)
     return 0 if args.node_rank != 0 or result["passed"] else 1
 
 

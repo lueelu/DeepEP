@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 import random
 
-from .qmma_cases import QMMA, QmmaCase, qmma_cases
+from .qmma_cases import QMMA, QmmaCase
 
 ROUTES = ("balanced", "random", "hot_expert", "hot_rank", "local", "remote", "ring", "empty_experts")
 DATA = ("normal", "uniform", "zero", "small", "sparse", "cancellation", "outliers", "labels")
@@ -101,9 +101,7 @@ def pairwise(factors):
         yield dict(zip(names, best))
 
 
-def generate(suite="smoke", seed=20260920, random_count=24, *, qmma_ep_size=8):
-    if suite == "qmma":
-        return qmma_cases(seed, qmma_ep_size)
+def generate(suite="smoke", seed=20260920, random_count=24):
     if suite in ("model", "generalization", "all"):
         from .catalog import generate_catalog
 

@@ -7,6 +7,7 @@ Modified by Joyce_An 2026
 
 Ascend950 上的通算融合算子：`alltoallv_gmm`（AllToAllV → GMM）、
 `gmm_alltoallv`（GMM → AllToAllV）和 `quant_matmul_alltoall`（QMMA，支持 MXFP8/MXFP4/BF16）。
+QMMA 的运行时设计见[代码整理与验证](QMMA_DESIGN_QUESTIONS.md)，编译和单机、双机命令见[操作指南](tests/README.md#qmma-操作指南)。
 
 本目录包含内核、Host、Python API 和设备验证工具。根构建按 `DEEPEP_BUILD_EP_GMM_FUSED`
 选择完整实验单元。Linux/CANN 原生构建、
@@ -22,8 +23,8 @@ ep_gmm_fused/
 ```
 
 两个 GMM 算子的 SHMEM 初始化、内部对称工作区和销毁复用根 `csrc/runtime/session.hpp/.cpp` 的可选 UDMA 入口，
-借用固定 `400 MiB + 4 KiB` 工作区。QMMA 使用独立的初始化入口，按形状分配对称工作区，
-并在跨机时启用 UDMA 与 RoCE。产品包不依赖测试目录。
+借用固定 `400 MiB + 4 KiB` 工作区。QMMA 使用公共 `init_shmem_group()` 建立通信域，
+并按形状分配自己的对称工作区。通信域单机使用 UDMA，跨机同时使用 UDMA 与 RoCE。产品包不依赖测试目录。
 
 ## 构建
 
@@ -115,6 +116,10 @@ CPU 构建回归位于 `tests/runtime/test_ep_gmm_fused_build.py`，由根目录
 它覆盖元数据位置及模块启用/关闭时的打包行为，不替代真实 Bisheng 编译和设备验收。
 
 ## 初始化和调用
+
+`init_shmem_group(group=ep_group, heap_size=...)` 可为采用相同拓扑的 Ascend950 算子建立 SHMEM 通信域。
+算子通过 `get_shmem_config()` 读取组配置。各 rank 按相同顺序调用算子并执行 `destroy_shmem_group()`，
+销毁时等待已登记的算子完成，再释放工作区和通信域。也可以显式传入 `rank`、`world_size` 和 `init_method="ip:port"` 握手。
 
 安装包含 EP_GMM_FUSED 的 wheel 后，准备按全局专家排列的 BF16 输入、每卡专家权重和路由计数。
 以下片段在 EP4 域内依次调用两个算子，每卡 2 个专家；返回结果保持源 rank 的专家分组顺序，

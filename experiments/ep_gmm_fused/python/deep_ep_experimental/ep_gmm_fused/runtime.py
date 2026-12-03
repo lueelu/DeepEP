@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
 # Modified by zhu-mingzhe71 2026
-"""EP_GMM_FUSED adapters for the UDMA and QMMA communication domains."""
+"""EP_GMM_FUSED adapters for UDMA and hierarchical SHMEM groups."""
 
 import ipaddress
 import os
@@ -29,21 +29,18 @@ class UdmaConfig:
     members: tuple = ()
 
 
-# QMMA 通信域的配置快照。init_qmma_group 成功后创建一份,之后每次调用算子都会读取它。
-class QmmaConfig:
-    """Process-local QMMA domain; the device kernel and tiling stay in CatCCOS."""
-
-    def __init__(self, rank: int, world_size: int, lanes: int, heap_size: int):
-        self.rank = rank
-        self.world_size = world_size
-        self.lanes = lanes
-        self.heap_size = heap_size
+@dataclass(frozen=True)
+class ShmemGroupConfig:
+    rank: int
+    world_size: int
+    lanes: int
+    heap_size: int
 
 
 _config: Optional[UdmaConfig] = None
 _anchor: Optional[torch.Tensor] = None
-_qmma_config: Optional[QmmaConfig] = None
-_qmma_anchor: Optional[torch.Tensor] = None
+_shmem_config: Optional[ShmemGroupConfig] = None
+_shmem_anchor: Optional[torch.Tensor] = None
 _group_ref = None
 _lock = threading.RLock()
 _leases = 0
@@ -240,26 +237,39 @@ def udma_group(**kwargs) -> Iterator[UdmaConfig]:
                 destroy_udma_group()
 
 
-# 决定"控制面"张量(用来广播 unique ID 和状态标志)放在哪个设备上:
-#   HCCL 进程组:用 NPU(广播走 NPU 之间的 HCCL 通信);
-#   Gloo 进程组:用 CPU(Gloo 是 CPU 上的通信后端)。
-def _qmma_control_device(group, default_device):
-    backend = str(torch.distributed.get_backend(group)).lower()
-    if backend == "hccl":
-        return default_device
-    if backend == "gloo":
-        return "cpu"
-    raise ValueError(f"QMMA group bootstrap supports HCCL or Gloo, got {backend}")
+def _shmem_group_rank_and_size(group, rank, world_size, init_method):
+    if any(value is not None for value in (rank, world_size, init_method)):
+        raise ValueError("group cannot be combined with rank, world_size or init_method")
+    dist = torch.distributed
+    if not dist.is_initialized():
+        raise RuntimeError("initialize torch.distributed before using group")
+    rank = dist.get_rank(group)
+    if rank < 0:
+        raise ValueError("this process is not a member of group")
+    return rank, dist.get_world_size(group)
 
 
-def _require_qmma_native_core():
-    """Load the component module before looking up its registered operators."""
-    core = require_native("EP_GMM_FUSED")
-    importlib.import_module(f"{__package__}._C")
-    return core
+def _broadcast_shmem_unique_id(group, root, rank, device, uid_size, create_id, *, dtype=torch.uint8):
+    """Broadcast status before UID bytes so every member observes a root failure."""
+    dist = torch.distributed
+    uid = torch.empty(uid_size, dtype=dtype, device=device)
+    status = torch.ones(1, dtype=dtype, device=device)
+    root_error = None
+    if rank == 0:
+        try:
+            uid.copy_(torch.tensor(create_id(), dtype=dtype, device=device))
+        except Exception as error:
+            root_error = error
+            status.zero_()
+    # broadcast expects the global source rank even for a subgroup.
+    dist.broadcast(status, src=root, group=group)
+    if not status.item():
+        raise RuntimeError("EP root failed to create SHMEM unique ID") from root_error
+    dist.broadcast(uid, src=root, group=group)
+    return uid.cpu().tolist()
 
 
-def init_qmma_group(
+def init_shmem_group(
     *,
     group=None,
     rank: Optional[int] = None,
@@ -268,126 +278,71 @@ def init_qmma_group(
     init_method: Optional[str] = None,
     lanes: int = 1,
     heap_size: int = 1 << 30,
-) -> QmmaConfig:
-    """初始化 QMMA 的通信域。这是集合操作,所有 rank 都要按相同的顺序调用。
+) -> ShmemGroupConfig:
+    """在 Ascend950 上集体创建可供算子复用的 SHMEM 通信域。
 
-    两种握手方式(二选一):
-      1. 传 group(推荐):借用一个已初始化的 torch.distributed 进程组(HCCL 或 Gloo)。
-         rank 0 生成 SHMEM unique ID("入场暗号"),通过 broadcast 广播给所有 rank,
-         大家用同一个暗号加入同一个通信域。此时 rank / world_size 自动从 group 读取。
-      2. 不传 group:手动给出 rank、world_size 和 init_method("ip:port" 形式的握手地址)。
-         rank 0 在这个地址上监听,其他 rank 连上来交换握手信息。
+    传入已初始化的 HCCL 或 Gloo 进程组时，从组中取 rank 和 world_size，
+    并由组内 rank 0 广播 SHMEM unique ID。没有进程组时，显式传入 rank、
+    world_size 和形如 "ip:port" 的 init_method。local_rank 默认取当前 NPU
+    （进程组模式）或 rank（地址模式），跨机时可显式指定本机设备号。
 
-    参数:
-        group:        torch.distributed 的进程组;不能与 rank / world_size / init_method 同时给。
-        rank:         本 rank 在通信域里的编号(不传 group 时必填)。
-        world_size:   通信域的 rank 总数,范围 2~32(不传 group 时必填)。
-        local_rank:   本进程使用的 NPU 编号;默认取当前已绑定的 NPU(group 模式)或 rank。
-        init_method:  "ip:port" 握手地址(不传 group 时必填)。
-        lanes:        每对 rank 之间的队列对(QP)个数,范围 1~4。
-        heap_size:    对称堆大小(字节),默认 1 GiB。必须不小于算子形状所需的对称内存;
-                      测试框架用 qmma_cases.required_symmetric_bytes 按形状计算。
-
-    返回:
-        QmmaConfig:初始化后的配置(rank / world_size / lanes / heap_size)。
+    单机使用 UDMA，跨机同时使用 UDMA 和 RoCE。每节点 rank 数由编译时的
+    CATCCOS_HIERARCHICAL_GROUP_SIZE 决定，rank 按节点连续排列，最多双机 32 rank。lanes 为每对
+    rank 的 QP 数，范围为 1 到 4。heap_size 按各算子的对称内存总需求设置（字节）。
+    每个进程持有一个通信域。所有 rank 按相同顺序初始化、调用算子并执行 destroy_shmem_group()。
     """
-    global _qmma_anchor, _qmma_config
-    if _qmma_config is not None:
-        raise RuntimeError("QMMA group is already initialized")
-    if lanes < 1 or lanes > 4:
-        raise ValueError("lanes must be in [1, 4]")
-    if heap_size <= 0:
-        raise ValueError("heap_size must be positive")
-
     import torch_npu
 
-    if group is not None:
-        if any(value is not None for value in (rank, world_size, init_method)):
-            raise ValueError("group cannot be combined with rank, world_size or init_method")
-        dist = torch.distributed
-        if not dist.is_initialized():
-            raise RuntimeError("initialize torch.distributed before using group")
-        rank = dist.get_rank(group)
-        world_size = dist.get_world_size(group)
-        local_rank = torch_npu.npu.current_device() if local_rank is None else local_rank
-        device = f"npu:{local_rank}"
-        if init_method is None:
+    global _shmem_anchor, _shmem_config
+    with _lock:
+        if _shmem_config is not None:
+            raise RuntimeError("SHMEM group is already initialized")
+        if group is not None:
+            rank, world_size = _shmem_group_rank_and_size(group, rank, world_size, init_method)
+            local_rank = torch_npu.npu.current_device() if local_rank is None else local_rank
             init_method = ""
-    else:
-        if rank is None or world_size is None:
-            raise ValueError("rank and world_size are required without a process group")
-        if local_rank is None:
-            local_rank = rank
+        else:
+            if rank is None or world_size is None or init_method is None:
+                raise ValueError("rank, world_size and init_method are required without a process group")
+            local_rank = rank if local_rank is None else local_rank
 
-    if not 0 <= rank < world_size <= 32 or world_size < 2:
-        raise ValueError("QMMA requires 0 <= rank < world_size and 2 <= world_size <= 32")
-    if local_rank < 0:
-        raise ValueError("local_rank must be non-negative")
-    if init_method is None:
-        raise ValueError("init_method is required without a distributed process group")
-    torch_npu.npu.set_device(local_rank)
-    anchor = torch.empty(0, dtype=torch.uint8, device=f"npu:{local_rank}")
-
-    core = _require_qmma_native_core()
-    native = torch.ops.deep_ep_ep_gmm_fused
-    if group is not None:
-        # ---- 用进程组广播 unique ID ----
-        control_device = _qmma_control_device(group, f"npu:{local_rank}")
-        uid_size = native._qmma_unique_id_size()
-        members = tuple(torch.distributed.get_process_group_ranks(group))
-        root = members[0]
-        uid = torch.empty(uid_size, dtype=torch.int32, device=control_device)
-        status = torch.ones(1, dtype=torch.int32, device=control_device)
-        if rank == 0:
-            try:
-                uid.copy_(torch.tensor(native._qmma_unique_id(), dtype=torch.int32, device=control_device))
-            except Exception:
-                status.zero_()
-        # 先广播状态,再广播暗号:这样 root 失败时所有 rank 都能一起报错,而不是各自挂起等待。
-        torch.distributed.broadcast(status, src=root, group=group)
-        if not bool(status.item()):
-            raise RuntimeError("QMMA root failed to create the SHMEM unique ID")
-        torch.distributed.broadcast(uid, src=root, group=group)
-        unique_id = uid.cpu().tolist()
+        torch_npu.npu.set_device(local_rank)
+        device = f"npu:{local_rank}"
         anchor = torch.empty(0, dtype=torch.uint8, device=device)
-    else:
-        # 手动模式不用 unique ID,由 C++ 按 "ip:port" 握手。
-        unique_id = []
-    if len(init_method.encode("utf-8")) >= 256:
-        raise ValueError("init_method is too long")
-    if core.runtime_busy():
-        raise RuntimeError("A SHMEM runtime already exists in this process")
-    torch_npu.npu.synchronize()
-    try:
-        # 调用 C++ 的 _initialize_qmma(对应 QmmaRuntime::Initialize),真正建立通信域。
-        native._initialize_qmma(anchor, rank, world_size, lanes, heap_size, init_method, unique_id)
-    except Exception:
-        try:
-            native._poison_qmma()
-        except Exception:
-            pass
-        raise
-    # 记住锚点和配置,供之后的算子调用和 destroy 使用。
-    _qmma_anchor = anchor
-    _qmma_config = QmmaConfig(rank, world_size, lanes, heap_size)
-    return _qmma_config
+        core = require_native("EP_GMM_FUSED")
+        importlib.import_module(f"{__package__}._C")
+        uid = []
+        if group is not None:
+            control_device = _control_device(group, device)
+            root = torch.distributed.get_process_group_ranks(group)[0]
+            uid = _broadcast_shmem_unique_id(
+                group, root, rank, control_device, core.udma_unique_id_size(), core.udma_unique_id, dtype=torch.int32
+            )
+        if core.runtime_busy():
+            raise RuntimeError("A SHMEM runtime already exists in this process")
+
+        config = ShmemGroupConfig(rank, world_size, lanes, heap_size)
+        torch_npu.npu.synchronize()
+        torch.ops.deep_ep_ep_gmm_fused._initialize_shmem_group(
+            anchor, rank, world_size, lanes, heap_size, init_method, uid
+        )
+        _shmem_anchor, _shmem_config = anchor, config
+        return config
 
 
-def destroy_qmma_group() -> None:
-    """
-    中文说明:销毁 QMMA 通信域。这是集合操作,所有 rank 都要调用。对应 C++ 的 QmmaRuntime::Destroy:
-    先等算子用过的流跑完,做一次全体 barrier,再释放对称内存并结束 SHMEM 运行时。
-    """
-    global _qmma_anchor, _qmma_config
-    if _qmma_config is None:
-        return
-    importlib.import_module(f"{__package__}._C")
-    torch.ops.deep_ep_ep_gmm_fused._destroy_qmma(_qmma_anchor)
-    _qmma_anchor = None
-    _qmma_config = None
+def destroy_shmem_group() -> None:
+    """等待已登记算子的任务完成，再集体释放其对称内存并销毁通信域。"""
+    global _shmem_anchor, _shmem_config
+    with _lock:
+        if _shmem_config is not None:
+            torch.ops.deep_ep_ep_gmm_fused._destroy_shmem_group(_shmem_anchor)
+            _shmem_anchor = None
+            _shmem_config = None
 
 
-def _get_qmma_config() -> QmmaConfig:
-    if _qmma_config is None:
-        raise RuntimeError("QMMA is not initialized; call init_qmma_group() first")
-    return _qmma_config
+def get_shmem_config() -> ShmemGroupConfig:
+    """Return the configuration of the process-local SHMEM group."""
+    config = _shmem_config
+    if config is None:
+        raise RuntimeError("SHMEM group is not initialized; call init_shmem_group() first")
+    return config

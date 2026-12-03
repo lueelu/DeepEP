@@ -3,7 +3,7 @@
 # 每台机器内的 rank 数(= 一个 UDMA 域内连续的 rank 个数),默认 16。
 # "CACHE STRING" 表示它是 CMake 缓存变量:用户可以用 -DCATCCOS_HIERARCHICAL_GROUP_SIZE=8 覆盖,
 # 并且设置会被 CMake 记住,下次重新配置不用再输入。
-# 它最终变成 quant_matmul_alltoall.cpp 里的常量 kRanksPerNode,以及配置头文件里的 GROUP_SIZE。
+# 它最终变成 shmem_group.cpp 里的常量 kRanksPerNode,以及配置头文件里的 GROUP_SIZE。
 set(CATCCOS_HIERARCHICAL_GROUP_SIZE 16 CACHE STRING "Consecutive ranks per UDMA domain")
 # 校验:必须是 1~32 之间的正整数。正则 ^[1-9][0-9]*$ 排除了 0、负号、前导 0 和非数字;
 # 不满足就直接报错终止配置。

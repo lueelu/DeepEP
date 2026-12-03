@@ -8,7 +8,7 @@ from typing import Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 
-from .runtime import _get_qmma_config, get_udma_config
+from .runtime import get_shmem_config, get_udma_config
 from ._tiling import TILING_FIELDS, validate_tiling
 
 
@@ -369,39 +369,6 @@ all_to_allv_grouped_matmul = alltoallv_gmm
 grouped_matmul_all_to_allv = gmm_alltoallv
 
 
-# 从 a、b 的张量形状推出逻辑问题尺寸 (m, n, k),并做最基本的形状检查。
-def _qmma_problem_shape(a: torch.Tensor, b: torch.Tensor, format: int) -> tuple[int, int, int]:
-    if a.dim() != 2 or b.dim() != 2:
-        raise ValueError("a and b must be two-dimensional")
-    if format == 1:
-        if a.shape[1] == 0 or b.shape[1] == 0:
-            raise ValueError("packed MXFP4 tensors must have a non-empty packed width")
-        m, k, n = int(a.shape[0]), int(a.shape[1]) * 2, int(b.shape[1]) * 2
-    else:
-        m, k, n = int(a.shape[0]), int(a.shape[1]), int(b.shape[1])
-    if int(b.shape[0]) != k:
-        raise ValueError("b's first dimension must equal k")
-    return m, n, k
-
-
-# 检查一个量化缩放系数张量(scale)。要求:
-#   必须存在;形状必须等于 expected_shape;必须与输入在同一块 NPU 上;内存连续;每个元素占 1 字节
-#   (MX 的缩放系数是 E8M0 格式,只有 8 位指数,所以用 1 字节的整数类型存储即可)。
-def _qmma_check_scale(
-    scale: Optional[torch.Tensor], name: str, expected_shape: tuple[int, ...], device: torch.device
-) -> None:
-    if scale is None:
-        raise ValueError(f"{name} is required for MX inputs")
-    if tuple(scale.shape) != expected_shape:
-        raise ValueError(f"{name} must have shape {expected_shape}, got {tuple(scale.shape)}")
-    if scale.device != device:
-        raise ValueError(f"{name} and the inputs must be on the same NPU")
-    if not scale.is_contiguous():
-        raise ValueError(f"{name} must be contiguous")
-    if scale.element_size() != 1:
-        raise ValueError(f"{name} must use one-byte E8M0-compatible physical storage")
-
-
 def quant_matmul_alltoall(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -435,60 +402,14 @@ def quant_matmul_alltoall(
         torch.Tensor,形状 [world_size*m, n/world_size],dtype 为 torch.bfloat16。传了 out 时返回的就是 out 本身。
 
     注意:
-        - 调用前必须已在所有 rank 上执行 init_qmma_group();ep_size 取的是初始化时的 world_size。
+        - 调用前必须已在所有 rank 上执行 init_shmem_group()，ep_size 取初始化时的 world_size。
         - 这是集合通信操作:所有 rank 必须以相同的参数、相同的顺序调用。
+        - 算子排入当前 NPU stream 后返回。跨 stream 传递输入或输出时，调用方负责建立流依赖。
         - k 必须是 32 的倍数;n 必须能被 world_size 整除,且 n/world_size 必须是 256 的倍数(BF16 为 128 的倍数)。
-        - init_qmma_group() 时的 heap_size 必须不小于本次形状需要的对称内存,否则会报 "shape exceeds heap_size"。
+        - init_shmem_group() 时的 heap_size 须覆盖算子所需的对称内存，否则会报 "shape exceeds heap_size"。
     """
-    if format not in (0, 1, 2):
-        raise ValueError("format must be 0 (MXFP8), 1 (MXFP4), or 2 (BF16)")
-    if comm_interval < 0:
-        raise ValueError("comm_interval must be non-negative")
-    if not a.is_contiguous() or not b.is_contiguous():
-        raise ValueError("a and b must be contiguous")
-    if a.device != b.device:
-        raise ValueError("a and b must be on the same NPU")
-
-    # ---- 取出 init_qmma_group 时保存的通信域配置(rank / world_size / lanes / heap_size)----
-    config = _get_qmma_config()
-    if lanes is not None and lanes != config.lanes:
-        raise ValueError(f"lanes={lanes} differs from the initialized lanes={config.lanes}")
-
-    # ---- 推导逻辑形状,并检查对齐 ----
-    m, n, k = _qmma_problem_shape(a, b, format)
-    ep_size = config.world_size
-    if k <= 0 or k % 32:
-        raise ValueError("k must be positive and divisible by 32")
-    if n <= 0 or n % ep_size:
-        raise ValueError("n must be positive and divisible by ep_size")
-    q = n // ep_size
-    tile_n = 128 if format == 2 else 256
-    if q % tile_n:
-        raise ValueError(f"n/ep_size must be divisible by {tile_n}")
-
-    # ---- 按格式检查 dtype 和缩放系数 ----
-    if format == 2:
-        if a.dtype != torch.bfloat16 or b.dtype != torch.bfloat16:
-            raise ValueError("BF16 format requires BF16 a and b")
-        if a_scale is not None or b_scale is not None:
-            raise ValueError("BF16 format does not take MX scales")
-    else:
-        if a.element_size() != 1 or b.element_size() != 1:
-            raise ValueError("MXFP8 and packed MXFP4 inputs must use one-byte physical storage")
-        padded_groups = ((k + 31) // 32 + 1) // 2 * 2
-        _qmma_check_scale(a_scale, "a_scale", (m, padded_groups), a.device)
-        _qmma_check_scale(b_scale, "b_scale", (padded_groups // 2, n, 2), a.device)
-
-    # ---- 调用 C++ 算子 ----
-    expected_shape = (ep_size * m, q)
+    ep_size = get_shmem_config().world_size
+    native = torch.ops.deep_ep_ep_gmm_fused
     if out is None:
-        return torch.ops.deep_ep_ep_gmm_fused.quant_matmul_alltoall(
-            a, b, a_scale, b_scale, format, comm_interval, ep_size
-        )
-    if tuple(out.shape) != expected_shape:
-        raise ValueError(f"out must have shape {expected_shape}, got {tuple(out.shape)}")
-    if out.dtype != torch.bfloat16 or out.device != a.device or not out.is_contiguous():
-        raise ValueError("out must be contiguous BF16 on the same NPU as the inputs")
-    return torch.ops.deep_ep_ep_gmm_fused.quant_matmul_alltoall_out(
-        a, b, a_scale, b_scale, format, comm_interval, ep_size, out
-    )
+        return native.quant_matmul_alltoall(a, b, a_scale, b_scale, format, comm_interval, ep_size, lanes)
+    return native.quant_matmul_alltoall_out(a, b, a_scale, b_scale, format, comm_interval, ep_size, out, lanes)
