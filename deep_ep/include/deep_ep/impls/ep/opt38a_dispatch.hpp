@@ -468,7 +468,7 @@ __simd_vf__ inline void HistogramAccumulate(__ubuf__ int32_t* data, __ubuf__ uin
     vector_bool mask_b16 = asc_create_mask_b16(PAT_ALL);
     vector_int32_t value_vec;
     vector_uint16_t count_vec;
-    asc_duplicate_scalar(count_vec, static_cast<uint16_t>(0), mask_b16);
+    asc_duplicate_scalar(count_vec, static_cast<uint16_t>(0));
     uint32_t remaining = static_cast<uint32_t>(num_i32_elems);
     for (int elem_offset = 0; elem_offset < num_i32_elems; elem_offset += kIdsPerVector) {
         uint32_t active_bytes = remaining * static_cast<uint32_t>(sizeof(int32_t));
@@ -499,11 +499,11 @@ __simd_vf__ inline void UnpackCounts12(__ubuf__ uint16_t* acc, __ubuf__ uint32_t
     asc_gather(gathered, reinterpret_cast<__ubuf__ uint32_t*>(acc),
                (vector_uint32_t&)index, all);
     vector_uint32_t mask16, low, high;
-    asc_duplicate_scalar(mask16, 0xFFFFU, all);
+    asc_duplicate_scalar(mask16, 0xFFFFU);
     asc_and(low, gathered, mask16, all);
     asc_shiftright_scalar(high, gathered, 16, all);
     vector_int32_t one, parity;
-    asc_duplicate_scalar(one, int32_t(1), all);
+    asc_duplicate_scalar(one, int32_t(1));
     asc_and(parity, lane, one, all);
     vector_bool even = asc_eq_scalar(parity, 0, all);
     vector_uint32_t counts;
@@ -523,19 +523,29 @@ __simd_vf__ inline void UnpackCounts12(__ubuf__ uint16_t* acc, __ubuf__ uint32_t
         const uint32_t d = distances[di];
         asc_add_scalar(shiftIndex, lane, -int32_t(d), all);
         asc_max_scalar(shiftIndex, shiftIndex, 0, all);
-        asc_storealign(scanTemp, inclusive, all);
-        asc_gather(shifted, scanTemp, (vector_uint32_t&)shiftIndex, all);
+        asc_gather(shifted, inclusive, (vector_uint32_t&)shiftIndex);
         asc_ge_scalar(active, lane, int32_t(d), all);
         asc_add(added, inclusive, shifted, all);
         asc_select(inclusive, added, inclusive, active);
     }
     vector_uint32_t exclusive;
     asc_sub(exclusive, inclusive, counts, all);
-    asc_storealign(packed, exclusive, mask12);
     vector_uint32_t total;
     asc_reduce_sum(total, counts, mask12);
-    uint32_t oneWord = 1U;
-    asc_storealign(packed + 12U, total, asc_update_mask_b32(oneWord));
+    vector_uint32_t zeroIndex;
+    asc_duplicate_scalar(zeroIndex, uint32_t(0));
+    vector_uint32_t totalBroadcast;
+    asc_gather(totalBroadcast, total, (vector_uint32_t&)zeroIndex);
+    vector_int32_t laneTwelve;
+    asc_duplicate_scalar(laneTwelve, int32_t(12));
+    vector_bool isLane12;
+    asc_eq_scalar(isLane12, lane, int32_t(12), all);
+    vector_uint32_t packedVec;
+    asc_select(packedVec, totalBroadcast, exclusive, isLane12);
+    // One aligned store from the packed base: offsets 0..11, total in lane 12.
+    uint32_t thirteen = 13U;
+    asc_storealign(packed, packedVec, asc_update_mask_b32(thirteen));
+    (void)scanTemp;
 }
 
 // Stable compact of one 64-route batch. The squeezed routes stay in original
@@ -558,8 +568,8 @@ __simd_vf__ inline void CompactBatch(__ubuf__ int32_t* ids, uint32_t batch, uint
     asc_storealign(reinterpret_cast<__ubuf__ int32_t*>(selected + batch * 64U), squeezed, all);
 
     vector_uint32_t ones, zero;
-    asc_duplicate_scalar(ones, uint32_t(1), all);
-    asc_duplicate_scalar(zero, uint32_t(0), all);
+    asc_duplicate_scalar(ones, uint32_t(1));
+    asc_duplicate_scalar(zero, uint32_t(0));
     vector_uint32_t selectedOnes;
     asc_select(selectedOnes, ones, zero, inRange);
     vector_uint32_t sum;
@@ -590,29 +600,36 @@ __simd_vf__ inline void GroupQuery(__ubuf__ uint16_t* histLow, __ubuf__ uint16_t
 {
     const auto all = asc_create_mask_b32(PAT_ALL);
     vector_int32_t one;
-    asc_duplicate_scalar(one, int32_t(1), all);
+    asc_duplicate_scalar(one, int32_t(1));
     vector_uint32_t mask16v, zeroU;
-    asc_duplicate_scalar(mask16v, uint32_t(0xFFFFU), all);
-    asc_duplicate_scalar(zeroU, uint32_t(0), all);
+    asc_duplicate_scalar(mask16v, uint32_t(0xFFFFU));
+    asc_duplicate_scalar(zeroU, uint32_t(0));
     uint32_t eight = 8U;
     const auto mask8 = asc_update_mask_b32(eight);
 
-    vector_int32_t bins;
+    vector_int32_t bins, lane = asc_arange(0);
     asc_loadalign(bins, reinterpret_cast<__ubuf__ int32_t*>(binTemp));
-    vector_bool ge1, le192, valid, high;
+    vector_bool ge1, le192, valid, laneValid, lowBin, highBin, lowMask, highMask;
     asc_ge_scalar(ge1, bins, int32_t(1), all);
     asc_le_scalar(le192, bins, int32_t(192), all);
     asc_and(valid, ge1, le192, all);
-    asc_ge_scalar(high, bins, int32_t(128), all);
-    vector_int32_t lowIndex, highIndex;
-    asc_shiftright_scalar(lowIndex, bins, 1, all);
-    asc_add_scalar(highIndex, bins, -128, all);
-    asc_shiftright_scalar(highIndex, highIndex, 1, all);
+    asc_lt_scalar(laneValid, lane, int32_t(8), all);
+    asc_and(laneValid, laneValid, valid, all);
+    asc_lt_scalar(lowBin, bins, int32_t(128), all);
+    asc_ge_scalar(highBin, bins, int32_t(128), all);
+    asc_and(lowMask, laneValid, lowBin, all);
+    asc_and(highMask, laneValid, highBin, all);
+    vector_int32_t mask127, zeroIdx, packedIndex, safeIndex;
+    asc_duplicate_scalar(mask127, int32_t(127));
+    asc_duplicate_scalar(zeroIdx, int32_t(0));
+    asc_and(packedIndex, bins, mask127, all);
+    asc_shiftright_scalar(packedIndex, packedIndex, 1, all);
+    asc_select(safeIndex, packedIndex, zeroIdx, laneValid);
     vector_uint32_t gatherLow, gatherHigh;
     asc_gather(gatherLow, reinterpret_cast<__ubuf__ uint32_t*>(histLow),
-               (vector_uint32_t&)lowIndex, all);
+               (vector_uint32_t&)safeIndex, lowMask);
     asc_gather(gatherHigh, reinterpret_cast<__ubuf__ uint32_t*>(histHigh),
-               (vector_uint32_t&)highIndex, all);
+               (vector_uint32_t&)safeIndex, highMask);
     vector_uint32_t lowLo, lowHi, highLo, highHi;
     asc_and(lowLo, gatherLow, mask16v, all);
     asc_shiftright_scalar(lowHi, gatherLow, 16, all);
@@ -622,11 +639,11 @@ __simd_vf__ inline void GroupQuery(__ubuf__ uint16_t* histLow, __ubuf__ uint16_t
     asc_and(parity, bins, one, all);
     vector_bool odd;
     asc_eq_scalar(odd, parity, int32_t(1), all);
-    vector_uint32_t lowSel, highSel, qsel, q;
+    vector_uint32_t lowSel, highSel, q;
     asc_select(lowSel, lowHi, lowLo, odd);
     asc_select(highSel, highHi, highLo, odd);
-    asc_select(qsel, highSel, lowSel, high);
-    asc_select(q, qsel, zeroU, valid);
+    asc_select(q, highSel, lowSel, highMask);
+    asc_select(q, q, zeroU, laneValid);
     asc_storealign(qTemp, q, mask8);
 }
 
@@ -691,6 +708,10 @@ __aicore__ __forceinline__ void BuildGroupQ(__ubuf__ uint32_t* ids, uint32_t sou
         gcounts[t] = count;
         firstK[t] = owner;
         GroupAdd(low, high, binTemp);
+        // GroupAdd's last read of binTemp must finish before the next scalar
+        // rewrite of the same buffer (G2 input lifetime).
+        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID1);
+        asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID1);
     }
 }
 
@@ -842,19 +863,19 @@ __simd_vf__ inline void PrefixVf(__ubuf__ uint32_t* countsAll, uint32_t source,
     const auto mask12 = asc_update_mask_b32(twelve);
     vector_int32_t lane = asc_arange(0);
     vector_int32_t fifteen, sixteen, sixtyThree;
-    asc_duplicate_scalar(fifteen, int32_t(15), all);
-    asc_duplicate_scalar(sixteen, int32_t(16), all);
-    asc_duplicate_scalar(sixtyThree, int32_t(63), all);
+    asc_duplicate_scalar(fifteen, int32_t(15));
+    asc_duplicate_scalar(sixteen, int32_t(16));
+    asc_duplicate_scalar(sixtyThree, int32_t(63));
     vector_int32_t expert;
     asc_and(expert, lane, fifteen, all);
     vector_bool valid;
     asc_lt_scalar(valid, expert, int32_t(kLocalExperts), all);
     vector_uint32_t zero;
-    asc_duplicate_scalar(zero, uint32_t(0), all);
+    asc_duplicate_scalar(zero, uint32_t(0));
 
     vector_uint32_t totalVec, beforeVec;
-    asc_duplicate_scalar(totalVec, uint32_t(0), all);
-    asc_duplicate_scalar(beforeVec, uint32_t(0), all);
+    asc_duplicate_scalar(totalVec, uint32_t(0));
+    asc_duplicate_scalar(beforeVec, uint32_t(0));
     for (uint32_t batch = 0; batch < 8U; ++batch) {
         vector_uint32_t values;
         asc_loadalign(values, countsAll + batch * 64U);
@@ -874,32 +895,30 @@ __simd_vf__ inline void PrefixVf(__ubuf__ uint32_t* countsAll, uint32_t source,
 
     vector_int32_t index;
     vector_uint32_t g16, g32, g48;
-    asc_storealign(scanTemp, totalVec, all);
     asc_add_scalar(index, lane, 16, all);
     asc_and(index, index, sixtyThree, all);
-    asc_gather(g16, scanTemp, (vector_uint32_t&)index, all);
+    asc_gather(g16, totalVec, (vector_uint32_t&)index);
     asc_add_scalar(index, lane, 32, all);
     asc_and(index, index, sixtyThree, all);
-    asc_gather(g32, scanTemp, (vector_uint32_t&)index, all);
+    asc_gather(g32, totalVec, (vector_uint32_t&)index);
     asc_add_scalar(index, lane, 48, all);
     asc_and(index, index, sixtyThree, all);
-    asc_gather(g48, scanTemp, (vector_uint32_t&)index, all);
+    asc_gather(g48, totalVec, (vector_uint32_t&)index);
     vector_uint32_t totalSum;
     asc_add(totalSum, totalVec, g16, all);
     asc_add(totalSum, totalSum, g32, all);
     asc_add(totalSum, totalSum, g48, all);
     asc_storealign(totalOut, totalSum, mask12);
 
-    asc_storealign(scanTemp, beforeVec, all);
     asc_add_scalar(index, lane, 16, all);
     asc_and(index, index, sixtyThree, all);
-    asc_gather(g16, scanTemp, (vector_uint32_t&)index, all);
+    asc_gather(g16, beforeVec, (vector_uint32_t&)index);
     asc_add_scalar(index, lane, 32, all);
     asc_and(index, index, sixtyThree, all);
-    asc_gather(g32, scanTemp, (vector_uint32_t&)index, all);
+    asc_gather(g32, beforeVec, (vector_uint32_t&)index);
     asc_add_scalar(index, lane, 48, all);
     asc_and(index, index, sixtyThree, all);
-    asc_gather(g48, scanTemp, (vector_uint32_t&)index, all);
+    asc_gather(g48, beforeVec, (vector_uint32_t&)index);
     vector_uint32_t beforeSum;
     asc_add(beforeSum, beforeVec, g16, all);
     asc_add(beforeSum, beforeSum, g32, all);
@@ -916,8 +935,7 @@ __simd_vf__ inline void PrefixVf(__ubuf__ uint32_t* countsAll, uint32_t source,
         const uint32_t d = distances[di];
         asc_add_scalar(shiftIndex, lane, -int32_t(d), all);
         asc_max_scalar(shiftIndex, shiftIndex, 0, all);
-        asc_storealign(scanTemp, inclusive, all);
-        asc_gather(shifted, scanTemp, (vector_uint32_t&)shiftIndex, all);
+        asc_gather(shifted, inclusive, (vector_uint32_t&)shiftIndex);
         asc_ge_scalar(active, lane, int32_t(d), all);
         asc_add(added, inclusive, shifted, all);
         asc_select(inclusive, added, inclusive, active);
@@ -925,6 +943,7 @@ __simd_vf__ inline void PrefixVf(__ubuf__ uint32_t* countsAll, uint32_t source,
     vector_uint32_t exclusive;
     asc_sub(exclusive, inclusive, totalSum, all);
     asc_storealign(baseOut, exclusive, mask12);
+    (void)scanTemp;
 }
 
 __aicore__ __forceinline__ void PrefixForSource(__ubuf__ uint32_t* countsAll, uint32_t source,
@@ -1232,16 +1251,16 @@ __simd_vf__ inline void SendCountsVf(__ubuf__ uint32_t* countsAll, __ubuf__ uint
     const auto all = asc_create_mask_b32(PAT_ALL);
     vector_int32_t lane = asc_arange(0);
     vector_int32_t thirtyOne, sixteen, sixtyThree;
-    asc_duplicate_scalar(thirtyOne, int32_t(31), all);
-    asc_duplicate_scalar(sixteen, int32_t(16), all);
-    asc_duplicate_scalar(sixtyThree, int32_t(63), all);
+    asc_duplicate_scalar(thirtyOne, int32_t(31));
+    asc_duplicate_scalar(sixteen, int32_t(16));
+    asc_duplicate_scalar(sixtyThree, int32_t(63));
     vector_int32_t sourceLane, expertLane, index;
     asc_and(sourceLane, lane, thirtyOne, all);
     asc_shiftright_scalar(expertLane, lane, 5, all);
     vector_uint32_t carry;
-    asc_duplicate_scalar(carry, uint32_t(0), all);
+    asc_duplicate_scalar(carry, uint32_t(0));
     vector_int32_t index63;
-    asc_duplicate_scalar(index63, int32_t(63), all);
+    asc_duplicate_scalar(index63, int32_t(63));
 
     const uint32_t distances[6] = {1U, 2U, 4U, 8U, 16U, 32U};
     for (uint32_t pair = 0; pair < 6U; ++pair) {
@@ -1260,17 +1279,16 @@ __simd_vf__ inline void SendCountsVf(__ubuf__ uint32_t* countsAll, __ubuf__ uint
             const uint32_t d = distances[di];
             asc_add_scalar(shiftIndex, lane, -int32_t(d), all);
             asc_max_scalar(shiftIndex, shiftIndex, 0, all);
-            asc_storealign(scanTemp, inclusive, all);
-            asc_gather(shifted, scanTemp, (vector_uint32_t&)shiftIndex, all);
+            asc_gather(shifted, inclusive, (vector_uint32_t&)shiftIndex);
             asc_ge_scalar(active, lane, int32_t(d), all);
             asc_add(added, inclusive, shifted, all);
             asc_select(inclusive, added, inclusive, active);
         }
         asc_add(inclusive, inclusive, carry, all);
         asc_storealign(out + pair * 64U, inclusive, all);
-        asc_storealign(scanTemp, inclusive, all);
-        asc_gather(carry, scanTemp, (vector_uint32_t&)index63, all);
+        asc_gather(carry, inclusive, (vector_uint32_t&)index63);
     }
+    (void)scanTemp;
 }
 
 __aicore__ __forceinline__ void CoreZero(const Context& c)

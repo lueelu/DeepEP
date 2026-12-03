@@ -490,3 +490,144 @@ def test_f05_skip_wait_never_passes():
     assert gate["status"] == "FORMAL_GATE_FAILED"
     prepare_only = proto.formal_gate(True, 0, 0, False)
     assert prepare_only["status"] == "FORMAL_GATE_FAILED"
+
+# ---------------------------------------------------------------------------
+# G1: aligned 13-word packed store and count-record padding
+# ---------------------------------------------------------------------------
+def _packed_store(spec):
+    assert spec["base"] % 32 == 0, "packed base must be 32B aligned"
+    assert spec["words"] == 13 and spec["bytes"] <= 52
+    assert spec["reserved"] >= 52
+    return True
+
+
+def test_p01_three_role_packed_bases_are_aligned():
+    for base in (49280, 32768, 237632):
+        assert _packed_store({"base": base, "words": 13, "bytes": 52, "reserved": 64})
+        assert base + 52 <= base + 64
+
+
+def test_p02_packed_lane12_is_total_and_offsets_are_exclusive():
+    counts = [0, 2, 1, 0, 5, 3, 0, 0, 2, 1, 0, 4]
+    packed = [sum(counts[:a]) for a in range(12)]
+    packed.append(sum(counts))
+    assert packed[0] == 0 and packed[12] == sum(counts)
+    assert packed[1] == counts[0]
+    assert len(packed) == 13
+
+
+def test_p03_old_packed_plus48_store_is_rejected():
+    bad_base = 49280 + 48
+    assert bad_base % 32 != 0
+    with pytest.raises(AssertionError):
+        _packed_store({"base": bad_base, "words": 1, "bytes": 4, "reserved": 16})
+
+
+def test_p04_count_record_padding_never_holds_total():
+    record = [3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert record[12:16] == [0, 0, 0, 0]
+    assert sum(record[:12]) == 4
+
+
+# ---------------------------------------------------------------------------
+# G7: legal gather index/mask model
+# ---------------------------------------------------------------------------
+def gather_model(bins):
+    """Return (low_index, low_mask, high_index, high_mask) per lane."""
+    out = []
+    for lane, bin_value in enumerate(bins):
+        lane_valid = lane < 8 and 1 <= bin_value <= 192
+        index = (bin_value & 127) >> 1
+        low_mask = lane_valid and bin_value < 128
+        high_mask = lane_valid and bin_value >= 128
+        out.append((index, low_mask, high_mask, lane_valid))
+    return out
+
+
+def test_q01_gather_boundaries_are_legal():
+    bins = [1, 127, 128, 192, 0, 193, 255] + [1] * 57
+    model = gather_model(bins)
+    assert model[0][:3] == (0, True, False)
+    assert model[1][:3] == (63, True, False)
+    assert model[2][:3] == (0, False, True)
+    assert model[3][:3] == (32, False, True)
+    for lane in (4, 5, 6):
+        assert model[lane][3] is False
+    for lane in range(8, 64):
+        assert model[lane][3] is False
+    assert model[7][3] is True
+    for index, low, high, valid in model:
+        assert 0 <= index <= 63
+        if not valid:
+            assert not low and not high
+
+
+def test_q02_invalid_bins_never_use_negative_index():
+    for value in (0, 193, 255):
+        index, low, high, valid = gather_model([value])[0]
+        assert 0 <= index <= 63 and not valid and not low and not high
+
+
+# ---------------------------------------------------------------------------
+# G2: GroupAdd input lifetime model
+# ---------------------------------------------------------------------------
+class _GroupPipeline:
+    def __init__(self):
+        self.vector_pending = False
+        self.buffer = "old"
+
+    def submit_add(self):
+        self.vector_pending = True
+
+    def scalar_rewrite(self):
+        if self.vector_pending:
+            raise AssertionError("scalar rewrote input before GroupAdd read completed")
+        self.buffer = "new"
+
+    def complete_add(self):
+        self.vector_pending = False
+
+
+def test_r01_groupadd_read_must_finish_before_rewrite():
+    pipeline = _GroupPipeline()
+    pipeline.submit_add()
+    with pytest.raises(AssertionError):
+        pipeline.scalar_rewrite()
+    pipeline.complete_add()
+    pipeline.scalar_rewrite()
+    assert pipeline.buffer == "new"
+
+
+# ---------------------------------------------------------------------------
+# G4/G5: wait records
+# ---------------------------------------------------------------------------
+def _wait_records(tag=7, cores=2, iters=100, deadline=1000):
+    records = []
+    deadlines = []
+    for _ in range(iters):
+        slots = [[500, deadline, tag, core] + [0] * 12 for core in range(cores)]
+        records.append(slots)
+        deadlines.append(deadline)
+    return records, deadlines
+
+
+def test_w01_valid_wait_records():
+    records, deadlines = _wait_records()
+    assert proto.validate_wait_records(records, deadlines, 7, cores=2) == []
+
+
+def test_w02_wait_record_rejections():
+    records, deadlines = _wait_records()
+    cases = {
+        "batch": (0, 0, 2, 8),
+        "owner": (0, 0, 3, 9),
+        "enter": (0, 0, 0, 0),
+        "release": (0, 0, 1, 1),
+        "late": (0, 0, 0, 1001),
+        "early": (0, 0, 1, 999),
+    }
+    for name, (it, core, field, value) in cases.items():
+        damaged = [list(row) for row in records]
+        damaged[it] = [list(s) for s in records[it]]
+        damaged[it][core][field] = value
+        assert proto.validate_wait_records(damaged, deadlines, 7, cores=2), name

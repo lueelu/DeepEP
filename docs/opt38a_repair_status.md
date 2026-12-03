@@ -60,6 +60,19 @@ device/performance status for the opt38 A / token_in_dispatch entry.
 
 Round-2 offline result: **46 passed** (`test_opt38_a_reference.py` + `test_opt38a_repair_offline.py`), including L01-L08, M01-M03, G01-G02 and F03-F05. Device JIT `dispatch_opt38a_jit` (67616 B) and `prefill_opt38a_jit` (3328 B) compile on the 950 CANN 9.2.0 container; no NPU run.
 
+## Round 3 (base d5d77d6)
+
+| Task | Resolution |
+|---|---|
+| G1 | `UnpackCounts12` now forms exclusive offsets 0..11 and broadcasts the reduced total into lane 12, then performs one aligned 13-word store from the packed base. The old `packed+48` store is gone; count-record padding stays zero. |
+| G7 | `GroupQuery` uses paired indices `(bin & 127) >> 1` in 0..63, only lanes 0..7 are valid, low/high gathers carry their own masks (`bin<128`, `bin>=128`), and invalid lanes get a safe index and zero result. |
+| G2 | Each `GroupAdd` is followed by a V→S wait so its last `binTemp` read completes before the next scalar rewrite; hist state stays in UB and every reuse is bound to vector completion. |
+| G8 | Register-source `asc_gather` is used for the 1/2/4/8 and 1/2/4/8/16/32 scans, prefix folds and send-count carries; scan scratch spills are removed. UB-source gather remains only where the source is genuinely UB (counts/packed/hist). |
+| G4/G6 | The driver now gates sample0 output+snapshot, sample0 actual consumption, sample1/2, warmup and formal separately; any non-rank0 output failure or rank0 consumption failure stops all later submits. |
+| G5 | The timing tool validates all 5600 wait-record slots, checks actual-table consumption, requires mirror/paired-dense snapshots, and feeds a real evidence set into the formal gate. Missing evidence or wait errors force `FORMAL_GATE_FAILED` with empty mean. |
+
+Round-3 offline result: **55 passed**, including P01-P04 (aligned packed store), Q01-Q02 (gather boundaries), R01 (GroupAdd lifetime), W01-W02 (wait records), F03-F05 (gate/stop/evidence). JIT `dispatch_opt38a_jit` (67680 B) and `prefill_opt38a_jit` (3328 B) compile on the 950 CANN 9.2.0 container; no NPU run.
+
 ## Explicitly not proven here
 
 - `reported_ub_bytes` on the acceptance device is expected to be 221184 B,

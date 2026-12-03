@@ -239,6 +239,35 @@ def formal_gate(prepared: bool, waits: int, dispatches: int, outputs_all: bool,
     return {"status": "PASSED", "detail": ""}
 
 
+def validate_wait_records(records, deadlines, tag: int, cores: int = 56) -> list[str]:
+    """Validate int64[100][cores][16] records: the four leading words are
+    enter, release, batch and core; every core must enter before its deadline
+    and release at or after it."""
+    errors = []
+    if len(records) != len(deadlines):
+        return ["deadline/record count mismatch"]
+    for iteration, slots in enumerate(records):
+        if len(slots) != cores:
+            errors.append(f"iteration {iteration}: core count {len(slots)}")
+            continue
+        deadline = deadlines[iteration]
+        for core, slot in enumerate(slots):
+            enter, release, batch, owner = int(slot[0]), int(slot[1]), int(slot[2]), int(slot[3])
+            if batch != tag:
+                errors.append(f"{iteration}/{core}: batch {batch} != {tag}")
+            if owner != core:
+                errors.append(f"{iteration}/{core}: owner {owner}")
+            if enter <= 0:
+                errors.append(f"{iteration}/{core}: enter {enter} <= 0")
+            if release < enter:
+                errors.append(f"{iteration}/{core}: release {release} < enter {enter}")
+            if enter >= deadline:
+                errors.append(f"{iteration}/{core}: late enter {enter} >= {deadline}")
+            if release < deadline:
+                errors.append(f"{iteration}/{core}: early release {release} < {deadline}")
+    return errors
+
+
 def stop_exchange(ok_by_rank: dict[int, bool]) -> dict:
     """All-rank stop handshake: any stop makes every rank stop; none is pass."""
     stopped = [rank for rank, ok in ok_by_rank.items() if not ok]

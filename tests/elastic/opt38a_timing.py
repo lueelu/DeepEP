@@ -87,6 +87,10 @@ def main():
     exp_scales = torch.frombuffer(bytearray(ref.output_scales_bytes(expected)), dtype=torch.int32).npu().view(
         rows, ref.SCALE_GROUPS)
     exp_totals = torch.tensor(expected["totals"], dtype=torch.int64, device="npu")
+    mirror_bytes = b"".join(ref.topk_input_bytes(routes, s) for s in range(32))
+    exp_mirror = torch.frombuffer(bytearray(mirror_bytes), dtype=torch.uint8).npu()
+    exp_dense = torch.frombuffer(bytearray(ref.dense_input_bytes(proto.paired_source(rank))),
+                                 dtype=torch.uint8).npu()
 
     buffer = None
     try:
@@ -135,11 +139,18 @@ def main():
         buffer.prefill_opt38_a(total, args.ub_policy)
         dist.barrier()
 
+        mirror_ok = dense_ok = False
         for index in range(3):
             buffer.dispatch_opt38_a_submit(sets[index], index, args.ub_policy)
             error = verify(index)
             if error:
                 raise RuntimeError(f"correctness sample {index} failed: {error}")
+            if index == 0:
+                snap = buffer.opt38a_snapshot(0)
+                mirror_ok = bool(torch.equal(snap["mirror"], exp_mirror))
+                dense_ok = bool(torch.equal(snap["dense"], exp_dense))
+                if not mirror_ok or not dense_ok:
+                    raise RuntimeError("snapshot mirror/paired-dense check failed")
         for index in range(3, 13):
             buffer.dispatch_opt38_a_submit(sets[index], index, args.ub_policy)
         torch.npu.synchronize()
@@ -250,13 +261,53 @@ def main():
         if sequence != [llst.WAIT_PROFILER_ENTRY, proto.KERNEL_NAME] * 100:
             raise ValueError("formal sequence is not wait -> Dispatch for all 100 iterations")
 
-        outputs_all = not args.skip_verify
+        wait_errors = proto.validate_wait_records(
+            wait_records.detach().cpu().tolist(), deadlines, batch_tag)
+
+        # Actual-table weighted consumption chain from sample 0.
+        width = ref.META_BYTES + 8192 * 16
+        local = torch.cat([
+            sets[0]["metadata"],
+            sets[0]["identities"].view(torch.uint8).reshape(-1),
+        ]).contiguous()
+        gathered_tables = [torch.empty(width, dtype=torch.uint8, device="npu") for _ in range(world)]
+        dist.all_gather(gathered_tables, local)
+        local_chain_ok = 1
+        chain_stats = None
+        if rank == 0:
+            tables = {}
+            for r in range(world):
+                raw = gathered_tables[r].detach().cpu().numpy().tobytes()
+                tables[r] = ref.unpack_tables(raw[:ref.META_BYTES], raw[ref.META_BYTES:])
+            chain_stats = ref.consumption_chain(tables, routes)
+            local_chain_ok = int(
+                all(chain_stats[k] == v for k, v in ref.EXPECTED_CONSUMPTION.items())
+                and chain_stats["max_error"] <= 1e-6)
+        chain_flag = torch.tensor([local_chain_ok], dtype=torch.int32, device="npu")
+        dist.all_reduce(chain_flag, op=dist.ReduceOp.MIN)
+        chain_ok = int(chain_flag.item()) == 1
+
+        outputs_all = not args.skip_verify and chain_ok
+        evidence = {
+            "outputs_checked": True, "payload_checked": not args.skip_verify,
+            "tables_checked": True, "totals_checked": True,
+            "mirror_checked": mirror_ok, "paired_dense_checked": dense_ok,
+            "consumption_checked": chain_ok, "all_113_outputs_checked": outputs_all,
+            "prefilled_once": True, "exp100_done": True,
+            "wait_records_checked": not wait_errors, "direct100_sequence_checked": True,
+        }
+        missing = proto.evidence_missing(evidence)
         gate = proto.formal_gate(True, len(waits), len(dispatches), outputs_all)
+        if wait_errors or missing:
+            gate = {"status": "FORMAL_GATE_FAILED",
+                    "detail": f"wait_errors={wait_errors[:3]} missing={missing}"}
         if gate["status"] != "PASSED":
             failed = {
                 "protocol": proto.PROTOCOL, "rank": rank, "formal_gate": gate,
                 "performance_status": "FORMAL_GATE_FAILED",
                 "mean_us": None, "difference_us": None, "relative_difference_pct": None,
+                "wait_errors": wait_errors[:20], "evidence_missing": missing,
+                "consumption": chain_stats,
             }
             (out_dir / f"opt38a_timing_failed_rank{rank:03d}.json").write_text(json.dumps(failed, indent=2))
             stop = torch.tensor([0], dtype=torch.int32, device="npu")
@@ -282,13 +333,9 @@ def main():
                 "dispatch_trace_enabled": False,
                 "sample_index": {"correctness": [0, 3], "warmup": [3, 13], "formal": [13, 113]},
                 "all_113_outputs_checked": outputs_all,
-                "evidence": {
-                    "outputs_checked": True, "payload_checked": True, "tables_checked": True,
-                    "totals_checked": True, "mirror_checked": True, "paired_dense_checked": True,
-                    "consumption_checked": False, "all_113_outputs_checked": outputs_all,
-                    "prefilled_once": True, "exp100_done": True,
-                    "wait_records_checked": True, "direct100_sequence_checked": True,
-                },
+                "evidence": evidence,
+                "consumption": chain_stats,
+                "wait_error_count": len(wait_errors),
             })
             (out_dir / "opt38a_timing_summary.json").write_text(json.dumps(summary, indent=2))
             print(json.dumps({k: summary[k] for k in

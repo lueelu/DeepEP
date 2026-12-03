@@ -171,45 +171,59 @@ def main():
         buffer.prefill_opt38_a(total, args.ub_policy)
         dist.barrier()
 
-        failures = []
         correctness_end = args.correctness
         warmup_end = args.correctness + args.warmup
-        for index in range(correctness_end):
-            buffer.dispatch_opt38_a_submit(sets[index], index, args.ub_policy, synchronize=False)
+
+        def write_failure(phase, sample, detail):
+            payload = {"rank": rank, "phase": phase, "sample": sample, "detail": detail,
+                       "device_status": "FAILED", "performance_status": "NOT_RUN",
+                       "mean_us": None, "difference_us": None, "relative_difference_pct": None}
+            (out_dir / f"opt38a_failure_rank{rank:03d}.json").write_text(json.dumps(payload, indent=2))
+
+        def gate(errors, phase, sample):
+            local_ok = 0 if errors else 1
+            flag = torch.tensor([local_ok], dtype=torch.int32, device="npu")
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+            if int(flag.item()) == 0:
+                if errors:
+                    write_failure(phase, sample, errors)
+                if rank == 0:
+                    print(json.dumps({"status": "STOPPED", "phase": phase,
+                                      "sample": sample, "errors": errors}), flush=True)
+                raise SystemExit(5)
+
+        def guarded(phase, sample, action):
+            try:
+                return action()
+            except SystemExit:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                write_failure(phase, sample, [f"{type(exc).__name__}: {exc}"])
+                try:
+                    stop = torch.tensor([0], dtype=torch.int32, device="npu")
+                    dist.all_reduce(stop, op=dist.ReduceOp.MIN)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+
+        # sample0: submit -> complete -> full output/snapshot check -> all ranks.
+        def sample0():
+            buffer.dispatch_opt38_a_submit(sets[0], 0, args.ub_policy, synchronize=False)
             torch.npu.synchronize()
-            errors = verify(index)
-            if index == 0:
-                snap = buffer.opt38a_snapshot(0)
-                if not torch.equal(snap["mirror"], exp_mirror):
-                    errors.append("mirror")
-                if not torch.equal(snap["dense"], exp_dense):
-                    errors.append("paired_dense")
-            if errors:
-                failures.append({"index": index, "errors": errors})
-        for index in range(correctness_end, warmup_end):
-            buffer.dispatch_opt38_a_submit(sets[index], index, args.ub_policy, synchronize=False)
-        torch.npu.synchronize()
-        for index in range(correctness_end, warmup_end):
-            errors = verify(index)
-            if errors:
-                failures.append({"index": index, "errors": errors})
-        for index in range(warmup_end, total):
-            buffer.dispatch_opt38_a_submit(sets[index], index, args.ub_policy, synchronize=False)
-        torch.npu.synchronize()
-        for index in range(warmup_end, total):
-            errors = verify(index)
-            if errors:
-                failures.append({"index": index, "errors": errors})
+            errors = verify(0)
+            snap = buffer.opt38a_snapshot(0)
+            if not torch.equal(snap["mirror"], exp_mirror):
+                errors.append("mirror")
+            if not torch.equal(snap["dense"], exp_dense):
+                errors.append("paired_dense")
+            gate(errors, "sample0", 0)
+        guarded("sample0", 0, sample0)
 
-        output_flag = torch.tensor([0 if failures else 1], dtype=torch.int32, device="npu")
-        dist.all_reduce(output_flag, op=dist.ReduceOp.MIN)
-        outputs_ok = int(output_flag.item()) == 1
-
+        # sample0 actual-table consumption must gate sample1 and later phases.
         chain_stats = None
         chain_ok = True
         if not args.no_consumption:
             width = ref.META_BYTES + 8192 * 16
-            # Gather the device's actual six tables and identities, never golden.
             local = torch.cat([
                 sets[0]["metadata"],
                 sets[0]["identities"].view(torch.uint8).reshape(-1),
@@ -230,16 +244,44 @@ def main():
             chain_flag = torch.tensor([local_chain_ok], dtype=torch.int32, device="npu")
             dist.all_reduce(chain_flag, op=dist.ReduceOp.MIN)
             chain_ok = int(chain_flag.item()) == 1
+            gate([] if chain_ok else ["consumption"], "sample0-consumption", 0)
             dist.barrier()
 
+        # sample1, sample2: each completes and gates the next one.
+        for index in range(1, correctness_end):
+            def one(index=index):
+                buffer.dispatch_opt38_a_submit(sets[index], index, args.ub_policy, synchronize=False)
+                torch.npu.synchronize()
+                gate(verify(index), "correctness", index)
+            guarded("correctness", index, one)
+
+        # warmup 3..12: submit ten, complete once, verify each before any timing.
+        def warmup():
+            for index in range(correctness_end, warmup_end):
+                buffer.dispatch_opt38_a_submit(sets[index], index, args.ub_policy, synchronize=False)
+            torch.npu.synchronize()
+            errors = []
+            for index in range(correctness_end, warmup_end):
+                errors.extend(f"{index}:{item}" for item in verify(index))
+            gate(errors, "warmup", -1)
+        guarded("warmup", -1, warmup)
+
+        # formal 13..112: async submits, one completion, then every output/tables check.
+        def formal():
+            for index in range(warmup_end, total):
+                buffer.dispatch_opt38_a_submit(sets[index], index, args.ub_policy, synchronize=False)
+            torch.npu.synchronize()
+            errors = []
+            for index in range(warmup_end, total):
+                errors.extend(f"{index}:{item}" for item in verify(index))
+            gate(errors, "formal", -1)
+        guarded("formal", -1, formal)
+
+        outputs_ok = True
         state = proto.error_state(outputs_ok, chain_ok)
-        if not outputs_ok:
-            raise RuntimeError(f"rank {rank} opt38 A output failures: {failures[:3]}")
-        if not chain_ok:
-            raise RuntimeError("opt38 A actual-table consumption chain failed")
 
         payload_checked = not args.skip_payload
-        all_113 = payload_checked and total == 113 and not failures
+        all_113 = payload_checked and total == 113 and outputs_ok and chain_ok
         status = {
             "protocol": proto.PROTOCOL,
             "geometry": {"EP": 32, "R": 16, "B": 32, "H": ref.H, "K": ref.K, "E": ref.E},
