@@ -16,11 +16,11 @@ constexpr uint32_t kIndexBatch = 64;
 
 // Publish this call's route table, including when backward follows a newer microbatch.
 __aicore__ inline void PublishDispatchInput(GM_ADDR input, GM_ADDR sourceTokens, GM_ADDR rows, GM_ADDR routeIndices,
-                                            uint32_t m, uint32_t hidden, uint32_t topK, uint32_t core, uint32_t cores,
-                                            LocalTensor<uint8_t> scratch)
+                                            uint32_t m, uint32_t hidden, uint32_t packedRows, uint32_t core,
+                                            uint32_t cores, LocalTensor<uint8_t> scratch)
 {
     MegaMoeImpl::CopyContiguous(sourceTokens, input, uint64_t(m) * hidden * sizeof(bfloat16_t), core, cores, scratch);
-    MegaMoeImpl::CopyContiguous(routeIndices, rows, uint64_t(m) * topK * sizeof(int32_t), core, cores, scratch);
+    MegaMoeImpl::CopyContiguous(routeIndices, rows, uint64_t(packedRows) * sizeof(int32_t), core, cores, scratch);
 }
 
 template <class Visit>
@@ -75,19 +75,30 @@ __aicore__ inline uint32_t ScanExpert(CompactScratch& ub, GlobalTensor<int32_t>&
     return count;
 }
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void InvertRows(__gm__ int32_t* rows, __gm__ int32_t* inverse,
-                                                                uint32_t begin, uint32_t end)
+__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void InvertRows(__gm__ int32_t* rows, const __gm__ int32_t* ids,
+                                                                __gm__ int32_t* inverse, uint32_t begin, uint32_t end,
+                                                                uint32_t packedRows, uint32_t items, uint32_t experts)
 {
     for (uint32_t i = begin + Simt::GetThreadIdx(); i < end; i += Simt::GetThreadNum()) {
-        inverse[rows[i]] = i;
+        if (i < packedRows) {
+            inverse[rows[i]] = i;
+        } else {
+            // Backward republishes the saved table at its full allocated extent.
+            rows[i] = -1;
+        }
+        // Dropped routes have no packed row and may reuse an old inverse slot.
+        if (packedRows != items && static_cast<uint32_t>(ids[i]) >= experts) {
+            inverse[i] = -1;
+        }
     }
 }
 
 }  // namespace Bf16Route
 
-__aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR sourceTokens, GM_ADDR routeIndices,
-                                      GM_ADDR countsAddr, GM_ADDR rowsAddr, GM_ADDR inverseAddr, uint32_t items,
-                                      uint32_t topK, uint32_t hidden, uint32_t experts, uint32_t core, uint32_t cores)
+__aicore__ inline uint32_t InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR sourceTokens, GM_ADDR routeIndices,
+                                          GM_ADDR countsAddr, GM_ADDR rowsAddr, GM_ADDR inverseAddr, uint32_t items,
+                                          uint32_t topK, uint32_t hidden, uint32_t experts, uint32_t core,
+                                          uint32_t cores)
 {
     using namespace AscendC;
     using namespace Bf16Route;
@@ -98,6 +109,7 @@ __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR source
     GlobalTensor<int32_t> ids, rows;
     ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(idsAddr));
     rows.SetGlobalBuffer(rowPtr);
+    uint32_t packedRows = 0;
     {
         TPipe pipe;
         TBuf<> storage;
@@ -109,11 +121,13 @@ __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR source
         }
         SyncAll();
         uint32_t firstRow = 0;
-        if (owned.count > 0) {
-            for (int32_t e = 0; e < owned.begin; ++e) firstRow += ReadGmByPassDCache(counts + e);
-        }
+        for (int32_t e = 0; e < owned.begin; ++e) firstRow += ReadGmByPassDCache(counts + e);
         for (int32_t e = owned.begin; e < owned.begin + owned.count; ++e) {
             firstRow += ScanExpert<true>(scratch, ids, rows, e, items, firstRow);
+        }
+        packedRows = firstRow;
+        for (uint32_t e = owned.begin + owned.count; e < experts; ++e) {
+            packedRows += ReadGmByPassDCache(counts + e);
         }
         PipeBarrier<PIPE_ALL>();
         SyncAll();
@@ -122,15 +136,17 @@ __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR source
     const uint32_t begin = (static_cast<uint64_t>(items) * core) / cores;
     const uint32_t end = (static_cast<uint64_t>(items) * (core + 1)) / cores;
     if (begin < end) {
-        Simt::VF_CALL<InvertRows>(Simt::Dim3{256, 1, 1}, rowPtr, inverse, begin, end);
+        Simt::VF_CALL<InvertRows>(Simt::Dim3{256, 1, 1}, rowPtr, reinterpret_cast<__gm__ int32_t*>(idsAddr), inverse,
+                                  begin, end, packedRows, items, experts);
     }
     TPipe pipe;
     TBuf<> storage;
     pipe.InitBuffer(storage, MegaMoeImpl::kCopyBufferBytes);
-    PublishDispatchInput(x, sourceTokens, rowsAddr, routeIndices, items / topK, hidden, topK, core, cores,
+    PublishDispatchInput(x, sourceTokens, rowsAddr, routeIndices, items / topK, hidden, packedRows, core, cores,
                          storage.Get<uint8_t>());
     PipeBarrier<PIPE_ALL>();
     pipe.Destroy();
+    return packedRows;
 }
 
 }  // namespace MegaMoeImpl

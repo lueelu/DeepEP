@@ -43,6 +43,9 @@ __aicore__ inline void LoadUnpermuteInput(AscendC::LocalTensor<bfloat16_t> input
                                           uint32_t slot)
 {
     using namespace AscendC;
+    if (row < 0) {
+        return;
+    }
     const auto event = slot == 0 ? EVENT_ID0 : EVENT_ID1;
     WaitFlag<HardEvent::V_MTE2>(event);
     DataCopy(input, expandedX[uint64_t{static_cast<uint32_t>(row)} * hidden], hidden);
@@ -145,13 +148,16 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
                 const uint32_t inputSlot = expert % 2;
                 const auto inputEvent = inputSlot == 0 ? EVENT_ID0 : EVENT_ID1;
                 auto input = rows[(2 + inputSlot) * hidden];
-                WaitFlag<HardEvent::MTE2_V>(inputEvent);
-                const float weight =
-                    applyWeights
-                        ? RouteWeight<TopkWeightT>(weightsAddr, (uint64_t{tokenBegin} + offset + token) * topK + expert)
-                        : 1.0F;
-                AccumulateUnpermuteRoute(sum, converted, input, hidden, expert == 0, applyWeights, weight);
-                SetFlag<HardEvent::V_MTE2>(inputEvent);
+                if (indices.GetValue(indexBase + expert) >= 0) {
+                    WaitFlag<HardEvent::MTE2_V>(inputEvent);
+                    const uint64_t route = (uint64_t{tokenBegin} + offset + token) * topK + expert;
+                    const float weight = applyWeights ? RouteWeight<TopkWeightT>(weightsAddr, route) : 1.0F;
+                    AccumulateUnpermuteRoute(sum, converted, input, hidden, expert == 0, applyWeights, weight);
+                    SetFlag<HardEvent::V_MTE2>(inputEvent);
+                } else if (expert == 0) {
+                    Duplicate(sum, 0.0F, hidden);
+                    PipeBarrier<PIPE_V>();
+                }
                 if (expert + 2 < topK) {
                     LoadUnpermuteInput(input, expandedX, indices.GetValue(indexBase + expert + 2), hidden, inputSlot);
                 }
@@ -208,8 +214,15 @@ __aicore__ inline void UnpermuteByHiddenChunk(GM_ADDR indicesAddr, GM_ADDR expan
             const uint32_t remaining = hidden - col;
             const uint32_t count = remaining < chunkCols ? remaining : chunkCols;
             for (uint32_t route = 0; route < topK; ++route) {
-                const auto index = static_cast<uint32_t>(indices.GetValue(token * topK + route));
-                DataCopy(row, expandedX[uint64_t{index} * hidden + col], count);
+                const int32_t index = indices.GetValue(token * topK + route);
+                if (index < 0) {
+                    if (route == 0) {
+                        Duplicate(sum, 0.0F, count);
+                        PipeBarrier<PIPE_V>();
+                    }
+                    continue;
+                }
+                DataCopy(row, expandedX[static_cast<uint64_t>(index) * hidden + col], count);
                 SyncFunc<HardEvent::MTE2_V>();
                 const float weight = applyWeights ? RouteWeight<TopkWeightT>(weightsAddr, token * topK + route) : 1.0F;
                 AccumulateUnpermuteRoute(sum, converted, row, count, route == 0, applyWeights, weight);

@@ -332,6 +332,7 @@ class SymmBuffer:
                     self.topk_weights[:bs].cpu().tolist(),
                     self.num_experts,
                     self.num_topk,
+                    allow_dropped=True,
                 )
             except Exception as failure:
                 error = str(failure)

@@ -60,8 +60,10 @@ def main():
         p = torch.rand(m, topk, generator=generator).softmax(dim=-1).to(device=device, dtype=dtype)
         batches.append((x, ids.roll(index, dims=1), p, dy))
 
-    def forward(op, index=0, *, legacy_layout=False):
+    def forward(op, index=0, *, legacy_layout=False, routes_override=None):
         x, routes, weights, _ = batches[index]
+        if routes_override is not None:
+            routes = routes_override
         mode, limit, _ = modes[index]
         w1_in, w2_in = w1, w2
         if legacy_layout:
@@ -160,6 +162,29 @@ def main():
     check(0, legacy, expected[0])
     for _ in range(args.stress_iterations):
         check(0, backward(0, forward(op)), expected[0])
+
+    # Keep the original nonzero weights in dropped slots. Alternate first and
+    # last slots, and drop every slot of one token to exercise zero reductions.
+    for index in (0, 2):  # BF16 and FP32 routing weights.
+        routes = batches[index][1].cpu()
+        dropped = torch.zeros_like(routes, dtype=torch.bool)
+        dropped[::2, 0] = True
+        dropped[1::2, -1] = True
+        dropped[0] = True
+        for mask in (dropped, torch.ones_like(dropped)):
+            expected_counts = torch.bincount(routes[~mask].long(), minlength=e * size).to(torch.int32)
+            dist.all_reduce(expected_counts, group=group)
+            padded = routes.masked_fill(mask, -1).to(device)
+            actual = backward(index, forward(op, index, routes_override=padded))
+            assert torch.equal(actual["counts"], expected_counts[rank * e : (rank + 1) * e])
+            assert torch.count_nonzero(actual["dp"][mask]) == 0
+            fully_dropped = mask.all(dim=1)
+            assert torch.count_nonzero(actual["y"][fully_dropped]) == 0
+            assert torch.count_nonzero(actual["dx"][fully_dropped]) == 0
+            if fully_dropped.all():
+                assert torch.count_nonzero(actual["dw1"]) == 0
+                assert torch.count_nonzero(actual["dw2"]) == 0
+        check(index, backward(index, forward(op, index)), expected[index])
     op.destroy()
     op.destroy()
     expect_error(lambda: forward(op), "destroyed")

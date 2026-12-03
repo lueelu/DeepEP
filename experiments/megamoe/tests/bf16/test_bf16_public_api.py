@@ -97,6 +97,25 @@ def call(b, w1, w2, **kwargs):
     return y
 
 
+@pytest.mark.parametrize(
+    ("ids", "error"),
+    [([-1, -1], None), ([-1, 1], None), ([-2, 1], "expert IDs"), ([0, 4], "expert IDs"), ([1, 1], "duplicate")],
+)
+def test_bf16_preflight_dropped_routes(buffer, monkeypatch, ids, error):
+    b, _, _ = buffer
+    inputs(b)
+    b.topk_idx[:] = torch.tensor(ids, dtype=torch.int32)
+
+    def check(group, stage, failure, signature):
+        if error is None:
+            assert failure is None
+        else:
+            assert error in failure
+
+    monkeypatch.setattr(api, "collective_check", check)
+    b.validate_inputs(3)
+
+
 def test_public_signature_and_export():
     assert inspect.signature(api.SymmBuffer).parameters["save_dispatched_x"].default is True
     assert list(inspect.signature(api.bf16_mega_moe).parameters) == [
