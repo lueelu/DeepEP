@@ -423,6 +423,9 @@ __aicore__ inline void RouteReloadConfig(Arguments& a)
 template <class S>
 __aicore__ inline void RouteLocalConfig(Arguments& a)
 {
+    // Invalidate outgoing prefix lines after RouteExpertPrefix publishes them via MTE3 DMA,
+    // guarding against speculative scalar fetches between kernel-entry invalidate and publish.
+    RouteFlush(a.routeInfo, offsetof(DeviceRouteInfo, incoming));
     const auto* info = RouteInfo(a);
     a.config.packRoundCount = 0U;
     a.config.sendChunkCount = 0U;
@@ -489,6 +492,7 @@ __aicore__ inline void PrepareDeviceRoutesAivOnly(Arguments& a, Timer& timer)
             while (AscendC::GetSystemCycle() - tick < 64U) {
             }
         }
+        AscendC::PipeBarrier<PIPE_ALL>();
     }
     RouteExchange<S>(a, worker);
     RouteLocalConfig<S>(a);
@@ -677,10 +681,10 @@ __aicore__ inline bool RouteSummaryReady(const Arguments& a)
 }
 __aicore__ inline void AcquireRouteSummary(Arguments& a)
 {
-    // The producer never changes outgoing's cache lines. Only invalidate the
-    // newly published receive portion, including lines fetched speculatively.
-    constexpr uint32_t offset = offsetof(DeviceRouteInfo, incoming);
-    RouteFlush(a.routeInfo + offset, sizeof(DeviceRouteInfo) - offset);
+    // Both outgoing and incoming halves of DeviceRouteInfo are immutable once
+    // RouteSummaryDone is published; invalidate the full struct so engines that
+    // skipped RouteLocalConfig (e.g. AICs under decoupledBf16) also see fresh lines.
+    RouteFlush(a.routeInfo, sizeof(DeviceRouteInfo));
     RouteReloadConfig(a);
     RouteFence<AscendC::HardEvent::S_MTE2>();
 }
