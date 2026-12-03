@@ -277,7 +277,7 @@ def test_v2_core_defaults_and_handle_inheritance(operation, requested):
             _communication_stream=None, _unpack_bias=lambda _: (None, None),
             _udma_config=SimpleNamespace(udma_peers_per_worker=1, udma_wqes_per_visit=8))
         requested = {requested!r}
-        mismatch = {operation!r} != 'fresh' and requested in (8, 32)
+        mismatch = {operation!r} == 'combine' and requested in (8, 32)
         kwargs = {{}} if requested is None else {{'num_sms': requested}}
         try:
             if {operation!r} == 'combine':
@@ -288,11 +288,97 @@ def test_v2_core_defaults_and_handle_inheritance(operation, requested):
                 ElasticBuffer.dispatch(obj, x, topk_idx=topk, num_experts=256, **kwargs)
         except ReadyForDevice:
             assert not mismatch
-            assert counts == [({requested} or 32) if {operation!r} == 'fresh' else 64]
+            assert counts == [(requested or 32) if {operation!r} == 'fresh' else (requested or 64)]
         except ValueError as exc:
             assert mismatch and 'must match' in str(exc), str(exc)
         else:
             raise AssertionError('did not stop at native submission boundary')
+    """)
+
+
+@pytest.mark.parametrize("channels", [32, 64])
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("expanded", [False, True])
+def test_cached_core_override_preserves_handle_and_native_channel_layout(channels, weighted, expanded):
+    run_host(f"""
+        from contextlib import nullcontext
+        from deep_ep.backends.direct import elastic as m
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from deep_ep.backends.direct.api import ElasticBuffer
+        class Submitted(Exception): pass
+        for name in ('_validate_dispatch_scope', '_validate_dispatch_tensors'):
+            setattr(m, name, lambda *a: None)
+        m.load_native_module = lambda: SimpleNamespace(
+            dispatch_notify_cores_version=1, dispatch_metadata_output_version=2)
+        m._get_allocation_stream_id = lambda _: 0
+        m._try_record_event = lambda _: None
+        m._use_stream_after_event = lambda *a: nullcontext()
+        m.torch = torch
+        torch.empty = lambda *a, **k: object()
+        x = SimpleNamespace(size=lambda dim: (129, 2816)[dim], element_size=lambda: 2,
+                            dtype='torch.bfloat16', device='npu:0')
+        topk = SimpleNamespace(size=lambda dim: (129, 8)[dim])
+        weights = object() if {weighted} else None
+        layout = tuple(object() for _ in range(6))
+        plan = object()
+        handle = SimpleNamespace(num_sms=32, num_channels={channels}, num_experts=256,
+            num_max_tokens_per_rank=129, expert_alignment=1, do_expand={expanded},
+            topk_idx=topk, num_recv_tokens=200, _dispatch_layout=layout, _dispatch_plan=plan)
+        snapshot = dict(vars(handle))
+        policy = resolve_udma_policy(True, 8, 'udma', None, None, None, None, None)
+        counts = []
+        def resolve(count, *a, **k):
+            counts.append(count)
+            return policy.for_num_aiv(count)
+        submitted = []
+        def native(*args):
+            submitted.append(args)
+            assert args[8] is layout[0] and args[9] is layout[1]
+            assert args[5] is layout[4] and args[20] is plan
+            assert args[3] is weights
+            assert args[12] == counts[-1]
+            split = counts[-1] != {channels}
+            assert len(args) == (25 if split else 24 if {weighted} else 22)
+            if split: assert args[-1] == {channels}
+            if {weighted}: assert args[22] is layout[5] and args[23] == (not {expanded})
+            elif split: assert args[22:24] == (None, False)
+            raise Submitted
+        obj = SimpleNamespace(_ensure_alive=lambda: None, _validate_handle=lambda _: None,
+            use_fp8_dispatch=False, fused_layout_notify=False, num_max_tokens_per_rank=129,
+            num_ranks=8, hidden=2816, num_topk=8, num_bytes=1, num_device_aiv=64,
+            get_buffer_size_hint=lambda *a: 0, group=None, allow_hybrid_mode=True,
+            _udma_auto_policy=SimpleNamespace(for_launch=resolve), transport='udma',
+            _udma_schedule='peer', _communication_stream=None, _aggregate_pipeline_chunk_tokens=0,
+            _native=SimpleNamespace(intranode_dispatch_with_plan=native))
+        # Reuse one handle after changing the launch size, then restore its default.
+        for requested in (8, 64, 32, 0):
+            try:
+                ElasticBuffer.dispatch(obj, x, handle=handle, num_sms=requested,
+                                      topk_weights=weights, do_expand={expanded})
+            except Submitted:
+                pass
+            else:
+                raise AssertionError('native dispatch was not reached')
+            assert counts[-1] == (requested or 32)
+            assert vars(handle) == snapshot
+        assert len(submitted) == 4
+        for transport, schedule in [('mte', 'peer'), ('udma', 'token')]:
+            obj.transport, obj._udma_schedule = transport, schedule
+            try:
+                ElasticBuffer.dispatch(obj, x, handle=handle, num_sms=8, do_expand={expanded})
+            except ValueError as exc:
+                assert 'independent cached dispatch cores require UDMA peer' in str(exc)
+            else:
+                raise AssertionError('unsupported override accepted')
+        obj.transport, obj._udma_schedule = 'udma', 'peer'
+        obj._aggregate_pipeline_chunk_tokens = 64
+        if {expanded}:
+            try:
+                ElasticBuffer.dispatch(obj, x, handle=handle, num_sms=8, do_expand=True)
+            except ValueError as exc:
+                assert 'aggregate pipeline' in str(exc)
+            else:
+                raise AssertionError('pipeline layout mismatch accepted')
     """)
 
 

@@ -707,6 +707,8 @@ class ElasticBuffer:
         num_sms for fresh calls. Independent counts require UDMA
         peer scheduling. Cached calls cannot change the routing layout; their
         synchronization-only notify kernel always launches eight AIVs.
+        Cached UDMA peer calls may override num_sms without modifying the
+        handle's default core count or logical channels. Zero reuses that default.
         """
 
         host_timing = None
@@ -768,8 +770,8 @@ class ElasticBuffer:
             ):
                 raise ValueError("cached dispatch arguments must match EPHandle")
             resolved_num_sms = handle.num_sms if num_sms == 0 else num_sms
-            if resolved_num_sms != handle.num_sms:
-                raise ValueError("cached dispatch num_sms must match EPHandle")
+            if resolved_num_sms != handle.num_sms and not (self.transport == "udma" and self._udma_schedule == "peer"):
+                raise ValueError("independent cached dispatch cores require UDMA peer dispatch")
             resolved_do_cpu_sync = False
         else:
             if topk_idx is None:

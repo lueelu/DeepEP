@@ -250,6 +250,10 @@ handle 的 channel 数；显式0在 fresh 调用中跟随 `num_sms`，在 cached
 非零值使用设备支持的8～64之间偶数，所有 rank 必须一致。cached 调用不能改变 channel
 布局，纯同步 cached notify 固定使用8个 AIV，与通信核数和 channel 数独立；plan 如需
 重建则按逻辑 channel 数启动。
+普通 UDMA peer cached dispatch 可以显式传入不同的 `num_sms`，复用原 handle 的
+channel 前缀、发送列表和接收布局；省略或传0仍继承 fresh 时保存的 `handle.num_sms`。
+例如 fresh 使用 `num_sms=32, notify_num_sms=64` 后，cached 可以使用 `num_sms=8`；
+原 handle 仍为32个默认通信核、64个逻辑 channel，不影响后续 combine 的默认设置。
 普通展开和非展开都支持；aggregate/通信重叠流水模式仍要求通信核数等于 channel 数。
 MTE、token 调度和 V1 保留原有默认核数规则，不支持独立 notify 核数。
 
