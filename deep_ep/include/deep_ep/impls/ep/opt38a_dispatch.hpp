@@ -107,6 +107,7 @@ constexpr uint32_t kUbVecQ = kUbVecScratch + 256U;
 constexpr uint32_t kUbVecHistLow = kUbVecScratch + 512U;
 constexpr uint32_t kUbVecHistHigh = kUbVecScratch + 768U;
 constexpr uint32_t kUbVecScan = kUbVecScratch + 1024U;
+constexpr uint32_t kUbVecMask = kUbVecScratch + 1280U;
 constexpr uint32_t kUbWitness = 32768U;
 constexpr uint32_t kUbHistAcc = 32768U;   // 256 B
 constexpr uint32_t kUbSelfCounts = 36864U;
@@ -148,6 +149,7 @@ constexpr uint32_t kUbMetaVecQ = kUbMetaVecScratch + 256U;
 constexpr uint32_t kUbMetaVecHistLow = kUbMetaVecScratch + 512U;
 constexpr uint32_t kUbMetaVecHistHigh = kUbMetaVecScratch + 768U;
 constexpr uint32_t kUbMetaVecScan = kUbMetaVecScratch + 1024U;
+constexpr uint32_t kUbMetaVecMask = kUbMetaVecScratch + 1280U;
 constexpr uint32_t kUbMetaCounts = 40960U;
 constexpr uint32_t kUbMetaType = 49152U;
 constexpr uint32_t kUbMetaDest = 86016U;
@@ -595,6 +597,52 @@ __aicore__ __forceinline__ void BuildCountsRecord(__ubuf__ uint32_t* ids, uint32
 // Four-batch route grouping plus the two 128-bin byte histograms. The query
 // for token t observes only tokens before t; the current token's eight experts
 // are added afterwards. Results are reused by weights and table construction.
+// Four 64-lane classification batches; each token owns an eight-lane group.
+__simd_vf__ inline void GroupMaskBatch(__ubuf__ uint32_t* ids, uint32_t batch, uint32_t source,
+                                       __ubuf__ uint32_t* flags)
+{
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t values;
+    asc_loadalign(values, reinterpret_cast<__ubuf__ int32_t*>(ids + batch * 64U));
+    const int32_t hostStart = int32_t(192U * (source / kRanksPerHost));
+    const int32_t hostEnd = hostStart + 192;
+    vector_bool low, high, remote;
+    asc_lt_scalar(low, values, hostStart, all);
+    asc_ge_scalar(high, values, hostEnd, all);
+    asc_or(remote, low, high, all);
+    vector_uint32_t one, zero, flag;
+    asc_duplicate_scalar(one, uint32_t(1));
+    asc_duplicate_scalar(zero, uint32_t(0));
+    asc_select(flag, one, zero, remote);
+    asc_storealign(flags, flag, all);
+}
+
+__aicore__ __forceinline__ void BuildGroupBatches(__ubuf__ uint32_t* ids, uint32_t source,
+                                                  __ubuf__ uint32_t* masks,
+                                                  __ubuf__ uint32_t* firstK,
+                                                  __ubuf__ uint32_t* gcounts,
+                                                  __ubuf__ uint32_t* maskTemp)
+{
+    for (uint32_t batch = 0; batch < kBatchCount; ++batch) {
+        GroupMaskBatch(ids, batch, source, maskTemp);
+        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+        asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+        for (uint32_t token = 0; token < 8U; ++token) {
+            const uint32_t t = batch * 8U + token;
+            uint32_t mask = 0U, count = 0U, owner = 0U;
+            for (uint32_t k = 0; k < kTopk; ++k) {
+                if (maskTemp[token * kTopk + k] == 0U) continue;
+                if (count == 0U) owner = k;
+                mask |= 1U << k;
+                ++count;
+            }
+            masks[t] = mask;
+            gcounts[t] = count;
+            firstK[t] = owner;
+        }
+    }
+}
+
 __simd_vf__ inline void GroupQuery(__ubuf__ uint16_t* histLow, __ubuf__ uint16_t* histHigh,
                                    __ubuf__ uint32_t* binTemp, __ubuf__ uint32_t* qTemp)
 {
@@ -669,11 +717,12 @@ __aicore__ __forceinline__ void BuildGroupQ(__ubuf__ uint32_t* ids, uint32_t sou
                                             __ubuf__ uint32_t* masks, __ubuf__ uint32_t* firstK,
                                             __ubuf__ uint32_t* gcounts, __ubuf__ uint32_t* binTemp,
                                             __ubuf__ uint32_t* qTemp, __ubuf__ uint32_t* histLow,
-                                            __ubuf__ uint32_t* histHigh)
+                                            __ubuf__ uint32_t* histHigh, __ubuf__ uint32_t* maskTemp)
 {
     __ubuf__ uint16_t* low = reinterpret_cast<__ubuf__ uint16_t*>(histLow);
     __ubuf__ uint16_t* high = reinterpret_cast<__ubuf__ uint16_t*>(histHigh);
     for (uint32_t i = 0; i < 128U; ++i) { low[i] = 0U; high[i] = 0U; }
+    BuildGroupBatches(ids, source, masks, firstK, gcounts, maskTemp);
     const uint32_t expertEnd = expertOrigin + 192U;
 
     for (uint32_t t = 0; t < kTokens; ++t) {
@@ -695,18 +744,6 @@ __aicore__ __forceinline__ void BuildGroupQ(__ubuf__ uint32_t* ids, uint32_t sou
                 if (ids[t * kTopk + kk] == ids[t * kTopk + k]) ++value;
             routeQ[t * kTopk + k] = value;
         }
-        uint32_t mask = 0U, count = 0U, owner = 0U;
-        for (uint32_t k = 0; k < kTopk; ++k) {
-            const uint32_t expert = ids[t * kTopk + k];
-            if ((expert / kLocalExperts) / kRanksPerHost != source / kRanksPerHost) {
-                if (count == 0U) owner = k;
-                mask |= 1U << k;
-                ++count;
-            }
-        }
-        masks[t] = mask;
-        gcounts[t] = count;
-        firstK[t] = owner;
         GroupAdd(low, high, binTemp);
         // GroupAdd's last read of binTemp must finish before the next scalar
         // rewrite of the same buffer (G2 input lifetime).
@@ -1216,7 +1253,8 @@ __aicore__ __forceinline__ void RemoteTables(const Context& c, uint32_t source, 
                       Ub<uint32_t>(kUbMetaVecScan));
     BuildGroupQ(ids, source, 192U * (c.rank / kRanksPerHost), routeQ, masks, firstK, gcounts,
                 Ub<uint32_t>(kUbMetaVecBin), Ub<uint32_t>(kUbMetaVecQ),
-                Ub<uint32_t>(kUbMetaVecHistLow), Ub<uint32_t>(kUbMetaVecHistHigh));
+                Ub<uint32_t>(kUbMetaVecHistLow), Ub<uint32_t>(kUbMetaVecHistHigh),
+                Ub<uint32_t>(kUbMetaVecMask));
     const bool needWeights = NeedFirstHopWeights(ids, c.rank, firstK, gcounts);
     if (needWeights) LoadUb(tb.weights, c.Mirror(c.rank, source) + kIdsBytes, kIdsBytes, true);
     if (prefetchCounts) IssueCounts(c, Ub<uint32_t>(kUbMetaCounts));
@@ -1377,7 +1415,8 @@ __aicore__ __forceinline__ void FinishOutput(const Context& c, uint32_t source, 
         BuildGroupQ(ids, source, 192U * (c.rank / kRanksPerHost), Ub<uint32_t>(kUbRouteQ),
                     Ub<uint32_t>(kUbGroupMasks), Ub<uint32_t>(kUbGroupFirstK),
                     Ub<uint32_t>(kUbGroupCounts), Ub<uint32_t>(kUbVecBin), Ub<uint32_t>(kUbVecQ),
-                    Ub<uint32_t>(kUbVecHistLow), Ub<uint32_t>(kUbVecHistHigh));
+                    Ub<uint32_t>(kUbVecHistLow), Ub<uint32_t>(kUbVecHistHigh),
+                    Ub<uint32_t>(kUbVecMask));
     }
     (void)preloadedCounts;
     uint32_t missing = NeededTokenMask(jobs, jobCount);
@@ -1471,7 +1510,8 @@ __aicore__ __forceinline__ void CoreLocalAndRemote(const Context& c)
     __ubuf__ uint32_t* groupCounts = Ub<uint32_t>(kUbGroupCounts);
     BuildGroupQ(ids, localSource, 192U * (c.rank / kRanksPerHost), routeQ, groupMasks,
                 groupFirstK, groupCounts, Ub<uint32_t>(kUbVecBin), Ub<uint32_t>(kUbVecQ),
-                Ub<uint32_t>(kUbVecHistLow), Ub<uint32_t>(kUbVecHistHigh));
+                Ub<uint32_t>(kUbVecHistLow), Ub<uint32_t>(kUbVecHistHigh),
+                Ub<uint32_t>(kUbVecMask));
     TableBuffers local{Ub<uint8_t>(kUbIds), Ub<uint8_t>(kUbWeightHalf), localCounts,
                        Ub<uint32_t>(kUbLocalPacked), Ub<uint8_t>(kUbLocalType),
                        Ub<uint8_t>(kUbLocalDest), Ub<uint8_t>(kUbLocalRelay)};
@@ -1484,7 +1524,8 @@ __aicore__ __forceinline__ void CoreLocalAndRemote(const Context& c)
                       Ub<uint32_t>(kUbVecScan));
     BuildGroupQ(ids, remoteSource, 192U * (c.rank / kRanksPerHost), routeQ, groupMasks,
                 groupFirstK, groupCounts, Ub<uint32_t>(kUbVecBin), Ub<uint32_t>(kUbVecQ),
-                Ub<uint32_t>(kUbVecHistLow), Ub<uint32_t>(kUbVecHistHigh));
+                Ub<uint32_t>(kUbVecHistLow), Ub<uint32_t>(kUbVecHistHigh),
+                Ub<uint32_t>(kUbVecMask));
     PublishCount(c, remoteSource, xCounts);
     IssueCounts(c, Ub<uint32_t>(kUbCounts));
     uint32_t jobCount = 0U;
@@ -1528,7 +1569,8 @@ __aicore__ __forceinline__ void CoreSourceAndRemote(const Context& c)
     __ubuf__ uint32_t* outWeights = Ub<uint32_t>(20480U);
     BuildGroupQ(ids, c.rank, 192U * (c.rank / kRanksPerHost), Ub<uint32_t>(kUbMetaRouteQ),
                 masks, firstK, gcounts, Ub<uint32_t>(kUbMetaVecBin), Ub<uint32_t>(kUbMetaVecQ),
-                Ub<uint32_t>(kUbMetaVecHistLow), Ub<uint32_t>(kUbMetaVecHistHigh));
+                Ub<uint32_t>(kUbMetaVecHistLow), Ub<uint32_t>(kUbMetaVecHistHigh),
+                Ub<uint32_t>(kUbMetaVecMask));
     for (uint32_t t = 0; t < kTokens; ++t) {
         for (uint32_t k = 0; k < kTopk; ++k) outWeights[t * kTopk + k] = weights[t * kTopk + k];
         if (gcounts[t] > 1U) outWeights[t * kTopk + firstK[t]] = kOneBits;

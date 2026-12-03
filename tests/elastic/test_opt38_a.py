@@ -193,18 +193,29 @@ def main():
                 raise SystemExit(5)
 
         def guarded(phase, sample, action):
+            local_ok = True
             try:
-                return action()
+                action()
             except SystemExit:
+                # gate() already coordinated the all-rank stop before exiting.
                 raise
             except Exception as exc:  # noqa: BLE001
+                local_ok = False
                 write_failure(phase, sample, [f"{type(exc).__name__}: {exc}"])
-                try:
-                    stop = torch.tensor([0], dtype=torch.int32, device="npu")
-                    dist.all_reduce(stop, op=dist.ReduceOp.MIN)
-                except Exception:  # noqa: BLE001
-                    pass
+            flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device="npu")
+            try:
+                dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+            except Exception:  # noqa: BLE001
                 raise
+            if int(flag.item()) == 0:
+                if local_ok:
+                    write_failure(phase, sample, ["peer rank failed"])
+                if rank == 0:
+                    print(json.dumps({"status": "STOPPED", "phase": phase, "sample": sample,
+                                      "errors": [] if local_ok else ["local failure"]}), flush=True)
+                raise SystemExit(5)
+
+        checked = {"mirror": False, "dense": False, "samples": 0}
 
         # sample0: submit -> complete -> full output/snapshot check -> all ranks.
         def sample0():
@@ -212,10 +223,13 @@ def main():
             torch.npu.synchronize()
             errors = verify(0)
             snap = buffer.opt38a_snapshot(0)
-            if not torch.equal(snap["mirror"], exp_mirror):
+            checked["mirror"] = bool(torch.equal(snap["mirror"], exp_mirror))
+            checked["dense"] = bool(torch.equal(snap["dense"], exp_dense))
+            if not checked["mirror"]:
                 errors.append("mirror")
-            if not torch.equal(snap["dense"], exp_dense):
+            if not checked["dense"]:
                 errors.append("paired_dense")
+            checked["samples"] += 1
             gate(errors, "sample0", 0)
         guarded("sample0", 0, sample0)
 
@@ -252,6 +266,7 @@ def main():
             def one(index=index):
                 buffer.dispatch_opt38_a_submit(sets[index], index, args.ub_policy, synchronize=False)
                 torch.npu.synchronize()
+                checked["samples"] += 1
                 gate(verify(index), "correctness", index)
             guarded("correctness", index, one)
 
@@ -263,6 +278,7 @@ def main():
             errors = []
             for index in range(correctness_end, warmup_end):
                 errors.extend(f"{index}:{item}" for item in verify(index))
+                checked["samples"] += 1
             gate(errors, "warmup", -1)
         guarded("warmup", -1, warmup)
 
@@ -274,10 +290,11 @@ def main():
             errors = []
             for index in range(warmup_end, total):
                 errors.extend(f"{index}:{item}" for item in verify(index))
+                checked["samples"] += 1
             gate(errors, "formal", -1)
         guarded("formal", -1, formal)
 
-        outputs_ok = True
+        outputs_ok = checked["samples"] == total
         state = proto.error_state(outputs_ok, chain_ok)
 
         payload_checked = not args.skip_payload
@@ -307,13 +324,13 @@ def main():
                              "warmup": [args.correctness, args.correctness + args.warmup],
                              "formal": [args.correctness + args.warmup, total]},
             "evidence": {
-                "outputs_checked": True,
+                "outputs_checked": outputs_ok,
                 "payload_checked": payload_checked,
-                "tables_checked": True,
-                "totals_checked": True,
-                "mirror_checked": True,
-                "paired_dense_checked": True,
-                "consumption_checked": not args.no_consumption,
+                "tables_checked": outputs_ok,
+                "totals_checked": outputs_ok,
+                "mirror_checked": checked["mirror"],
+                "paired_dense_checked": checked["dense"],
+                "consumption_checked": not args.no_consumption and chain_ok,
                 "all_113_outputs_checked": all_113,
             },
             "input_fingerprints": ref.input_fingerprints(routes),
@@ -323,11 +340,16 @@ def main():
             print(json.dumps({k: status[k] for k in ("output_state", "ub_policy", "consumption")},
                              indent=2), flush=True)
     finally:
+        # Cleanup must never mask the first phase/runtime error.
         try:
             if buffer is not None:
                 buffer.destroy()
-        finally:
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             dist.destroy_process_group()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 if __name__ == "__main__":

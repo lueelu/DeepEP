@@ -22,6 +22,9 @@ EXPLICIT_UB_END = 237760
 KERNEL_NAME = "dispatch_opt38a_jit"
 PROTOCOL = "clock-sync-affine-per-topk-exp100-direct100-v1"
 HISTORICAL_MEAN_US = 30.943801875
+MAX_MODEL_AGE_SECS = 60.0
+MAX_RELEASE_LATE_NS = 100_000
+EXP_PROFILER_ENTRIES = ("Exp", "exp", "ExpV2", "aclnnExp", "aclnn_exp")
 
 
 def paired_rank(rank: int) -> int:
@@ -221,6 +224,88 @@ def parse_profile_events(events: list[dict], kernel_name: str = KERNEL_NAME,
     return {"count": len(selected), "durations_us": [item["us"] for item in selected]}
 
 
+def classify_profile_task(name: str) -> str | None:
+    lowered = name.lower()
+    if "clock_wait_table" in lowered:
+        return "wait"
+    if KERNEL_NAME in name:
+        return "dispatch"
+    if "expand" in lowered or "export" in lowered:
+        return None
+    if "exp" in lowered:
+        return "exp"
+    return None
+
+
+def validate_profile_timeline(events: list[dict], ranks: list[int]) -> list[str]:
+    """Validate one profiled batch per rank: 100 Exp, 100 wait, 100 Dispatch.
+
+    Exp must finish before the first wait, every wait must end before its own
+    Dispatch starts, and every Dispatch must end before the next wait starts.
+    Events without a finite positive duration are rejected, never skipped.
+    """
+    errors = []
+    groups = {rank: {"exp": [], "wait": [], "dispatch": []} for rank in ranks}
+    for event in events:
+        kind = classify_profile_task(str(event.get("name", "")))
+        if kind is None:
+            continue
+        rank = event.get("rank")
+        if rank not in groups:
+            errors.append(f"unknown rank {rank} for task {event.get('name')!r}")
+            continue
+        start, duration = event.get("start_us"), event.get("duration_us")
+        if start is None or duration is None:
+            errors.append(f"{kind} on rank {rank} has no start/duration")
+            continue
+        try:
+            value = float(duration)
+            start = float(start)
+        except (TypeError, ValueError):
+            errors.append(f"{kind} on rank {rank} has non-numeric start/duration")
+            continue
+        if not math.isfinite(value) or value <= 0 or not math.isfinite(start):
+            errors.append(f"{kind} on rank {rank} has invalid start/duration")
+            continue
+        groups[rank][kind].append((start, value))
+    for rank in ranks:
+        per_rank = groups[rank]
+        counts = {kind: len(items) for kind, items in per_rank.items()}
+        for kind, count in counts.items():
+            if count != 100:
+                errors.append(f"rank {rank}: {count} {kind} tasks, expected 100")
+        if any(count != 100 for count in counts.values()):
+            continue
+        exps = sorted(per_rank["exp"])
+        waits = sorted(per_rank["wait"])
+        dispatches = sorted(per_rank["dispatch"])
+        if max(start + duration for start, duration in exps) > waits[0][0]:
+            errors.append(f"rank {rank}: Exp100 is not complete before the first wait")
+        for index, (start, duration) in enumerate(waits):
+            dispatch_start, dispatch_duration = dispatches[index]
+            if start + duration > dispatch_start:
+                errors.append(f"rank {rank}: wait {index} ends after its Dispatch starts")
+            next_start = waits[index + 1][0] if index + 1 < len(waits) else math.inf
+            if dispatch_start + dispatch_duration > next_start:
+                errors.append(f"rank {rank}: Dispatch {index} ends after the next wait starts")
+    return errors
+
+
+def clock_model_rejection(model_age_secs: float, residual_ns, limit_ns, holdout_ok: bool,
+                          age_limit_secs: float = MAX_MODEL_AGE_SECS) -> list[str]:
+    """Reject a clock model before it can produce a formal deadline table."""
+    errors = []
+    if not math.isfinite(model_age_secs) or model_age_secs > age_limit_secs:
+        errors.append(f"model age {model_age_secs}s exceeds {age_limit_secs}s")
+    if residual_ns is None or limit_ns is None:
+        errors.append("reanchor residual is unavailable")
+    elif abs(residual_ns) > limit_ns:
+        errors.append(f"reanchor residual {residual_ns} exceeds {limit_ns}")
+    if not holdout_ok:
+        errors.append("holdout prediction was rejected")
+    return errors
+
+
 def formal_gate(prepared: bool, waits: int, dispatches: int, outputs_all: bool,
                 skipped: bool = False, exception: str | None = None) -> dict:
     """Three-state formal gate: PASSED only with complete prepared evidence."""
@@ -239,10 +324,11 @@ def formal_gate(prepared: bool, waits: int, dispatches: int, outputs_all: bool,
     return {"status": "PASSED", "detail": ""}
 
 
-def validate_wait_records(records, deadlines, tag: int, cores: int = 56) -> list[str]:
+def validate_wait_records(records, deadlines, tag: int, cores: int = 56,
+                          max_late_ns: int = MAX_RELEASE_LATE_NS) -> list[str]:
     """Validate int64[100][cores][16] records: the four leading words are
-    enter, release, batch and core; every core must enter before its deadline
-    and release at or after it."""
+    enter, release, batch and core; every core must enter before its deadline,
+    release at or after it, and release no later than the admitted bound."""
     errors = []
     if len(records) != len(deadlines):
         return ["deadline/record count mismatch"]
@@ -265,6 +351,8 @@ def validate_wait_records(records, deadlines, tag: int, cores: int = 56) -> list
                 errors.append(f"{iteration}/{core}: late enter {enter} >= {deadline}")
             if release < deadline:
                 errors.append(f"{iteration}/{core}: early release {release} < {deadline}")
+            if release - deadline > max_late_ns:
+                errors.append(f"{iteration}/{core}: late release {release - deadline} > {max_late_ns} ns")
     return errors
 
 
@@ -281,6 +369,8 @@ def stop_exchange(ok_by_rank: dict[int, bool]) -> dict:
 REQUIRED_EVIDENCE = (
     "outputs_checked", "payload_checked", "tables_checked", "totals_checked",
     "mirror_checked", "paired_dense_checked", "all_113_outputs_checked",
+    "consumption_checked", "wait_records_checked", "direct100_sequence_checked",
+    "exp100_checked", "clock_model_checked",
 )
 
 

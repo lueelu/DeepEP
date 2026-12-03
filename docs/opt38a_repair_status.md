@@ -73,6 +73,27 @@ Round-2 offline result: **46 passed** (`test_opt38_a_reference.py` + `test_opt38
 
 Round-3 offline result: **55 passed**, including P01-P04 (aligned packed store), Q01-Q02 (gather boundaries), R01 (GroupAdd lifetime), W01-W02 (wait records), F03-F05 (gate/stop/evidence). JIT `dispatch_opt38a_jit` (67680 B) and `prefill_opt38a_jit` (3328 B) compile on the 950 CANN 9.2.0 container; no NPU run.
 
+## Round 4 (base d5d77d6)
+
+Status: **修改完成、离线通过、等待设备验收**. No device/performance PASS or
+MEASURED is claimed.
+
+| Task | Resolution |
+|---|---|
+| G3 | `GroupMaskBatch` classifies 64 remote flags per batch (four batches, eight lanes per token) with `lt/ge/hostStart/hostEnd`; `BuildGroupBatches` derives `mask/count/firstK` per token from that vector result before `BuildGroupQ` runs. The per-token scalar remote classification is removed. Same-token duplicate experts still add their smaller-k contribution explicitly in `routeQ`. |
+| G3 lifetime | The mask scratch is a dedicated 256 B region per role (`kUbVecMask=34048`, `kUbMetaVecMask=39168`); every `BuildGroupQ` caller passes its own region. |
+| G8 | `UnpackCounts12`, `PrefixVf` and `SendCountsVf` keep register-source gathers for all shift/fold/carry steps; UB-source gather is used only for genuine UB inputs (counts, packed, hist). |
+| G4/G6 | `guarded()` in both drivers writes the local failure first, then runs a MIN all-rank stop reduction; a peer failure also stops every later submit. Cleanup suppresses destroy errors so the first failure is preserved. |
+| G5 | Exp100 now runs inside the same profiler session as the 100 direct waits/Dispatches. `validate_profile_timeline` requires exactly 100 Exp/wait/Dispatch per rank, Exp fully before the first wait, wait end ≤ its Dispatch start, and Dispatch end ≤ the next wait start. |
+| G5 clock | The fresh anchor enforces `MAX_MODEL_AGE_SECS=60`, reanchor residual ≤ limit, and the fourth-window holdout; stale or over-budget models force a recalibration. |
+| G5 wait | `validate_wait_records` additionally rejects a release later than the deadline by more than `MAX_RELEASE_LATE_NS=100000`. |
+| G5 evidence | `REQUIRED_EVIDENCE` now includes consumption, wait records, direct100 sequence, Exp100 and clock-model evidence; all are computed from real checks, never hardcoded. `--skip-verify`, `--skip-payload`, `--no-consumption`, `--skip-clock-wait` and `--prepare-only` can only produce a diagnostic/failed state. |
+
+Round-4 offline result: **61 passed**, including P/Q/R/W/F, G01-G02, G05
+timeline/model/evidence/tail50 fixtures and L/M series. JIT
+`dispatch_opt38a_jit` (68592 B) and `prefill_opt38a_jit` (3328 B) compile on the
+950 CANN 9.2.0 container; no NPU run.
+
 ## Explicitly not proven here
 
 - `reported_ub_bytes` on the acceptance device is expected to be 221184 B,

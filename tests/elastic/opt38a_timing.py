@@ -173,34 +173,60 @@ def main():
 
         # Batch prefix: 100 in-place Exp on one 118260 x 30720 FP32 tensor.
         delay = torch.zeros((118260, 30720), dtype=torch.float32, device="npu")
-        llst.enqueue_exp_prefix(delay)
-        torch.npu.synchronize()
-
-        window, window_rows = llst.clock_window(state, args_ns, "dispatch", 99, keep_rows=True)
-        model = ll_clock_model.reanchor(model, window)
-        models = llst.host_gather(args_ns, model, "dispatch.clock.reanchor")
-        llst.validate_clock_models(models, world, "reanchor", rank)
-
-        reference_target = llst.reference_base(models, args_ns.clock_align_lead_us)
-        targets = [reference_target + index * args_ns.clock_align_interval_us * 1000
-                   for index in range(100)]
-        deadlines = [ll_clock_model.local_deadline(model, target) for target in targets]
-        deadline_tensor = torch.tensor(deadlines, dtype=torch.int64, device="npu")
         wait_records = torch.empty((100, 56, 16), dtype=torch.int64, device="npu")
+        deadline_tensor = torch.empty((100,), dtype=torch.int64, device="npu")
         batch_tag = 0x4F503338
-        prepared = {
-            "prefill_done": True,
-            "exp100_done": True,
-            "clock_model": model,
-            "deadline_count": len(deadlines),
-            "deadlines": deadlines,
-            "wait_records_dtype": "int64",
-            "wait_record_core_dim": 56,
-            "wait_record_stride_words": 16,
-        }
-        (out_dir / f"opt38a_prepared_rank{rank:03d}.json").write_text(json.dumps(prepared, indent=2))
-        dist.barrier()
+        state_extra = {"window_rows": [], "reanchor": None}
+
+        def prepare_clock_evidence():
+            """Exp100, then a fresh anchor with age/residual/holdout enforcement."""
+            llst.enqueue_exp_prefix(delay)
+            torch.npu.synchronize()
+            age = ll_clock_model.model_age_seconds(model)
+            window, window_rows = llst.clock_window(state, args_ns, "dispatch", 99, keep_rows=True)
+            state_extra["window_rows"] = window_rows
+            residual = ll_clock_model.reanchor_residual(model, window)
+            limit = ll_clock_model.reanchor_limit(model, window)
+            recalibrated = age > proto.MAX_MODEL_AGE_SECS or abs(residual) > limit
+            if recalibrated:
+                model_fit, models_fit, raw_fit = llst.calibrate_clock_model(state, args_ns, "dispatch")
+                holdout_ok = all(bool(item.get("residual_validated")) for item in models_fit)
+            else:
+                model_fit = ll_clock_model.reanchor(model, window)
+                models_fit = llst.host_gather(args_ns, model_fit, "dispatch.clock.reanchor")
+                llst.validate_clock_models(models_fit, world, "reanchor", rank)
+                holdout_ok = True
+            state_extra["reanchor"] = {
+                "age_secs": round(age, 3), "residual_cycles": residual,
+                "limit_cycles": limit, "holdout_validated": holdout_ok,
+                "recalibrated": bool(recalibrated),
+            }
+            reference_target = llst.reference_base(models_fit, args_ns.clock_align_lead_us)
+            targets = [reference_target + index * args_ns.clock_align_interval_us * 1000
+                       for index in range(100)]
+            table = [ll_clock_model.local_deadline(model_fit, target) for target in targets]
+            deadline_tensor.copy_(torch.tensor(table, dtype=torch.int64, device="npu"))
+            wait_records.fill_(-1)
+            return model_fit, models_fit, raw_fit, table
+
+        def write_prepared(model_fit, table):
+            prepared = {
+                "prefill_done": True,
+                "exp100_done": True,
+                "clock_model": model_fit,
+                "reanchor": state_extra["reanchor"],
+                "deadline_count": len(table),
+                "deadlines": table,
+                "wait_records_dtype": "int64",
+                "wait_record_core_dim": 56,
+                "wait_record_stride_words": 16,
+            }
+            (out_dir / f"opt38a_prepared_rank{rank:03d}.json").write_text(json.dumps(prepared, indent=2))
+
         if args.prepare_only:
+            model, models, raw, deadlines = prepare_clock_evidence()
+            write_prepared(model, deadlines)
+            dist.barrier()
             if rank == 0:
                 print(json.dumps({"status": "PREPARED", "deadlines": len(deadlines)}), flush=True)
             return
@@ -227,6 +253,9 @@ def main():
                 l2_cache=False, data_simplification=False),
             profile_memory=False, with_stack=False, with_flops=False, with_modules=False,
         ) as profiler:
+            model, models, raw, deadlines = prepare_clock_evidence()
+            write_prepared(model, deadlines)
+            dist.barrier()
             with torch.npu.stream(runtime.stream):
                 for index in range(100):
                     native.low_latency_clock_wait_table(
@@ -237,32 +266,47 @@ def main():
                 torch.npu.synchronize()
             profiler.step()
 
+        verify_errors = []
         if not args.skip_verify:
             for index in range(13, 113):
                 error = verify(index)
                 if error:
-                    raise RuntimeError(f"formal sample {index} failed: {error}")
+                    verify_errors.append(f"formal sample {index}: {error}")
 
         rows_all = llst.profiler_kernel_records(
             str(profile_dir), (proto.KERNEL_NAME,), {proto.KERNEL_NAME: proto.KERNEL_NAME})
         dispatches = [row for row in rows_all if row["logical"] == proto.KERNEL_NAME]
-        if len(dispatches) != 100:
-            raise ValueError(f"expected 100 {proto.KERNEL_NAME} tasks, found {len(dispatches)}")
-        durations = [row["duration"] for row in dispatches]
-
         ordered = llst.profiler_kernel_records(
             str(profile_dir), (llst.WAIT_PROFILER_ENTRY, proto.KERNEL_NAME),
             {llst.WAIT_PROFILER_ENTRY: llst.WAIT_PROFILER_ENTRY,
              proto.KERNEL_NAME: proto.KERNEL_NAME})
         waits = [row for row in ordered if row["logical"] == llst.WAIT_PROFILER_ENTRY]
+        exp_rows = llst.profiler_kernel_records(
+            str(profile_dir), proto.EXP_PROFILER_ENTRIES,
+            {name: "exp" for name in proto.EXP_PROFILER_ENTRIES})
+
+        profile_errors = []
+        if len(dispatches) != 100:
+            profile_errors.append(f"expected 100 {proto.KERNEL_NAME} tasks, found {len(dispatches)}")
         if len(waits) != 100:
-            raise ValueError(f"expected 100 formal clock-wait tasks, found {len(waits)}")
-        sequence = [row["logical"] for row in ordered]
-        if sequence != [llst.WAIT_PROFILER_ENTRY, proto.KERNEL_NAME] * 100:
-            raise ValueError("formal sequence is not wait -> Dispatch for all 100 iterations")
+            profile_errors.append(f"expected 100 formal clock-wait tasks, found {len(waits)}")
+        if [row["logical"] for row in ordered] != [llst.WAIT_PROFILER_ENTRY, proto.KERNEL_NAME] * 100:
+            profile_errors.append("formal sequence is not wait -> Dispatch for all 100 iterations")
+        durations = [row["duration"] for row in dispatches]
+
+        timeline = [
+            {"name": row["name"], "start_us": row["start"], "duration_us": row["duration"],
+             "rank": rank}
+            for row in ordered + exp_rows if row.get("start") is not None
+        ]
+        timeline_errors = proto.validate_profile_timeline(timeline, [rank])
 
         wait_errors = proto.validate_wait_records(
             wait_records.detach().cpu().tolist(), deadlines, batch_tag)
+        anchor = state_extra["reanchor"]
+        model_errors = [] if anchor["recalibrated"] else proto.clock_model_rejection(
+            anchor["age_secs"], anchor["residual_cycles"], anchor["limit_cycles"],
+            anchor["holdout_validated"])
 
         # Actual-table weighted consumption chain from sample 0.
         width = ref.META_BYTES + 8192 * 16
@@ -277,8 +321,8 @@ def main():
         if rank == 0:
             tables = {}
             for r in range(world):
-                raw = gathered_tables[r].detach().cpu().numpy().tobytes()
-                tables[r] = ref.unpack_tables(raw[:ref.META_BYTES], raw[ref.META_BYTES:])
+                blob = gathered_tables[r].detach().cpu().numpy().tobytes()
+                tables[r] = ref.unpack_tables(blob[:ref.META_BYTES], blob[ref.META_BYTES:])
             chain_stats = ref.consumption_chain(tables, routes)
             local_chain_ok = int(
                 all(chain_stats[k] == v for k, v in ref.EXPECTED_CONSUMPTION.items())
@@ -287,31 +331,50 @@ def main():
         dist.all_reduce(chain_flag, op=dist.ReduceOp.MIN)
         chain_ok = int(chain_flag.item()) == 1
 
-        outputs_all = not args.skip_verify and chain_ok
+        outputs_all = not args.skip_verify and not verify_errors and chain_ok
         evidence = {
-            "outputs_checked": True, "payload_checked": not args.skip_verify,
+            "outputs_checked": not args.skip_verify and not verify_errors,
+            "payload_checked": not args.skip_verify,
             "tables_checked": True, "totals_checked": True,
             "mirror_checked": mirror_ok, "paired_dense_checked": dense_ok,
             "consumption_checked": chain_ok, "all_113_outputs_checked": outputs_all,
-            "prefilled_once": True, "exp100_done": True,
-            "wait_records_checked": not wait_errors, "direct100_sequence_checked": True,
+            "wait_records_checked": not wait_errors,
+            "direct100_sequence_checked": not timeline_errors,
+            "exp100_checked": not timeline_errors,
+            "clock_model_checked": not model_errors,
         }
         missing = proto.evidence_missing(evidence)
         gate = proto.formal_gate(True, len(waits), len(dispatches), outputs_all)
-        if wait_errors or missing:
-            gate = {"status": "FORMAL_GATE_FAILED",
-                    "detail": f"wait_errors={wait_errors[:3]} missing={missing}"}
-        if gate["status"] != "PASSED":
-            failed = {
-                "protocol": proto.PROTOCOL, "rank": rank, "formal_gate": gate,
-                "performance_status": "FORMAL_GATE_FAILED",
-                "mean_us": None, "difference_us": None, "relative_difference_pct": None,
-                "wait_errors": wait_errors[:20], "evidence_missing": missing,
-                "consumption": chain_stats,
-            }
-            (out_dir / f"opt38a_timing_failed_rank{rank:03d}.json").write_text(json.dumps(failed, indent=2))
-            stop = torch.tensor([0], dtype=torch.int32, device="npu")
-            dist.all_reduce(stop, op=dist.ReduceOp.MIN)
+        failures = []
+        if wait_errors:
+            failures.append(f"wait_errors={wait_errors[:3]}")
+        if missing:
+            failures.append(f"missing={missing}")
+        if timeline_errors:
+            failures.append(f"timeline_errors={timeline_errors[:3]}")
+        if profile_errors:
+            failures.append(f"profile_errors={profile_errors[:3]}")
+        if verify_errors:
+            failures.append(f"verify_errors={verify_errors[:3]}")
+        if model_errors:
+            failures.append(f"model_errors={model_errors[:3]}")
+        if failures:
+            gate = {"status": "FORMAL_GATE_FAILED", "detail": "; ".join(failures)}
+        local_ok = gate["status"] == "PASSED"
+        flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device="npu")
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+        if int(flag.item()) == 0:
+            if not local_ok:
+                failed = {
+                    "protocol": proto.PROTOCOL, "rank": rank, "formal_gate": gate,
+                    "performance_status": "FORMAL_GATE_FAILED",
+                    "mean_us": None, "difference_us": None, "relative_difference_pct": None,
+                    "wait_errors": wait_errors[:20], "timeline_errors": timeline_errors[:20],
+                    "profile_errors": profile_errors[:20], "verify_errors": verify_errors[:20],
+                    "model_errors": model_errors, "evidence_missing": missing,
+                    "evidence": evidence, "reanchor": anchor, "consumption": chain_stats,
+                }
+                (out_dir / f"opt38a_timing_failed_rank{rank:03d}.json").write_text(json.dumps(failed, indent=2))
             return
 
         gathered = [None] * world
@@ -325,7 +388,8 @@ def main():
                 "ub_audit": audit,
                 "clock_models": models,
                 "calibration_rows": raw,
-                "reanchor_rows": window_rows,
+                "reanchor": anchor,
+                "reanchor_rows": state_extra["window_rows"],
                 "deadline_table": deadlines,
                 "performance_status": "MEASURED",
                 "formal_gate": gate,
@@ -334,6 +398,8 @@ def main():
                 "sample_index": {"correctness": [0, 3], "warmup": [3, 13], "formal": [13, 113]},
                 "all_113_outputs_checked": outputs_all,
                 "evidence": evidence,
+                "profile_counts": {"exp": len(exp_rows), "wait": len(waits),
+                                   "dispatch": len(dispatches)},
                 "consumption": chain_stats,
                 "wait_error_count": len(wait_errors),
             })
@@ -343,11 +409,16 @@ def main():
                                "per_rank_mean_us", "samples")}, indent=2), flush=True)
         dist.barrier()
     finally:
+        # Cleanup must never mask the first phase/runtime error.
         try:
             if buffer is not None:
                 buffer.destroy()
-        finally:
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             dist.destroy_process_group()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 if __name__ == "__main__":

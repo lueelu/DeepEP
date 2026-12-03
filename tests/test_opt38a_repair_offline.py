@@ -631,3 +631,82 @@ def test_w02_wait_record_rejections():
         damaged[it] = [list(s) for s in records[it]]
         damaged[it][core][field] = value
         assert proto.validate_wait_records(damaged, deadlines, 7, cores=2), name
+
+
+def test_w03_release_late_bound():
+    records, deadlines = _wait_records()
+    assert proto.validate_wait_records(records, deadlines, 7, cores=2) == []
+    late = [list(row) for row in records]
+    late[0] = [list(s) for s in records[0]]
+    late[0][0][1] = deadlines[0] + proto.MAX_RELEASE_LATE_NS
+    assert proto.validate_wait_records(late, deadlines, 7, cores=2) == []
+    late[0][0][1] = deadlines[0] + proto.MAX_RELEASE_LATE_NS + 1
+    assert proto.validate_wait_records(late, deadlines, 7, cores=2)
+
+
+# ---------------------------------------------------------------------------
+# G5: formal timeline, clock model and evidence rejections
+# ---------------------------------------------------------------------------
+def _timeline(rank=0):
+    events = []
+    clock = 0.0
+    for _ in range(100):
+        events.append({"name": "Exp", "start_us": clock, "duration_us": 1.0, "rank": rank})
+        clock += 1.0
+    clock += 10.0
+    for _ in range(100):
+        events.append({"name": "clock_wait_table", "start_us": clock,
+                       "duration_us": 2.0, "rank": rank})
+        events.append({"name": proto.KERNEL_NAME, "start_us": clock + 2.0,
+                       "duration_us": 3.0, "rank": rank})
+        clock += 6.0
+    return events
+
+
+def test_g05_profile_timeline_accepts_exact_batch():
+    assert proto.validate_profile_timeline(_timeline(), [0]) == []
+
+
+def test_g05_profile_timeline_rejections():
+    cases = {}
+    missing_exp = _timeline()[:-201]
+    cases["missing exp"] = missing_exp
+    late_exp = _timeline()
+    late_exp[0]["start_us"] = 1e9
+    cases["late exp"] = late_exp
+    slow_wait = _timeline()
+    slow_wait[101]["duration_us"] = 5.0
+    cases["wait after dispatch"] = slow_wait
+    long_dispatch = _timeline()
+    long_dispatch[102]["duration_us"] = 100.0
+    cases["dispatch overlaps next wait"] = long_dispatch
+    duplicate = _timeline() + [_timeline()[101]]
+    cases["duplicate wait"] = duplicate
+    for name, events in cases.items():
+        assert proto.validate_profile_timeline(events, [0]), name
+
+
+def test_g05_clock_model_rejections():
+    assert proto.clock_model_rejection(59.9, 5, 10, True) == []
+    assert proto.clock_model_rejection(61.0, 5, 10, True)
+    assert proto.clock_model_rejection(10.0, 11, 10, True)
+    assert proto.clock_model_rejection(10.0, 5, 10, False)
+    assert proto.clock_model_rejection(10.0, None, None, True)
+
+
+def test_g05_evidence_requires_real_timeline_and_model_evidence():
+    for name in ("exp100_checked", "wait_records_checked", "direct100_sequence_checked",
+                 "consumption_checked", "clock_model_checked"):
+        assert name in proto.REQUIRED_EVIDENCE
+    good = {name: True for name in proto.REQUIRED_EVIDENCE}
+    assert proto.evidence_missing(good) == []
+    for name in ("exp100_checked", "consumption_checked", "clock_model_checked"):
+        assert proto.evidence_missing(dict(good, **{name: False})) == [name]
+
+
+def test_g05_tail50_never_uses_full_batch_mean():
+    durations = {rank: [10.0 + rank] * 50 + [30.0 + rank] * 50 for rank in range(32)}
+    summary = proto.tail50_summary(durations)
+    full = [value for rank in range(32) for value in durations[rank]]
+    assert summary["mean_us"] == 45.5
+    assert sum(full) / len(full) == 35.5
