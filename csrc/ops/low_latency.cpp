@@ -21,6 +21,7 @@
 #include "../kernels/combine/low_latency/combine_layout.h"
 #include "../kernels/combine/low_latency/ep_memory_server_dedup_combine_tiling.h"
 #include "kernels/ep/dispatch.hpp"
+#include <deep_ep/impls/ep/opt38a_host.hpp>
 #include "deep_ep/comm/comm_args.hpp"
 #include "../kernels/combine/low_latency/launch.hpp"
 #include "../kernels/runtime/clock_alignment.h"
@@ -409,6 +410,56 @@ void bind_low_latency(py::module_& module)
             int(group), fp8, dedup, session.ll_rdma(),
             reinterpret_cast<void*>(stream_address));
     });
+    // Fixed-shape opt38 A / token_in_dispatch experiment entry. It is a
+    // separate kernel from dispatch_low_latency: 32 ranks, 16 per host,
+    // B=32, H=3584, K=8, E=384, 56 AIV cores and the frozen A GM/UB layout.
+    module.def("prefill_opt38_a", [](Session& session, py::object comm_args, int num_samples,
+                                     uintptr_t stream_address) {
+        if (session.combine_only() || !session.ll_rdma() || !stream_address ||
+            num_samples < 1 || num_samples > 113)
+            throw std::invalid_argument("Invalid opt38 A prefill configuration");
+        if (session.world() != 32 || session.ll_rdma_qps() < 56)
+            throw std::invalid_argument("opt38 A requires 32 ranks and at least 56 RoCE QPs");
+        auto* args = tensor(comm_args, {sizeof(deep_ep::comm::CommArgs)}, "uint8");
+        session.workspace();
+        py::gil_scoped_release release;
+        deep_ep::prefill_opt38a(args, int64_t(shmemx_get_ffts_config()), num_samples,
+                                reinterpret_cast<void*>(stream_address));
+    });
+
+    module.def("dispatch_opt38_a", [](Session& session, py::dict tensors, int sample, uintptr_t stream_address) {
+        if (session.combine_only() || !session.ll_rdma())
+            throw std::invalid_argument("opt38 A requires the LL RDMA session");
+        if (session.world() != 32)
+            throw std::invalid_argument("opt38 A requires exactly 32 ranks");
+        if (sample < 0 || sample > 112)
+            throw std::invalid_argument("opt38 A sample index must be in [0,112]");
+        if (session.ll_rdma_qps() < 56)
+            throw std::invalid_argument("opt38 A requires at least 56 RoCE QPs");
+        if (!stream_address)
+            throw std::invalid_argument("opt38 A requires a stream");
+        const int64_t ub = deep_ep::jit_num_ubuf_bytes_per_vec_core();
+        if (ub < 237760)
+            throw std::runtime_error("opt38 A requires at least 237760 B of per-AIV UB");
+        auto get = [&](const char* name, Shape shape, const char* type) {
+            return tensor(tensors[name], shape, type);
+        };
+        void* comm_args = get("comm_args", {sizeof(deep_ep::comm::CommArgs)}, "uint8");
+        void* topk_input = get("topk_input", {2048}, "uint8");
+        void* dense_input = get("dense_input", {118272}, "uint8");
+        void* expand_x = get("output", {8192, 3584}, "float8_e4m3fn");
+        void* out_scales = get("output_scales", {8192, 28}, "int32");
+        void* identities = get("identities", {8192, 4}, "int32");
+        void* totals = get("expert_totals", {12}, "int64");
+        void* meta = get("metadata", {658080}, "uint8");
+        session.workspace();
+        py::gil_scoped_release release;
+        deep_ep::launch_opt38a(topk_input, dense_input, expand_x, out_scales, identities, totals, meta,
+                               comm_args, session.rank(), sample,
+                               int64_t(shmemx_get_ffts_config()), int(ub),
+                               reinterpret_cast<void*>(stream_address));
+    });
+
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
