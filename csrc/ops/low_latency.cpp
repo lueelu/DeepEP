@@ -5,6 +5,7 @@
 #include <climits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include <deep_ep/common/compiled.hpp>
 #include <deep_ep/layout/ep/token.hpp>
@@ -22,6 +23,7 @@
 #include "../kernels/combine/low_latency/combine_layout.h"
 #include "../kernels/combine/low_latency/ep_memory_server_dedup_combine_tiling.h"
 #include "kernels/ep/dispatch.hpp"
+#include <deep_ep/impls/ep/opt38a_host.hpp>
 #include "deep_ep/comm/comm_args.hpp"
 #include "../kernels/combine/low_latency/launch.hpp"
 #include "../kernels/runtime/clock_alignment.h"
@@ -423,6 +425,126 @@ void bind_low_latency(py::module_& module)
             int(group), fp8, dedup, session.ll_rdma(),
             reinterpret_cast<void*>(stream_address));
     });
+    // Fixed-shape opt38 A / token_in_dispatch experiment entry. It is a
+    // separate kernel from dispatch_low_latency: 32 ranks, 16 per host,
+    // B=32, H=3584, K=8, E=384, 56 AIV cores and the frozen A GM/UB layout.
+    // Fixed A explicit user-address ceiling and the two audited policies.
+    // strict: refuse unless the device query already covers the ceiling.
+    // reference: reproduce the historical A launch request (device query value)
+    //            and leave UB legality to the external acceptance step.
+    auto opt38a_ub = [](const std::string& policy) {
+        constexpr int64_t kExplicitUbEnd = 237760;
+        const int64_t reported = deep_ep::jit_num_ubuf_bytes_per_vec_core();
+        if (policy != "strict" && policy != "reference")
+            throw std::invalid_argument("opt38 A ub_policy must be strict or reference");
+        const bool proven = reported >= kExplicitUbEnd;
+        if (policy == "strict" && !proven)
+            throw std::runtime_error(
+                "opt38 A UB validity pending: reported=" + std::to_string(reported) +
+                " B, explicit_ub_end=" + std::to_string(kExplicitUbEnd) +
+                " B; use ub_policy=reference only after environment validation");
+        if (reported <= 0)
+            throw std::runtime_error("opt38 A cannot query the per-AIV UB value");
+        return std::pair<int64_t, bool>{reported, proven};
+    };
+    auto opt38a_policy = [](const std::string& policy, const char* what) {
+        if (policy != "strict" && policy != "reference")
+            throw std::invalid_argument(std::string(what) + " ub_policy must be strict or reference");
+        return policy;
+    };
+    module.def("opt38a_ub_audit", [](const std::string& policy) {
+        constexpr int64_t kExplicitUbEnd = 237760;
+        if (policy != "strict" && policy != "reference")
+            throw std::invalid_argument("opt38 A ub_policy must be strict or reference");
+        const int64_t reported = deep_ep::jit_num_ubuf_bytes_per_vec_core();
+        const bool proven = reported >= kExplicitUbEnd;
+        py::dict result;
+        result["protocol"] = "opt38a-ub-audit-v1";
+        result["reported_ub_bytes"] = reported;
+        result["launch_ub_bytes"] = reported;
+        result["explicit_ub_end"] = kExplicitUbEnd;
+        result["cores"] = 56;
+        result["policy"] = policy;
+        result["strict_allowed"] = proven;
+        result["reference_allowed"] = true;
+        result["status"] = proven ? "OK" : "UB_VALIDATION_PENDING";
+        return result;
+    });
+    module.def("prefill_opt38_a", [opt38a_ub, opt38a_policy](Session& session, py::object comm_args,
+                                                            int num_samples, uintptr_t stream_address,
+                                                            const std::string& ub_policy) {
+        opt38a_policy(ub_policy, "prefill_opt38_a");
+        if (session.combine_only() || !session.ll_rdma() || !stream_address ||
+            num_samples < 1 || num_samples > 113)
+            throw std::invalid_argument("Invalid opt38 A prefill configuration");
+        if (session.world() != 32 || session.ll_rdma_qps() < 56)
+            throw std::invalid_argument("opt38 A requires 32 ranks and at least 56 RoCE QPs");
+        (void)opt38a_ub(ub_policy);
+        auto* args = tensor(comm_args, {sizeof(deep_ep::comm::CommArgs)}, "uint8");
+        session.workspace();
+        py::gil_scoped_release release;
+        deep_ep::prefill_opt38a(args, int64_t(shmemx_get_ffts_config()), num_samples,
+                                reinterpret_cast<void*>(stream_address));
+    });
+
+    module.def("dispatch_opt38_a", [opt38a_ub, opt38a_policy](Session& session, py::dict tensors, int sample,
+                                                              uintptr_t stream_address,
+                                                              const std::string& ub_policy) {
+        opt38a_policy(ub_policy, "dispatch_opt38_a");
+        if (session.combine_only() || !session.ll_rdma())
+            throw std::invalid_argument("opt38 A requires the LL RDMA session");
+        if (session.world() != 32)
+            throw std::invalid_argument("opt38 A requires exactly 32 ranks");
+        if (sample < 0 || sample > 112)
+            throw std::invalid_argument("opt38 A sample index must be in [0,112]");
+        if (session.ll_rdma_qps() < 56)
+            throw std::invalid_argument("opt38 A requires at least 56 RoCE QPs");
+        if (!stream_address)
+            throw std::invalid_argument("opt38 A requires a stream");
+        const auto [ub, proven] = opt38a_ub(ub_policy);
+        (void)proven;
+        auto get = [&](const char* name, Shape shape, const char* type) {
+            return tensor(tensors[name], shape, type);
+        };
+        void* comm_args = get("comm_args", {sizeof(deep_ep::comm::CommArgs)}, "uint8");
+        void* topk_input = get("topk_input", {2048}, "uint8");
+        void* dense_input = get("dense_input", {118272}, "uint8");
+        void* expand_x = get("output", {8192, 3584}, "float8_e4m3fn");
+        void* out_scales = get("output_scales", {8192, 28}, "int32");
+        void* identities = get("identities", {8192, 4}, "int32");
+        void* totals = get("expert_totals", {12}, "int64");
+        void* meta = get("metadata", {658080}, "uint8");
+        session.workspace();
+        py::gil_scoped_release release;
+        deep_ep::launch_opt38a(topk_input, dense_input, expand_x, out_scales, identities, totals, meta,
+                               comm_args, session.rank(), sample,
+                               int64_t(shmemx_get_ffts_config()), int(ub),
+                               reinterpret_cast<void*>(stream_address));
+    });
+
+    // Diagnostic snapshot of this rank's fresh top-k mirror and paired dense
+    // inbox. Runs outside the timed Dispatch; only the two valid ranges are
+    // copied, using the same local mapping/bias as the kernel.
+    module.def("opt38a_snapshot", [](Session& session, py::dict tensors, int sample,
+                                     uintptr_t stream_address) {
+        if (!session.ll_rdma() || !stream_address || sample < 0 || sample > 112)
+            throw std::invalid_argument("Invalid opt38 A snapshot configuration");
+        uint8_t* mirror = tensor(tensors["mirror"], {65536}, "uint8");
+        uint8_t* dense = tensor(tensors["dense"], {118272}, "uint8");
+        session.workspace();
+        auto* local = static_cast<uint8_t*>(session.workspace());
+        if (session.capacity() == (8ULL << 30))
+            local += uint64_t(session.rank()) * 1024U;
+        const uint64_t t = (16ULL << 20) + 67584ULL * uint64_t(sample);
+        const uint64_t v = (128ULL << 20) + 118272ULL * uint64_t(sample);
+        auto stream = reinterpret_cast<aclrtStream>(stream_address);
+        if (aclrtMemcpyAsync(mirror, 65536, local + t, 65536,
+                             ACL_MEMCPY_DEVICE_TO_DEVICE, stream) != 0 ||
+            aclrtMemcpyAsync(dense, 118272, local + v, 118272,
+                             ACL_MEMCPY_DEVICE_TO_DEVICE, stream) != 0)
+            throw std::runtime_error("opt38 A snapshot copy failed");
+    });
+
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
