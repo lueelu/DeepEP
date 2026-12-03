@@ -248,8 +248,8 @@ recv_x, recv_topk, recv_weights, handle, event = buffer.dispatch(
 `notify_num_sms=None`（省略）在 fresh UDMA peer 调用中取32，在 cached 调用中继承
 handle 的 channel 数；显式0在 fresh 调用中跟随 `num_sms`，在 cached 中仍继承 handle。
 非零值使用设备支持的8～64之间偶数，所有 rank 必须一致。cached 调用不能改变 channel
-布局，纯同步 cached notify 固定使用8个 AIV，与通信核数和 channel 数独立；plan 如需
-重建则按逻辑 channel 数启动。
+布局，纯同步 cached notify 跟随本次调用解析后的 `num_sms`，与逻辑 channel 数独立；
+plan 如需重建则按逻辑 channel 数启动。
 普通 UDMA peer cached dispatch 可以显式传入不同的 `num_sms`，复用原 handle 的
 channel 前缀、发送列表和接收布局；省略或传0仍继承 fresh 时保存的 `handle.num_sms`。
 例如 fresh 使用 `num_sms=32, notify_num_sms=64` 后，cached 可以使用 `num_sms=8`；

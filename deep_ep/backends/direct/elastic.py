@@ -706,7 +706,7 @@ class ElasticBuffer:
         peer dispatch). None inherits cached channels; zero explicitly follows
         num_sms for fresh calls. Independent counts require UDMA
         peer scheduling. Cached calls cannot change the routing layout; their
-        synchronization-only notify kernel always launches eight AIVs.
+        synchronization-only notify kernel follows the resolved num_sms.
         Cached UDMA peer calls may override num_sms without modifying the
         handle's default core count or logical channels. Zero reuses that default.
         """
