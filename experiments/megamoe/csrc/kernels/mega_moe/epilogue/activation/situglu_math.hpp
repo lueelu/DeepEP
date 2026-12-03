@@ -8,12 +8,11 @@
  * SiTU-GLU (Kimi K3) math primitives shared by the BF16 forward and backward
  * epilogues. The upstream twopath formula in situglu_activation.hpp is
  * intentionally NOT reused: the register exp/Div decomposition measured
- * slower than the packaged high-level Tanh, which on 3510 maps to the
- * hardware tanh vector instruction (TanhAlgo::INTRINSIC) and has no
- * Reg-level API. The tanh legs therefore stage their divided inputs through
- * small FP32 UB buffers with LocalMemBar handoffs; the packaged call must
- * stay at repeat level because the bisheng backend rejects one nested
- * inside the part loop.
+ * slower than the tanh legs built on SituTanhRegIntrinsicFp32 (~18% on the
+ * tanh leg; see that function's comment for the staged-Tanh interface
+ * problem). The backward's staged legs go through SituStageTanhLeg with
+ * LocalMemBar handoffs; the packaged call there must stay at repeat level
+ * because the bisheng backend rejects one nested inside the part loop.
  *
  * Numerical convention (matching the situglu golden references):
  *   softcap(x, b) = b * tanh(x / b)
@@ -35,50 +34,13 @@ namespace MegaMoeImpl::Activation {
 // and backward division flavors so mixed-activation plans keep one taste.
 static constexpr AscendC::Reg::DivSpecificMode kSituDivMode = {AscendC::Reg::MaskMergeMode::ZEROING, true};
 
-// Forward tanh selection for the BF16 SiTU-GLU epilogue:
-//   true  = register exp identity (old-branch ComputeSituGluDirect
-//           convention, FP32-through). SHIPPED: 3/3 clean runs, zero bad
-//           elements against the double reference.
-//   false = packaged hardware tanh + UB staging: ~18% faster on the tanh
-//           leg, but SHELVED 20261130 -- on the 256x128 tiles it
-//           deterministically corrupts ~2 Hp rows per rank (measured via
-//           y: rows 251/255 at 94-97% bad + a 27-row 1-2 ulp scatter,
-//           fingerprint bitwise-stable across runs). The debug campaign
-//           pinned the carrier but not the mechanism:
-//             * not the staging UB offset: 128 KiB and 192 KiB fail with
-//               identical fingerprints (the 224 KiB wrap slot was set up
-//               but never got a recorded packaged run);
-//             * not the helper call: staging inlined into the loop body
-//               fails identically;
-//             * not read timing / flag ordering: un-eliminable A1 delay
-//               probes leave the fingerprint unchanged, and readers right
-//               after GateUpCompletion get correct gate/up;
-//             * not machinery side effects: with the full sequence
-//               executed (staging write, bars, Tanh, reload) but the
-//               reloaded t1/t2 overwritten by the exp identity, y is
-//               bit-identical to the clean formula path (max|A-B|=0.0,
-//               diff_count=0) -- the wrong bits ride the RELOADED t1/t2
-//               VALUES themselves.
-//           Paradox: the packaged Tanh impl was verified line-by-line to
-//           be the same exp identity (+-8.8 clamp, boundary invisible in
-//           FP32), so the reloaded values should be bit-equal to the
-//           formula ones -- no source-level explanation remains. The
-//           identical mechanism runs clean in the backward (which reads
-//           MTE3-synchronized GM data). Suspect: bisheng codegen for the
-//           raw __ubuf__ DataCopy + LocalMemBar + high-level
-//           LoadAlign/StoreAlign sequence, or undocumented hardware
-//           behaviour; splitting store/Tanh/reload needs a GM dump probe
-//           (designed, abandoned with the debug). Keep TRUE unless that
-//           probe revives the case; the packaged branch stays as the
-//           diagnostic.
-inline constexpr bool kSituForwardFormulaTanh = true;
-
-// One repeat of packaged-tanh staging: 256B / BF16 = 128 elements, split into
-// two FP32 register parts by the callers' Interleave+Cast pattern.
+// One repeat of the tanh-leg row loop: 256B / BF16 = 128 elements, split
+// into two FP32 register parts by the callers' Interleave+Cast pattern.
 constexpr uint16_t kSituTanhRepeatElements = 256U / sizeof(bfloat16_t);
 constexpr uint16_t kSituTanhParts = 2U;
 constexpr uint16_t kSituTanhPartSize = kSituTanhRepeatElements / kSituTanhParts;
-// 3x512B operand buffers + 8KB packaged-Tanh scratch (old-branch sizing).
+// 3x512B operand buffers + 8KB staged-Tanh scratch (backward SituStageTanhLeg
+// staging sizing).
 constexpr uint32_t kSituTanhOperandBytes = kSituTanhRepeatElements * sizeof(float);
 constexpr uint32_t kSituTanhTmpBytes = 8U * 1024U;
 
@@ -116,7 +78,8 @@ __simd_callee__ inline void SituSigmoidFp32(AscendC::Reg::RegTensor<float>& sigO
     AscendC::Reg::Div<float, &kSituDivMode>(sigOut, oneReg, den, mask);
 }
 
-// A(g) = betaGate * t1 * sigmoid(g); t1 comes from the hardware tanh leg.
+// A(g) = betaGate * t1 * sigmoid(g); t1 comes from the tanh leg (mode
+// table at the top of this file).
 __simd_callee__ inline void SituGateActFp32(
     AscendC::Reg::RegTensor<float>& aOut, AscendC::Reg::RegTensor<float>& t1, AscendC::Reg::RegTensor<float>& gFp,
     AscendC::Reg::RegTensor<float>& oneReg, AscendC::Reg::RegTensor<float>& neg, AscendC::Reg::RegTensor<float>& ex,
@@ -174,25 +137,47 @@ __simd_callee__ inline void SituUpGradFp32(AscendC::Reg::RegTensor<float>& dUpOu
     AscendC::Reg::Mul(dUpOut, dUpOut, tmp, mask);
 }
 
-// Register exp-identity tanh: t = 1 - 2 / (1 + e^{2x}). Diagnostic A/B
-// against the packaged hardware tanh; both stay FP32-through.
-__simd_callee__ inline void SituTanhFormulaFp32(AscendC::Reg::RegTensor<float>& tOut,
-                                                AscendC::Reg::RegTensor<float>& x,
-                                                AscendC::Reg::RegTensor<float>& oneReg,
-                                                AscendC::Reg::RegTensor<float>& twoReg,
-                                                AscendC::Reg::RegTensor<float>& arg, AscendC::Reg::RegTensor<float>& ex,
-                                                AscendC::Reg::RegTensor<float>& den,
-                                                AscendC::Reg::RegTensor<float>& inv, AscendC::Reg::MaskReg& mask)
+/*
+ * Register replica of the CANN high-level Tanh (TanhIntrinsicImpl), used for
+ * the forward tanh legs instead of the packaged interface. Why not the
+ * interface: on 3510 TanhAlgo::INTRINSIC is NOT a hardware instruction (3510
+ * has no tanh instruction at all) -- the packaged call lowers to this same
+ * Reg-level sequence wrapped in an UB roundtrip (LoadAlign on the staged
+ * buffer, StoreAlign on the reload buffer) behind an out-of-line __simd_vf__
+ * call, and ignores its sharedTmpBuffer argument. Running the staged call in
+ * ComputeSituDirect deterministically corrupted ~2 Hp rows per rank (y rows
+ * 251/255 at 94-97% bad + a 27-row 1-2 ulp scatter) across staging offsets
+ * 128/192/224 KiB, with inlined and helper staging, on single- and dual-AIV
+ * trees, and with the reload values discarded -- while the identical VALUES
+ * computed purely in registers pass. The carrier is therefore the
+ * UB roundtrip/call machinery, not the math. This replica keeps the
+ * interface's values (same op order, same default 1ulp Div) without its UB
+ * roundtrip. The backward's staged SituStageTanhLeg (reads
+ * MTE3-synchronized GM data) stays clean and untouched.
+ *
+ * Call sites pre-scale x by recipBeta (the staged leg stages the same
+ * d = v * recipBeta); x is read-only -- the packaged impl may clobber its
+ * source buffer behind the LoadAlign. +-inf maps to +-0.99999995 here
+ * (saturating-Exp paths give exact +-1.0): FP32-boundary only, invisible
+ * after the bf16 store.
+ */
+__simd_callee__ inline void SituTanhRegIntrinsicFp32(
+    AscendC::Reg::RegTensor<float>& tOut, AscendC::Reg::RegTensor<float>& x,
+    AscendC::Reg::RegTensor<float>& clampReg, AscendC::Reg::RegTensor<float>& argReg,
+    AscendC::Reg::RegTensor<float>& exReg, AscendC::Reg::RegTensor<float>& numReg,
+    AscendC::Reg::RegTensor<float>& denReg, AscendC::Reg::MaskReg& mask)
 {
-    AscendC::Reg::Muls(arg, x, 2.0F, mask);
-    AscendC::Reg::Exp(ex, arg, mask);
-    AscendC::Reg::Adds(den, ex, 1.0F, mask);
-    AscendC::Reg::Div<float, &kSituDivMode>(inv, twoReg, den, mask);
-    AscendC::Reg::Sub(tOut, oneReg, inv, mask);
+    AscendC::Reg::Mins(clampReg, x, 8.8F, mask);
+    AscendC::Reg::Maxs(clampReg, clampReg, -8.8F, mask);
+    AscendC::Reg::Muls(argReg, clampReg, 2.0F, mask);
+    AscendC::Reg::Exp(exReg, argReg, mask);
+    AscendC::Reg::Adds(numReg, exReg, -1.0F, mask);
+    AscendC::Reg::Adds(denReg, exReg, 1.0F, mask);
+    AscendC::Reg::Div(tOut, numReg, denReg, mask);
 }
 
 // One tanh leg: stage d = v * recipBeta for both FP32 parts into the shared
-// UB source buffer, run the packaged hardware tanh once at repeat level, and
+// UB source buffer, run the packaged staged tanh once at repeat level, and
 // hand results back through the destination buffer. Reloads read outPtr with
 // kSituTanhPartSize strides at the caller's stage-3 loop.
 __aicore__ inline void SituStageTanhLeg(AscendC::LocalTensor<float>& inUb, AscendC::LocalTensor<float>& outUb,
