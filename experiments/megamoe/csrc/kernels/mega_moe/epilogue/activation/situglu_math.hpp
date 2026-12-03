@@ -10,9 +10,7 @@
  * intentionally NOT reused: the register exp/Div decomposition measured
  * slower than the tanh legs built on SituTanhRegIntrinsicFp32 (~18% on the
  * tanh leg; see that function's comment for the staged-Tanh interface
- * problem). The backward's staged legs go through SituStageTanhLeg with
- * LocalMemBar handoffs; the packaged call there must stay at repeat level
- * because the bisheng backend rejects one nested inside the part loop.
+ * problem).
  *
  * Numerical convention (matching the situglu golden references):
  *   softcap(x, b) = b * tanh(x / b)
@@ -35,14 +33,11 @@ namespace MegaMoeImpl::Activation {
 static constexpr AscendC::Reg::DivSpecificMode kSituDivMode = {AscendC::Reg::MaskMergeMode::ZEROING, true};
 
 // One repeat of the tanh-leg row loop: 256B / BF16 = 128 elements, split
-// into two FP32 register parts by the callers' Interleave+Cast pattern.
+// into two FP32 register parts by the epilogue loops' Interleave+Cast
+// pattern.
 constexpr uint16_t kSituTanhRepeatElements = 256U / sizeof(bfloat16_t);
 constexpr uint16_t kSituTanhParts = 2U;
 constexpr uint16_t kSituTanhPartSize = kSituTanhRepeatElements / kSituTanhParts;
-// 3x512B operand buffers + 8KB staged-Tanh scratch (backward SituStageTanhLeg
-// staging sizing).
-constexpr uint32_t kSituTanhOperandBytes = kSituTanhRepeatElements * sizeof(float);
-constexpr uint32_t kSituTanhTmpBytes = 8U * 1024U;
 
 struct SituParams {
     float betaGate;
@@ -152,14 +147,20 @@ __simd_callee__ inline void SituUpGradFp32(AscendC::Reg::RegTensor<float>& dUpOu
  * computed purely in registers pass. The carrier is therefore the
  * UB roundtrip/call machinery, not the math. This replica keeps the
  * interface's values (same op order, same default 1ulp Div) without its UB
- * roundtrip. The backward's staged SituStageTanhLeg (reads
- * MTE3-synchronized GM data) stays clean and untouched.
+ * roundtrip; the backward switched to it as well (its staged legs used to
+ * run clean on MTE3-synchronized GM data, but the interface is gone).
  *
- * Call sites pre-scale x by recipBeta (the staged leg stages the same
+ * Call sites pre-scale x by recipBeta (the staged leg used to stage the same
  * d = v * recipBeta); x is read-only -- the packaged impl may clobber its
  * source buffer behind the LoadAlign. +-inf maps to +-0.99999995 here
  * (saturating-Exp paths give exact +-1.0): FP32-boundary only, invisible
  * after the bf16 store.
+ *
+ * Register map note: tOut may alias x (x is consumed by the first Mins,
+ * tOut is written by the last Div); clampReg/argReg/exReg/numReg/denReg are
+ * pure scratch and may alias each other where liveness allows (the epilogue
+ * call sites pass neg as clamp and den as both the 2x argument and the
+ * e^u + 1 denominator -- arg is dead once Exp has run).
  */
 __simd_callee__ inline void SituTanhRegIntrinsicFp32(
     AscendC::Reg::RegTensor<float>& tOut, AscendC::Reg::RegTensor<float>& x,
@@ -174,28 +175,6 @@ __simd_callee__ inline void SituTanhRegIntrinsicFp32(
     AscendC::Reg::Adds(numReg, exReg, -1.0F, mask);
     AscendC::Reg::Adds(denReg, exReg, 1.0F, mask);
     AscendC::Reg::Div(tOut, numReg, denReg, mask);
-}
-
-// One tanh leg: stage d = v * recipBeta for both FP32 parts into the shared
-// UB source buffer, run the packaged staged tanh once at repeat level, and
-// hand results back through the destination buffer. Reloads read outPtr with
-// kSituTanhPartSize strides at the caller's stage-3 loop.
-__aicore__ inline void SituStageTanhLeg(AscendC::LocalTensor<float>& inUb, AscendC::LocalTensor<float>& outUb,
-                                        AscendC::LocalTensor<uint8_t>& tmpUb, __ubuf__ float* inPtr,
-                                        __ubuf__ float* outPtr, AscendC::Reg::RegTensor<float>& part0,
-                                        AscendC::Reg::RegTensor<float>& part1, float recipBeta,
-                                        AscendC::Reg::MaskReg& mask)
-{
-    for (uint16_t part = 0; part < kSituTanhParts; ++part) {
-        auto v = part == 0 ? part0 : part1;
-        AscendC::Reg::RegTensor<float> d;
-        AscendC::Reg::Muls(d, v, recipBeta, mask);
-        AscendC::Reg::DataCopy(inPtr + part * kSituTanhPartSize, d, mask);
-    }
-    AscendC::Reg::LocalMemBar<AscendC::Reg::MemType::VEC_STORE, AscendC::Reg::MemType::VEC_LOAD>();
-    AscendC::Tanh(outUb, inUb, tmpUb, kSituTanhRepeatElements);
-    AscendC::Reg::LocalMemBar<AscendC::Reg::MemType::VEC_STORE, AscendC::Reg::MemType::VEC_LOAD>();
-    (void)outPtr;
 }
 
 }  // namespace MegaMoeImpl::Activation

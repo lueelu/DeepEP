@@ -83,8 +83,7 @@ public:
         uint32_t baseN{0};
         // Activation family and its parameter pair; see
         // mega_moe_bf16_tiling.hpp for the overload contract. SiTU-GLU never
-        // clips, so the host only pairs it with save modes that keep the
-        // MXFP8 decode scratch region free for the tanh staging.
+        // clips.
         MegaMoeImpl::MegaMoeActMode actMode{MegaMoeImpl::MegaMoeActMode::SWIGLU};
         float activationBeta1{kMegaMoeSwigluLimitDisabled};
         float activationBeta2{0.0F};
@@ -531,7 +530,7 @@ private:
     }
 
     // SiTU-GLU variant of ComputeRowOutputs serving the whole-row and
-    // wide-row topk-grad paths (staging contract and numerical convention in
+    // wide-row topk-grad paths (numerical convention in
     // epilogue/activation/situglu_math.hpp). Same plane stores: dGate -> d,
     // dUp -> g, Hp -> u, and product = dHp * H with no route weight (the
     // weight joins dHp for the gradients and Hp, never the dP product).
@@ -550,9 +549,6 @@ private:
         auto* up = (__ubuf__ bfloat16_t*)u.GetPhyAddr();
         auto* pp = (__ubuf__ float*)product.GetPhyAddr();
         auto* weights = (__ubuf__ TopkWeightT*)packedWeightUb_.GetPhyAddr();
-        auto* tanhIn = (__ubuf__ float*)situTanhIn_.GetPhyAddr();
-        auto* tanhGateOut = (__ubuf__ float*)situTanhGateOut_.GetPhyAddr();
-        auto* tanhUpOut = (__ubuf__ float*)situTanhUpOut_.GetPhyAddr();
         __VEC_SCOPE__
         {
             for (uint16_t batchRow = 0; batchRow < take; ++batchRow) {
@@ -586,12 +582,6 @@ private:
                     AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(gFp1, g1, mask);
                     AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(uFp0, u0, mask);
                     AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(uFp1, u1, mask);
-                    SituStageTanhLeg(situTanhIn_, situTanhGateOut_, situTanhTmp_, tanhIn, tanhGateOut, gFp0, gFp1,
-                                     situ.recipBetaGate, mask);
-                    if (!situ.linearUp) {
-                        SituStageTanhLeg(situTanhIn_, situTanhUpOut_, situTanhTmp_, tanhIn, tanhUpOut, uFp0, uFp1,
-                                         situ.recipBetaUp, mask);
-                    }
                     for (uint16_t part = 0; part < kParts; ++part) {
                         auto gFp = part == 0 ? gFp0 : gFp1;
                         auto uFp = part == 0 ? uFp0 : uFp1;
@@ -600,14 +590,19 @@ private:
                         AscendC::Reg::RegTensor<float> neg, ex, den, sig, inner, term;
                         AscendC::Reg::RegTensor<bfloat16_t> rb;
                         AscendC::Reg::Mul(dh, dFp, pFp, mask);  // dH = dHp * p
-                        AscendC::Reg::DataCopy(t1, tanhGateOut + part * kPartSize);
+                        // t1 = tanh(g / betaGate) via SituTanhRegIntrinsicFp32:
+                        // pre-scale, then mirror the intrinsic (register map
+                        // note on the function).
+                        AscendC::Reg::Muls(t1, gFp, situ.recipBetaGate, mask);
+                        SituTanhRegIntrinsicFp32(t1, t1, neg, den, ex, sig, den, mask);
                         SituGateActFp32(a, t1, gFp, oneReg, neg, ex, den, sig, mask, situ.betaGate);
                         if (situ.linearUp) {
                             AscendC::Reg::Mul(hpFp, a, uFp, mask);  // H = A * u
                             AscendC::Reg::Mul(dUpFp, dh, a, mask);  // dUp = dH * A
                             AscendC::Reg::Mul(da, dh, uFp, mask);   // da = dH * u
                         } else {
-                            AscendC::Reg::DataCopy(t2, tanhUpOut + part * kPartSize);
+                            AscendC::Reg::Muls(t2, uFp, situ.recipBetaUp, mask);
+                            SituTanhRegIntrinsicFp32(t2, t2, neg, den, ex, sig, den, mask);
                             SituUpActFp32(b, t2, mask, situ.betaUp);
                             AscendC::Reg::Mul(hpFp, a, b, mask);  // H = A * B
                             SituUpGradFp32(dUpFp, dh, t2, a, inner, oneReg, mask, situ.betaUp);
@@ -1054,8 +1049,8 @@ private:
         }
     }
 
-    // SiTU-GLU variant of ComputeForwardAux (staging contract and numerical
-    // convention in epilogue/activation/situglu_math.hpp). Same tile roles
+    // SiTU-GLU variant of ComputeForwardAux (numerical convention in
+    // epilogue/activation/situglu_math.hpp). Same tile roles
     // and stores: Hp overwrites the up plane, FP32 dP partials land in the
     // second work tile. SiTU-GLU never clips.
     __aicore__ inline void ComputeForwardAuxSitu(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
@@ -1073,9 +1068,6 @@ private:
         auto* up = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();
         auto* weights = (__ubuf__ TopkWeightT*)packedWeightUb_.GetPhyAddr();
         auto* partials = (__ubuf__ float*)l0cOutUbSecond_.GetPhyAddr();
-        auto* tanhIn = (__ubuf__ float*)situTanhIn_.GetPhyAddr();
-        auto* tanhGateOut = (__ubuf__ float*)situTanhGateOut_.GetPhyAddr();
-        auto* tanhUpOut = (__ubuf__ float*)situTanhUpOut_.GetPhyAddr();
         __VEC_SCOPE__
         {
             for (uint16_t row = 0; row < mSize; ++row) {
@@ -1110,12 +1102,6 @@ private:
                     AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(gateFp1, gate1, mask);
                     AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(upFp0, up0, mask);
                     AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(upFp1, up1, mask);
-                    SituStageTanhLeg(situTanhIn_, situTanhGateOut_, situTanhTmp_, tanhIn, tanhGateOut, gateFp0,
-                                     gateFp1, situ.recipBetaGate, mask);
-                    if (!situ.linearUp) {
-                        SituStageTanhLeg(situTanhIn_, situTanhUpOut_, situTanhTmp_, tanhIn, tanhUpOut, upFp0, upFp1,
-                                         situ.recipBetaUp, mask);
-                    }
                     for (uint16_t part = 0; part < kParts; ++part) {
                         auto gFp = part == 0 ? gateFp0 : gateFp1;
                         auto uFp = part == 0 ? upFp0 : upFp1;
@@ -1123,12 +1109,16 @@ private:
                         AscendC::Reg::RegTensor<float> t1, t2, a, b, h, hpFp, productFp, rowSum;
                         AscendC::Reg::RegTensor<float> neg, ex, den, sig;
                         AscendC::Reg::RegTensor<bfloat16_t> hpBf;
-                        AscendC::Reg::DataCopy(t1, tanhGateOut + part * kPartSize);
+                        // t1 = tanh(g / betaGate) via SituTanhRegIntrinsicFp32
+                        // (register map note on the function).
+                        AscendC::Reg::Muls(t1, gFp, situ.recipBetaGate, mask);
+                        SituTanhRegIntrinsicFp32(t1, t1, neg, den, ex, sig, den, mask);
                         SituGateActFp32(a, t1, gFp, oneReg, neg, ex, den, sig, mask, situ.betaGate);
                         if (situ.linearUp) {
                             AscendC::Reg::Mul(h, a, uFp, mask);  // H = A * u
                         } else {
-                            AscendC::Reg::DataCopy(t2, tanhUpOut + part * kPartSize);
+                            AscendC::Reg::Muls(t2, uFp, situ.recipBetaUp, mask);
+                            SituTanhRegIntrinsicFp32(t2, t2, neg, den, ex, sig, den, mask);
                             SituUpActFp32(b, t2, mask, situ.betaUp);
                             AscendC::Reg::Mul(h, a, b, mask);  // H = A * B
                         }
@@ -1168,7 +1158,7 @@ private:
         }
     }
 
-    // SiTU-GLU tail derivative (staging contract and numerical convention in
+    // SiTU-GLU tail derivative (numerical convention in
     // epilogue/activation/situglu_math.hpp). Same tile roles as
     // ComputeSwigluGradImpl: dGate overwrites the dHp tile, dUp overwrites
     // the gate tile; chunks are read before the same offsets are overwritten.
@@ -1187,9 +1177,6 @@ private:
         auto* dGate = dH;  // reuse dH tile
         auto* dUp = gate;  // reuse gate tile
         auto* weights = (__ubuf__ TopkWeightT*)packedWeightUb_.GetPhyAddr();
-        auto* tanhIn = (__ubuf__ float*)situTanhIn_.GetPhyAddr();
-        auto* tanhGateOut = (__ubuf__ float*)situTanhGateOut_.GetPhyAddr();
-        auto* tanhUpOut = (__ubuf__ float*)situTanhUpOut_.GetPhyAddr();
         __VEC_SCOPE__
         {
             for (uint16_t row = 0; row < mSize; ++row) {
@@ -1222,12 +1209,6 @@ private:
                     AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(gFp1, g1, mask);
                     AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(uFp0, u0, mask);
                     AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(uFp1, u1, mask);
-                    SituStageTanhLeg(situTanhIn_, situTanhGateOut_, situTanhTmp_, tanhIn, tanhGateOut, gFp0, gFp1,
-                                     situ.recipBetaGate, mask);
-                    if (!situ.linearUp) {
-                        SituStageTanhLeg(situTanhIn_, situTanhUpOut_, situTanhTmp_, tanhIn, tanhUpOut, uFp0, uFp1,
-                                         situ.recipBetaUp, mask);
-                    }
                     for (uint16_t part = 0; part < kParts; ++part) {
                         auto gFp = part == 0 ? gFp0 : gFp1;
                         auto uFp = part == 0 ? uFp0 : uFp1;
@@ -1238,7 +1219,10 @@ private:
                         // Same dH boundary as the SwiGLU derivative: the route
                         // weight joins dHp in FP32 before the chain.
                         AscendC::Reg::Mul(gout, dFp, pFp, mask);
-                        AscendC::Reg::DataCopy(t1, tanhGateOut + part * kPartSize);
+                        // t1 = tanh(g / betaGate) via SituTanhRegIntrinsicFp32
+                        // (register map note on the function).
+                        AscendC::Reg::Muls(t1, gFp, situ.recipBetaGate, mask);
+                        SituTanhRegIntrinsicFp32(t1, t1, neg, den, ex, sig, den, mask);
                         SituGateActFp32(a, t1, gFp, oneReg, neg, ex, den, sig, mask, situ.betaGate);
                         if (situ.linearUp) {
                             AscendC::Reg::Mul(dUpFp, gout, a, mask);  // dUp = G * A
@@ -1249,7 +1233,8 @@ private:
                             // receives da = G * u.
                             AscendC::Reg::Mul(gout, gout, uFp, mask);
                         } else {
-                            AscendC::Reg::DataCopy(t2, tanhUpOut + part * kPartSize);
+                            AscendC::Reg::Muls(t2, uFp, situ.recipBetaUp, mask);
+                            SituTanhRegIntrinsicFp32(t2, t2, neg, den, ex, sig, den, mask);
                             SituUpGradFp32(dUpFp, gout, t2, a, inner, oneReg, mask, situ.betaUp);
                             AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(rb, dUpFp, mask);
                             AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
@@ -1526,8 +1511,8 @@ private:
         }
     }
 
-    // SiTU-GLU single-pass fused full tile (staging contract and numerical
-    // convention in epilogue/activation/situglu_math.hpp). Same UB residency
+    // SiTU-GLU single-pass fused full tile (numerical convention in
+    // epilogue/activation/situglu_math.hpp). Same UB residency
     // and in-place store aliases as ComputeFusedFullTile: dHp enters the
     // first tile, one Gate/Up load fills the second and third tiles, and the
     // register loop emits dP partials, Hp, dUp and dGate with no stepwise
@@ -1545,9 +1530,6 @@ private:
         auto* hp = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();
         auto* weights = (__ubuf__ TopkWeightT*)packedWeightUb_.GetPhyAddr();
         auto* partials = (__ubuf__ float*)fusedDpUb_.GetPhyAddr();
-        auto* tanhIn = (__ubuf__ float*)situTanhIn_.GetPhyAddr();
-        auto* tanhGateOut = (__ubuf__ float*)situTanhGateOut_.GetPhyAddr();
-        auto* tanhUpOut = (__ubuf__ float*)situTanhUpOut_.GetPhyAddr();
         constexpr uint16_t rows = UbLayout::kTileRows, columns = UbLayout::kTileColumns;
         static_assert(columns % kRepeat == 0U, "Fused full tile rows must stage in whole tanh repeats");
         __VEC_SCOPE__
@@ -1582,12 +1564,6 @@ private:
                     AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(uFp1, u1, mask);
                     AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(dFp0, d0, mask);
                     AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(dFp1, d1, mask);
-                    SituStageTanhLeg(situTanhIn_, situTanhGateOut_, situTanhTmp_, tanhIn, tanhGateOut, gFp0, gFp1,
-                                     situ.recipBetaGate, mask);
-                    if (!situ.linearUp) {
-                        SituStageTanhLeg(situTanhIn_, situTanhUpOut_, situTanhTmp_, tanhIn, tanhUpOut, uFp0, uFp1,
-                                         situ.recipBetaUp, mask);
-                    }
                     for (uint16_t part = 0; part < kParts; ++part) {
                         auto gFp = part == 0 ? gFp0 : gFp1;
                         auto uFp = part == 0 ? uFp0 : uFp1;
@@ -1596,14 +1572,18 @@ private:
                         AscendC::Reg::RegTensor<float> neg, ex, den, sig, inner, term, productFp, rowSum;
                         AscendC::Reg::RegTensor<bfloat16_t> rb;
                         AscendC::Reg::Mul(dh, dFp, pFp, mask);
-                        AscendC::Reg::DataCopy(t1, tanhGateOut + part * kPartSize);
+                        // t1 = tanh(g / betaGate) via SituTanhRegIntrinsicFp32
+                        // (register map note on the function).
+                        AscendC::Reg::Muls(t1, gFp, situ.recipBetaGate, mask);
+                        SituTanhRegIntrinsicFp32(t1, t1, neg, den, ex, sig, den, mask);
                         SituGateActFp32(a, t1, gFp, oneReg, neg, ex, den, sig, mask, situ.betaGate);
                         if (situ.linearUp) {
                             AscendC::Reg::Mul(hFp, a, uFp, mask);  // H = A * u
                             AscendC::Reg::Mul(dUpFp, dh, a, mask);  // dUp = dH * A
                             AscendC::Reg::Mul(da, dh, uFp, mask);  // da = dH * u
                         } else {
-                            AscendC::Reg::DataCopy(t2, tanhUpOut + part * kPartSize);
+                            AscendC::Reg::Muls(t2, uFp, situ.recipBetaUp, mask);
+                            SituTanhRegIntrinsicFp32(t2, t2, neg, den, ex, sig, den, mask);
                             SituUpActFp32(b, t2, mask, situ.betaUp);
                             AscendC::Reg::Mul(hFp, a, b, mask);  // H = A * B
                             SituUpGradFp32(dUpFp, dh, t2, a, inner, oneReg, mask, situ.betaUp);
@@ -1747,24 +1727,6 @@ private:
                                                      UbLayout::kTileElements};
     AscendC::LocalTensor<bfloat16_t> extraA_{AscendC::TPosition::VECIN, 2 * UbLayout::kTileBytes,
                                              UbLayout::kTileElements};
-    // SiTU-GLU packaged-tanh staging, overlaid on the MXFP8 decode scratch
-    // [kMxDataOffset, kMxScratchEnd). The overlay is safe because the host
-    // only pairs actMode==SITU with save modes that never touch that scratch
-    // (SiTU-GLU + mxfp8 is rejected at plan build time).
-    static constexpr uint32_t kSituTanhOffset = UbLayout::kMxDataOffset;
-    static constexpr uint32_t kSituTanhOperandBytes = MegaMoeImpl::Activation::kSituTanhOperandBytes;
-    AscendC::LocalTensor<float> situTanhIn_{AscendC::TPosition::VECIN, kSituTanhOffset,
-                                            MegaMoeImpl::Activation::kSituTanhRepeatElements};
-    AscendC::LocalTensor<float> situTanhGateOut_{AscendC::TPosition::VECIN, kSituTanhOffset + kSituTanhOperandBytes,
-                                                 MegaMoeImpl::Activation::kSituTanhRepeatElements};
-    AscendC::LocalTensor<float> situTanhUpOut_{AscendC::TPosition::VECIN,
-                                               kSituTanhOffset + 2U * kSituTanhOperandBytes,
-                                               MegaMoeImpl::Activation::kSituTanhRepeatElements};
-    AscendC::LocalTensor<uint8_t> situTanhTmp_{AscendC::TPosition::VECIN, kSituTanhOffset + 3U * kSituTanhOperandBytes,
-                                               MegaMoeImpl::Activation::kSituTanhTmpBytes};
-    static_assert(kSituTanhOffset + 3U * kSituTanhOperandBytes + MegaMoeImpl::Activation::kSituTanhTmpBytes <=
-                      UbLayout::kMxScratchEnd,
-                  "SiTU-GLU tanh staging must stay inside the overlaid decode scratch");
     AscendC::LocalTensor<TopkWeightT> packedWeightUb_{AscendC::TPosition::VECIN, kWeightOffset, UbLayout::kTileRows};
     AscendC::LocalTensor<float> fusedDpUb_{AscendC::TPosition::VECCALC, UbLayout::kMxScratchEnd,
                                            UbLayout::kTileRows * 8U};
