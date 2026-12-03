@@ -77,7 +77,11 @@ Config UrmaLayout(int64_t world, int64_t max_tokens, int64_t topk, int64_t hidde
     config.routeEntryOffset = Align(config.routeInboxOffset + world * MegaMoeUrma::kRouteMailboxBytes);
     config.routeReadyOffset = config.routeEntryOffset + world * MegaMoeUrma::kFlagBytes;
     config.epochOffset = config.routeReadyOffset + world * MegaMoeUrma::kFlagBytes;
-    config.symmetricBytes = Align(config.epochOffset + MegaMoeUrma::kFlagBytes, 2ULL << 20);
+    // Reserve 3 persistent local slots in URMA symmetric memory:
+    //   +0: device-side monotonic epoch (uint64_t)
+    //   +1: decoupledBf16 AIV route sync1 (int32_t, isolated from MTE shared workspace)
+    //   +2: decoupledBf16 AIV route sync2 (int32_t, isolated from MTE shared workspace)
+    config.symmetricBytes = Align(config.epochOffset + 3ULL * MegaMoeUrma::kFlagBytes, 2ULL << 20);
     return config;
 }
 

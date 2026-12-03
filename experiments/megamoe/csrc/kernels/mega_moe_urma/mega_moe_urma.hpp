@@ -276,9 +276,9 @@ __aicore__ inline void ProcessShared(Arguments& a)
             AscendC::WriteGmByPassDCache(epochPtr, a.config.epoch);
             if (decoupledBf16) {
                 AscendC::WriteGmByPassDCache(
-                    reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync1 * kFlagBytes), 0);
+                    reinterpret_cast<__gm__ int32_t*>(a.symmetric + a.config.epochOffset + 1U * kFlagBytes), 0);
                 AscendC::WriteGmByPassDCache(
-                    reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync2 * kFlagBytes), 0);
+                    reinterpret_cast<__gm__ int32_t*>(a.symmetric + a.config.epochOffset + 2U * kFlagBytes), 0);
             }
             AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
             AscendC::PipeBarrier<PIPE_ALL>();

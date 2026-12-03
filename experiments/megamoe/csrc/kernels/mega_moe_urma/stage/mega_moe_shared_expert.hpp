@@ -293,7 +293,7 @@ struct SharedOutputBackend {
         timer.TraceEnd(First ? TraceEvent::SharedGmm1Drain : TraceEvent::SharedGmm2Drain, start, m);
         if constexpr (First) {
             if (waitVectorCores != 0U && !resetSeen) {
-                auto* f = reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync1 * kFlagBytes);
+                auto* f = reinterpret_cast<__gm__ int32_t*>(a.symmetric + a.config.epochOffset + 1U * kFlagBytes);
                 while (ReadGmByPassDCache(f) < static_cast<int32_t>(waitVectorCores)) {
                     const uint64_t tick = GetSystemCycle();
                     while (GetSystemCycle() - tick < 64U) {

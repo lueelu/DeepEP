@@ -356,6 +356,11 @@ def _live_worker(rank: int, world: int, port: int):
         else:
             buf.x[:bs].copy_(torch.from_numpy(xq).view(torch.float8_e4m3fn))
             buf.x_sf[:bs].copy_(torch.from_numpy(xs).view(torch.float8_e8m0fnu))
+        if sh_kind == "bf16" and expected_backend == "urma" and buf._shared_workspace is not None:
+            # Actively poison the entire shared workspace (simulating large-BS MTE overwrite)
+            # before entering URMA decoupledBf16 to prove zero cross-backend workspace corruption.
+            buf._shared_workspace.fill_(0xFF)
+            torch_npu.npu.synchronize()
         y = torch.empty((bs, H), dtype=torch.bfloat16, device=device)
         fp8_fp4_mega_moe(
             y,

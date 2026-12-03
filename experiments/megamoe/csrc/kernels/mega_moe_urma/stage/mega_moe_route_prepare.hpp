@@ -447,7 +447,7 @@ __aicore__ inline void RouteLocalConfig(Arguments& a)
 template <class S>
 __aicore__ inline void WaitAivResetDone(const Arguments& a)
 {
-    auto* f = reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync1 * kFlagBytes);
+    auto* f = reinterpret_cast<__gm__ int32_t*>(a.symmetric + a.config.epochOffset + 1U * kFlagBytes);
     while (AscendC::ReadGmByPassDCache(f) < static_cast<int32_t>(S::kVectorCores)) {
         const uint64_t tick = AscendC::GetSystemCycle();
         while (AscendC::GetSystemCycle() - tick < 64U) {
@@ -474,14 +474,14 @@ __aicore__ inline void PrepareDeviceRoutesAivOnly(Arguments& a, Timer& timer)
     RouteOwnedExperts<S>(a, worker);
     // AIV-only barrier #1: all flag resets, input quant/dequant, and route counts complete.
     AscendC::PipeBarrier<PIPE_ALL>();
-    auto* sync1 = reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync1 * kFlagBytes);
+    auto* sync1 = reinterpret_cast<__gm__ int32_t*>(a.symmetric + a.config.epochOffset + 1U * kFlagBytes);
     AscendC::AtomicAdd(sync1, 1);
     WaitAivResetDone<S>(a);
     if (a.config.inputIsBf16 != 0U) {
         a.x = a.quantX;
         a.xScale = a.quantXScale;
     }
-    auto* sync2 = reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync2 * kFlagBytes);
+    auto* sync2 = reinterpret_cast<__gm__ int32_t*>(a.symmetric + a.config.epochOffset + 2U * kFlagBytes);
     if (block == 0U && GetSubBlockIdx() == 0U) {
         RouteExpertPrefix<S>(a);
         AscendC::PipeBarrier<PIPE_ALL>();
