@@ -218,8 +218,7 @@ public:
     {
         if (!active_) return;
         const uint64_t start = timer_.TraceBegin();
-        Quiet(peer_);
-        incoming.dispatch.Poll();  // Final nonblocking receive observation; quiet is not receive evidence.
+        incoming.dispatch.Poll();  // Final nonblocking receive observation; quiet is deferred to kernel epilogue.
         TraceMeta m;
         m.peer = peer_;
         timer_.TraceEnd(TraceEvent::CombineSendComplete, start, m);

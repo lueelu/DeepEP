@@ -498,9 +498,9 @@ struct UrmaWorkspace {
         const int64_t max_recv_rows = world * max_tokens * topk;
         args_.config = UrmaLayout(world, max_tokens, topk, args_.config.hidden, max_recv_rows, cv_rows,
                                   topk_weights_type);
-        // The route/flag backing storage is max-capacity. Keep the active
-        // chunk stride proportional to this call's BS for scheduling paths.
-        args_.config.maxPeerChunks = static_cast<uint32_t>((bs * topk + cv_rows - 1) / cv_rows);
+        // Keep maxPeerChunks fixed to max_tokens (from UrmaLayout) so cross-rank
+        // dispatchReady/combineReady flag strides stay identical when ranks run
+        // with different active BS values.
         args_.config.bs = static_cast<uint32_t>(bs);
         args_.config.intermediate = static_cast<uint32_t>(intermediate);
         args_.config.localExperts = static_cast<uint32_t>(num_experts / world);
@@ -781,7 +781,9 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                                                     shared_experts_, shared_i, world_ * experts_, platform_, topk_weights_type_);
             shared_intermediate_ = shared_i;
         }
-        urma_->reconfigure(bs, world_, intermediate_, topk_, SelectCv(world_, bs), max_tokens_, aclshmem_my_pe(),
+        // Select CV from (world_, max_tokens_) rather than per-rank bs so sender
+        // and receiver always agree on cvRows when ranks supply different BS values.
+        urma_->reconfigure(bs, world_, intermediate_, topk_, SelectCv(world_, max_tokens_), max_tokens_, aclshmem_my_pe(),
                            shared_experts_, shared_i, world_ * experts_, topk_weights_type_, platform_, !prequantized,
                            shared_is_bf16);
         // Invocation flags are reset by AIV workers before the first route join.
