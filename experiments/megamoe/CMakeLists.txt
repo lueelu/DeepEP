@@ -82,7 +82,9 @@ if(api_header)
     list(APPEND megamoe_device_flags "-DASCENDC_API_VERSION=${api_version}")
 endif()
 
-file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS "csrc/*.hpp" "${PROJECT_SOURCE_DIR}/csrc/kernels/common/*.hpp")
+file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS
+    "csrc/kernels/mega_moe/*.hpp" "csrc/*.hpp" "${PROJECT_SOURCE_DIR}/csrc/kernels/common/*.hpp")
+list(FILTER megamoe_headers EXCLUDE REGEX "csrc/kernels/mega_moe_urma/|csrc/kernels/mega_moe_common/")
 set(megamoe_objects)
 set(entry_source "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe.cpp")
 set(object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe.o")
@@ -111,17 +113,50 @@ add_custom_target(megamoe_device DEPENDS "${kernel_library}")
 add_library(megamoe_kernel SHARED IMPORTED)
 set_target_properties(megamoe_kernel PROPERTIES IMPORTED_LOCATION "${kernel_library}")
 
-pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/plan_quantized.cpp csrc/plan_optimized.cpp csrc/plan_bf16.cpp
-    csrc/forward.cpp csrc/backward.cpp)
-set_target_properties(megamoe_ext PROPERTIES OUTPUT_NAME _C
+include("${PROJECT_SOURCE_DIR}/cmake/DeepJIT.cmake")
+
+set(_mega_jit_identity "")
+file(GLOB_RECURSE _mega_jit_urma CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/*.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_common/*.hpp")
+file(GLOB_RECURSE _mega_jit_catlass CONFIGURE_DEPENDS
+    "${CATLASS_ROOT}/include/*.h" "${CATLASS_ROOT}/include/*.hpp"
+    "${CATLASS_ROOT}/examples/common/*.h" "${CATLASS_ROOT}/examples/common/*.hpp")
+file(GLOB_RECURSE _mega_jit_shmem CONFIGURE_DEPENDS
+    "${SHMEM_ROOT}/include/*.h" "${SHMEM_ROOT}/include/*.hpp"
+    "${SHMEM_ROOT}/src/*.h" "${SHMEM_ROOT}/src/*.hpp")
+foreach(_file IN LISTS _mega_jit_urma _mega_jit_catlass _mega_jit_shmem)
+    file(SHA256 "${_file}" _digest)
+    string(APPEND _mega_jit_identity "${_digest}\n")
+endforeach()
+file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/prepare_jit_headers.py" _mega_jit_headers)
+string(APPEND _mega_jit_identity "headers=${_mega_jit_headers}\n")
+if(DEFINED ACLSHMEMI_HNS_1825_PI_ON_CHIP)
+    set(_mega_pi_on_chip "${ACLSHMEMI_HNS_1825_PI_ON_CHIP}")
+else()
+    set(_mega_pi_on_chip 0)
+endif()
+string(APPEND _mega_jit_identity "pi=${_mega_pi_on_chip}\n")
+if(DEEPEP_MEGAMOE_TIMER)
+    string(APPEND _mega_jit_identity "timer=1\n")
+endif()
+string(SHA256 DEEPEP_MEGAMOE_JIT_SIGNATURE "${_mega_jit_identity}")
+message(STATUS "MegaMoE URMA runtime kernel source identity: ${DEEPEP_MEGAMOE_JIT_SIGNATURE}")
+
+pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/plan_quantized.cpp csrc/plan_optimized.cpp csrc/plan_urma.cpp
+    csrc/plan_bf16.cpp csrc/jit/mega_moe_jit.cpp csrc/forward.cpp csrc/backward.cpp)
+set_target_properties(megamoe_ext PROPERTIES OUTPUT_NAME _C CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
     INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
 target_include_directories(megamoe_ext PRIVATE ${quantized_include_dirs} ${bf16_include_dirs}
     ${TORCH_INCLUDE_DIRS} "${torch_npu_root}/include" "${torch_npu_root}/..")
 separate_arguments(torch_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 target_compile_options(megamoe_ext PRIVATE ${torch_flags} -O2 -fstack-protector-strong)
-target_compile_definitions(megamoe_ext PRIVATE ${megamoe_definitions} ${bf16_definitions})
+target_compile_definitions(megamoe_ext PRIVATE ${megamoe_definitions} ${bf16_definitions}
+    "DEEPEP_MEGAMOE_PI_ON_CHIP=${_mega_pi_on_chip}"
+    "DEEPEP_MEGAMOE_JIT_SIGNATURE=\"${DEEPEP_MEGAMOE_JIT_SIGNATURE}\"")
+deepep_apply_deepjit(megamoe_ext)
 target_link_libraries(megamoe_ext PRIVATE ${TORCH_LIBRARIES} "${TORCH_PYTHON_LIBRARY}"
-    "${TORCH_NPU_LIBRARY}" megamoe_kernel shmem ascendcl ascend_runtime)
+    "${TORCH_NPU_LIBRARY}" megamoe_kernel shmem ascendcl ascend_runtime ${CMAKE_DL_LIBS})
 target_link_directories(megamoe_ext PRIVATE "${ASCEND_HOME_PATH}/lib64")
 target_link_libraries(megamoe_ext PRIVATE platform tiling_api)
 target_link_options(megamoe_ext PRIVATE -Wl,-z,relro,-z,now,-z,noexecstack)

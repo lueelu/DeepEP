@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "model": {
+    "hidden": 4096,
+    "intermediate_hidden": 1536,
+    "num_experts": 352,
+    "num_topk": 8,
+    "num_shared_experts": 1
+  },
+  "bs_values": [
+    4096
+  ],
+  "warmup": 15,
+  "iters": 30,
+  "seed": 20261201
+}

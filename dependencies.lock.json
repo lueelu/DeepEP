@@ -18,6 +18,19 @@
       "host_device/shmem_common_macros.h": "afc042d4f2e578f30f07663750ed10cda13534f61207aa941328a3b10b3f7d8a"
     }
   },
+  "shmem_urma": {
+    "repository": "https://gitcode.com/cann/shmem",
+    "ref": "refs/heads/release/v1.8.0",
+    "revision": "b41a8fa560b03ddfd9001052cd6002c6a28de809",
+    "header_sha256_lf": {
+      "host/shmem_host_def.h": "901e48818b94154223203f9552d80ee841a3b90db476938db0c09a873f2b0140",
+      "host/init/shmem_host_init.h": "d2e5c97a75e04ebdac15394f7f16f496955a5ed10dfe3d70db6f2c5f8403242c",
+      "host/mem/shmem_host_heap.h": "5ef864fd9c6c812169de6e1dfbbb6b55481cd9cb67e543a681c3e19d5ce627b4",
+      "host/data_plane/shmem_host_cc.h": "986dd4766c29b28682baf542eca39ea331ce818622bc32b302c5e7d4df6f6fa3",
+      "host_device/shmem_common_types.h": "528cd9698815312358253c40b74f4f0668b86af637843f9f767f6d625c273a34",
+      "host_device/shmem_common_macros.h": "d1540f47e041ddc544a975ddf9fda2e9801c5243d5730a5966598229adb7af60"
+    }
+  },
   "python_build": {
     "build": "1.2.2.post1",
     "setuptools": "79.0.1",

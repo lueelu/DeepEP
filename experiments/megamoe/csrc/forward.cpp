@@ -2,6 +2,7 @@
 // Modified by SimpleBright_Man 2026
 
 #include "plan.hpp"
+#include "plan_urma.hpp"
 
 #include <cmath>
 #include <limits>
@@ -24,8 +25,18 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> timer, c10::optional<torch::Tensor> shared_weight1,
     c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, bool use_optimized,
-    c10::optional<double> activation_clamp)
+    c10::optional<double> activation_clamp, c10::optional<torch::Tensor> routed_table,
+    c10::optional<torch::Tensor> shared_table, bool shared_is_nz)
 {
+    if (urma_plan_) {
+        last_launched_backend_ = "urma";
+        return urma_plan_->forward(std::move(x), std::move(x_scales), std::move(topk_ids), std::move(topk_weights),
+                                   std::move(weight1), std::move(weight2), std::move(weight_scales1),
+                                   std::move(weight_scales2), std::move(timer), std::move(shared_weight1),
+                                   std::move(shared_weight2), std::move(shared_weight_scales1),
+                                   std::move(shared_weight_scales2), std::move(out), std::move(activation_clamp),
+                                   std::move(routed_table), std::move(shared_table), shared_is_nz);
+    }
     TORCH_CHECK(!activation_clamp.has_value() || (std::isfinite(*activation_clamp) && *activation_clamp > 0.0 &&
                                                   *activation_clamp <= std::numeric_limits<float>::max()),
                 "activation_clamp must be None or finite positive FP32");
@@ -71,12 +82,21 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     for (const auto* tensor : {&topk_ids, &topk_weights, &weight1, &weight2, &weight_scales1, &weight_scales2}) {
         TORCH_CHECK(tensor->device() == x.device(), "MegaMoE tensors must be on the same NPU");
     }
-    for (const auto* tensor : {&x_scales, &timer, &out}) {
+    for (const auto* tensor : {&x_scales, &timer, &out, &routed_table, &shared_table}) {
         TORCH_CHECK(!tensor->has_value() || tensor->value().device() == x.device(),
                     "optional MegaMoE tensors must be on the same NPU");
     }
+    if (routed_table.has_value()) {
+        CheckTensor(*routed_table, 2, "routed_table");
+        TORCH_CHECK(routed_table->scalar_type() == torch::kInt64 && routed_table->size(0) == 4 &&
+                        routed_table->size(1) == tiling_.moeExpertPerRank,
+                    "routed_table must be int64 [4, local_experts]");
+    }
     const int64_t bs = x.size(0), h = x.size(1), topk = topk_ids.size(1);
-    const int64_t experts = weight1.size(0), hidden = weight1.size(1);
+    const int64_t experts = routed_table.has_value() ? routed_table->size(1) : weight1.size(0);
+    const int64_t stored_experts = routed_table.has_value() ? 1 : experts;
+    const int64_t hidden = weight1.size(1);
+    TORCH_CHECK(weight1.size(0) == stored_experts, "weight1 leading dimension does not match routed_table mode");
     TORCH_CHECK(bs > 0 && h >= 1024 && h <= 8192 && h % 32 == 0, "invalid x shape for A5 MegaMoE");
     TORCH_CHECK(topk >= 1 && topk <= 32 && topk_ids.sizes() == topk_weights.sizes() && topk_ids.size(0) == bs,
                 "top-k tensors must have matching [bs, topk] shapes");
@@ -86,12 +106,12 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     TORCH_CHECK(weight1.size(2) == weight1_last,
                 is_a8w4 ? "packed A8W4 weight1 shape must be [local_experts, hiddenDim, h/2]"
                         : "A8W8 weight1 shape must be [local_experts, hiddenDim, h]");
-    TORCH_CHECK(weight2.sizes() == torch::IntArrayRef({experts, h, weight2_last}),
+    TORCH_CHECK(weight2.sizes() == torch::IntArrayRef({stored_experts, h, weight2_last}),
                 is_a8w4 ? "packed A8W4 weight2 shape must be [local_experts, h, hiddenDim/4]"
                         : "A8W8 weight2 shape must be [local_experts, h, hiddenDim/2]");
-    TORCH_CHECK(weight_scales1.sizes() == torch::IntArrayRef({experts, hidden, CeilDiv(h, int64_t{64}), 2}),
+    TORCH_CHECK(weight_scales1.sizes() == torch::IntArrayRef({stored_experts, hidden, CeilDiv(h, int64_t{64}), 2}),
                 "weight_scales1 shape must be [local_experts, hiddenDim, ceil(h/64), 2]");
-    TORCH_CHECK(weight_scales2.sizes() == torch::IntArrayRef({experts, h, CeilDiv(hidden / 2, int64_t{64}), 2}),
+    TORCH_CHECK(weight_scales2.sizes() == torch::IntArrayRef({stored_experts, h, CeilDiv(hidden / 2, int64_t{64}), 2}),
                 "weight_scales2 shape must be [local_experts, h, ceil(hiddenDim/2/64), 2]");
     TORCH_CHECK(x.device() == workspace_.device() && bs == tiling_.bs && h == tiling_.h &&
                     hidden == tiling_.hiddenDim && topk == tiling_.topK && experts == tiling_.moeExpertPerRank &&
@@ -102,6 +122,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     TORCH_CHECK(shared_weight2.has_value() == has_shared && shared_weight_scales1.has_value() == has_shared &&
                     shared_weight_scales2.has_value() == has_shared,
                 "all four shared weight and scale tensors must be supplied together");
+    TORCH_CHECK(!shared_table.has_value() || has_shared, "shared_table requires shared weights");
     int64_t shared_experts = 0;
     bool shared_weight_fp8 = false;
     if (has_shared) {
@@ -110,7 +131,16 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         CheckTensor(*shared_weight2, 3, "shared_weight2");
         CheckTensor(*shared_weight_scales1, 4, "shared_weight_scales1");
         CheckTensor(*shared_weight_scales2, 4, "shared_weight_scales2");
-        shared_experts = shared_weight1->size(0);
+        if (shared_table.has_value()) {
+            CheckTensor(*shared_table, 2, "shared_table");
+            TORCH_CHECK(shared_table->scalar_type() == torch::kInt64 && shared_table->size(0) == 4 &&
+                            shared_table->size(1) == tiling_.sharedExpertNum,
+                        "shared_table must be int64 [4, shared_experts]");
+            shared_experts = shared_table->size(1);
+        } else {
+            shared_experts = shared_weight1->size(0);
+        }
+        const int64_t stored_shared = shared_table.has_value() ? 1 : shared_experts;
         TORCH_CHECK(shared_experts > 0 && shared_experts <= std::numeric_limits<uint32_t>::max(),
                     "shared expert count must be positive and fit uint32");
         for (const auto* tensor :
@@ -126,13 +156,13 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                         shared_weight_scales2->scalar_type() == c10::ScalarType::Float8_e8m0fnu,
                     "shared weight scales must be FP8 E8M0");
         const int64_t packing = shared_weight_fp8 ? 1 : 2;
-        TORCH_CHECK(shared_weight1->sizes() == torch::IntArrayRef({shared_experts, hidden, h / packing}) &&
-                        shared_weight2->sizes() == torch::IntArrayRef({shared_experts, h, (hidden / 2) / packing}),
+        TORCH_CHECK(shared_weight1->sizes() == torch::IntArrayRef({stored_shared, hidden, h / packing}) &&
+                        shared_weight2->sizes() == torch::IntArrayRef({stored_shared, h, (hidden / 2) / packing}),
                     "shared weights must match routed H and hiddenDim with the selected packing");
         TORCH_CHECK(shared_weight_scales1->sizes() ==
-                            torch::IntArrayRef({shared_experts, hidden, CeilDiv(h, int64_t{64}), 2}) &&
+                            torch::IntArrayRef({stored_shared, hidden, CeilDiv(h, int64_t{64}), 2}) &&
                         shared_weight_scales2->sizes() ==
-                            torch::IntArrayRef({shared_experts, h, CeilDiv(hidden / 2, int64_t{64}), 2}),
+                            torch::IntArrayRef({stored_shared, h, CeilDiv(hidden / 2, int64_t{64}), 2}),
                     "shared scales must match [S, N, ceil(K/64), 2] for each shared weight");
     }
 
@@ -151,18 +181,48 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     auto ptr = [](const torch::Tensor& tensor) { return static_cast<uint8_t*>(tensor.data_ptr()); };
     auto opt = [&](const c10::optional<torch::Tensor>& tensor) { return tensor ? ptr(*tensor) : nullptr; };
     const auto launch = use_optimized ? mega_moe_optimized_kernel_do : mega_moe_kernel_do;
+    last_launched_backend_ = use_optimized ? "mte_optimized" : "mte_legacy";
     const auto* tiling = use_optimized ? reinterpret_cast<const uint8_t*>(optimized_tiling_.get())
                                        : reinterpret_cast<const uint8_t*>(&tiling_);
-    MegaMoeOptimizedTilingData clamped_tiling;
-    if (activation_clamp) {
-        clamped_tiling = *optimized_tiling_;
-        clamped_tiling.clampLimit = static_cast<float>(*activation_clamp);
-        tiling = reinterpret_cast<const uint8_t*>(&clamped_tiling);
+    MegaMoeTilingData local_legacy_tiling;
+    MegaMoeOptimizedTilingData local_opt_tiling;
+    if (use_optimized && (activation_clamp || routed_table || shared_table)) {
+        local_opt_tiling = *optimized_tiling_;
+        if (activation_clamp) local_opt_tiling.clampLimit = static_cast<float>(*activation_clamp);
+        local_opt_tiling.isPerExpertWeightTensor = routed_table.has_value();
+        local_opt_tiling.sharedWeightList = shared_table.has_value();
+        tiling = reinterpret_cast<const uint8_t*>(&local_opt_tiling);
+    } else if (!use_optimized && (routed_table || shared_table)) {
+        local_legacy_tiling = tiling_;
+        local_legacy_tiling.isPerExpertWeightTensor = routed_table.has_value();
+        local_legacy_tiling.sharedWeightList = shared_table.has_value();
+        tiling = reinterpret_cast<const uint8_t*>(&local_legacy_tiling);
+    }
+    uint8_t* w1_ptr = ptr(weight1);
+    uint8_t* w2_ptr = ptr(weight2);
+    uint8_t* s1_ptr = ptr(weight_scales1);
+    uint8_t* s2_ptr = ptr(weight_scales2);
+    if (routed_table.has_value()) {
+        auto* rows = routed_table->data_ptr<int64_t>();
+        w1_ptr = reinterpret_cast<uint8_t*>(rows);
+        w2_ptr = reinterpret_cast<uint8_t*>(rows + experts);
+        s1_ptr = reinterpret_cast<uint8_t*>(rows + 2 * experts);
+        s2_ptr = reinterpret_cast<uint8_t*>(rows + 3 * experts);
+    }
+    uint8_t* sw1_ptr = opt(shared_weight1);
+    uint8_t* sw2_ptr = opt(shared_weight2);
+    uint8_t* ss1_ptr = opt(shared_weight_scales1);
+    uint8_t* ss2_ptr = opt(shared_weight_scales2);
+    if (shared_table.has_value()) {
+        auto* rows = shared_table->data_ptr<int64_t>();
+        sw1_ptr = reinterpret_cast<uint8_t*>(rows);
+        sw2_ptr = reinterpret_cast<uint8_t*>(rows + shared_experts);
+        ss1_ptr = reinterpret_cast<uint8_t*>(rows + 2 * shared_experts);
+        ss2_ptr = reinterpret_cast<uint8_t*>(rows + 3 * shared_experts);
     }
     const bool launch_flag = use_optimized ? compute_replay_ : shared_weight_fp8;
     launch(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x), opt(x_scales),
-           ptr(topk_ids), ptr(topk_weights), ptr(weight1), ptr(weight2), ptr(weight_scales1), ptr(weight_scales2),
-           opt(shared_weight1), opt(shared_weight2), opt(shared_weight_scales1), opt(shared_weight_scales2), ptr(y),
+           ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr, sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr, ptr(y),
            ptr(expert_tokens), ptr(workspace_), opt(timer), tiling, ffts_, launch_flag);
     // The direct kernel launch bypasses the PyTorch dispatcher; record that
     // every argument remains live until the current NPU stream reaches it.
@@ -170,8 +230,10 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                                &workspace_, &context_, &y, &expert_tokens}) {
         c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
     }
-    if (timer.has_value()) {
-        c10_npu::NPUCachingAllocator::recordStream(timer->storage().data_ptr(), stream);
+    for (const auto* opt_tensor : {&timer, &routed_table, &shared_table}) {
+        if (opt_tensor->has_value()) {
+            c10_npu::NPUCachingAllocator::recordStream(opt_tensor->value().storage().data_ptr(), stream);
+        }
     }
     if (has_shared) {
         for (const auto* tensor :

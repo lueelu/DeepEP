@@ -343,7 +343,8 @@ def run(args, config, group):
                 raise AssertionError(f"BS={bs}: accuracy FAILED; see {case / 'accuracy.json'}")
             if rank == 0:
                 print(
-                    f"[ACCURACY] BS={bs} all {world} ranks passed ({args.input}, sampled={args.check_tokens})",
+                    f"[ACCURACY] BS={bs} backend={buffer.last_launched_backend} "
+                    f"all {world} ranks passed ({args.input}, sampled={args.check_tokens})",
                     flush=True,
                 )
         else:
@@ -354,10 +355,12 @@ def run(args, config, group):
             report = summarize_rounds(per_rank, int(os.environ["LOCAL_WORLD_SIZE"]))
             report["alignment"] = config["alignment"]
             report["measurement"] = "full_moe"
+            report["backend"] = buffer.last_launched_backend
+            report["kernel_names"] = sorted({sample["name"] for sample in samples})
             (case / "profiling.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
             if rank == 0:
                 print(
-                    f"[PERF] BS={bs} MegaMoe E2E={report['mean_us']:.3f}us "
+                    f"[PERF] BS={bs} backend={buffer.last_launched_backend} MegaMoe E2E={report['mean_us']:.3f}us "
                     f"rank-max-mean={report['rank_max_mean_us']:.3f}us "
                     f"rounds={report['rounds']}/{report['recorded_rounds']} "
                     f"(last ceil(iters/2); kernel Duration; rank-min mean; timer off)",

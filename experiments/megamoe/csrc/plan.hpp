@@ -26,6 +26,8 @@ struct TrainingSavedStateLayout;
 
 namespace deepep::megamoe {
 
+class UrmaPlan;
+
 uint32_t InferenceMaxRecvTokens(uint32_t max_tokens, uint32_t world, uint32_t topk, uint32_t local_experts);
 void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world);
 
@@ -35,7 +37,10 @@ public:
     Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world, int64_t max_tokens,
          bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts, uint64_t symmetric_address,
          int64_t symmetric_bytes, int64_t local_rank = -1, bool route_weight_before_quant = false,
-         bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt);
+         bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
+         const std::string& backend = "mte", c10::optional<torch::Tensor> context_hint = c10::nullopt,
+         int64_t shared_intermediate = 0);
+    ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
         torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_ids, torch::Tensor topk_weights,
@@ -43,7 +48,11 @@ public:
         c10::optional<torch::Tensor> timer, c10::optional<torch::Tensor> shared_weight1,
         c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
         c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out,
-        bool use_optimized = false, c10::optional<double> activation_clamp = c10::nullopt);
+        bool use_optimized = false, c10::optional<double> activation_clamp = c10::nullopt,
+        c10::optional<torch::Tensor> routed_table = c10::nullopt,
+        c10::optional<torch::Tensor> shared_table = c10::nullopt, bool shared_is_nz = false);
+
+    void warmup_jit(uint32_t shared_mode = 0);
 
     void enable_compute_replay();
     void disable_compute_replay();
@@ -69,14 +78,32 @@ public:
         return workspace_;
     }
 
+    torch::Tensor context_tensor() const
+    {
+        return context_;
+    }
+
+    const std::string& backend_name() const
+    {
+        return backend_name_;
+    }
+
+    const std::string& last_launched_backend() const
+    {
+        return last_launched_backend_;
+    }
+
 private:
     PlatformInfo platform_;
-    MegaMoeTilingData tiling_;
+    MegaMoeTilingData tiling_{};
     std::shared_ptr<const MegaMoeOptimized::MegaMoeOptimizedTilingData> optimized_tiling_;
+    std::unique_ptr<UrmaPlan> urma_plan_;
     torch::Tensor workspace_;
     torch::Tensor context_;
     torch::Tensor local_buffer_;
     torch::Tensor replay_counts_;
+    std::string backend_name_ = "mte";
+    std::string last_launched_backend_;
     uint64_t ffts_;
     int64_t local_rows_ = 0;
     bool requires_optimized_ = false;
@@ -84,7 +111,15 @@ private:
 };
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
-                    bool require_optimized = false);
+                    bool require_optimized = false, const std::string& backend = "mte",
+                    bool route_weight_before_quant = false);
+
+int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
+                            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
+                            bool route_weight_before_quant = false, bool variable_token_counts = false,
+                            bool include_urma = false, int64_t shared_intermediate = 0);
+
+torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend = "mte");
 
 }  // namespace deepep::megamoe
 
