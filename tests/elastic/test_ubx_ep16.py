@@ -209,7 +209,9 @@ int main() {
         expectedTotals[e]=prefix;base+=prefix;
     }
     const Context ctx{{uint64_t(plan.data())-mem.plan},(unsigned char*)output,(unsigned char*)totals};
-    IO io{{},&ctx,&mem};io.EmitLlCounts();
+    IO io{{},&ctx,&mem};
+    std::memset(io.workspace.data,0xa5,sizeof(io.workspace.data));
+    io.EmitLlCounts();
     assert(std::equal(output,output+384,expected));
     assert(std::equal(totals,totals+24,expectedTotals));
     }
