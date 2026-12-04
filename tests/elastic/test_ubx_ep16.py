@@ -289,7 +289,8 @@ int main() {
         const u::BankLayout mem(bs,1);
         std::map<uint64_t,Packet> uncached;std::map<uint64_t,unsigned> uncachedWrites;
         unsigned uncachedCopies=0;
-        for(bool enabled:{false,true}) {
+        for(unsigned strategy:{0U,1U,2U}) {
+            const bool enabled=strategy!=0U;
             memory.clear();writes.clear();unsigned copies=0,mirrors=0;
             for(unsigned worker=0;worker<(largeSegment?1U:24U);++worker) {
                 auto segment=u::Ep16TokenSegment(bs,worker);
@@ -308,7 +309,7 @@ int main() {
                     bool first=true;
                     for(unsigned k=0;k<8;++k) {
                         unsigned token=segment.first+t,mode=token%4;
-                        unsigned dest=mode==0?source:mode==1?((source^2)^4):(k%2?source:((source^2)^4));
+                        unsigned dest=mode==0?source:mode==1?((source^2)^4):(k%2?((source^2)^4):source);
                         unsigned expert=mode==3?UINT32_MAX:dest*24+k;
                         unsigned pos=t*8+k;experts.push_back(expert);
                         if(expert==UINT32_MAX)continue;
@@ -320,19 +321,29 @@ int main() {
                     }
                 }
                 unsigned slot=0;Ep16SourcePacketCache cache;cache.Init();
-                auto* selected=enabled?&cache:nullptr;
+                auto* selected=strategy==1U?&cache:nullptr;
+                if(strategy==2U) {
+                    IssueEp16MemTasks<Ep16MemPhase::SourceFused>(args,routes,source,segment.first,local.size(),
+                        {experts.data()},{local.data()},w,epoch,io,slot,trace,nullptr);
+                } else {
                 IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,source,segment.first,local.size(),
                     {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
                 IssueEp16MemTasks<Ep16MemPhase::Direct>(args,routes,source,segment.first,local.size(),
                     {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
+                }
                 unsigned sourceLoads=loads;
+                if(strategy==2U) {
+                    unsigned expected=0;
+                    for(unsigned t=0;t<segment.count;++t)expected+=(segment.first+t)%4!=3;
+                    assert(sourceLoads==expected && records==expected);
+                }
                 assert(firstInits==std::min(sourceLoads,8U));
                 IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,source,segment.first,relay.size(),
                     {experts.data()},{relay.data()},w,epoch,io,slot,trace,selected);
                 assert(sourceLoads==loads && sourceCopies==4*loads);
                 assert(loadSets==loadWaits && loadWaits==records && acquires==records);
                 for(unsigned i=0;i<8;++i) {io.Acquire(i);assert(!loadEvent[i]);}
-                if(enabled && largeSegment) {
+                if(strategy==1U && largeSegment) {
                     // More than eight relay packets replace every tag with invalid.
                     assert(slot>8);
                     for(unsigned i=0;i<8;++i)assert(cache.tokens[i]==UINT32_MAX);
@@ -709,8 +720,8 @@ void ReadGm(uint64_t address,AscendC::LocalTensor<uint8_t> dst,unsigned bytes) {
 }
 void ReadEp16RelaySegment(const Ep16RouteArgs&,u::Ep16Segment segment,
     AscendC::LocalTensor<uint8_t> dst,AscendC::LocalTensor<uint8_t> scratch,u::VectorEpoch&,Trace&) {
-    // This is the potentially blocking relay wait; both source issue phases must precede it.
-    assert(events==std::vector<unsigned>({0,1,2,3,4}));events.push_back(6);
+    // This is the potentially blocking relay wait; the fused source issue must precede it.
+    assert(events==std::vector<unsigned>({0,1,2,3}));events.push_back(6);
     assert(dst.p==base+u::kEp16RelayRoutes && scratch.p==base+u::kLocalIndexOffset);
     assert(scratch.p+512<=base+u::kLocalTokenOffset);
     std::fill(dst.p,dst.p+u::LocalRouteBytes(segment.count),0x37);
@@ -723,7 +734,7 @@ struct LocalSenderIo {
     void FinishTokenLoads() {events.push_back(8);}
     void FinishTokenWrites() {events.push_back(9);CheckPackets();}
 };
-enum class Ep16MemPhase { FirstHop,Direct,Relay };
+enum class Ep16MemPhase { FirstHop,Direct,Relay,SourceFused };
 ''' + cache + r'''
 unsigned* sharedSlot=nullptr;Ep16SourcePacketCache* sharedCache=nullptr;LocalSenderIo* sharedIo=nullptr;
 template<Ep16MemPhase Phase,class T>
@@ -731,24 +742,18 @@ void IssueEp16MemTasks(const u::LocalSenderLaunchArgs&,const Ep16RouteArgs&,unsi
     unsigned,unsigned count,AscendC::LocalTensor<uint32_t>,AscendC::LocalTensor<uint32_t>,
     AscendC::LocalTensor<uint8_t>,u::VectorEpoch&,LocalSenderIo& io,unsigned& slot,T&,
     Ep16SourcePacketCache* cache) {
-    if constexpr(Phase==Ep16MemPhase::FirstHop) {
+    assert(cache==nullptr);
+    if constexpr(Phase==Ep16MemPhase::SourceFused) {
         assert(events==std::vector<unsigned>({0,1,2}));events.push_back(3);
         assert(slot==0 && count==sourceCount && source==5);
         sharedSlot=&slot;sharedCache=cache;sharedIo=&io;
-        for(unsigned tag:cache->tokens)assert(tag==UINT32_MAX);
-        if(count) {slot=2;cache->tokens[0]=123;}
+        if(count) slot=2;
     } else {
+        static_assert(Phase==Ep16MemPhase::Relay);
         assert(&slot==sharedSlot && cache==sharedCache && &io==sharedIo);
-        if constexpr(Phase==Ep16MemPhase::Direct) {
-            assert(events==std::vector<unsigned>({0,1,2,3}));events.push_back(4);
-            assert(slot==(sourceCount?2U:0U) && count==sourceCount && source==5);
-            if(count) {assert(cache->tokens[0]==123);slot=5;cache->tokens[1]=456;}
-        } else {
-            assert(events==std::vector<unsigned>({0,1,2,3,4,6,5}));events.push_back(7);
-            assert(slot==(sourceCount?5U:0U) && count==relayCount && source==(5U^u::kRelayPairedRankBit));
-            if(sourceCount)assert(cache->tokens[0]==123 && cache->tokens[1]==456);
-            CheckPackets();
-        }
+        assert(events==std::vector<unsigned>({0,1,2,3,6,5}));events.push_back(7);
+        assert(slot==(sourceCount?2U:0U) && count==relayCount && source==(5U^u::kRelayPairedRankBit));
+        CheckPackets();
     }
     if constexpr(Phase!=Ep16MemPhase::Relay) {
         if(count) {
@@ -769,7 +774,7 @@ int main() {
         auto prepared=PrepareEp16Source(args,0,w,trace);
         assert(prepared.sourceCount==sourceCount && events==std::vector<unsigned>({0,1}));
         SendEp16Mem(args,Ep16RouteArgs{},mem,prepared,w,epoch,trace);
-        assert(events==std::vector<unsigned>({0,1,2,3,4,6,5,7,8,9}));
+        assert(events==std::vector<unsigned>({0,1,2,3,6,5,7,8,9}));
     }
 }
 ''')
