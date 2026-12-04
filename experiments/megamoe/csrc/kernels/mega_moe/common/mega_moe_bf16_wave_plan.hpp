@@ -122,6 +122,20 @@ MEGA_MOE_WAVE_HOST_DEVICE constexpr uint64_t RawTileOffset(uint32_t core, uint32
 {
     return (core * kRawStages + sequence % kRawStages) * kRawTileElements;
 }
+
+// SiTU dual-AIV odd-tile handshake. AIV1 consumes the odd Gate/Up tiles of
+// each core (even tiles keep the upstream intra GateUpCompletion bank on
+// AIV0). The intra bank is not reachable from AIV1 — first dual bring-up
+// hung with AIV1 waiting on it — so the odd channel runs on CrossCore flags
+// routed by the FLAG_ID_MAX lane bit, the same proven mechanism as the
+// backward dual and Gmm2AivCompletion. One credit pair mirrors the per-slot
+// reuse depth of the even channel (GM slot 1 is reused two odd tiles apart):
+//   AIC -> AIV1 data-ready : NotifyVector(base + lane)  = flag 4+3+16 = 23
+//   AIV1 -> AIC credit     : NotifyCube(base)           = flag 6+3 = 9
+// AIC side waits carry the lane bit (25); AIV1 side uses bare ids (7/9).
+// Ids {7,9,23,25} are disjoint from Gmm2AivCompletion {0,1,16,17}.
+constexpr uint16_t kSituOddFlag = 3;
+constexpr uint16_t kSituOddLaneBit = 16;  // FLAG_ID_MAX
 struct ForwardWorkspaceLayout {
     uint64_t readyOffset, rowsInY, weightOffset, rawGateOffset, rawUpOffset, totalBytes;
     MEGA_MOE_WAVE_HOST_DEVICE constexpr ForwardWorkspaceLayout(uint64_t baseBytes, uint64_t capacity, uint64_t experts,
