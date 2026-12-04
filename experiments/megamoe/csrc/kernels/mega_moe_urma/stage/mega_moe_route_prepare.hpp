@@ -84,6 +84,7 @@ __aicore__ inline void RouteFence()
 }
 __aicore__ inline void RouteLoad(uint64_t gm, uint32_t ub, uint32_t bytes)
 {
+    RouteFence<HardEvent::S_MTE2>();
     GlobalTensor<uint8_t> src;
     src.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(gm));
     src.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -153,6 +154,10 @@ __aicore__ inline void ResetInvocationFlags(const Arguments& a, uint32_t worker)
         // Reuse the head of sharedRoutedOutput as per-group SharedGmm2 completion flags for fused Reduce+SharedAdd.
         ResetFlagRegion<S>(a.sharedRoutedOutput, sharedFlagBytes, worker);
     }
+    // Workers with zero assigned ResetFlagRegion slots never called RouteSave;
+    // drain Duplicate on PIPE_V before RouteOwnedExperts reuses UB[0..4096].
+    RouteFence<HardEvent::V_MTE2>();
+    RouteFence<HardEvent::V_S>();
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     // RouteSave drains each MTE3 write. The existing first route SyncAll joins
     // every reset worker before any Start, route-ready or compute publication.

@@ -139,6 +139,9 @@ __aicore__ inline void ProcessRouted(Arguments& args)
             timer.End(Phase::ReducePhase, owned * S::kHidden * sizeof(bfloat16_t));
             PipeBarrier<PIPE_ALL>();
         }
+        if (GetSubBlockIdx() == 1U && block < communicationWorkers) {
+            Quiet(PeerForOwner(args.config.rank, block));
+        }
     }
     // A local MIX join, not a rank barrier: every reducer, peer owner and AIC
     // must finish before returning and reusing this invocation's workspaces.
@@ -242,9 +245,6 @@ __aicore__ inline void ProcessShared(Arguments& a)
     } else {
         if (block < comm) {
             PublishPeerStart<S>(a, block, timer);
-            // Overlap PeerStart RDMA round-trip with CQE reclamation from previous epoch;
-            // non-comm AIV1s finish Pack round 0 concurrently in ~3.5 us.
-            if (a.config.epoch > 1U) Quiet(PeerForOwner(a.config.rank, block));
         } else {
             timer.CoarseBegin(CoarsePhase::Pack);
             PackBatch<S> pack(a, timer);
@@ -266,6 +266,7 @@ __aicore__ inline void ProcessShared(Arguments& a)
                 while (GetSystemCycle() - t < 200U) {
                 }
             }
+            Quiet(PeerForOwner(a.config.rank, block));
         }
     }
     // SharedAdd is now fused into ReduceGeneric<S, true>; one final local join suffices.

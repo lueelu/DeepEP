@@ -293,11 +293,12 @@ void UrmaPlan::bind_workspace_regions(int64_t shared_intermediate)
                              max_tokens_, hidden_, shared_experts_,
                              shared_experts_ > 0 ? shared_intermediate : 0, local_experts_, topk_weights_type_,
                              platform_);
-    const int64_t cv_rows = SelectCv(world_, bs_, variable_token_counts_);
+    // Select CV from (world_, max_tokens_) and keep maxPeerChunks anchored to
+    // max_tokens_ (from UrmaLayout) so cross-rank dispatchReady/combineReady flag
+    // strides and cvRows always match when ranks run with different active BS values.
+    const int64_t cv_rows = SelectCv(world_, max_tokens_, variable_token_counts_);
     const int64_t max_recv_rows = world_ * max_tokens_ * topk_;
     base_args_.config = UrmaLayout(world_, max_tokens_, topk_, hidden_, max_recv_rows, cv_rows, topk_weights_type_);
-    const int64_t chunk_tokens = variable_token_counts_ ? max_tokens_ : bs_;
-    base_args_.config.maxPeerChunks = static_cast<uint32_t>((chunk_tokens * topk_ + cv_rows - 1) / cv_rows);
     base_args_.config.bs = static_cast<uint32_t>(bs_);
     base_args_.config.intermediate = static_cast<uint32_t>(intermediate_);
     base_args_.config.localExperts = static_cast<uint32_t>(local_experts_);
