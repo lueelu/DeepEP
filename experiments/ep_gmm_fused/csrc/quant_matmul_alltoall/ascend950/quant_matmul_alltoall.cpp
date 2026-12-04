@@ -479,6 +479,8 @@ at::Tensor QuantMatmulAllToAllImpl(const at::Tensor& a, const at::Tensor& b, con
     return output;
 }
 
+// torch.ops.deep_ep_ep_gmm_fused.quant_matmul_alltoall 在 NPU 上的实际实现:
+// 不传 out,由算子内部新建输出张量并返回。
 at::Tensor QuantMatmulAllToAllNpu(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>& aScale,
                                   const c10::optional<at::Tensor>& bScale, int64_t format, int64_t commInterval,
                                   int64_t epSize, const c10::optional<int64_t>& lanes)
@@ -486,6 +488,8 @@ at::Tensor QuantMatmulAllToAllNpu(const at::Tensor& a, const at::Tensor& b, cons
     return QuantMatmulAllToAllImpl(a, b, aScale, bScale, format, commInterval, epSize, c10::nullopt, lanes);
 }
 
+// quant_matmul_alltoall_out 的 NPU 实现:调用方自己传入 out(必须是 [ep_size*m, n/ep_size] 的 BF16),
+// 算子把结果写进去并原样返回,省去一次内存分配。
 at::Tensor QuantMatmulAllToAllOutNpu(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>& aScale,
                                      const c10::optional<at::Tensor>& bScale, int64_t format, int64_t commInterval,
                                      int64_t epSize, const at::Tensor& output, const c10::optional<int64_t>& lanes)
@@ -493,6 +497,9 @@ at::Tensor QuantMatmulAllToAllOutNpu(const at::Tensor& a, const at::Tensor& b, c
     return QuantMatmulAllToAllImpl(a, b, aScale, bScale, format, commInterval, epSize, output, lanes);
 }
 
+// ---- Meta 实现:只推导输出形状,不做任何计算 ----
+// 当模型用 torch.compile / FakeTensor 做图优化时,框架手里没有真实数据,只会调用 Meta 实现来问
+// "这个算子的输出长什么样"。这里就按公式 [ep_size*m, n/ep_size]、BF16 返回一个形状正确的张量。
 at::Tensor QuantMatmulAllToAllMeta(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>&,
                                    const c10::optional<at::Tensor>&, int64_t format, int64_t, int64_t epSize,
                                    const c10::optional<int64_t>&)
@@ -502,6 +509,7 @@ at::Tensor QuantMatmulAllToAllMeta(const at::Tensor& a, const at::Tensor& b, con
                      a.options().dtype(at::kBFloat16));
 }
 
+// quant_matmul_alltoall_out 的 Meta 实现:输出就是调用方传入的 out,校验形状和类型后原样返回。
 at::Tensor QuantMatmulAllToAllOutMeta(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>&,
                                       const c10::optional<at::Tensor>&, int64_t format, int64_t, int64_t epSize,
                                       const at::Tensor& output, const c10::optional<int64_t>&)
