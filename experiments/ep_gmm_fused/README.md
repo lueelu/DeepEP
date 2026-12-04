@@ -7,7 +7,7 @@ Modified by Joyce_An 2026
 
 Ascend950 上的通算融合算子：`alltoallv_gmm`（AllToAllV → GMM）、
 `gmm_alltoallv`（GMM → AllToAllV）和 `quant_matmul_alltoall`（QMMA，支持 MXFP8/MXFP4/BF16）。
-QMMA 的运行时设计见[代码整理与验证](QMMA_DESIGN_QUESTIONS.md)，编译和单机、双机命令见[操作指南](tests/README.md#qmma-操作指南)。
+QMMA 的编译和单机、双机命令见[操作指南](tests/README.md#qmma-操作指南)。
 
 本目录包含内核、Host、Python API 和设备验证工具。根构建按 `DEEPEP_BUILD_EP_GMM_FUSED`
 选择完整实验单元。Linux/CANN 原生构建、
