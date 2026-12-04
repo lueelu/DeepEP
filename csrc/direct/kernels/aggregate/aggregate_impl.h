@@ -163,7 +163,41 @@ __aicore__ inline void AggregateRange(
             }
             const bool single_unweighted = valid_routes == 1 && tiling.has_topk_weights == 0;
 
-            if (tiling.has_topk_weights != 0) {
+            if (single_unweighted) {
+                // A single unweighted contributor is an identity operation.
+                // Preserve its bits (including -0 and NaN payloads) without
+                // round-tripping through FP32. Reuse input slot 0 only after
+                // its previous V reader, then protect every DMA store/load.
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+                for (int32_t hidden_begin = 0; hidden_begin < hidden;
+                     hidden_begin += static_cast<int32_t>(Ub::kAggregateChunkElements)) {
+                    const int32_t count =
+                        AggregateMin(static_cast<int32_t>(Ub::kAggregateChunkElements), hidden - hidden_begin);
+                    const uint64_t offset = static_cast<uint64_t>(hidden_begin) * tiling.x_element_bytes;
+                    AscendC::DataCopyExtParams copy_params(
+                        1, static_cast<uint32_t>(count) * tiling.x_element_bytes, 0, 0, 0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+                    AscendC::DataCopyPad(input_bytes_ub,
+                        x_bytes_gm[static_cast<uint64_t>(single_slot) * x_row_bytes + offset],
+                        copy_params, uint8_pad_params);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
+                    AscendC::DataCopyPad(
+                        aggregated_x_bytes_gm[static_cast<uint64_t>(token) * x_row_bytes + offset],
+                        input_bytes_ub, copy_params);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+                }
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+                // Return to the ordinary input-slot credit only after MTE3
+                // has stopped reading it, including later V reuse of the UB.
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+                continue;
+            }
+
+            if (valid_routes != 0 && tiling.has_topk_weights != 0) {
                 for (int32_t k = 0; k < num_topk; ++k) {
                     const int32_t expanded_slot = mapping_ub.GetValue(k);
                     route_weight_ub.SetValue(k, expanded_slot < 0 ? 0.0F : topk_weights_gm.GetValue(expanded_slot));
@@ -177,13 +211,13 @@ __aicore__ inline void AggregateRange(
                 const int32_t aligned_hidden_count = AggregateAlignUpElements(hidden_count, 16);
                 const uint32_t hidden_chunk_bytes = static_cast<uint32_t>(hidden_count) * tiling.x_element_bytes;
 
-                if (!single_unweighted) {
+                if (valid_routes != 0) {
                     AscendC::Duplicate(accumulator_ub, 0.0F, aligned_hidden_count);
                     AscendC::PipeBarrier<PIPE_V>();
                 }
 
-                for (int32_t k = 0; k < (single_unweighted ? 1 : num_topk); ++k) {
-                    const int32_t expanded_slot = single_unweighted ? single_slot : mapping_ub.GetValue(k);
+                for (int32_t k = 0; valid_routes != 0 && k < num_topk; ++k) {
+                    const int32_t expanded_slot = mapping_ub.GetValue(k);
                     if (expanded_slot < 0) {
                         continue;
                     }
@@ -202,27 +236,25 @@ __aicore__ inline void AggregateRange(
                         input_copy_params, uint8_pad_params);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(input_event_id);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(input_event_id);
-                    auto converted_ub = single_unweighted ? accumulator_ub : temporary_ub;
-                    AscendC::Cast(converted_ub, current_input_ub, AscendC::RoundMode::CAST_NONE, aligned_hidden_count);
+                    AscendC::Cast(temporary_ub, current_input_ub, AscendC::RoundMode::CAST_NONE, aligned_hidden_count);
                     AscendC::PipeBarrier<PIPE_V>();
                     if (tiling.has_topk_weights != 0) {
                         AscendC::Muls(temporary_ub, temporary_ub, route_weight_ub.GetValue(k), aligned_hidden_count);
                         AscendC::PipeBarrier<PIPE_V>();
                     }
-                    if (single_unweighted) {
-                        // Keep the original FP32 +0 and final cast semantics,
-                        // including signed zero and NaNs, instead of a raw copy.
-                        AscendC::Adds(accumulator_ub, accumulator_ub, 0.0F, aligned_hidden_count);
-                    } else {
-                        AscendC::Add(accumulator_ub, accumulator_ub, temporary_ub, aligned_hidden_count);
-                    }
+                    AscendC::Add(accumulator_ub, accumulator_ub, temporary_ub, aligned_hidden_count);
                     AscendC::PipeBarrier<PIPE_V>();
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(input_event_id);
                     input_buffer_idx = (input_buffer_idx + 1) & 1;
                 }
 
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
-                AscendC::Cast(output_ub, accumulator_ub, AscendC::RoundMode::CAST_RINT, aligned_hidden_count);
+                if (valid_routes == 0) {
+                    // FP16 and BF16 share the all-zero representation of +0.
+                    AscendC::Duplicate(output_bytes_ub.ReinterpretCast<half>(), half{0}, aligned_hidden_count);
+                } else {
+                    AscendC::Cast(output_ub, accumulator_ub, AscendC::RoundMode::CAST_RINT, aligned_hidden_count);
+                }
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
                 AscendC::DataCopyExtParams output_copy_params(1, hidden_chunk_bytes, 0, 0, 0);

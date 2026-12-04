@@ -10,6 +10,7 @@
 #include "runtime/buffer_runtime.h"
 #include "runtime/instances.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -18,6 +19,7 @@
 
 #include "common/check.h"
 #include "common/dispatch_output.h"
+#include "common/platform.h"
 #include "ops/launcher.h"
 #include "ops/aggregate.h"
 #include "ops/combine.h"
@@ -544,7 +546,8 @@ BufferRuntime::Expand(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c1
                       c10::optional<torch::Tensor> public_src_metadata,
                       c10::optional<torch::Tensor> single_source_slots)
 {
-    TORCH_CHECK(num_aiv == 0 || num_aiv <= num_device_aiv_, "expand num_aiv must not exceed the device AIV core count ",
+    num_aiv = num_aiv == 0 ? std::min(num_device_aiv_, ascend_deepep::platform::kMaxNumAiv) : num_aiv;
+    TORCH_CHECK(num_aiv <= num_device_aiv_, "expand num_aiv must not exceed the device AIV core count ",
                 num_device_aiv_, ", got ", num_aiv);
     return ascend_deepep::ops::Expand(x, x_scales, topk_idx, topk_weights, std::move(num_tokens_per_expert),
                                       expert_alignment, cached_num_expanded_tokens, cached_expert_offsets,
@@ -558,7 +561,8 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> BufferRuntime::Aggregate
     torch::Tensor recv_to_expanded_idx, int64_t num_aiv, c10::optional<int64_t> allocation_stream_id,
     c10::optional<torch::Tensor> single_source_slots, c10::optional<torch::Tensor> rank_prefix_matrix)
 {
-    TORCH_CHECK(num_aiv == 0 || num_aiv <= num_device_aiv_,
+    num_aiv = num_aiv == 0 ? std::min(num_device_aiv_, ascend_deepep::platform::kMaxNumAiv) : num_aiv;
+    TORCH_CHECK(num_aiv <= num_device_aiv_,
                 "aggregate num_aiv must not exceed the device AIV core count ", num_device_aiv_, ", got ", num_aiv);
     return ascend_deepep::ops::Aggregate(x, topk_weights, expanded_values, recv_to_expanded_idx, num_aiv,
                                          RequireShmem().FftsAddr(), allocation_stream_id, single_source_slots,

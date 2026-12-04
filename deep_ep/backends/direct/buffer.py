@@ -793,15 +793,14 @@ class Buffer:
         ExpandHandle,
         EventOverlap,
     ]:
-        """Expand rank-deduplicated dispatch rows into expert-major rows."""
+        """Expand rows using all device AIVs unless config explicitly selects cores."""
 
         self._ensure_alive()
         _validate_operation_flags(async_finish, allocate_on_comm_stream)
         allocation_stream_id = _get_allocation_stream_id(allocate_on_comm_stream)
         _validate_previous_event(previous_event)
         x_tensor, x_scales = _split_x_and_scales(x)
-        config = Config(Buffer.num_sms) if config is None else config
-        num_aiv = _config_to_native_args(config)[0]
+        num_aiv = 0 if config is None else _config_to_native_args(config)[0]
 
         if handle is None:
             if recv_topk_idx is None:
@@ -908,7 +907,11 @@ class Buffer:
         async_finish: bool = False,
         allocate_on_comm_stream: bool = False,
     ) -> Tuple[Any, Optional[Any], EventOverlap]:
-        """Reduce expert-major rows back to the V1 rank-deduplicated layout."""
+        """Aggregate rows using all device AIVs unless config explicitly selects cores.
+
+        One unweighted contributor is copied bit-for-bit, including signed zero
+        and NaN payloads. Multiple contributors retain ordered FP32 reduction.
+        """
 
         self._ensure_alive()
         _validate_operation_flags(async_finish, allocate_on_comm_stream)
@@ -918,8 +921,7 @@ class Buffer:
             raise TypeError("handle must be an ExpandHandle")
         if int(x.size(0)) != handle.num_expanded_tokens:
             raise ValueError("aggregate x must match the handle num_expanded_tokens")
-        config = Config(Buffer.num_sms) if config is None else config
-        num_aiv = _config_to_native_args(config)[0]
+        num_aiv = 0 if config is None else _config_to_native_args(config)[0]
         with _use_comm_stream_after_dependency(self._communication_stream, previous_event):
             aggregated_x, aggregated_values = self._native.aggregate(
                 x,

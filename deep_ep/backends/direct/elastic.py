@@ -698,10 +698,12 @@ class ElasticBuffer:
         do_zero_padding: bool = False,
         use_tma_aligned_col_major_sf: bool = False,
         notify_num_sms: Optional[int] = None,
+        expand_num_sms: int = 0,
     ) -> Tuple[Any, Optional[Any], Optional[Any], EPHandle, EventOverlap]:
         """Dispatch through the intranode kernel, optionally expanding rows.
 
-        num_sms selects communication (and expansion) AIVs. notify_num_sms
+        num_sms selects communication AIVs. expand_num_sms independently selects
+        expansion AIVs; zero uses all available device AIVs. notify_num_sms
         selects fresh notify AIVs/logical channels (default 32 for UDMA
         peer dispatch). None inherits cached channels; zero explicitly follows
         num_sms for fresh calls. Independent counts require UDMA
@@ -826,6 +828,11 @@ class ElasticBuffer:
                 f"{self.num_bytes}"
             )
         _validate_num_sms(resolved_num_sms, self.num_device_aiv)
+        _validate_nonnegative_int("expand_num_sms", expand_num_sms)
+        expand_sms = expand_num_sms or min(_MAX_NUM_AIV, self.num_device_aiv)
+        _validate_num_sms(expand_sms, self.num_device_aiv, communication=False)
+        if expand_num_sms and not do_expand:
+            raise ValueError("expand_num_sms requires do_expand=True")
         if notify_num_sms is not None:
             _validate_nonnegative_int("notify_num_sms", notify_num_sms)
         handle_channels = getattr(handle, "num_channels", handle.num_sms) if cached_mode else resolved_num_sms
@@ -1096,7 +1103,7 @@ class ElasticBuffer:
                     offsets,
                     actual_counts,
                     mapping,
-                    resolved_num_sms,
+                    expand_sms,
                     allocation_stream_id,
                     None if cached_mode else public_handle[1],
                     None if cached_mode else public_handle[3],
@@ -1200,6 +1207,7 @@ class ElasticBuffer:
         *,
         combine_num_sms: int = 0,
         reduce_num_sms: int = 0,
+        aggregate_num_sms: int = 0,
     ) -> Tuple[Any, Optional[Any], EventOverlap]:
         """Combine intranode rows, aggregating expanded rows first.
 
@@ -1208,7 +1216,10 @@ class ElasticBuffer:
         communication stream after communication and before final reduction.
         combine_num_sms/reduce_num_sms independently select UDMA communication
         and final reduction AIVs. Zero inherits num_sms (or the handle when it
-        is also zero). Dispatch layout and pre-combine aggregation are unchanged.
+        is also zero). aggregate_num_sms independently selects ordinary
+        pre-combine aggregation AIVs; zero uses all available device AIVs.
+        Early-single/pipeline modes retain their existing coupled core counts
+        and reject explicit aggregate_num_sms overrides.
         """
 
         self._ensure_alive()
@@ -1232,6 +1243,13 @@ class ElasticBuffer:
         reduce_sms = reduce_num_sms or resolved_num_sms
         _validate_num_sms(comm_sms, self.num_device_aiv)
         _validate_num_sms(reduce_sms, self.num_device_aiv, communication=False)
+        _validate_nonnegative_int("aggregate_num_sms", aggregate_num_sms)
+        aggregate_sms = aggregate_num_sms or min(_MAX_NUM_AIV, self.num_device_aiv)
+        _validate_num_sms(aggregate_sms, self.num_device_aiv, communication=False)
+        if aggregate_num_sms and not handle.do_expand:
+            raise ValueError("aggregate_num_sms requires an expanded handle")
+        if aggregate_num_sms and (self._use_early_single_source_combine or self._aggregate_pipeline_chunk_tokens):
+            raise ValueError("independent aggregate cores require ordinary serial aggregation")
         if self.transport != "udma" and (comm_sms != handle.num_sms or reduce_sms != handle.num_sms):
             raise ValueError("independent combine/reduce core counts require UDMA")
         if (
@@ -1305,7 +1323,7 @@ class ElasticBuffer:
                     None,
                     topk_weights,
                     recv_to_expanded_idx,
-                    resolved_num_sms,
+                    aggregate_sms,
                     allocation_stream_id,
                     single_source_slots,
                     rank_prefix_matrix if single_source_slots is not None else None,

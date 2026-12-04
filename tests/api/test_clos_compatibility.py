@@ -362,6 +362,51 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
             assert counts[-1] == (requested or 32)
             assert vars(handle) == snapshot
         assert len(submitted) == 4
+        if {expanded}:
+            handle._expand_layout = (object(), object(), object(), [200])
+            handle.num_expanded_tokens = 200
+            obj._native.intranode_dispatch_with_plan = lambda *a: (
+                x, None, None, weights, [], *layout[:4], layout[5], plan)
+            expansion = []
+            def expand(*args):
+                expansion.append(args)
+                assert args[9] is None or args[9] is handle._expand_layout[2]
+                raise Submitted
+            obj._native.expand = expand
+            for device in (48, 64):
+                if device < {channels}: continue
+                obj.num_device_aiv = device
+                for cores in (0, 2, 8, 32):
+                    try:
+                        ElasticBuffer.dispatch(obj, x, handle=handle, num_sms=8,
+                                              topk_weights=weights, do_expand=True, expand_num_sms=cores)
+                    except Submitted: pass
+                    else: raise AssertionError('expand not reached')
+                    assert expansion[-1][10] == (cores or device)
+                    assert handle.num_sms == 32 and handle.num_channels == {channels}
+            obj.num_device_aiv = 64
+            for cores in (-2, 3, 66, True, 8.0):
+                before = len(expansion)
+                try:
+                    ElasticBuffer.dispatch(obj, x, handle=handle, num_sms=8,
+                                          do_expand=True, expand_num_sms=cores)
+                except (TypeError, ValueError): pass
+                else: raise AssertionError('invalid expand core count accepted')
+                assert len(expansion) == before
+            obj._use_single_source_combine = False
+            obj._native.get_dispatch_layout = lambda *a: (None,) * 4
+            obj._native.get_dispatch_layout_v2_simt = obj._native.get_dispatch_layout
+            m.load_native_module = lambda: SimpleNamespace(dispatch_notify_cores_version=1, v2_simt_layout_version=1)
+            obj._native.intranode_dispatch_with_handle = lambda *a: (
+                (x, None, topk, weights, [200], *layout[:4], layout[5], plan), (None,) * 4)
+            for cores in (0, 8, 32):
+                try:
+                    ElasticBuffer.dispatch(obj, x, topk_idx=topk, num_experts=256,
+                                          num_sms=8, do_expand=True, expand_num_sms=cores)
+                except Submitted: pass
+                else: raise AssertionError('fresh expand not reached')
+                assert expansion[-1][10] == (cores or 64)
+                assert expansion[-1][9] is None
         for transport, schedule in [('mte', 'peer'), ('udma', 'token')]:
             obj.transport, obj._udma_schedule = transport, schedule
             try:
@@ -379,6 +424,37 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
                 assert 'aggregate pipeline' in str(exc)
             else:
                 raise AssertionError('pipeline layout mismatch accepted')
+    """)
+
+
+def test_standalone_expand_aggregate_use_native_device_default_or_explicit_config():
+    run_host("""
+        from contextlib import nullcontext
+        from deep_ep.backends.direct import buffer as m
+        from deep_ep.backends.direct.expand import ExpandHandle
+        class Submitted(Exception): pass
+        m._get_allocation_stream_id = lambda *a: None
+        m._use_comm_stream_after_dependency = lambda *a: nullcontext()
+        calls = []
+        def native(*args):
+            calls.append(args)
+            raise Submitted
+        b = SimpleNamespace(_ensure_alive=lambda: None, _communication_stream=None,
+                            _native=SimpleNamespace(expand=native, aggregate=native))
+        x = SimpleNamespace(size=lambda dim: 4)
+        h = ExpandHandle(object(), object(), object(), [4], 4, 4, 2, 1)
+        for config, cores in ((None,0), (m.Config(8),8), (m.Config(32),32)):
+            for op in ('fresh', 'cached', 'aggregate'):
+                try:
+                    if op == 'aggregate':
+                        m.Buffer.aggregate(b, x, h, config=config)
+                    elif op == 'cached':
+                        m.Buffer.expand(b, x, handle=h, config=config)
+                    else:
+                        m.Buffer.expand(b, x, recv_topk_idx=object(), num_tokens_per_expert=[4], config=config)
+                except Submitted: pass
+                else: raise AssertionError('native operation not reached')
+                assert calls[-1][4 if op == 'aggregate' else 10] == cores
     """)
 
 
@@ -516,15 +592,43 @@ def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
                 else:
                     raise AssertionError((field,value))
                 assert len(calls) == before
-        # Expanded input aggregation retains the original core count.
+        # Ordinary aggregation defaults to all device AIVs, independently of
+        # communication/reduce, and allows explicit local-operation overrides.
         aggregates = []
         b._native.aggregate = lambda *args: (aggregates.append(args) or (args[0], None))
         b._use_single_source_combine = False
         h.do_expand = True
         h._expand_layout = (None, None, object(), None)
         b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h, combine_num_sms=8, reduce_num_sms=16)
-        assert aggregates[-1][4] == 48
+        assert aggregates[-1][4] == 64
         assert (calls[-1][8], calls[-1][-3]) == (8,16)
+        for cores in (2, 8, 32, 48, 64):
+            b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h,
+                      combine_num_sms=8, reduce_num_sms=16, aggregate_num_sms=cores)
+            assert aggregates[-1][4] == cores
+            assert (calls[-1][8], calls[-1][-3]) == (8,16)
+            assert h.num_sms == 48
+        b.num_device_aiv = 48
+        b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h)
+        assert aggregates[-1][4] == 48
+        b.num_device_aiv = 64
+        for cores in (-2, 3, 66, True, 8.0):
+            before = len(aggregates)
+            try:
+                b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h,
+                          aggregate_num_sms=cores)
+            except (ValueError, TypeError): pass
+            else: raise AssertionError('invalid aggregate cores accepted')
+            assert len(aggregates) == before
+        for early, chunk in ((True,0), (False,32)):
+            b._use_early_single_source_combine = early
+            b._aggregate_pipeline_chunk_tokens = chunk
+            try:
+                b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h,
+                          aggregate_num_sms=32)
+            except ValueError as e: assert 'serial aggregation' in str(e)
+            else: raise AssertionError('coupled aggregate override accepted')
+        b._use_early_single_source_combine = False
         before = len(calls)
         b._aggregate_pipeline_chunk_tokens = 32
         try:
