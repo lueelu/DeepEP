@@ -39,8 +39,6 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
         // epoch-protected copies locally and to the pair before either side waits.
         if(!upper && source==(rank^u::kRelayPairedRankBit)) {
             PublishLocalRoute(uint64_t(ctx.expert_ids),local+mem.LocalRoute(rank),
-                mem.bs,w,epoch,trace);
-            PublishLocalRoute(uint64_t(ctx.expert_ids),
                 uint64_t(ctx.view.peer_ptr(rank^u::kRelayPairedRankBit))+mem.LocalRoute(rank),
                 mem.bs,w,epoch,trace);
         }

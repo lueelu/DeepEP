@@ -313,3 +313,80 @@ int main() {
     }
 }
 ''')
+
+
+def test_route_published_once_to_both_destinations(tmp_path):
+    text = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_io.hpp').read_text()
+    begin = text.index('template<class Trace>\n__aicore__ inline void PublishLocalRoute(')
+    method = text[begin:text.index('__aicore__ inline void WaitLocalRoute(', begin)]
+    run_cpp(tmp_path, r'''
+#define PIPE_V 0
+namespace AscendC {
+enum class HardEvent { MTE2_V,V_MTE3,MTE3_S };
+template<class T> struct LocalTensor {
+    T* p;
+    LocalTensor operator[](unsigned n) const {return {p+n};}
+    template<class U> LocalTensor<U> ReinterpretCast() const {return {reinterpret_cast<U*>(p)};}
+};
+template<class T> void Duplicate(LocalTensor<T> d,T value,unsigned n) {std::fill(d.p,d.p+n,value);}
+template<int> void PipeBarrier() {}
+}
+struct Pending { uint64_t address;const uint8_t* source;unsigned bytes; };
+std::vector<Pending> pending;
+unsigned reads=0,readBytes=0,drains=0;
+bool vectorReady=false;
+namespace deep_ep::ubx_ep16 {
+template<AscendC::HardEvent E> void Sync() {
+    if constexpr(E==AscendC::HardEvent::V_MTE3) vectorReady=true;
+    if constexpr(E==AscendC::HardEvent::MTE3_S) {
+        assert(pending.size()==2);
+        for(auto copy:pending)std::memcpy(reinterpret_cast<void*>(copy.address),copy.source,copy.bytes);
+        pending.clear();++drains;
+    }
+}
+struct VectorEpoch {
+    uint32_t value;unsigned copies=0;
+    void Copy(AscendC::LocalTensor<uint32_t> dst,unsigned n) {
+        ++copies;std::fill(dst.p,dst.p+n,value);
+    }
+};
+}
+namespace u=ep16;
+void CopyLocalRouteBlocks(uint64_t address,AscendC::LocalTensor<uint8_t> dest,
+                          unsigned count,unsigned bytes,unsigned gmGap,unsigned ubGap) {
+    ++reads;readBytes+=count*bytes;
+    for(unsigned i=0;i<count;++i)
+        std::memcpy(dest.p+i*(bytes+ubGap*32),reinterpret_cast<const void*>(address+i*(bytes+gmGap)),bytes);
+}
+void CopyRouteIn(uint64_t address,AscendC::LocalTensor<uint8_t> dest,unsigned bytes) {
+    ++reads;readBytes+=bytes;std::memcpy(dest.p,reinterpret_cast<const void*>(address),bytes);
+}
+void CopyRouteOut(uint64_t address,AscendC::LocalTensor<uint8_t> source,unsigned bytes) {
+    assert(vectorReady);pending.push_back({address,source.p,bytes});
+}
+''' + method + r'''
+int main() {
+    for(unsigned bs:{32U,64U,128U}) for(unsigned epochValue:{1U,17U,UINT32_MAX}) {
+        std::vector<uint32_t> input(bs*8);
+        for(unsigned i=0;i<input.size();++i) input[i]=(i*31+bs)%384;
+        unsigned bytes=u::LocalRouteCopySlotBytes(bs),fragments=u::LocalRouteFragmentCount(bs);
+        std::vector<uint32_t> scratch(bytes/4,0xdeadbeef),local(bytes/4,0xabcdef),peer(bytes/4,0x123456);
+        u::VectorEpoch epoch{epochValue};u::NoSenderProfile trace;
+        reads=readBytes=drains=0;vectorReady=false;
+        PublishLocalRoute(uint64_t(input.data()),uint64_t(local.data()),uint64_t(peer.data()),bs,
+            {reinterpret_cast<uint8_t*>(scratch.data())},epoch,trace);
+        assert(pending.empty() && drains==1 && reads==2);
+        assert(readBytes==bs*32 && epoch.copies==fragments && local==peer);
+        for(unsigned f=0;f<fragments;++f) {
+            for(unsigned i=0;i<120;++i) {
+                unsigned original=f*120+i;
+                assert(local[f*128+i]==(original<input.size()?input[original]:0));
+            }
+            for(unsigned i=120;i<128;++i) assert(local[f*128+i]==epochValue);
+        }
+        // The function has drained both writes; immediate workspace reuse is safe.
+        auto saved=local;std::fill(scratch.begin(),scratch.end(),0);
+        assert(local==saved && peer==saved);
+    }
+}
+''')

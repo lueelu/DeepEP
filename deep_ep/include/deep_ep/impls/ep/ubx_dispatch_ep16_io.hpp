@@ -174,7 +174,7 @@ __aicore__ inline void CopyLocalRouteBlocks(uint64_t address,const AscendC::Loca
         AscendC::DataCopyPadExtParams<uint8_t>{false,0U,0U,0U});
 }
 template<class Trace>
-__aicore__ inline void PublishLocalRoute(uint64_t input,uint64_t target,uint32_t bs,
+__aicore__ inline void PublishLocalRoute(uint64_t input,uint64_t localTarget,uint64_t pairedTarget,uint32_t bs,
     const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,Trace trace) {
     trace.Mark(u::profile::LocalRoutePublishBegin);
     const uint32_t count=u::LocalRouteFragmentCount(bs),tail=u::LocalRouteTailBytes(bs);
@@ -189,7 +189,10 @@ __aicore__ inline void PublishLocalRoute(uint64_t input,uint64_t target,uint32_t
         epoch.Copy(w[fragment*u::kLocalRouteFragmentBytes+u::kLocalRouteFragmentDataBytes]
             .ReinterpretCast<uint32_t>(),8U);
     u::Sync<AscendC::HardEvent::V_MTE3>();
-    CopyRouteOut(target,w,u::LocalRouteCopySlotBytes(bs));
+    // Both MTE3 writes consume this same immutable fragmented route.
+    CopyRouteOut(localTarget,w,u::LocalRouteCopySlotBytes(bs));
+    CopyRouteOut(pairedTarget,w,u::LocalRouteCopySlotBytes(bs));
+    // Drain both destinations before the receiver reuses its route workspace.
     u::Sync<AscendC::HardEvent::MTE3_S>();
     trace.Mark(u::profile::LocalRoutePublishEnd);
 }
