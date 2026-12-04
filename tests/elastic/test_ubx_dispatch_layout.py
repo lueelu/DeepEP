@@ -91,7 +91,7 @@ int main() {
         for (unsigned cores : {16U, 28U, 56U, 64U})
             for (unsigned bs : {0U, 1U, 32U, 48U, 64U, 72U, 96U, 128U, 256U})
                 assert(Supported(ranks, cores, bs, 3584U, 8U, 384U, true) ==
-                       (ranks == 32U && cores == 56U && (bs == 32U || bs == 64U || bs == 128U)));
+                       ((ranks == 16U || ranks == 32U) && cores == 56U && (bs == 32U || bs == 64U || bs == 128U)));
     assert(!Supported(32U, 56U, 32U, 4096U, 8U, 384U, true));
     assert(!Supported(32U, 56U, 32U, 3584U, 4U, 384U, true));
     assert(!Supported(32U, 56U, 32U, 3584U, 8U, 256U, true));

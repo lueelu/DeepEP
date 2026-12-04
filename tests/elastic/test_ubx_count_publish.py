@@ -10,12 +10,13 @@ import subprocess
 import pytest
 
 
-def test_count_conversion_follows_global_ready(tmp_path):
+@pytest.mark.parametrize("adapter", ["ubx_dispatch_io.hpp", "ubx_dispatch_ep16_io.hpp"])
+def test_count_conversion_follows_global_ready(tmp_path, adapter):
     compiler = shutil.which('c++')
     if not compiler:
         pytest.skip('Requires C++17 compiler')
     root = Path(__file__).resolve().parents[2]
-    text = (root / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_io.hpp').read_text()
+    text = (root / 'deep_ep/include/deep_ep/impls/ep' / adapter).read_text()
     receiver = text.split('struct ReceiverDeviceIo {', 1)[1]
     begin = receiver.index('    __aicore__ inline void Write(')
     end = receiver.index('    // Convert the original', begin)

@@ -65,3 +65,10 @@ encoder across one/two WRs, mixed packet sizes, odd tails, owner/SSN/WR wrap and
 64-bit address carry. This is CPU semantic evidence only. CANN 9.3 compilation,
 actual pipeline visibility and EP32 B32/M32 correctness/performance vs O1 remain
 required before any hardware acceptance or speedup claim.
+
+## EP16 and EP32 selection
+
+The O1+O3-based EP16 adaptation retains the EP32 path and adds a separate
+single-host MTE implementation. See [usage, scope and validation](../ubx-ep16-ep32.md).
+EP16 has 24 local experts and split receivers; its layouts and constants do not
+replace the EP32 topology. The source-GID requirement above applies to EP32.

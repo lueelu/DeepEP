@@ -65,7 +65,7 @@ DeepEP/
 
 ## RDMA 接口开发约束
 
-DeepEP 自有 RDMA 传输层位于 `deep_ep/include/deep_ep/comm/rdma/`，提供公共队列 API 和独立 SGL 测试 kernel，使用方法见 [RDMA 测试说明](tests/rdma/README.md)。本分支的 native UBX Dispatch 改用 P6 验证来源的 `comm/rdma.hpp` / `rdma_wire.hpp`（`post_send`、`post_send_batch`、`poll_completion`、`quiet`），不混用上述目录中的队列类型。接入与验证范围见 [native SGL 说明](docs/plans/native-sgl-dispatch.md)。以下约束同样适用。
+DeepEP 自有 RDMA 传输层位于 `deep_ep/include/deep_ep/comm/rdma/`，提供公共队列 API 和独立 SGL 测试 kernel，使用方法见 [RDMA 测试说明](tests/rdma/README.md)。本分支的 native UBX Dispatch 改用 P6 验证来源的 `comm/rdma.hpp` / `rdma_wire.hpp`（`post_send`、`post_send_batch`、`poll_completion`、`quiet`），不混用上述目录中的队列类型。接入与验证范围见 [native SGL 说明](docs/plans/native-sgl-dispatch.md)。EP16 与 EP32 分别使用机内 MTE 和跨机 O1+O3 路径，配置及验证范围见 [双拓扑 Dispatch 说明](docs/ubx-ep16-ep32.md)。以下约束同样适用。
 
 - 连续写 `RdmaWrite`、多 SGE 写 `RdmaWriteWithMultiSge`、`PollCompletion` 和 `Quiet` 必须配套使用，共享同一 QP 的队列及完成状态。
 - 禁止在这套传输路径中调用 SHMEM 的 write/put、poll 或 quiet，包括公开接口、内部发送/完成辅助函数，以及间接调用这些函数的包装器。SHMEM 可继续负责初始化、QP/MR 创建与生命周期，以及读取必要的资源描述信息。

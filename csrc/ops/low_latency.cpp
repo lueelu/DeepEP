@@ -355,7 +355,7 @@ void bind_low_latency(py::module_& module)
                 uint32_t(session.world()), cores, uint32_t(b), uint32_t(h),
                 uint32_t(k), uint32_t(e), fp8)) {
             throw std::invalid_argument(
-                "UBX RDMA Dispatch requires EP32, 56 AIV, uniform BS32/64/128, "
+                "UBX Dispatch requires EP16 or EP32, 56 AIV, uniform BS32/64/128, "
                 "hidden=3584, topk=8, experts=384 and FP8 input; other configurations are not yet ported");
         }
         const auto mode = fp8 ? deep_ep::EpServerDedupInputMode::PrequantizedFp8Packs

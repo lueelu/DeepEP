@@ -31,7 +31,7 @@ __aicore__ constexpr uint32_t NextEpoch(uint32_t previous) {
 }
 __aicore__ constexpr bool Supported(uint32_t ranks, uint32_t cores, uint32_t tokens,
                                     uint32_t hidden, uint32_t topk, uint32_t experts, bool fp8) {
-    return ranks == 32U && cores == kCores && (tokens == 32U || tokens == 64U || tokens == 128U) &&
+    return (ranks == 16U || ranks == 32U) && cores == kCores && (tokens == 32U || tokens == 64U || tokens == 128U) &&
            hidden == 3584U && topk == 8U && experts == 384U && fp8;
 }
 // Preserve UBX slot/index rules within each bank. The LL control prefix is

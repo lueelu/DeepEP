@@ -173,12 +173,15 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     uint32_t ubx_gid_index = 0;
     if (ll_rdma_) {
         if (bytes != (8ULL << 30)) throw std::invalid_argument("RDMA LL requires the 8 GiB workspace");
-        const char* gid = std::getenv("DEEPEP_UBX_RDMA_GID_INDEX");
-        char* gid_end = nullptr;
-        const unsigned long parsed_gid = gid ? std::strtoul(gid, &gid_end, 10) : 128UL;
-        if (!gid || !*gid || *gid_end || parsed_gid > 127UL)
-            throw std::invalid_argument("Native UBX RDMA requires DEEPEP_UBX_RDMA_GID_INDEX in [0,127] matching the local QP");
-        ubx_gid_index = uint32_t(parsed_gid);
+        // EP16 uses only SHMEM MTE peer mappings; it creates no ROCE QP.
+        if (size > int(deep_ep::kNumRanksPerHost)) {
+            const char* gid = std::getenv("DEEPEP_UBX_RDMA_GID_INDEX");
+            char* gid_end = nullptr;
+            const unsigned long parsed_gid = gid ? std::strtoul(gid, &gid_end, 10) : 128UL;
+            if (!gid || !*gid || *gid_end || parsed_gid > 127UL)
+                throw std::invalid_argument("Native UBX RDMA requires DEEPEP_UBX_RDMA_GID_INDEX in [0,127] matching the local QP");
+            ubx_gid_index = uint32_t(parsed_gid);
+        }
         ll_rdma_qps_ = query_ll_core_config().active;
         validate_ll_rdma_qps(ll_rdma_qps_, size > int(deep_ep::kNumRanksPerHost));
         low_latency_cores_ = ll_rdma_qps_;

@@ -2240,6 +2240,7 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
 }  // namespace DispatchDedup
 
 #include <deep_ep/impls/ep/ubx_dispatch.hpp>
+#include <deep_ep/impls/ep/ubx_dispatch_ep16.hpp>
 
 namespace deep_ep {
 
@@ -2367,7 +2368,10 @@ __aicore__ inline void dispatch_body(
     context.core = core;
 
     if constexpr (kRdma) {
-        ubx_dispatch::Run<ub_layout_t>(context, ub);
+        if constexpr (kNumRanks == 16U)
+            ubx_dispatch_ep16::Run<ub_layout_t>(context, ub);
+        else
+            ubx_dispatch::Run<ub_layout_t>(context, ub);
         profile_state.Finish(uint32_t(rank_idx), kNumRanks, uint32_t(num_tokens));
         return;
     }

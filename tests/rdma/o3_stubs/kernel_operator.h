@@ -4,8 +4,8 @@
 #define __ubuf__
 #define __VEC_SCOPE__ if(true)
 #define PIPE_V 0
-enum class CMPMODE {LT,GE,EQ,NE};
 namespace AscendC {
+enum class CMPMODE {LT,GE,EQ,NE};
 template<int> void PipeBarrier(){}
 template<class T> struct LocalTensor {T* p;T* GetPhyAddr()const{return p;}};
 namespace Reg {
