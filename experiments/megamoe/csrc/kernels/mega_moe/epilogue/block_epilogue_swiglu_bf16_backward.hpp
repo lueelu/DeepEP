@@ -605,7 +605,7 @@ private:
                             SituTanhRegIntrinsicFp32(t2, t2, neg, den, ex, sig, den, mask);
                             SituUpActFp32(b, t2, mask, situ.betaUp);
                             AscendC::Reg::Mul(hpFp, a, b, mask);  // H = A * B
-                            SituUpGradFp32(dUpFp, dh, t2, a, inner, oneReg, mask, situ.betaUp);
+                            SituUpGradFp32(dUpFp, dh, t2, a, inner, oneReg, mask);
                             AscendC::Reg::Mul(da, dh, b, mask);  // da = dH * B
                         }
                         AscendC::Reg::Mul(prodFp, dFp, hpFp, mask);  // product = dHp * H, no route weight
@@ -1235,7 +1235,7 @@ private:
                         } else {
                             AscendC::Reg::Muls(t2, uFp, situ.recipBetaUp, mask);
                             SituTanhRegIntrinsicFp32(t2, t2, neg, den, ex, sig, den, mask);
-                            SituUpGradFp32(dUpFp, gout, t2, a, inner, oneReg, mask, situ.betaUp);
+                            SituUpGradFp32(dUpFp, gout, t2, a, inner, oneReg, mask);
                             AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(rb, dUpFp, mask);
                             AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
                                 dUp + offset + part * kPartSize, rb, mask);
@@ -1586,7 +1586,7 @@ private:
                             SituTanhRegIntrinsicFp32(t2, t2, neg, den, ex, sig, den, mask);
                             SituUpActFp32(b, t2, mask, situ.betaUp);
                             AscendC::Reg::Mul(hFp, a, b, mask);  // H = A * B
-                            SituUpGradFp32(dUpFp, dh, t2, a, inner, oneReg, mask, situ.betaUp);
+                            SituUpGradFp32(dUpFp, dh, t2, a, inner, oneReg, mask);
                             AscendC::Reg::Mul(da, dh, b, mask);  // da = dH * B
                         }
                         if (!wholeRowTopkGrad) {

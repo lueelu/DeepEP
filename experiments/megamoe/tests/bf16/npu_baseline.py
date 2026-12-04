@@ -128,7 +128,7 @@ def _situ_backward_fp32(grad_h, gate_up, beta_gate, beta_up):
     dg = da * ((1.0 - t1 * t1) * sig + beta_gate * t1 * sig * (1.0 - sig))
     if beta_up > 0:
         t2 = torch.tanh(up / beta_up)
-        du = (grad_h.float() * a * b) * (1.0 - t2 * t2)
+        du = (grad_h.float() * a) * (1.0 - t2 * t2)
     else:
         du = grad_h.float() * a
     return torch.cat((dg, du), dim=-1).to(gate_up.dtype)

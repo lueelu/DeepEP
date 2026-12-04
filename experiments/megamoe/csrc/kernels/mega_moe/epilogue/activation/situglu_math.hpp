@@ -115,20 +115,16 @@ __simd_callee__ inline void SituGateGradFp32(
     AscendC::Reg::Mul(dGateOut, da, inner, mask);
 }
 
-// Up-branch derivative: dUp = dA * B * (1 - t2^2), where dA = dH * B's gate
-// counterpart. aVal is A(g) (or the folded per-element value on the linear
-// branch callers already multiplied in); tmp doubles as scratch.
+// Up-branch derivative: dUp = dA * B'(u) = dA * A(g) * (1 - t2^2); dA is dH
+// and aVal is A(g). tmp doubles as scratch.
 __simd_callee__ inline void SituUpGradFp32(AscendC::Reg::RegTensor<float>& dUpOut,
                                            AscendC::Reg::RegTensor<float>& dA, AscendC::Reg::RegTensor<float>& t2,
                                            AscendC::Reg::RegTensor<float>& aVal, AscendC::Reg::RegTensor<float>& tmp,
-                                           AscendC::Reg::RegTensor<float>& oneReg, AscendC::Reg::MaskReg& mask,
-                                           float betaUp)
+                                           AscendC::Reg::RegTensor<float>& oneReg, AscendC::Reg::MaskReg& mask)
 {
-    AscendC::Reg::Muls(tmp, t2, betaUp, mask);  // B = betaUp * t2
-    AscendC::Reg::Mul(dUpOut, dA, tmp, mask);
-    AscendC::Reg::Mul(dUpOut, dUpOut, aVal, mask);
+    AscendC::Reg::Mul(dUpOut, dA, aVal, mask);
     AscendC::Reg::Mul(tmp, t2, t2, mask);
-    AscendC::Reg::Sub(tmp, oneReg, tmp, mask);  // 1 - t2^2
+    AscendC::Reg::Sub(tmp, oneReg, tmp, mask);  // B' = 1 - t2^2
     AscendC::Reg::Mul(dUpOut, dUpOut, tmp, mask);
 }
 
