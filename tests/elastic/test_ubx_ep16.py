@@ -390,3 +390,81 @@ int main() {
     }
 }
 ''')
+
+
+def test_receiver_identity_is_optional_without_changing_payload_or_lifetime(tmp_path):
+    header = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_ep16/receiver_engine.h').read_text()
+    start = header.index('template<bool PrepareIdentity=true,class IO,class Trace,class Output>')
+    end = header.index('template<class IO,class Trace>\n__aicore__ inline uint32_t RunReceiverWork', start)
+    loop = header[start:end]
+    run_cpp(tmp_path, r'''
+#define __aicore__
+namespace AscendC {
+template<class T> struct LocalTensor {
+    unsigned char* p;
+    LocalTensor operator[](unsigned i) const { return {p+i*sizeof(T)}; }
+    template<class U> LocalTensor<U> ReinterpretCast() const { return {p}; }
+    T GetValue(unsigned i) const { T v;std::memcpy(&v,p+i*sizeof(T),sizeof(T));return v; }
+    void SetValue(unsigned i,T v) const { std::memcpy(p+i*sizeof(T),&v,sizeof(T)); }
+};
+}
+namespace deep_ep::ubx_ep16 {
+struct VectorEpoch {};
+static unsigned tails=0;
+void PrepareReceiverTail(AscendC::LocalTensor<uint8_t> w,unsigned r,unsigned t,unsigned k,unsigned e) {
+    ++tails;unsigned v[]={e,r,t,k};std::memcpy(w.p+kReceiverIdentityOffset,v,sizeof(v));
+}
+struct TestIO {
+    unsigned char* w;unsigned acquired=0,loads=0,waits=0,records=0,outputs=0;bool busy[8]{};
+    void Acquire(unsigned slot) { busy[slot]=false;++acquired; }
+    void BeforeTail() {}
+    void Load(uint64_t address,unsigned offset,unsigned channel) {
+        assert(!busy[channel]);std::memcpy(w+offset,reinterpret_cast<void*>(address),kSlotBytes);++loads;
+    }
+    void WaitLoad(unsigned) { ++waits; }
+    void Record(unsigned slot) { assert(!busy[slot]);busy[slot]=true;++records; }
+};
+struct TestTrace { template<class... T> void Mark(T...) const {} };
+template<class IO> uint64_t CheckReceiverTasks(IO&,const ReceiverLaunchArgs&,
+    const AscendC::LocalTensor<uint8_t>&,const AscendC::LocalTensor<uint32_t>&,
+    unsigned count,unsigned,VectorEpoch*,const ReceiverUbLayout&) {
+    return count==8?UINT64_MAX:(uint64_t(1)<<(count*8))-1;
+}
+struct TestOutput {
+    TestIO& io;std::vector<unsigned char>& result;
+    unsigned Row(unsigned,unsigned relative) const { return relative; }
+    void operator()(unsigned,unsigned offset,unsigned count,const unsigned* rows) {
+        for(unsigned i=0;i<count;++i) {
+            auto* src=io.w+offset+i*kSlotBytes;
+            auto* dst=result.data()+rows[i]*(kHiddenBytes+kScaleBytes);
+            std::memcpy(dst,src,kHiddenBytes+kScaleBytes);++io.outputs;
+        }
+    }
+};
+''' + loop + r'''
+}
+int main() {
+    for(unsigned bs:{32U,64U,128U}) for(unsigned tasks:{0U,1U,7U,8U,9U,17U}) {
+        ep16::ReceiverUbLayout layout(bs,1);std::vector<unsigned char> input(tasks*ep16::kSlotBytes);
+        for(unsigned i=0;i<input.size();++i) input[i]=(i*13+17)%251;
+        std::vector<unsigned char> expected(tasks*(ep16::kHiddenBytes+ep16::kScaleBytes));
+        for(unsigned i=0;i<tasks;++i) std::memcpy(expected.data()+i*3696,input.data()+i*4096,3696);
+        for(bool prepare:{true,false}) {
+            std::vector<unsigned char> workspace(layout.bytes,0xa5),result(expected.size(),0);
+            AscendC::LocalTensor<uint8_t> w{workspace.data()};
+            auto pending=w[layout.pending].ReinterpretCast<uint32_t>();
+            auto directory=w[layout.directory].ReinterpretCast<uint32_t>();
+            for(unsigned i=0;i<tasks;++i) {
+                pending.SetValue(i,i);directory.SetValue(4*i,i);directory.SetValue(4*i+1,i);
+                directory.SetValue(4*i+2,3*bs+i);directory.SetValue(4*i+3,i%8);
+            }
+            ep16::ReceiverLaunchArgs a{};a.recvBuffer=uint64_t(input.data());a.bs=bs;a.rank=2;
+            ep16::TestIO io{workspace.data()};ep16::TestOutput output{io,result};ep16::tails=0;
+            if(prepare) ep16::CopyReceiverPayloads(io,a,w,layout,tasks,ep16::TestTrace{},0,nullptr,output);
+            else ep16::CopyReceiverPayloads<false>(io,a,w,layout,tasks,ep16::TestTrace{},0,nullptr,output);
+            assert(result==expected);assert(ep16::tails==(prepare?tasks:0));
+            assert(io.acquired==tasks && io.loads==tasks && io.waits==tasks && io.records==tasks && io.outputs==tasks);
+        }
+    }
+}
+''')
