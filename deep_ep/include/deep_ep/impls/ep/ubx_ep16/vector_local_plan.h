@@ -2,8 +2,8 @@
 /* 功能：向量统计本地专家任务量并分桶，按蛇形顺序将完整token分给机内发送核。 */
 #ifndef DEEPEP_UBX_EP16_VECTOR_LOCAL_PLAN_H
 #define DEEPEP_UBX_EP16_VECTOR_LOCAL_PLAN_H
-#include "kernel_operator.h"
-#include "deep_ep/impls/ep/ubx_ep16/local_sender_plan.h"
+#include <kernel_operator.h>
+#include <deep_ep/impls/ep/ubx_ep16/local_sender_plan.h>
 #include <deep_ep/impls/ep/ubx_ep16/sync.hpp>
 namespace deep_ep::ubx_ep16 {
 // 每个token的8个路由命中bit恰占一个byte；以SWAR向量位运算统计0..8个任务。

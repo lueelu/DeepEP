@@ -2,8 +2,8 @@
 /* 功能：Vector批量生成本地直发及relay的完整64位GM地址；Scalar只消费描述并调度搬运。 */
 #ifndef DEEPEP_UBX_EP16_VECTOR_SEND_ADDRESSES_H
 #define DEEPEP_UBX_EP16_VECTOR_SEND_ADDRESSES_H
-#include "kernel_operator.h"
-#include "deep_ep/impls/ep/ubx_ep16/local_sender_plan.h"
+#include <kernel_operator.h>
+#include <deep_ep/impls/ep/ubx_ep16/local_sender_plan.h>
 namespace deep_ep::ubx_ep16 {
 // EP16/EP32 在 0–383 范围内用同一个乘数，右移位数分别对应除以 24 和 12。
 __simd_callee__ inline void RelayExpertRank(AscendC::MicroAPI::RegTensor<uint32_t>& rank,

@@ -2,7 +2,7 @@
 /* 功能：阶段二按token任务量蛇形分核、分片布局与UB预算；各核独立规划。 */
 #ifndef DEEPEP_UBX_EP16_LOCAL_SENDER_PLAN_H
 #define DEEPEP_UBX_EP16_LOCAL_SENDER_PLAN_H
-#include "deep_ep/impls/ep/ubx_ep16/sender_plan.h"
+#include <deep_ep/impls/ep/ubx_ep16/sender_plan.h>
 
 #if defined(__CCE_AICORE__) || defined(__CCE__) || defined(__NPU_ARCH__)
 #define DEEPEP_UBX_EP16_LOCAL_INLINE __aicore__ inline

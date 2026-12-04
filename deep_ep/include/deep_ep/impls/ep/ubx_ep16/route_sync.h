@@ -2,7 +2,7 @@
 // EP16 local route copies use one fragmented slot per source rank.
 #ifndef DEEPEP_UBX_EP16_ROUTE_SYNC_H
 #define DEEPEP_UBX_EP16_ROUTE_SYNC_H
-#include "deep_ep/impls/ep/ubx_ep16/topology.h"
+#include <deep_ep/impls/ep/ubx_ep16/topology.h>
 #if defined(__CCE_AICORE__) || defined(__CCE__) || defined(__NPU_ARCH__)
 #define DEEPEP_UBX_EP16_ROUTE_INLINE __aicore__ inline
 #else

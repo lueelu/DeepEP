@@ -2,8 +2,8 @@
 // Prepare local sends from separate DeepEP hidden, scales and weights tensors.
 #ifndef DEEPEP_UBX_EP16_LOCAL_SENDER_ENGINE_H
 #define DEEPEP_UBX_EP16_LOCAL_SENDER_ENGINE_H
-#include "deep_ep/impls/ep/ubx_ep16/local_sender_plan.h"
-#include "deep_ep/impls/ep/ubx_ep16/sender_profile.h"
+#include <deep_ep/impls/ep/ubx_ep16/local_sender_plan.h>
+#include <deep_ep/impls/ep/ubx_ep16/sender_profile.h>
 #if defined(__CCE_AICORE__) || defined(__CCE__) || defined(__NPU_ARCH__)
 #define DEEPEP_UBX_EP16_LOCAL_INLINE __aicore__ inline
 #else
