@@ -30,7 +30,7 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
         const uint32_t paired=rank^u::kRelayPairedRankBit;
         const Ep16RouteArgs routes{local+mem.LocalRoute(paired),
             uint64_t(ctx.view.peer_ptr(paired))+mem.mirror,local+mem.mirror};
-        const auto plan=PrepareEp16Send(args,routes,core,w,epoch,trace);
+        const auto plan=PrepareEp16Source(args,core,w,trace);
         SendEp16Mem(args,routes,mem,plan,w,epoch,trace);
     } else {
         const uint32_t source=u::ReceiverSource(core);

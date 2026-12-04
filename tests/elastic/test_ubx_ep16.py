@@ -661,3 +661,115 @@ int main() {
     }
 }
 ''')
+
+
+def test_source_issue_precedes_relay_planning(tmp_path):
+    header = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_send.hpp').read_text()
+    plan = header[header.index('struct Ep16SendPlan {'):header.rfind('\n}')]
+    cache = header[header.index('struct Ep16SourcePacketCache {'):header.index('template<Ep16MemPhase Phase')]
+    layout = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_ep16/ep16_send_plan.h').read_text()
+    constants = layout[layout.index('constexpr uint32_t kEp16SegmentTokens='):layout.index('template<bool Relay>')]
+    run_cpp(tmp_path, r'''
+namespace AscendC {
+template<class T> struct LocalTensor {
+    T* p;LocalTensor operator[](unsigned n) const {return {p+n};}
+    template<class U> LocalTensor<U> ReinterpretCast() const {return {reinterpret_cast<U*>(p)};}
+};
+}
+namespace u=ep16;
+std::vector<unsigned> events;
+bool sourceEmpty=false,relayEmpty=false;
+unsigned sourceCount=0,relayCount=0;
+uint8_t* base=nullptr;
+std::vector<uint8_t> live;
+void CheckPackets() {
+    assert(std::equal(live.begin(),live.end(),base+u::kLocalTokenOffset));
+}
+namespace deep_ep::ubx_ep16 {
+struct VectorEpoch {};
+''' + constants + r'''
+template<bool Relay>
+unsigned BuildEp16SegmentTasks(AscendC::LocalTensor<uint8_t> workspace,
+    AscendC::LocalTensor<uint32_t> routes,AscendC::LocalTensor<uint32_t> tasks,
+    Ep16Segment segment,unsigned rank) {
+    assert(workspace.p==base && rank==(Relay?5U^kRelayPairedRankBit:5U));
+    assert(reinterpret_cast<uint8_t*>(routes.p)==base+(Relay?kEp16RelayRoutes:kEp16SourceRoutes));
+    assert(reinterpret_cast<uint8_t*>(tasks.p)==base+(Relay?kEp16RelayTasks:kEp16SourceTasks));
+    unsigned count=(Relay?relayEmpty:sourceEmpty)?0:segment.count*kTopK;
+    for(unsigned i=0;i<count;++i)tasks.p[i]=i;
+    std::fill(base+kEp16PlanPositions,base+kEp16PlanMask+32,0x6c);
+    events.push_back(Relay?5:1);CheckPackets();
+    (Relay?relayCount:sourceCount)=count;return count;
+}
+}
+struct Ep16RouteArgs {};
+struct Trace {template<class... T> void Mark(T...) {}};
+void ReadGm(uint64_t address,AscendC::LocalTensor<uint8_t> dst,unsigned bytes) {
+    events.push_back(0);std::memcpy(dst.p,reinterpret_cast<void*>(address),bytes);
+}
+void ReadEp16RelaySegment(const Ep16RouteArgs&,u::Ep16Segment segment,
+    AscendC::LocalTensor<uint8_t> dst,AscendC::LocalTensor<uint8_t> scratch,u::VectorEpoch&,Trace&) {
+    // This is the potentially blocking relay wait; both source issue phases must precede it.
+    assert(events==std::vector<unsigned>({0,1,2,3,4}));events.push_back(6);
+    assert(dst.p==base+u::kEp16RelayRoutes && scratch.p==base+u::kLocalIndexOffset);
+    assert(scratch.p+512<=base+u::kLocalTokenOffset);
+    std::fill(dst.p,dst.p+u::LocalRouteBytes(segment.count),0x37);
+    std::fill(scratch.p,scratch.p+512,0x91);CheckPackets();
+}
+struct LocalSenderIo {
+    AscendC::LocalTensor<uint8_t> workspace,packet;
+    const u::BankLayout* mem;u::VectorEpoch* epoch;
+    void BeginTokens() {events.push_back(2);}
+    void FinishTokenLoads() {events.push_back(8);}
+    void FinishTokenWrites() {events.push_back(9);CheckPackets();}
+};
+enum class Ep16MemPhase { FirstHop,Direct,Relay };
+''' + cache + r'''
+unsigned* sharedSlot=nullptr;Ep16SourcePacketCache* sharedCache=nullptr;LocalSenderIo* sharedIo=nullptr;
+template<Ep16MemPhase Phase,class T>
+void IssueEp16MemTasks(const u::LocalSenderLaunchArgs&,const Ep16RouteArgs&,unsigned source,
+    unsigned,unsigned count,AscendC::LocalTensor<uint32_t>,AscendC::LocalTensor<uint32_t>,
+    AscendC::LocalTensor<uint8_t>,u::VectorEpoch&,LocalSenderIo& io,unsigned& slot,T&,
+    Ep16SourcePacketCache* cache) {
+    if constexpr(Phase==Ep16MemPhase::FirstHop) {
+        assert(events==std::vector<unsigned>({0,1,2}));events.push_back(3);
+        assert(slot==0 && count==sourceCount && source==5);
+        sharedSlot=&slot;sharedCache=cache;sharedIo=&io;
+        for(unsigned tag:cache->tokens)assert(tag==UINT32_MAX);
+        if(count) {slot=2;cache->tokens[0]=123;}
+    } else {
+        assert(&slot==sharedSlot && cache==sharedCache && &io==sharedIo);
+        if constexpr(Phase==Ep16MemPhase::Direct) {
+            assert(events==std::vector<unsigned>({0,1,2,3}));events.push_back(4);
+            assert(slot==(sourceCount?2U:0U) && count==sourceCount && source==5);
+            if(count) {assert(cache->tokens[0]==123);slot=5;cache->tokens[1]=456;}
+        } else {
+            assert(events==std::vector<unsigned>({0,1,2,3,4,6,5}));events.push_back(7);
+            assert(slot==(sourceCount?5U:0U) && count==relayCount && source==(5U^u::kRelayPairedRankBit));
+            if(sourceCount)assert(cache->tokens[0]==123 && cache->tokens[1]==456);
+            CheckPackets();
+        }
+    }
+    if constexpr(Phase!=Ep16MemPhase::Relay) {
+        if(count) {
+            std::fill(io.packet.p,io.packet.p+u::kLocalSlotBytes,uint8_t(events.back()));
+            live.assign(io.packet.p,io.packet.p+8*u::kLocalSlotBytes);
+        }
+    }
+}
+''' + plan + r'''
+int main() {
+    for(unsigned bs:{32U,64U,128U,256U})for(bool emptySource:{false,true})for(bool emptyRelay:{false,true}) {
+        sourceEmpty=emptySource;relayEmpty=emptyRelay;events.clear();
+        std::vector<uint8_t> workspace(u::kLocalWorkspaceBytes,0xa5),routes(bs*32,0x13);
+        base=workspace.data();live.assign(base+u::kLocalTokenOffset,base+u::kLocalTokenOffset+8*u::kLocalSlotBytes);
+        AscendC::LocalTensor<uint8_t> w{base};u::LocalSenderLaunchArgs args{};
+        args.bs=bs;args.rank=5;args.expertIds=uint64_t(routes.data());
+        u::BankLayout mem(bs,1);u::VectorEpoch epoch;Trace trace;
+        auto prepared=PrepareEp16Source(args,0,w,trace);
+        assert(prepared.sourceCount==sourceCount && events==std::vector<unsigned>({0,1}));
+        SendEp16Mem(args,Ep16RouteArgs{},mem,prepared,w,epoch,trace);
+        assert(events==std::vector<unsigned>({0,1,2,3,4,6,5,7,8,9}));
+    }
+}
+''')

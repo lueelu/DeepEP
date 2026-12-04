@@ -120,32 +120,37 @@ __aicore__ inline void ReadEp16RelaySegment(const Ep16RouteArgs& routes,
     trace.Mark(u::profile::LocalRouteReceiveEnd);
 }
 
-struct Ep16SendPlan { u::Ep16Segment segment; uint32_t sourceCount,relayCount; };
+struct Ep16SendPlan { u::Ep16Segment segment; uint32_t sourceCount; };
 
 template<class Trace>
-__aicore__ inline Ep16SendPlan PrepareEp16Send(const u::LocalSenderLaunchArgs& args,
-    const Ep16RouteArgs& routes,uint32_t worker,
-    const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,Trace& trace) {
+__aicore__ inline Ep16SendPlan PrepareEp16Source(const u::LocalSenderLaunchArgs& args,
+    uint32_t worker,const AscendC::LocalTensor<uint8_t>& w,Trace& trace) {
     const auto segment=u::Ep16TokenSegment(args.bs,worker);
-    const uint32_t paired=args.rank^u::kRelayPairedRankBit;
-    const auto scratch=w[u::kLocalIndexOffset];
     const auto sourceRoutes=w[u::kEp16SourceRoutes];
-    const auto relayRoutes=w[u::kEp16RelayRoutes];
     const auto sourceExperts=sourceRoutes.ReinterpretCast<uint32_t>();
-    const auto relayExperts=relayRoutes.ReinterpretCast<uint32_t>();
     const auto sourceTasks=w[u::kEp16SourceTasks].ReinterpretCast<uint32_t>();
-    const auto relayTasks=w[u::kEp16RelayTasks].ReinterpretCast<uint32_t>();
-
     trace.Mark(u::profile::LocalPlanBegin);
     ReadGm(args.expertIds+u::LocalRouteBytes(segment.first),sourceRoutes,u::LocalRouteBytes(segment.count));
     const uint32_t sourceCount=u::BuildEp16SegmentTasks<false>(w,sourceExperts,sourceTasks,segment,args.rank);
     trace.Mark(u::profile::LocalPlanEnd);
+    return {segment,sourceCount};
+}
 
+template<class Trace>
+__aicore__ inline uint32_t PrepareEp16Relay(const u::LocalSenderLaunchArgs& args,
+    const Ep16RouteArgs& routes,u::Ep16Segment segment,const AscendC::LocalTensor<uint8_t>& w,
+    u::VectorEpoch& epoch,Trace& trace) {
+    // Route planning and polling scratch are below kLocalTokenOffset.
+    // Live source packets remain protected by their existing slot events.
+    const auto relayRoutes=w[u::kEp16RelayRoutes];
+    const auto relayExperts=relayRoutes.ReinterpretCast<uint32_t>();
+    const auto relayTasks=w[u::kEp16RelayTasks].ReinterpretCast<uint32_t>();
     trace.Mark(u::profile::PlanBegin);
-    ReadEp16RelaySegment(routes,segment,relayRoutes,scratch,epoch,trace);
-    const uint32_t relayCount=u::BuildEp16SegmentTasks<true>(w,relayExperts,relayTasks,segment,paired);
+    ReadEp16RelaySegment(routes,segment,relayRoutes,w[u::kLocalIndexOffset],epoch,trace);
+    const uint32_t relayCount=u::BuildEp16SegmentTasks<true>(w,relayExperts,relayTasks,segment,
+        args.rank^u::kRelayPairedRankBit);
     trace.Mark(u::profile::PlanEnd);
-    return {segment,sourceCount,relayCount};
+    return relayCount;
 }
 
 template<class Trace>
@@ -167,8 +172,9 @@ __aicore__ inline void SendEp16Mem(const u::LocalSenderLaunchArgs& args,const Ep
     IssueEp16MemTasks<Ep16MemPhase::Direct>(args,routes,args.rank,plan.segment.first,
         plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,&cache);
     trace.Mark(u::profile::LocalIssueEnd);
+    const uint32_t relayCount=PrepareEp16Relay(args,routes,plan.segment,w,epoch,trace);
     IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,paired,plan.segment.first,
-        plan.relayCount,relayExperts,relayTasks,w,epoch,io,nextSlot,trace,&cache);
+        relayCount,relayExperts,relayTasks,w,epoch,io,nextSlot,trace,&cache);
     trace.Mark(u::profile::LocalSenderDrainBegin);
     io.FinishTokenLoads();
     io.FinishTokenWrites();
