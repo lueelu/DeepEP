@@ -323,7 +323,7 @@ struct ReceiverDeviceIo {
             auto& lane=reinterpret_cast<R::RegTensor<uint32_t>&>(indices);
             R::RegTensor<uint32_t> position,expert,source,index,mask,n,prefixValue,base,value;
             R::Duplicate(mask,15U);
-            for(uint32_t batch=0U;batch<6U;++batch) {
+            for(uint16_t batch=0U;batch<6U;++batch) {
                 R::Adds(position,lane,batch*64U,all);
                 R::ShiftRights(expert,position,int16_t(4),all);
                 R::And(source,position,mask,all);
