@@ -8,6 +8,10 @@ Modified by Joyce_An 2026
 Ascend950 上的两个 BF16 通算融合算子：`alltoallv_gmm`（AllToAllV → GMM）和
 `gmm_alltoallv`（GMM → AllToAllV）。
 
+另外提供 BF16/MXFP8 的固定形状 `alltoall_matmul`（AllToAll → MatMul），直接接收
+PyTorch NPU Tensor。构建、`group_size` 通信分组和调用示例见
+[AllToAll MatMul](ALLTOALL_MATMUL.md)。
+
 本目录包含内核、Host、Python API 和设备验证工具。根构建按 `DEEPEP_BUILD_EP_GMM_FUSED`
 选择完整实验单元。Linux/CANN 原生构建、
 Ascend950 精度、性能和流水采集仍需实机验收。核心 `deep_ep` 的 V2 expanded dispatch/combine
@@ -15,7 +19,7 @@ Ascend950 精度、性能和流水采集仍需实机验收。核心 `deep_ep` �
 
 ```text
 ep_gmm_fused/
-├── csrc/                    # 两个算子的 Host/Device、工作区、CatCCOS overlay
+├── csrc/                    # 算子的 Host/Device 与工作区
 ├── python/deep_ep_experimental/ep_gmm_fused/
 ├── tests/                   # 精度泛化、性能、采集
 └── CMakeLists.txt           # 根 CMake 的可选子单元
@@ -62,10 +66,8 @@ fi
 `python -m pip show ascend-deepep` 与 `python -I -m pip show ascend-deepep`；
 后者忽略当前目录、`PYTHONPATH` 和用户级包目录，不作为日常必需参数。
 
-根构建固定 CatCCOS `878c2e0a504be8c49c03b5e1157a7c714a628e29`、其 CATLASS gitlink，
 SHMEM 沿用主线 [dependencies.lock.json](../../dependencies.lock.json) 固定的提交。
 `SHMEM_SOURCE_PATH` 为同一提交的干净源码，提供 device 私有头；`SHMEM_ROOT` 为已记录身份的外部 SDK。
-`CATCCOS_SOURCE_PATH` 可显式指定；提交不匹配、源码脏或子模块不匹配时停止。
 准备脚本校验并复用已有 SDK；默认本地 SDK 尚无身份记录时，按锁定提交构建 Ascend950 SDK 并生成 manifest。
 构建使用 SHMEM 的 `scripts/build.sh -soc_type Ascend950`，启用 Bash 的 `errexit/pipefail`，
 成功后调用 `scripts/record_shmem_sdk.py` 记录身份；已有 manifest 不匹配时停止，不自动改写身份。
@@ -221,9 +223,9 @@ from deep_ep_experimental.ep_gmm_fused import (
 头文件保护宏使用 `DEEPEP_EP_GMM_FUSED_*_HPP`；依赖代码保留版权与许可声明。
 
 - [组件 CMake](CMakeLists.txt) 定义可选扩展目标，由根构建在开启本模块时接入。
-- [依赖校验](../../cmake/EpGmmFusedDependencies.cmake) 解析框架依赖，检查 CatCCOS、CATLASS 和 SHMEM 源码版本及洁净状态。
+- [依赖校验](../../cmake/EpGmmFusedDependencies.cmake) 解析框架依赖，检查算子依赖和 SHMEM 源码版本及洁净状态。
 - [编译辅助](../../cmake/ascend/) 提供本模块的 AscendC 工具链和算子编译规则。
 - [依赖准备脚本](../../scripts/prepare_ep_gmm_fused_dependencies.sh) 准备源码和固定版本 SDK，下载目录不纳入本仓提交。
 
 本组件中由 Lu Lu 持有权利的代码采用根目录 [BSD 2-Clause 许可证](../../LICENSE)。
-依赖代码保留各自的版权声明和许可证文本，包括 [CatCCOS overlay 许可证](csrc/catccos_overlay/LICENSE)。
+依赖代码保留各自的版权声明和许可证文本。

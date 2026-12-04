@@ -184,6 +184,7 @@ def resolve_component_paths(env, source):
         return
     for name, default in (
         ("CATCCOS_SOURCE_PATH", source / "third-party/catccos"),
+        ("ALLTOALL_MATMUL_SOURCE_PATH", source / "third-party/alltoall_matmul"),
         ("SHMEM_SOURCE_PATH", source / "third-party/shmem"),
     ):
         env[name] = str(Path(env.get(name, default)).resolve())

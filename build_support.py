@@ -426,6 +426,10 @@ def build_configuration(environment=None):
         "lineinfo": lineinfo,
     }
     if result["ep_gmm_fused"]["enabled"]:
+        alltoall_group_size = env.get("EP_GMM_FUSED_ALLTOALL_GROUP_SIZE", "16")
+        if alltoall_group_size not in {"1", "2", "4", "8", "16"}:
+            raise RuntimeError("EP_GMM_FUSED_ALLTOALL_GROUP_SIZE must be 1, 2, 4, 8 or 16")
+        result["ep_gmm_fused"]["alltoall_group_size"] = int(alltoall_group_size)
         import torch
         import torch_npu
 
@@ -438,6 +442,7 @@ def build_configuration(environment=None):
         source = Path(env.get("SHMEM_SOURCE_PATH", ROOT / "third-party/shmem"))
         result["ep_gmm_fused_paths"] = {
             "CATCCOS_SOURCE_PATH": str(Path(env.get("CATCCOS_SOURCE_PATH", ROOT / "third-party/catccos")).resolve()),
+            "ALLTOALL_MATMUL_SOURCE_PATH": str(Path(env.get("ALLTOALL_MATMUL_SOURCE_PATH", ROOT / "third-party/alltoall_matmul")).resolve()),
             "SHMEM_SOURCE_PATH": str(source.resolve()),
             "Torch_DIR": str(Path(torch.__file__).parent / "share/cmake/Torch"),
             "TORCH_NPU_PATH": str(Path(torch_npu.__file__).parent),
@@ -623,6 +628,7 @@ class CMakeBuild(build_ext):
                 [
                     f"-DPython3_EXECUTABLE={sys.executable}",
                     f"-DDEEPEP_EXTENSION_SUFFIX={sysconfig.get_config_var('EXT_SUFFIX')}",
+                    f"-DEP_GMM_FUSED_ALLTOALL_GROUP_SIZE={configuration['ep_gmm_fused']['alltoall_group_size']}",
                     *(f"-D{name}={value}" for name, value in configuration["ep_gmm_fused_paths"].items()),
                 ]
             )
