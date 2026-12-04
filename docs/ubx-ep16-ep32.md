@@ -5,7 +5,7 @@ existing API selection; the kernel selects its implementation by EP size:
 
 | EP size | Transport and scheduling | Experts per rank |
 |---|---|---:|
-| 16 | Single-host MTE; 12 senders and 32 receivers, split into two expert halves | 24 |
+| 16 | Single-host 2×8P MTE; 24 senders and 32 receivers, with paired-rank relay | 24 |
 | 32 | Two-host O1+O3; native four-SGE RDMA, two-WR batches and existing receiver scheduling | 12 |
 
 Both paths admit 56 AIV, FP8, H3584, TopK8, E384, and uniform BS32/64/128.
@@ -20,10 +20,10 @@ No process-global EP-size build macro changes the EP32 topology.
 
 ## Validation
 
-Host checks passed: 51 pytest cases, with two Torch-dependent checks skipped,
-and two CTest RDMA/O3 cases. They exercise both bank layouts, EP16 sender/receiver partitioning,
+Host checks passed: 52 pytest cases, with two Torch-dependent checks skipped,
+in the focused regression set. They exercise both bank layouts, EP16 sender/receiver partitioning,
 separate-tensor payload reads, dense count conversion, O1 readiness ordering,
-and the existing RDMA queue/O3 wire model. These do not prove device ordering,
+and production direct/first-hop/relay issue loops with in-memory DMA. These do not prove device ordering,
 CANN compilation, or performance. This change has not yet been compiled or
 executed on an Ascend950: the development host has no CANN toolkit or NPU.
 
@@ -59,11 +59,20 @@ inherited EP32 compact packet-tail limitation is described in the
 
 Base: DeepEP O1+O3 `c75ae855dbb2673572a739ca61ee65b5e24d6bbb`.
 EP16 planner/engine reference: LingquLab/TileXR branch
-`UBX-dispatch-ep16-baseline`, commit
-`f9efd4f05974ec3c86724f263d32ca4d1f979205`, under
+`UBX-dispatch-ep16-2x8p`, commit
+`42b69e3020c0c44031280b47a6faaf44417b6a3b`, under
 `dispatch/dispatch-release/include/ubx/` and `kernel/dispatch.cpp`.
 
 EP16 lives in its own `ubx_ep16` namespace and `ubx_dispatch_ep16` adapter.
+The 2×8P regions are on one host and selected by rank bit 1 (mask `2`),
+not contiguous ranks 0–7 versus 8–15 and not two hosts of eight ranks.
+Senders own contiguous token segments. A destination across both AB regions
+and 4P groups uses one first-hop copy per token to `rank ^ 2`, followed by
+expert-specific relay writes. Other destinations use direct MTE. Receivers
+use eight independent output slots. DeepEP publishes epoch-protected route
+copies into local and paired symmetric memory because its input route tensor
+is not an IPC allocation. Readers select the source owner in their AB region.
+
 Only local planner/receiver dependencies are imported; TileXR RDMA queue code
 is not used. The DeepEP adapter reads separate payload tensors, offsets local
 SHMEM peer mappings into the selected bank, publishes LL counts after

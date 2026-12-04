@@ -4,15 +4,15 @@
 #define DEEPEP_UBX_EP16_RECEIVER_PLAN_H
 #include "deep_ep/impls/ep/ubx_ep16/local_sender_plan.h"
 namespace deep_ep::ubx_ep16 {
-constexpr uint32_t kReceiverCores=16U, kReceiverSlots=16U;
+constexpr uint32_t kReceiverCores=16U, kReceiverSlots=8U;
 constexpr uint32_t kDispatchOutputSegments=1U;
 // 生产/打点共用槽数：248 KiB可用UB先扣除56 KiB事件、288 B轮次模板和352 B参数快照。
 // 真实类型大小及事件容量在完整入口static_assert中再次核对，防止预算与封套漂移。
 constexpr uint32_t kReceiverWorkspaceBudget=(248U-56U)*1024U-288U-352U;
 // 目录仅由本核UB中的Vector/Scalar访问，四个uint32字段紧排为16 B，无逐条MTE对齐空洞。
 constexpr uint32_t kReceiverRecordWords=4U, kReceiverRecordBytes=16U, kReceiverRecordShift=4U;
-// 每4槽连续搬出，短批也独占整组，避免下一组跨越UB环尾；身份追加在原payload之后。
-constexpr uint32_t kReceiverBatchRows=4U, kReceiverGroups=kReceiverSlots/kReceiverBatchRows;
+// 每批最多4条任务；8个槽分别搬出并独立等待复用。
+constexpr uint32_t kReceiverBatchRows=4U, kReceiverSlotsPerGroup=1U, kReceiverGroups=kReceiverSlots/kReceiverSlotsPerGroup;
 // 输入通知按实际token数轮转；短批仍只消费实际行数对应的事件。
 constexpr uint32_t kReceiverLoadChannels=8U;
 constexpr uint32_t kReceiverIdentityOffset=3744U, kReceiverIdentityBytes=16U;
@@ -25,7 +25,7 @@ constexpr uint32_t kReceiverPlanScratchBytes=kServers*ActiveTopology::prefixWidt
 static_assert(kReceiverFlagWords*4U<=kReceiverPlanScratchBytes,"flag samples fit in reused planning scratch");
 constexpr uint32_t kReceiverSamplingScratchBytes=kReceiverCompareBytes*5U+32U;
 // 按本次BS的两源最坏任务数分配待办表及目录，已就绪列表只需容纳一批。
-// 元数据按需分配，payload固定16个4096 B流水槽；两源路由先分时使用payload区。
+// 元数据按需分配，payload固定8个4096 B流水槽；两源路由先分时使用payload区。
 struct ReceiverUbLayout {
     uint32_t capacity,metadataBytes,tokenSlots,pending,nextPending,ready,flags,mask,flagWords,flagMask;
     uint32_t directory,control,bytes;

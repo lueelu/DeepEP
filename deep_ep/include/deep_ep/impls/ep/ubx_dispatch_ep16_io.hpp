@@ -1,5 +1,5 @@
 // Copyright (c) 2026, Lu Lu
-// EP16 MTE adapters: TileXR f9efd4f plans with DeepEP separate tensors.
+// EP16 MTE adapters: TileXR 42b69e3 plans with DeepEP separate tensors.
 // Original slot/event pipelines; SHMEM addresses and LL Tensor writes adapted.
 #pragma once
 #include <deep_ep/impls/ep/ubx_ep16/sync.hpp>
@@ -42,12 +42,11 @@ struct LocalSenderIo {
     const deep_ep::ubx_ep16::BankLayout* mem;
     u::VectorEpoch* epoch; // 每核用本轮 epoch 初始化发送槽。
     int32_t addressEvent=-1;
-    int32_t reuse[u::kLocalBatchTokens]={},initReady[u::kLocalBatchTokens]={},loadReady[u::kLocalBatchTokens]={};
+    int32_t reuse[u::kLocalBatchTokens]={},loadReady[u::kLocalBatchTokens]={};
     uint32_t pending=0U;
     __aicore__ inline void BeginTokens() {
         for(uint32_t slot=0U;slot<u::kLocalBatchTokens;++slot) {
             reuse[slot]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_MTE2>();
-            initReady[slot]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>();
             loadReady[slot]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE2_MTE3>();
         }
     }
@@ -78,14 +77,8 @@ struct LocalSenderIo {
     __aicore__ inline void Record(uint32_t slot) {
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(reuse[slot]);pending|=1U<<slot;
     }
-    __aicore__ inline void ReleaseTokenInitEvents() {
-        for(uint32_t slot=0U;slot<u::kLocalBatchTokens;++slot)
-            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE2>(initReady[slot]);
-    }
     __aicore__ inline void FinishTokenLoads() {
-        // 确认MTE2已消费全部初始化通知，腾出V_MTE2编号供路由轮询。
         u::Sync<AscendC::HardEvent::MTE2_S>();
-        ReleaseTokenInitEvents();
     }
     __aicore__ inline void FinishTokenWrites() {
         for(uint32_t slot=0U;slot<u::kLocalBatchTokens;++slot)
@@ -130,9 +123,8 @@ struct LocalSenderIo {
                 u::kFlagBytes / 4U,UINT32_MAX,epoch);
         }
     }
-    __aicore__ inline void TokenInitReady(uint32_t slot) {
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(initReady[slot]);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(initReady[slot]);
+    __aicore__ inline void TokenInitReady(uint32_t) {
+        u::Sync<AscendC::HardEvent::V_MTE2>();
     }
     __aicore__ inline void ReadTokenBlocks(uint64_t address, uint32_t offset,
         uint16_t blocks, uint32_t bytes, uint32_t dstStride, uint8_t rightPadding) {
@@ -243,24 +235,32 @@ __aicore__ inline void ReadLocalRoute(uint64_t original,uint64_t incoming,uint32
 struct ReceiverDeviceIo {
     AscendC::LocalTensor<uint8_t> workspace;
     AscendC::TPipe* pipe;
-    const DispatchContext* ctx;
-    const deep_ep::ubx_ep16::BankLayout* mem;
-    // 四组各自持有搬出完成事件；八个输入通知按实际token轮转，以旧token搬出完成保护复用。
+    DispatchContext* ctx;
+    const u::BankLayout* mem;
+    bool llCountsPending=false;
+    // EP16每槽、EP32每组各自持有搬出完成事件，保护槽和输入通知的复用。
     int32_t ids[u::kReceiverGroups]={};uint32_t pending=0U;
-    int32_t tailReady=-1,tailConsumed=-1;bool tailPending=false;
+    int32_t tailReady[u::kReceiverSlotsPerGroup==1U?u::kReceiverSlots:1U]={};
+    int32_t tailConsumed=-1;bool tailPending=false;
     int32_t loadReady[u::kReceiverLoadChannels]={};
     uint32_t loadOwner[u::kReceiverLoadChannels]={};
-    bool llCountsPending=false;
     __aicore__ inline void Init() {
         for(uint32_t group=0U;group<u::kReceiverGroups;++group)
             ids[group]=pipe->AllocEventID<AscendC::HardEvent::MTE3_MTE2>();
-        tailReady=pipe->AllocEventID<AscendC::HardEvent::V_MTE3>();
-        tailConsumed=pipe->AllocEventID<AscendC::HardEvent::MTE3_V>();
+        if(u::kReceiverSlotsPerGroup>1U) {
+            tailReady[0]=pipe->AllocEventID<AscendC::HardEvent::V_MTE3>();
+            tailConsumed=pipe->AllocEventID<AscendC::HardEvent::MTE3_V>();
+        }
     }
     __aicore__ inline void BeginTokens() {
         for(uint32_t channel=0U;channel<u::kReceiverLoadChannels;++channel) {
             loadReady[channel]=pipe->AllocEventID<AscendC::HardEvent::MTE2_V>();
-            loadOwner[channel]=u::kReceiverGroups;
+            if(u::kReceiverSlotsPerGroup>1U) loadOwner[channel]=u::kReceiverGroups;
+        }
+        if(u::kReceiverSlotsPerGroup==1U) {
+            // 路由和目录已完成，之后每槽独占一个Vector到MTE3的通知。
+            for(uint32_t slot=0U;slot<u::kReceiverSlots;++slot)
+                tailReady[slot]=pipe->AllocEventID<AscendC::HardEvent::V_MTE3>();
         }
     }
     __aicore__ inline void SampleToVector() {
@@ -328,15 +328,18 @@ struct ReceiverDeviceIo {
         // 覆盖UB组或复用其输入事件前等待本组搬出；其他组不排空，短批也按整组回收。
         if(pending&bit) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ids[group]);pending&=~bit;
-            // 同批最多四个通知一次释放；清除归属，避免后续token重复等待或误等新一代组。
-            for(uint32_t channel=0U;channel<u::kReceiverLoadChannels;++channel)
-                if(loadOwner[channel]==group) loadOwner[channel]=u::kReceiverGroups;
+            if(u::kReceiverSlotsPerGroup>1U) {
+                for(uint32_t channel=0U;channel<u::kReceiverLoadChannels;++channel)
+                    if(loadOwner[channel]==group) loadOwner[channel]=u::kReceiverGroups;
+            }
         }
     }
     __aicore__ inline void Load(uint64_t address,uint32_t offset,uint32_t channel) {
-        // 第九条复用第一条通知前，MTE2等待其所属批搬出；短批同样按事件实际归属等待。
-        if(loadOwner[channel]<u::kReceiverGroups) Acquire(loadOwner[channel]);
-        loadOwner[channel]=offset/(u::kReceiverBatchRows*u::kSlotBytes);
+        if(u::kReceiverSlotsPerGroup>1U) {
+            // 短批也按通知实际归属等待旧组搬出。
+            if(loadOwner[channel]<u::kReceiverGroups) Acquire(loadOwner[channel]);
+            loadOwner[channel]=offset/(u::kReceiverSlotsPerGroup*u::kSlotBytes);
+        }
         AscendC::GlobalTensor<uint8_t> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(address),4096U);
         // 固定TileXR的输入模式：每512 B读480 B，UB紧排3840 B并保留weights[8]。
@@ -353,10 +356,13 @@ struct ReceiverDeviceIo {
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(tailConsumed);tailPending=false;
         }
     }
-    __aicore__ inline void BeginOutput() {
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(tailReady);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(tailReady);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(tailConsumed);tailPending=true;
+    __aicore__ inline void BeginOutput(uint32_t offset) {
+        const uint32_t index=u::kReceiverSlotsPerGroup==1U?offset/u::kSlotBytes:0U;
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(tailReady[index]);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(tailReady[index]);
+        if(u::kReceiverSlotsPerGroup>1U) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(tailConsumed);tailPending=true;
+        }
     }
     __aicore__ inline void CopyOutput(uint64_t address,uint32_t offset,uint32_t rows) {
         AscendC::GlobalTensor<uint8_t> gm;
@@ -365,11 +371,11 @@ struct ReceiverDeviceIo {
         AscendC::DataCopy(gm,workspace[offset],bytes);
     }
     __aicore__ inline void Output(uint64_t address,uint32_t offset,uint32_t rows) {
-        BeginOutput();
+        BeginOutput(offset);
         CopyOutput(address,offset,rows);
     }
     __aicore__ inline void OutputDense(uint64_t,uint32_t offset,uint32_t count,const uint32_t* rows) {
-        BeginOutput();
+        BeginOutput(offset);
         for(uint32_t i=0U;i<count;++i) {
             const auto token=workspace[offset+i*u::kSlotBytes];
             CopyOutGm(uint64_t(ctx->expand_x)+uint64_t(rows[i])*u::kHiddenBytes,token,u::kHiddenBytes);
@@ -386,8 +392,8 @@ struct ReceiverDeviceIo {
         if(tailPending) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(tailConsumed);tailPending=false;
             // 最后一条回执先由Vector消费，再连接到MTE3排空，随后才能归还编号。
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(tailReady);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(tailReady);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(tailReady[0]);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(tailReady[0]);
         }
         for(uint32_t group=0U;group<u::kReceiverGroups;++group)
             if(pending&(1U<<group)) AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ids[group]);
@@ -399,9 +405,11 @@ struct ReceiverDeviceIo {
         for(uint32_t channel=0U;channel<u::kReceiverLoadChannels;++channel) {
             pipe->ReleaseEventID<AscendC::HardEvent::MTE2_V>(loadReady[channel]);
         }
-        pipe->ReleaseEventID<AscendC::HardEvent::MTE3_V>(tailConsumed);
-        pipe->ReleaseEventID<AscendC::HardEvent::V_MTE3>(tailReady);
+        for(const int32_t event:tailReady)
+            pipe->ReleaseEventID<AscendC::HardEvent::V_MTE3>(event);
+        if(u::kReceiverSlotsPerGroup>1U)
+            pipe->ReleaseEventID<AscendC::HardEvent::MTE3_V>(tailConsumed);
     }
 };
 
-} // namespace deep_ep::ubx_dispatch
+} // namespace deep_ep::ubx_dispatch_ep16

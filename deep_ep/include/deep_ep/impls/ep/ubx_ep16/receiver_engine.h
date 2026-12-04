@@ -1,5 +1,5 @@
-// Adapted from LingquLab/TileXR f9efd4f05974ec3c86724f263d32ca4d1f979205.
-/* 功能：独立专家任务的紧凑待处理表、按独立区或全局密排行号写出，16槽逐token搬入、分批搬出与排空。 */
+// Adapted from LingquLab/TileXR 42b69e3020c0c44031280b47a6faaf44417b6a3b.
+/* 功能：独立专家任务的紧凑待处理表、按独立区或全局密排行号流水搬出与排空。 */
 #ifndef DEEPEP_UBX_EP16_RECEIVER_ENGINE_H
 #define DEEPEP_UBX_EP16_RECEIVER_ENGINE_H
 #include "deep_ep/impls/ep/ubx_ep16/dense_receiver_plan.h"
@@ -108,11 +108,12 @@ __aicore__ inline void CopyReceiverPayloads(IO& io,const ReceiverLaunchArgs& a,
             if (readyCount && !issued) trace.Mark(profile::ReceiverFirstDataReady);
             for(uint32_t first=0U;first<readyCount;first+=kReceiverBatchRows) {
                 const uint32_t n=readyCount-first<kReceiverBatchRows?readyCount-first:kReceiverBatchRows;
-                // 组号独立于有效行数递增，短批保留整组，任何一次搬出都不跨UB环尾。
-                const uint32_t group=groupsIssued%kReceiverGroups,baseSlot=group*kReceiverBatchRows;
-                io.Acquire(group);
-                // 上一组ready被MTE3消费后才可重发；每条搬入后立即下发等待及尾字段计算。
-                io.BeforeTail();
+                const uint32_t group=groupsIssued%kReceiverGroups,baseSlot=group*kReceiverSlotsPerGroup;
+                if(kReceiverSlotsPerGroup>1U) {
+                    // 短批占整组，复用组之前等本组搬出完成。
+                    io.Acquire(group);
+                    io.BeforeTail();
+                }
                 trace.Mark(profile::LocalIssueBegin,issued,n);
                 uint32_t rows[kReceiverBatchRows];
                 for(uint32_t index=0U;index<n;++index) {
@@ -123,13 +124,21 @@ __aicore__ inline void CopyReceiverPayloads(IO& io,const ReceiverLaunchArgs& a,
                     rows[index]=output.Row(expert,directory.GetValue(record+1U));
                     const uint32_t expertId=a.rank*kExpertsPerRank+expert;
                     const uint32_t channel=(issued+index)%kReceiverLoadChannels;
-                    io.Load(a.recvBuffer+uint64_t(input)*kSlotBytes,(baseSlot+index)*kSlotBytes,channel);
-                    trace.Mark(profile::ReceiverLoadIssued,input,baseSlot+index,channel);
+                    const uint32_t slot=kReceiverSlotsPerGroup==1U?channel:baseSlot+index;
+                    if(kReceiverSlotsPerGroup==1U) io.Acquire(slot);
+                    io.Load(a.recvBuffer+uint64_t(input)*kSlotBytes,slot*kSlotBytes,channel);
+                    trace.Mark(profile::ReceiverLoadIssued,input,slot,channel);
                     io.WaitLoad(channel);
-                    PrepareReceiverTail(w[(baseSlot+index)*kSlotBytes],source/a.bs,source%a.bs,topk,expertId);
+                    PrepareReceiverTail(w[slot*kSlotBytes],source/a.bs,source%a.bs,topk,expertId);
+                    if(kReceiverSlotsPerGroup==1U) {
+                        output(issued+index,slot*kSlotBytes,1U,rows+index);
+                        io.Record(slot);
+                    }
                 }
-                output(issued,baseSlot*kSlotBytes,n,rows);
-                io.Record(group);
+                if(kReceiverSlotsPerGroup>1U) {
+                    output(issued,baseSlot*kSlotBytes,n,rows);
+                    io.Record(group);
+                }
                 trace.Mark(profile::LocalIssueEnd,issued,n);
                 issued+=n;++groupsIssued;
             }

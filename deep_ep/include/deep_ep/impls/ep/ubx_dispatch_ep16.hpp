@@ -1,7 +1,7 @@
-// EP16 MTE path adapted from TileXR f9efd4f. EP32 is compiled separately.
+// EP16 MTE path adapted from TileXR 42b69e3. EP32 is compiled separately.
 #pragma once
 #include <deep_ep/layout/ep/ubx_dispatch_ep16.hpp>
-#include <deep_ep/impls/ep/ubx_dispatch_ep16_io.hpp>
+#include <deep_ep/impls/ep/ubx_dispatch_ep16_send.hpp>
 namespace deep_ep::ubx_dispatch_ep16 {
 template<class Layout>
 __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
@@ -13,8 +13,6 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
     static_assert(u::kLocalWorkspaceBytes+u::kVectorEpochBytes<=Layout::kNumUbBytes,
         "EP16 sender UB capacity");
     const uint32_t core=ctx.core.index,rank=ctx.view.rank;
-    // Reserved cores have no protocol state and no work in this entry.
-    if(!u::IsSender(core) && !u::IsReceiver(core)) return;
     const u::BankLayout mem(ctx.num_tokens,uint32_t(ctx.window_offset/ubx::kWindowBytes));
     const uint32_t bytes=u::IsSender(core)?u::kLocalWorkspaceBytes:u::ReceiverUbLayout(mem.bs,1U).bytes;
     AscendC::TPipe pipe;
@@ -27,20 +25,28 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
     epoch.Begin(epochAddress);
     u::NoSenderProfile trace;
     if(u::IsSender(core)) {
-        LocalSenderIo io{w,w[u::kLocalTokenOffset],&mem,&epoch};
         const u::LocalSenderLaunchArgs args{uint64_t(ctx.expert_ids),uint64_t(ctx.x),
             uint64_t(ctx.input_scales),uint64_t(ctx.expert_scales),uint64_t(ctx.view.peer_words),rank,mem.bs};
-        u::SendLocalTokens(io,args,core-u::kSenderBegin,trace);
-        io.FinishTokenLoads();
-        io.FinishTokenWrites();
+        const uint32_t paired=rank^u::kRelayPairedRankBit;
+        const Ep16RouteArgs routes{local+mem.LocalRoute(paired),
+            uint64_t(ctx.view.peer_ptr(paired))+mem.mirror,local+mem.mirror};
+        const auto plan=PrepareEp16Send(args,routes,core,w,epoch,trace);
+        SendEp16Mem(args,routes,mem,plan,w,epoch,trace);
     } else {
         const uint32_t source=u::ReceiverSource(core);
         const bool upper=core>=u::kUpperReceiverBegin;
-        // Lower receivers publish one route copy per destination, before waiting.
-        if(!upper && source!=rank)
-            PublishLocalRoute(uint64_t(ctx.expert_ids),uint64_t(ctx.view.peer_ptr(source))+mem.LocalRoute(rank),
+        // DeepEP routes are ordinary input tensors, not IPC allocations. Publish
+        // epoch-protected copies locally and to the pair before either side waits.
+        if(!upper && source==(rank^u::kRelayPairedRankBit)) {
+            PublishLocalRoute(uint64_t(ctx.expert_ids),local+mem.LocalRoute(rank),
                 mem.bs,w,epoch,trace);
-        ReadLocalRoute(uint64_t(ctx.expert_ids),local+mem.localRoutes,mem.bs,rank,source,w,epoch,trace);
+            PublishLocalRoute(uint64_t(ctx.expert_ids),
+                uint64_t(ctx.view.peer_ptr(rank^u::kRelayPairedRankBit))+mem.LocalRoute(rank),
+                mem.bs,w,epoch,trace);
+        }
+        const uint64_t owner=uint64_t(ctx.view.peer_ptr(u::RouteOwner(rank,source)));
+        // All remote reads use a fragmented, epoch-protected symmetric copy.
+        ReadLocalRoute(0U,owner+mem.localRoutes,mem.bs,16U,source,w,epoch,trace);
         const u::ReceiverLaunchArgs args{local+mem.recv,uint64_t(ctx.expand_x),local+mem.descriptor,
             0U,16U*mem.bs*8U,rank,mem.bs,local+mem.plan};
         ReceiverDeviceIo io{w,&pipe,&ctx,&mem};io.Init();

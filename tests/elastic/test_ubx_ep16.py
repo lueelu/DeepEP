@@ -43,14 +43,21 @@ int main() {
         for(unsigned e=ep16::ExpertBegin(core);e<ep16::ExpertBegin(core)+12;++e)
             ++coverage[ep16::ReceiverSource(core)][e];
     }
-    assert(senders==12 && idle==12);
+    assert(senders==24 && idle==0);
     for(auto& source:coverage) for(auto n:source) assert(n==1);
+    for(unsigned rank=0;rank<16;++rank) for(unsigned source=0;source<16;++source) {
+        auto owner=ep16::RouteOwner(rank,source);
+        assert(((owner^rank)&2U)==0U);
+        assert(owner==source || owner==(source^2U));
+        assert(ep16::RouteOwner(rank,rank)==rank);
+    }
     for(unsigned bs:{32U,64U,128U}) {
         for(unsigned bank:{0U,1U}) {
             ep16::BankLayout m(bs,bank);
             assert(m.recv>=uint64_t(bank)*(4ULL<<30)+32768);
             assert(m.recv+ep16::LocalRecvBytes(bs)<=m.localRoutes);
-            assert(m.localRoutes+ep16::LocalRouteCopyBytes(bs)<=m.plan);
+            assert(m.localRoutes+ep16::LocalRouteCopyBytes(bs)<=m.mirror);
+            assert(m.mirror+uint64_t(bs)*4096<=m.plan);
             assert(m.plan+ep16::kDispatchPlanBytes<=m.descriptor);
             assert(m.descriptor+sizeof(ep16::DispatchOutputSegment)<=m.end);
             assert(m.end<=uint64_t(bank+1)*(4ULL<<30));
@@ -64,13 +71,13 @@ int main() {
             for(unsigned source=0;source<16;++source)
                 assert(m.LocalRoute(source)+ep16::LocalRouteCopySlotBytes(bs)<=m.plan);
         }
-        // 12-worker snake assignment includes partial rows and owns each token once.
+        // Every token has one sender, including unequal segment lengths.
         unsigned seen[128]={};
-        for(unsigned worker=0;worker<12;++worker)
-            for(unsigned row=0;row<(bs+11)/12;++row) {
-                auto i=ep16::LocalSnakePosition(row,worker,12);
-                if(i<bs) ++seen[i];
-            }
+        for(unsigned worker=0;worker<24;++worker) {
+            auto segment=ep16::Ep16TokenSegment(bs,worker);
+            assert(segment.count>0 && segment.first+segment.count<=bs);
+            for(unsigned i=segment.first;i<segment.first+segment.count;++i) ++seen[i];
+        }
         for(unsigned i=0;i<bs;++i) assert(seen[i]==1);
     }
 }
@@ -165,5 +172,101 @@ int main() {
     IO io{{},&ctx,&mem};io.EmitLlCounts();
     assert(std::equal(output,output+384,expected));
     assert(std::equal(totals,totals+24,expectedTotals));
+}
+''')
+
+
+def test_two_hop_task_execution(tmp_path):
+    """Execute production task issue loops with deterministic in-memory DMA."""
+    text = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_send.hpp').read_text()
+    issue = text[text.index('__aicore__ inline uint64_t Ep16RecvAddress'):
+                 text.index('// 跨区路由副本')]
+    run_cpp(tmp_path, r'''
+#include <map>
+#define __gm__
+namespace AscendC {
+template<class T> struct LocalTensor {
+    T* p;
+    T GetValue(unsigned i) const {return p[i];}
+    LocalTensor operator[](unsigned i) const {return {p+i};}
+};
+}
+namespace deep_ep::ubx_ep16 {
+struct VectorEpoch {};
+constexpr uint32_t kRelayFirstHopPosition=1U<<31;
+}
+namespace u=ep16;
+struct Ep16RouteArgs { uint64_t relayRoute,mirrorTarget,mirrorLocal; };
+std::map<uint64_t,uint32_t> memory;
+std::map<uint64_t,unsigned> writes;
+void CopyOutGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes) {
+    assert(bytes==4096);uint32_t value;std::memcpy(&value,packet.p,4);
+    memory[address]=value;++writes[address];
+}
+void CopyInGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes) {
+    assert(bytes==4096 && memory.count(address));std::memcpy(packet.p,&memory.at(address),4);
+}
+void WaitLocalRoute(uint64_t address,unsigned,AscendC::LocalTensor<uint8_t>,u::VectorEpoch&) {
+    assert(memory.count(address));
+}
+struct LocalSenderIo {
+    const u::BankLayout* mem;
+    AscendC::LocalTensor<uint8_t> workspace;
+    void Acquire(unsigned) {} void TokenLoaded(unsigned) {}
+    void WaitLoad(unsigned) {} void Record(unsigned) {}
+};
+void LoadEp16Token(LocalSenderIo& io,const u::LocalSenderLaunchArgs& a,
+                   unsigned token,unsigned slot,bool) {
+    uint32_t value=a.rank*1000+token;
+    std::memcpy(io.workspace.p+u::kLocalTokenOffset+slot*4096,&value,4);
+}
+''' + issue + r'''
+int main() {
+    uint64_t peers[16];for(unsigned i=0;i<16;++i) peers[i]=(uint64_t(i)+1)<<40;
+    for(unsigned bs:{32U,64U,128U}) for(unsigned source=0;source<16;++source) {
+        const u::BankLayout mem(bs,1);
+        std::array<uint8_t,u::kLocalWorkspaceBytes> buffer{};
+        AscendC::LocalTensor<uint8_t> w{buffer.data()};
+        LocalSenderIo io{&mem,w};u::VectorEpoch epoch;u::NoSenderProfile trace;
+        const Ep16RouteArgs routes{0,peers[source^2]+mem.mirror,peers[source^2]+mem.mirror};
+        u::LocalSenderLaunchArgs args{0,0,0,0,uint64_t(peers),source,bs};
+        memory.clear();writes.clear();
+        unsigned mirrors=0;
+        for(unsigned worker=0;worker<24;++worker) {
+            auto segment=u::Ep16TokenSegment(bs,worker);
+            std::vector<uint32_t> experts,local,relay;
+            // Rotating routes exercise direct-only, relay-only, mixed and invalid tokens.
+            for(unsigned t=0;t<segment.count;++t) {
+                bool first=true;
+                for(unsigned k=0;k<8;++k) {
+                    unsigned token=segment.first+t,mode=token%4;
+                    unsigned dest=mode==0?source:mode==1?((source^2)^4):(source+token+k)%16;
+                    unsigned expert=mode==3?UINT32_MAX:dest*24+k;
+                    unsigned pos=t*8+k;experts.push_back(expert);
+                    if(expert==UINT32_MAX) continue;
+                    bool twoHop=((dest^source)&2) && dest/4!=source/4;
+                    if(twoHop) {
+                        relay.push_back(pos);
+                        if(first) {local.push_back(pos|u::kRelayFirstHopPosition);first=false;++mirrors;}
+                    } else local.push_back(pos);
+                }
+            }
+            unsigned slot=0;
+            IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,source,segment.first,local.size(),
+                {experts.data()},{local.data()},w,epoch,io,slot,trace);
+            IssueEp16MemTasks<Ep16MemPhase::Direct>(args,routes,source,segment.first,local.size(),
+                {experts.data()},{local.data()},w,epoch,io,slot,trace);
+            IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,source,segment.first,relay.size(),
+                {experts.data()},{relay.data()},w,epoch,io,slot,trace);
+            for(unsigned pos=0;pos<experts.size();++pos) {
+                unsigned expert=experts[pos],token=segment.first+pos/8;
+                if(expert==UINT32_MAX) continue;
+                uint64_t dst=peers[expert/24]+mem.recv+u::LocalSlotOffset(expert%24,source,token,bs);
+                assert(memory.at(dst)==source*1000+token && writes.at(dst)==1);
+            }
+        }
+        unsigned outputs=0;for(auto& e:writes) {assert(e.second==1);++outputs;}
+        assert(outputs==bs/4*3*8+mirrors);
+    }
 }
 ''')
