@@ -24,12 +24,24 @@ __aicore__ inline uint64_t Ep16RecvAddress(const __gm__ uint64_t* bases,uint32_t
 
 enum class Ep16MemPhase { FirstHop, Direct, Relay };
 
+struct Ep16SourcePacketCache {
+    uint32_t tokens[u::kLocalBatchTokens];
+    __aicore__ inline void Init() {
+        for(uint32_t slot=0U;slot<u::kLocalBatchTokens;++slot) tokens[slot]=UINT32_MAX;
+    }
+    __aicore__ inline uint32_t Find(uint32_t token) const {
+        for(uint32_t slot=0U;slot<u::kLocalBatchTokens;++slot)
+            if(tokens[slot]==token) return slot;
+        return u::kLocalBatchTokens;
+    }
+};
+
 template<Ep16MemPhase Phase,class Trace>
 __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
     const Ep16RouteArgs& routes,uint32_t source,uint32_t firstToken,uint32_t count,
     const AscendC::LocalTensor<uint32_t>& experts,const AscendC::LocalTensor<uint32_t>& tasks,
     const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,LocalSenderIo& io,
-    uint32_t& nextSlot,Trace& trace) {
+    uint32_t& nextSlot,Trace& trace,Ep16SourcePacketCache* cache=nullptr) {
     const auto* bases=reinterpret_cast<const __gm__ uint64_t*>(args.recvBases);
     constexpr bool firstHop=Phase==Ep16MemPhase::FirstHop;
     constexpr bool relay=Phase==Ep16MemPhase::Relay;
@@ -43,8 +55,10 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
         const uint32_t segmentToken=(first&~u::kRelayFirstHopPosition)/u::kTopK;
         const uint32_t token=firstToken+segmentToken;
         const uint64_t mirrorOffset=uint64_t(token)*u::kLocalSlotBytes;
+        const uint32_t cached=(!relay && cache)?cache->Find(token):u::kLocalBatchTokens;
+        const bool reuse=cached<u::kLocalBatchTokens;
         const bool firstUse=nextSlot<u::kLocalBatchTokens;
-        const uint32_t slot=nextSlot++%u::kLocalBatchTokens;
+        const uint32_t slot=reuse?cached:nextSlot++%u::kLocalBatchTokens;
         const uint32_t offset=u::kLocalTokenOffset+slot*u::kLocalSlotBytes;
         const auto packet=w[offset];
         if(relay) {
@@ -53,11 +67,16 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
             trace.Mark(u::profile::WatchEnd,token);
             io.Acquire(slot);
             CopyInGm(routes.mirrorLocal+mirrorOffset,packet,u::kLocalSlotBytes);
+        } else if(reuse) {
+            // Retain the MTE3->MTE2->MTE3 round-trip before rearming Record.
+            // Only the source reads are skipped; the packet remains immutable.
+            io.Acquire(slot);
         } else {
             LoadEp16Token(io,args,token,slot,firstUse);
         }
         io.TokenLoaded(slot);
         io.WaitLoad(slot);
+        if(cache) cache->tokens[slot]=relay?UINT32_MAX:token;
         if(relay) trace.Mark(u::profile::LocalIssueBegin,token);
         if(firstHop) {
             CopyOutGm(routes.mirrorTarget+mirrorOffset,packet,u::kLocalSlotBytes);
@@ -141,14 +160,15 @@ __aicore__ inline void SendEp16Mem(const u::LocalSenderLaunchArgs& args,const Ep
 
     io.BeginTokens();
     uint32_t nextSlot=0U;
+    Ep16SourcePacketCache cache;cache.Init();
     trace.Mark(u::profile::LocalIssueBegin);
     IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,args.rank,plan.segment.first,
-        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace);
+        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,&cache);
     IssueEp16MemTasks<Ep16MemPhase::Direct>(args,routes,args.rank,plan.segment.first,
-        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace);
+        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,&cache);
     trace.Mark(u::profile::LocalIssueEnd);
     IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,paired,plan.segment.first,
-        plan.relayCount,relayExperts,relayTasks,w,epoch,io,nextSlot,trace);
+        plan.relayCount,relayExperts,relayTasks,w,epoch,io,nextSlot,trace,&cache);
     trace.Mark(u::profile::LocalSenderDrainBegin);
     io.FinishTokenLoads();
     io.FinishTokenWrites();

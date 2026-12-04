@@ -240,14 +240,23 @@ constexpr uint32_t kRelayFirstHopPosition=1U<<31;
 }
 namespace u=ep16;
 struct Ep16RouteArgs { uint64_t relayRoute,mirrorTarget,mirrorLocal; };
-std::map<uint64_t,uint32_t> memory;
+using Packet=std::array<uint8_t,4096>;
+std::map<uint64_t,Packet> memory;
+bool busy[8]{},acquireQueued[8]{},loadEvent[8]{},initialized[8]{};
+uint8_t* packetBase=nullptr;
+unsigned loads=0,loadSets=0,loadWaits=0,firstInits=0,acquires=0,records=0;
+unsigned sourceCopies=0;
+constexpr uint32_t epochValue=0xfffffff1U;
 std::map<uint64_t,unsigned> writes;
 void CopyOutGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes) {
-    assert(bytes==4096);uint32_t value;std::memcpy(&value,packet.p,4);
+    assert(bytes==4096);unsigned slot=unsigned(packet.p-packetBase)/4096;
+    assert(!loadEvent[slot] && !busy[slot]);
+    Packet value;std::memcpy(value.data(),packet.p,4096);
     memory[address]=value;++writes[address];
 }
 void CopyInGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes) {
-    assert(bytes==4096 && memory.count(address));std::memcpy(packet.p,&memory.at(address),4);
+    assert(bytes==4096 && memory.count(address));unsigned slot=unsigned(packet.p-packetBase)/4096;assert((!busy[slot] || acquireQueued[slot]) && !loadEvent[slot]);
+    std::memcpy(packet.p,memory.at(address).data(),4096);
 }
 void WaitLocalRoute(uint64_t address,unsigned,AscendC::LocalTensor<uint8_t>,u::VectorEpoch&) {
     assert(memory.count(address));
@@ -255,62 +264,104 @@ void WaitLocalRoute(uint64_t address,unsigned,AscendC::LocalTensor<uint8_t>,u::V
 struct LocalSenderIo {
     const u::BankLayout* mem;
     AscendC::LocalTensor<uint8_t> workspace;
-    void Acquire(unsigned) {} void TokenLoaded(unsigned) {}
-    void WaitLoad(unsigned) {} void Record(unsigned) {}
+    void Acquire(unsigned slot) {acquireQueued[slot]=true;++acquires;}
+    void TokenLoaded(unsigned slot) {assert(!loadEvent[slot] && acquireQueued[slot]);loadEvent[slot]=true;++loadSets;}
+    void WaitLoad(unsigned slot) {assert(loadEvent[slot]);loadEvent[slot]=false;busy[slot]=false;acquireQueued[slot]=false;++loadWaits;}
+    void Record(unsigned slot) {assert(!busy[slot] && !loadEvent[slot]);busy[slot]=true;++records;}
+
 };
 void LoadEp16Token(LocalSenderIo& io,const u::LocalSenderLaunchArgs& a,
-                   unsigned token,unsigned slot,bool) {
-    uint32_t value=a.rank*1000+token;
-    std::memcpy(io.workspace.p+u::kLocalTokenOffset+slot*4096,&value,4);
+                   unsigned token,unsigned slot,bool firstUse) {
+    io.Acquire(slot);assert(!loadEvent[slot]);
+    if(firstUse) {assert(!initialized[slot]);initialized[slot]=true;++firstInits;}
+    assert(initialized[slot]);++loads;sourceCopies+=4;
+    auto* packet=io.workspace.p+u::kLocalTokenOffset+slot*4096;
+    for(unsigned b=0;b<4096;++b)packet[b]=(a.rank*11+token*37+b*13)%251;
+    for(unsigned fragment=0;fragment<8;++fragment)
+        for(unsigned word=0;word<8;++word)std::memcpy(packet+fragment*512+480+word*4,&epochValue,4);
 }
 ''' + issue + r'''
 int main() {
     uint64_t peers[16];for(unsigned i=0;i<16;++i) peers[i]=(uint64_t(i)+1)<<40;
-    for(unsigned bs:{32U,64U,128U}) for(unsigned source=0;source<16;++source) {
+    unsigned savedCopies=0;
+    for(unsigned bs:{32U,64U,128U,256U}) for(unsigned source=0;source<16;++source)
+    for(bool largeSegment:{false,true}) {
         const u::BankLayout mem(bs,1);
-        std::array<uint8_t,u::kLocalWorkspaceBytes> buffer{};
-        AscendC::LocalTensor<uint8_t> w{buffer.data()};
-        LocalSenderIo io{&mem,w};u::VectorEpoch epoch;u::NoSenderProfile trace;
-        const Ep16RouteArgs routes{0,peers[source^2]+mem.mirror,peers[source^2]+mem.mirror};
-        u::LocalSenderLaunchArgs args{0,0,0,0,uint64_t(peers),source,bs};
-        memory.clear();writes.clear();
-        unsigned mirrors=0;
-        for(unsigned worker=0;worker<24;++worker) {
-            auto segment=u::Ep16TokenSegment(bs,worker);
-            std::vector<uint32_t> experts,local,relay;
-            // Rotating routes exercise direct-only, relay-only, mixed and invalid tokens.
-            for(unsigned t=0;t<segment.count;++t) {
-                bool first=true;
-                for(unsigned k=0;k<8;++k) {
-                    unsigned token=segment.first+t,mode=token%4;
-                    unsigned dest=mode==0?source:mode==1?((source^2)^4):(source+token+k)%16;
-                    unsigned expert=mode==3?UINT32_MAX:dest*24+k;
-                    unsigned pos=t*8+k;experts.push_back(expert);
-                    if(expert==UINT32_MAX) continue;
-                    bool twoHop=((dest^source)&2) && dest/4!=source/4;
-                    if(twoHop) {
-                        relay.push_back(pos);
-                        if(first) {local.push_back(pos|u::kRelayFirstHopPosition);first=false;++mirrors;}
-                    } else local.push_back(pos);
+        std::map<uint64_t,Packet> uncached;std::map<uint64_t,unsigned> uncachedWrites;
+        unsigned uncachedCopies=0;
+        for(bool enabled:{false,true}) {
+            memory.clear();writes.clear();unsigned copies=0,mirrors=0;
+            for(unsigned worker=0;worker<(largeSegment?1U:24U);++worker) {
+                auto segment=u::Ep16TokenSegment(bs,worker);
+                if(largeSegment) {segment.first=0;segment.count=bs;}
+                std::array<uint8_t,u::kLocalWorkspaceBytes> buffer{};
+                AscendC::LocalTensor<uint8_t> w{buffer.data()};packetBase=buffer.data()+u::kLocalTokenOffset;
+                LocalSenderIo io{&mem,w};u::VectorEpoch epoch;u::NoSenderProfile trace;
+                const Ep16RouteArgs routes{0,peers[source^2]+mem.mirror,peers[source^2]+mem.mirror};
+                u::LocalSenderLaunchArgs args{0,0,0,0,uint64_t(peers),source,bs};
+                std::fill(busy,busy+8,false);std::fill(acquireQueued,acquireQueued+8,false);std::fill(loadEvent,loadEvent+8,false);
+                std::fill(initialized,initialized+8,false);
+                loads=loadSets=loadWaits=firstInits=acquires=records=sourceCopies=0;
+                std::vector<uint32_t> experts,local,relay;
+                // Direct-only, relay-only, mixed, and invalid tokens in every full segment.
+                for(unsigned t=0;t<segment.count;++t) {
+                    bool first=true;
+                    for(unsigned k=0;k<8;++k) {
+                        unsigned token=segment.first+t,mode=token%4;
+                        unsigned dest=mode==0?source:mode==1?((source^2)^4):(k%2?source:((source^2)^4));
+                        unsigned expert=mode==3?UINT32_MAX:dest*24+k;
+                        unsigned pos=t*8+k;experts.push_back(expert);
+                        if(expert==UINT32_MAX)continue;
+                        bool twoHop=((dest^source)&2) && dest/4!=source/4;
+                        if(twoHop) {
+                            relay.push_back(pos);
+                            if(first) {local.push_back(pos|u::kRelayFirstHopPosition);first=false;++mirrors;}
+                        } else local.push_back(pos);
+                    }
+                }
+                unsigned slot=0;Ep16SourcePacketCache cache;cache.Init();
+                auto* selected=enabled?&cache:nullptr;
+                IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,source,segment.first,local.size(),
+                    {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
+                IssueEp16MemTasks<Ep16MemPhase::Direct>(args,routes,source,segment.first,local.size(),
+                    {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
+                unsigned sourceLoads=loads;
+                assert(firstInits==std::min(sourceLoads,8U));
+                IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,source,segment.first,relay.size(),
+                    {experts.data()},{relay.data()},w,epoch,io,slot,trace,selected);
+                assert(sourceLoads==loads && sourceCopies==4*loads);
+                assert(loadSets==loadWaits && loadWaits==records && acquires==records);
+                for(unsigned i=0;i<8;++i) {io.Acquire(i);assert(!loadEvent[i]);}
+                if(enabled && largeSegment) {
+                    // More than eight relay packets replace every tag with invalid.
+                    assert(slot>8);
+                    for(unsigned i=0;i<8;++i)assert(cache.tokens[i]==UINT32_MAX);
+                }
+                copies+=sourceCopies;
+                for(unsigned pos=0;pos<experts.size();++pos) {
+                    unsigned expert=experts[pos],token=segment.first+pos/8;
+                    if(expert==UINT32_MAX)continue;
+                    uint64_t dst=peers[expert/24]+mem.recv+u::LocalSlotOffset(expert%24,source,token,bs);
+                    assert(writes.at(dst)==1);
+                    const auto& packet=memory.at(dst);
+                    for(unsigned b=0;b<4096;++b) {
+                        uint8_t expected=(source*11+token*37+b*13)%251;
+                        if(b%512>=480)expected=reinterpret_cast<const uint8_t*>(&epochValue)[b%4];
+                        assert(packet[b]==expected);
+                    }
                 }
             }
-            unsigned slot=0;
-            IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,source,segment.first,local.size(),
-                {experts.data()},{local.data()},w,epoch,io,slot,trace);
-            IssueEp16MemTasks<Ep16MemPhase::Direct>(args,routes,source,segment.first,local.size(),
-                {experts.data()},{local.data()},w,epoch,io,slot,trace);
-            IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,source,segment.first,relay.size(),
-                {experts.data()},{relay.data()},w,epoch,io,slot,trace);
-            for(unsigned pos=0;pos<experts.size();++pos) {
-                unsigned expert=experts[pos],token=segment.first+pos/8;
-                if(expert==UINT32_MAX) continue;
-                uint64_t dst=peers[expert/24]+mem.recv+u::LocalSlotOffset(expert%24,source,token,bs);
-                assert(memory.at(dst)==source*1000+token && writes.at(dst)==1);
+            unsigned outputs=0;for(auto& e:writes) {assert(e.second==1);++outputs;}
+            assert(outputs==bs/4*3*8+mirrors);
+            if(!enabled) {uncached=memory;uncachedWrites=writes;uncachedCopies=copies;}
+            else {
+                assert(memory==uncached && writes==uncachedWrites && copies<=uncachedCopies);
+                if(!largeSegment && bs<=128)assert(copies<uncachedCopies);
+                savedCopies+=uncachedCopies-copies;
             }
         }
-        unsigned outputs=0;for(auto& e:writes) {assert(e.second==1);++outputs;}
-        assert(outputs==bs/4*3*8+mirrors);
     }
+    assert(savedCopies>0);
 }
 ''')
 
