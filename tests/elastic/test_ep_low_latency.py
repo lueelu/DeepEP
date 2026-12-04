@@ -1993,8 +1993,12 @@ def run_case(buffer, args, rank, world, m, mode):
     else:
         x = x.npu()
     indices = torch.tensor(routes[rank], dtype=torch.int64, device="npu")
-    weights = torch.arange(1, args.num_topk + 1, dtype=torch.float32, device="npu") / 32
-    weights = weights.repeat(args.num_tokens, 1).contiguous()
+    # Prepare fixed routing weights before timing, including on OPPs without NPU Arange.
+    host_weights = torch.arange(1, args.num_topk + 1, dtype=torch.float32) / 32
+    host_weights = host_weights.repeat(args.num_tokens, 1).contiguous()
+    weights = host_weights.npu()
+    if not torch.equal(weights.cpu(), host_weights):
+        raise AssertionError("Routing weights changed during Host-to-NPU transfer")
 
     def dispatch():
         return buffer.dispatch(
