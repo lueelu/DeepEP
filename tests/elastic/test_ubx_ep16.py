@@ -8,7 +8,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def run_cpp(tmp_path, body):
+def run_cpp(tmp_path, body, compiler_flags=()):
     compiler = shutil.which('c++')
     if not compiler:
         pytest.skip('Requires C++17 compiler')
@@ -24,7 +24,7 @@ def run_cpp(tmp_path, body):
 namespace ep16 = deep_ep::ubx_ep16;
 ''' + body)
     binary = tmp_path / 'ep16'
-    subprocess.run([compiler, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+    subprocess.run([compiler, '-std=c++17', '-O2', *compiler_flags, '-Wall', '-Wextra', '-Werror',
                     '-I', str(ROOT / 'deep_ep/include'), str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 
@@ -129,9 +129,47 @@ def test_count_conversion_matches_expert_source_order(tmp_path):
     begin = text.index('    __aicore__ inline void EmitLlCounts() {')
     method = text[begin:text.index('    __aicore__ inline void Sample(', begin)]
     run_cpp(tmp_path, r'''
+
+#define __ubuf__
+#define __VEC_SCOPE__ if(true)
+namespace AscendC {
+enum class HardEvent { S_V,V_S };
+enum class CMPMODE { LT };
+namespace MicroAPI {
+template<class T> struct RegTensor {T v[64]{};};
+struct MaskReg {bool v[64]{};};
+template<class T> MaskReg CreateMask() {MaskReg m;for(auto& v:m.v)v=true;return m;}
+template<class T> void Arange(RegTensor<T>& d,int n) {for(unsigned i=0;i<64;++i)d.v[i]=n+i;}
+template<class T,class U> void Duplicate(RegTensor<T>& d,U n) {for(auto& v:d.v)v=n;}
+#define SCALAR(NAME,OP) \
+template<class T,class U> void NAME(RegTensor<T>& d,RegTensor<T> a,U b,MaskReg m) { \
+ for(unsigned i=0;i<64;++i)if(m.v[i])d.v[i]=a.v[i] OP b;}
+SCALAR(Adds,+) SCALAR(ShiftRights,>>) SCALAR(ShiftLefts,<<)
+#undef SCALAR
+#define BINARY(NAME,OP) \
+template<class T> void NAME(RegTensor<T>& d,RegTensor<T> a,RegTensor<T> b,MaskReg m) { \
+ for(unsigned i=0;i<64;++i)if(m.v[i])d.v[i]=a.v[i] OP b.v[i];}
+BINARY(Add,+) BINARY(And,&)
+#undef BINARY
+template<class T,CMPMODE C,class U> void Compares(MaskReg& d,RegTensor<T> a,U b,MaskReg m) {
+ for(unsigned i=0;i<64;++i)d.v[i]=m.v[i] && a.v[i]<T(b);
+}
+template<class T> void DataCopyGather(RegTensor<T>& d,const T* p,RegTensor<uint32_t> ix,MaskReg m) {
+ for(unsigned i=0;i<64;++i)if(m.v[i])d.v[i]=p[ix.v[i]];
+}
+template<class T> void DataCopyScatter(T* p,RegTensor<T> a,RegTensor<uint32_t> ix,MaskReg m) {
+ for(unsigned i=0;i<64;++i)if(m.v[i])p[ix.v[i]]=a.v[i];
+}
+template<class T> void DataCopy(T* p,RegTensor<T> a,MaskReg m) {
+ for(unsigned i=0;i<64;++i)if(m.v[i])p[i]=a.v[i];
+}
+}
+}
+namespace deep_ep::ubx_ep16 {template<AscendC::HardEvent> void Sync() {}}
 namespace u = ep16;
 template<class T> struct Tensor {
     unsigned char* p;
+    unsigned char* GetPhyAddr() const {return p;}
     T GetValue(unsigned i) const { T v;std::memcpy(&v,p+i*sizeof(T),sizeof(T));return v; }
     void SetValue(unsigned i,T v) const {std::memcpy(p+i*sizeof(T),&v,sizeof(T));}
     template<class U> Tensor<U> ReinterpretCast() const {return {p};}
@@ -152,9 +190,11 @@ struct IO {
 };
 int main() {
     // The mock local pointer is biased so only the actual plan bytes are allocated.
-    const ep16::BankLayout mem(32);
+    for(unsigned bs:{32U,64U,128U}) for(unsigned mode=0;mode<3;++mode) {
+    const ep16::BankLayout mem(bs);
     alignas(32) std::array<unsigned char,ep16::kDispatchPlanBytes> plan{};
     uint32_t expected[384]={},output[384]={};int64_t totals[24]={},expectedTotals[24]={};
+    std::fill(totals,totals+24,int64_t(-1));
     auto* counts=reinterpret_cast<uint32_t*>(plan.data()+32);
     auto* prefixes=reinterpret_cast<uint32_t*>(plan.data()+32+ep16::kDensePrefixes);
     auto* bases=reinterpret_cast<uint32_t*>(plan.data()+ep16::kDenseGroupBases);
@@ -162,7 +202,7 @@ int main() {
     for(unsigned e=0;e<24;++e) {
         bases[e]=base;unsigned prefix=0;
         for(unsigned source=0;source<16;++source) {
-            unsigned n=(e==12 || e==23)?0:(source*7+e*3)%9;
+            unsigned n=mode==0?0U:mode==1?((e==12 || e==23)?0:(source*7+e*3)%9):bs;
             counts[source*32+e]=n;prefixes[source*32+e]=prefix;
             prefix+=n;expected[e*16+source]=base+prefix;
         }
@@ -172,8 +212,9 @@ int main() {
     IO io{{},&ctx,&mem};io.EmitLlCounts();
     assert(std::equal(output,output+384,expected));
     assert(std::equal(totals,totals+24,expectedTotals));
+    }
 }
-''')
+''', compiler_flags=('-fno-strict-aliasing',))
 
 
 def test_two_hop_task_execution(tmp_path):

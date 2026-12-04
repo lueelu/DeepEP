@@ -284,7 +284,7 @@ struct ReceiverDeviceIo {
         if (llCountsPending && address == uint64_t(ctx->view.local_ptr()) +
                 mem->plan + u::kDenseGlobalReady) {
             // WriteGm drains MTE3: all receiver bases and GlobalReady are visible
-            // before the Scalar conversion. This core has not begun payload IO;
+            // before the LL conversion. This core has not begun payload IO;
             // its conversion scratch remains disjoint from the live directory.
             llCountsPending=false;
             EmitLlCounts();
@@ -305,16 +305,51 @@ struct ReceiverDeviceIo {
         ReadGm(plan+32U,workspace[countsOffset],u::kDenseCountBytes);
         ReadGm(plan+32U+u::kDensePrefixes,workspace[prefixOffset],u::kDensePrefixBytes);
         ReadGm(plan+u::kDenseGroupBases,workspace[basesOffset],u::kDenseGroupBasesBytes);
-        for(uint32_t e=0U;e<24U;++e) {
-            const uint32_t base=bases.GetValue(e);
-            uint32_t total=0U;
-            for(uint32_t source=0U;source<16U;++source) {
-                const uint32_t n=counts.GetValue(source*32U+e);
-                output.SetValue(e*16U+source,base+prefix.GetValue(source*32U+e)+n);
-                total+=n;
+        // Each ReadGm has joined MTE2 to Scalar. Publish that dependency to
+        // Vector before gathering the source-major plan into expert-major LL rows.
+        u::Sync<AscendC::HardEvent::S_V>();
+        auto* countPtr=reinterpret_cast<__ubuf__ uint32_t*>(counts.GetPhyAddr());
+        auto* prefixPtr=reinterpret_cast<__ubuf__ uint32_t*>(prefix.GetPhyAddr());
+        auto* basePtr=reinterpret_cast<__ubuf__ uint32_t*>(bases.GetPhyAddr());
+        auto* outputPtr=reinterpret_cast<__ubuf__ uint32_t*>(output.GetPhyAddr());
+        auto* totalPtr=reinterpret_cast<__ubuf__ uint32_t*>(totals.GetPhyAddr());
+        __VEC_SCOPE__ {
+            namespace R=AscendC::MicroAPI;
+            auto all=R::CreateMask<uint32_t>();
+            R::RegTensor<int32_t> indices;R::Arange(indices,0);
+            auto& lane=reinterpret_cast<R::RegTensor<uint32_t>&>(indices);
+            R::RegTensor<uint32_t> position,expert,source,index,mask,n,prefixValue,base,value;
+            R::Duplicate(mask,15U);
+            for(uint32_t batch=0U;batch<6U;++batch) {
+                R::Adds(position,lane,batch*64U,all);
+                R::ShiftRights(expert,position,int16_t(4),all);
+                R::And(source,position,mask,all);
+                R::ShiftLefts(index,source,int16_t(5),all);
+                R::Add(index,index,expert,all);
+                R::DataCopyGather(n,countPtr,index,all);
+                R::DataCopyGather(prefixValue,prefixPtr,index,all);
+                R::DataCopyGather(base,basePtr,expert,all);
+                R::Add(value,n,prefixValue,all);
+                R::Add(value,value,base,all);
+                R::DataCopy(outputPtr+batch*64U,value,all);
             }
-            totals.SetValue(e,total);
+            // Last-source exclusive prefix + count is the expert total.
+            // Store explicit low/high words to preserve the int64 LL output ABI.
+            R::MaskReg valid;
+            R::Compares<uint32_t,AscendC::CMPMODE::LT>(valid,lane,24U,all);
+            R::Adds(index,lane,15U*32U,all);
+            R::DataCopyGather(n,countPtr,index,valid);
+            R::DataCopyGather(prefixValue,prefixPtr,index,valid);
+            R::Add(value,n,prefixValue,valid);
+            R::ShiftLefts(index,lane,int16_t(1),valid);
+            R::DataCopyScatter(totalPtr,value,index,valid);
+            R::Adds(index,index,1U,valid);
+            R::Duplicate(value,0U);
+            R::DataCopyScatter(totalPtr,value,index,valid);
         }
+        // WriteGm publishes Scalar->MTE3; join Vector first, keeping the same
+        // drained output lifetime and GlobalReady ordering as the scalar path.
+        u::Sync<AscendC::HardEvent::V_S>();
         WriteGm(uint64_t(ctx->send_counts),workspace[outputOffset],384U*4U);
         WriteGm(uint64_t(ctx->expert_token_nums),workspace[totalsOffset],24U*8U);
     }
