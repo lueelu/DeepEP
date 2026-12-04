@@ -235,6 +235,8 @@ __aicore__ inline void ReadLocalRoute(uint64_t original,uint64_t incoming,uint32
     u::Sync<AscendC::HardEvent::V_S>();
     trace.Mark(u::profile::LocalRouteReceiveEnd,sourceLane);
 }
+// LL dense-only adapter: callers must disable PrepareIdentity before using
+// direct MTE2->MTE3 payload notifications. Flag sampling remains on Vector.
 struct ReceiverDeviceIo {
     AscendC::LocalTensor<uint8_t> workspace;
     AscendC::TPipe* pipe;
@@ -246,6 +248,7 @@ struct ReceiverDeviceIo {
     int32_t tailReady[u::kReceiverSlotsPerGroup==1U?u::kReceiverSlots:1U]={};
     int32_t tailConsumed=-1;bool tailPending=false;
     int32_t loadReady[u::kReceiverLoadChannels]={};
+    int32_t sampleReady=-1;
     uint32_t loadOwner[u::kReceiverLoadChannels]={};
     __aicore__ inline void Init() {
         for(uint32_t group=0U;group<u::kReceiverGroups;++group)
@@ -256,8 +259,10 @@ struct ReceiverDeviceIo {
         }
     }
     __aicore__ inline void BeginTokens() {
+        static_assert(u::kReceiverSlotsPerGroup==1U,"direct payload events require per-slot output");
+        sampleReady=pipe->AllocEventID<AscendC::HardEvent::MTE2_V>();
         for(uint32_t channel=0U;channel<u::kReceiverLoadChannels;++channel) {
-            loadReady[channel]=pipe->AllocEventID<AscendC::HardEvent::MTE2_V>();
+            loadReady[channel]=pipe->AllocEventID<AscendC::HardEvent::MTE2_MTE3>();
             if(u::kReceiverSlotsPerGroup>1U) loadOwner[channel]=u::kReceiverGroups;
         }
         if(u::kReceiverSlotsPerGroup==1U) {
@@ -267,8 +272,8 @@ struct ReceiverDeviceIo {
         }
     }
     __aicore__ inline void SampleToVector() {
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(loadReady[0]);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(loadReady[0]);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(sampleReady);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(sampleReady);
     }
     __aicore__ inline void ScalarToVector() { u::Sync<AscendC::HardEvent::S_V>(); }
     __aicore__ inline void VectorToScalar() { u::Sync<AscendC::HardEvent::V_S>(); }
@@ -384,11 +389,11 @@ struct ReceiverDeviceIo {
         // 固定TileXR的输入模式：每512 B读480 B，UB紧排3840 B并保留weights[8]。
         AscendC::DataCopyPad(workspace[offset],gm,AscendC::DataCopyExtParams{8U,480U,32U,0U,0U},
             AscendC::DataCopyPadExtParams<uint8_t>{false,0U,0U,0U});
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(loadReady[channel]);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(loadReady[channel]);
     }
     __aicore__ inline void WaitLoad(uint32_t channel) {
-        // 等待指令发往Vector流水；同一token的尾字段随后计算，不等凑齐四条搬入。
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(loadReady[channel]);
+        // LL payload has no Vector consumer after identity preparation is disabled.
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(loadReady[channel]);
     }
     __aicore__ inline void BeforeTail() {
         if(tailPending) {
@@ -414,7 +419,7 @@ struct ReceiverDeviceIo {
         CopyOutput(address,offset,rows);
     }
     __aicore__ inline void OutputDense(uint64_t,uint32_t offset,uint32_t count,const uint32_t* rows) {
-        BeginOutput(offset);
+        // WaitLoad connects MTE2 directly to MTE3; no Vector writes these payload bytes.
         for(uint32_t i=0U;i<count;++i) {
             const auto token=workspace[offset+i*u::kSlotBytes];
             CopyOutGm(uint64_t(ctx->expand_x)+uint64_t(rows[i])*u::kHiddenBytes,token,u::kHiddenBytes);
@@ -437,13 +442,16 @@ struct ReceiverDeviceIo {
         for(uint32_t group=0U;group<u::kReceiverGroups;++group)
             if(pending&(1U<<group)) AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ids[group]);
         // 全部组完成经MTE2连接到MTE3_S；组DMA完成也保证其输入通知已被Vector消费。
-        u::Sync<AscendC::HardEvent::MTE2_MTE3>();
+        // Reuse an owned event: all eight MTE2_MTE3 IDs are allocated above.
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(loadReady[0]);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(loadReady[0]);
         Flush();pending=0U;
         for(uint32_t group=0U;group<u::kReceiverGroups;++group)
             pipe->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(ids[group]);
         for(uint32_t channel=0U;channel<u::kReceiverLoadChannels;++channel) {
-            pipe->ReleaseEventID<AscendC::HardEvent::MTE2_V>(loadReady[channel]);
+            pipe->ReleaseEventID<AscendC::HardEvent::MTE2_MTE3>(loadReady[channel]);
         }
+        pipe->ReleaseEventID<AscendC::HardEvent::MTE2_V>(sampleReady);
         for(const int32_t event:tailReady)
             pipe->ReleaseEventID<AscendC::HardEvent::V_MTE3>(event);
         if(u::kReceiverSlotsPerGroup>1U)

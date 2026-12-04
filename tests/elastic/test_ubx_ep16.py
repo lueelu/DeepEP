@@ -468,3 +468,145 @@ int main() {
     }
 }
 ''')
+
+
+def test_receiver_direct_payload_events_and_release(tmp_path):
+    header = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_io.hpp').read_text()
+    header = header[header.index('struct ReceiverDeviceIo {'):]
+
+    def method(name):
+        start = header.index('    __aicore__ inline void ' + name + '(')
+        body = header.index('{', start)
+        depth = 1
+        end = body + 1
+        while depth:
+            depth += (header[end] == '{') - (header[end] == '}')
+            end += 1
+        return header[start:end]
+
+    fields = header[header.index('{') + 1:header.index('    __aicore__ inline void Init(')]
+    methods = '\n'.join(method(name) for name in (
+        'Init', 'BeginTokens', 'Sample', 'SampleToVector', 'Acquire', 'Load',
+        'WaitLoad', 'OutputDense', 'Record', 'Flush', 'Finish'))
+    run_cpp(tmp_path, r'''
+#define __aicore__
+#define __gm__
+namespace AscendC {
+enum class HardEvent { MTE3_MTE2,MTE2_MTE3,MTE2_V,V_MTE3,MTE3_V,MTE3_S,Count };
+constexpr unsigned events=unsigned(HardEvent::Count);
+struct Dma {uint8_t* dst;const uint8_t* src;unsigned bytes;};
+std::vector<Dma> input,output;
+unsigned inputDone=0,outputDone=0,sets[events]{},waits[events]{},peak[events]{};
+bool owned[events][8]{},signaled[events][8]{};
+unsigned tickets[events][8]{};
+void Complete(std::vector<Dma>& queue,unsigned& done,unsigned until) {
+    while(done<until) {auto d=queue[done++];std::memcpy(d.dst,d.src,d.bytes);}
+}
+struct TPipe {
+    template<HardEvent E> int AllocEventID() {
+        unsigned e=unsigned(E),count=0;for(bool v:owned[e])count+=v;
+        assert(count<8);peak[e]=std::max(peak[e],count+1);
+        for(unsigned i=0;i<8;++i)if(!owned[e][i]) {owned[e][i]=true;return i;}
+        return -1;
+    }
+    template<HardEvent E> void ReleaseEventID(int id) {
+        unsigned e=unsigned(E);assert(id>=0 && id<8 && owned[e][id] && !signaled[e][id]);
+        owned[e][id]=false;
+    }
+};
+template<HardEvent E> void SetFlag(int id) {
+    unsigned e=unsigned(E);assert(id>=0 && id<8 && owned[e][id] && !signaled[e][id]);
+    signaled[e][id]=true;++sets[e];
+    tickets[e][id]=E==HardEvent::MTE3_MTE2?output.size():input.size();
+}
+template<HardEvent E> void WaitFlag(int id) {
+    unsigned e=unsigned(E);assert(id>=0 && id<8 && owned[e][id] && signaled[e][id]);
+    signaled[e][id]=false;++waits[e];
+    if constexpr(E==HardEvent::MTE3_MTE2) Complete(output,outputDone,tickets[e][id]);
+    if constexpr(E==HardEvent::MTE2_MTE3 || E==HardEvent::MTE2_V)
+        Complete(input,inputDone,tickets[e][id]);
+}
+template<class T> struct LocalTensor {
+    T* p;LocalTensor operator[](unsigned n) const {return {p+n};}
+};
+template<class T> struct GlobalTensor {
+    T* p;void SetGlobalBuffer(T* ptr,unsigned) {p=ptr;}
+};
+struct DataCopyExtParams {uint16_t count;unsigned bytes,srcStride,dstStride,reserved;};
+template<class T> struct DataCopyPadExtParams {bool pad;unsigned left,right;T value;};
+void DataCopyPad(LocalTensor<uint8_t> dst,GlobalTensor<uint8_t> src,DataCopyExtParams p,
+                 DataCopyPadExtParams<uint8_t>) {
+    // Overwriting a UB slot before its output completes is an error, even if values happen to match.
+    for(unsigned i=0;i<p.count;++i) {
+        auto* target=dst.p+i*((p.bytes+31)/32*32+p.dstStride*32);
+        for(unsigned q=outputDone;q<output.size();++q)
+            assert(target+p.bytes<=output[q].src || target>=output[q].src+output[q].bytes);
+        input.push_back({target,src.p+i*(p.bytes+p.srcStride),p.bytes});
+    }
+}
+}
+namespace deep_ep::ubx_ep16 {
+template<AscendC::HardEvent E> void Sync() {
+    // Finish must reuse an owned MTE2_MTE3 ID, rather than allocate a ninth one.
+    static_assert(E==AscendC::HardEvent::MTE3_S);
+    assert(AscendC::inputDone==AscendC::input.size());
+    AscendC::Complete(AscendC::output,AscendC::outputDone,AscendC::output.size());
+}
+}
+namespace u=ep16;
+struct DispatchContext {uint8_t* expand_x;uint8_t* dynamic_scales;};
+void CopyOutGm(uint64_t dst,AscendC::LocalTensor<uint8_t> src,unsigned bytes) {
+    assert(AscendC::inputDone==AscendC::input.size());
+    AscendC::output.push_back({reinterpret_cast<uint8_t*>(dst),src.p,bytes});
+}
+struct Device {
+''' + fields + methods + r'''
+};
+int main() {
+    using namespace AscendC;
+    for(unsigned tasks:{0U,1U,7U,8U,9U,17U}) {
+        input.clear();output.clear();inputDone=outputDone=0;
+        std::fill(sets,sets+events,0);std::fill(waits,waits+events,0);
+        std::vector<uint8_t> source(tasks*u::kSlotBytes),workspace(9*u::kSlotBytes,0xa5);
+        std::vector<uint8_t> hidden(tasks*u::kHiddenBytes+32,0xd3),scales(tasks*u::kScaleBytes+32,0xd3);
+        auto expectedHidden=hidden,expectedScales=scales;
+        for(unsigned t=0;t<tasks;++t) {
+            std::vector<uint8_t> packed(3840);
+            for(unsigned b=0;b<packed.size();++b)packed[b]=(t*37+b*13+17)%251;
+            for(unsigned block=0;block<8;++block)
+                std::memcpy(source.data()+t*u::kSlotBytes+block*512,packed.data()+block*480,480);
+            std::memcpy(expectedHidden.data()+t*u::kHiddenBytes,packed.data(),u::kHiddenBytes);
+            std::memcpy(expectedScales.data()+t*u::kScaleBytes,packed.data()+u::kHiddenBytes,u::kScaleBytes);
+        }
+        TPipe pipe;DispatchContext ctx{hidden.data(),scales.data()};Device io{};
+        io.workspace={workspace.data()};io.pipe=&pipe;io.ctx=&ctx;io.Init();io.BeginTokens();
+        assert(peak[unsigned(HardEvent::MTE2_MTE3)]==8);
+        // Sampling has its own Vector notification and cannot consume a payload event.
+        std::vector<uint8_t> sample(4096,0x7b);
+        io.Sample(uint64_t(sample.data()),8*u::kSlotBytes);
+        io.SampleToVector();
+        assert(waits[unsigned(HardEvent::MTE2_V)]==1);
+        assert(waits[unsigned(HardEvent::MTE2_MTE3)]==0);
+        for(unsigned i=0;i<256;++i)assert(workspace[8*u::kSlotBytes+i]==0x7b);
+        for(unsigned t=0;t<tasks;++t) {
+            unsigned slot=t%8;io.Acquire(slot);
+            io.Load(uint64_t(source.data()+t*u::kSlotBytes),slot*u::kSlotBytes,slot);
+            assert(inputDone<input.size()); // No eager DMA in this model.
+            io.WaitLoad(slot);
+            assert(waits[unsigned(HardEvent::MTE2_MTE3)]==t+1);
+            io.OutputDense(0,slot*u::kSlotBytes,1,&t);io.Record(slot);
+        }
+        if(tasks)assert(outputDone<output.size());
+        io.Finish();
+        assert(hidden==expectedHidden && scales==expectedScales && io.pending==0);
+        assert(waits[unsigned(HardEvent::MTE2_MTE3)]==tasks+1);
+        assert(waits[unsigned(HardEvent::MTE3_MTE2)]==tasks);
+        assert(waits[unsigned(HardEvent::MTE2_V)]==1);
+        assert(waits[unsigned(HardEvent::V_MTE3)]==0 && waits[unsigned(HardEvent::MTE3_V)]==0);
+        for(unsigned e=0;e<events;++e) {
+            assert(sets[e]==waits[e]);
+            for(unsigned i=0;i<8;++i)assert(!owned[e][i] && !signaled[e][i]);
+        }
+    }
+}
+''')
