@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 
-from .cases import CaseSpec
+from .cases import case_from_record
 from .installed import load_installed_ep_gmm_fused
 from ..reference.golden import route_matrix
 from ..reference.routing import route_statistics
@@ -202,13 +202,14 @@ def check(case, rank, call, table, torch, npu, *, backend="npu-fp32", block_rows
 
 
 def run(args):
+    case = case_from_record(json.loads(Path(args.case).read_text()))
     package = load_installed_ep_gmm_fused()
     import torch
     import torch.distributed as dist
     import torch_npu
+
     from .scenarios import domain_groups, run_sequence
 
-    case = CaseSpec(**json.loads(Path(args.case).read_text()))
     validate_accuracy = args.mode != "bench"
     scenario = case.scenario or {}
     if args.mode != "accuracy" and (
@@ -404,14 +405,13 @@ def main():
     parser.add_argument("--reference-cache", help="local scratch directory for temporary reference inputs")
     args = parser.parse_args()
     if args.profiler_config:
-        from .cases import CaseSpec
         from ..profiling.timeline import Profiler, command, discover, inspect_capture
 
+        case = case_from_record(json.loads(Path(args.case).read_text()))
         config = json.loads(Path(args.profiler_config).read_text())
         profiler = Profiler(**config["profiler"]) if config["profiler"] else discover(config["metric"])
         if args.mode == "bench" and config["metric"] != "op_summary":
             raise ValueError("bench requires msprof op_summary collection")
-        case = CaseSpec(**json.loads(Path(args.case).read_text()))
         rank_dir = Path(args.output) / f"profile-rank-{os.environ['RANK']}"
         arguments = sys.argv[1:]
         index = arguments.index("--profiler-config")

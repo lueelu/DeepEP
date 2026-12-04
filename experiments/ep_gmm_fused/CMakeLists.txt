@@ -79,8 +79,11 @@ set(COMPILE_OPTIONS
 set(OBJECTS_LIST "" CACHE INTERNAL "CatCCOS UDMA operator objects" FORCE)
 add_subdirectory(csrc)
 
+set_property(SOURCE csrc/runtime/shmem_group.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS CATCCOS_HIERARCHICAL_GROUP_SIZE=${CATCCOS_HIERARCHICAL_GROUP_SIZE})
 add_library(ep_gmm_fused_C SHARED
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/extension.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/runtime/shmem_group.cpp
     ${OBJECTS_LIST}
 )
 set_target_properties(ep_gmm_fused_C PROPERTIES

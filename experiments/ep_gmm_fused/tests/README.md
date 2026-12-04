@@ -202,6 +202,174 @@ case ID 根据完整配置生成；默认 seed=20260920 时，原 6 个 EP8 回�
 | gmm_alltoallv | 3072→3584 | false | `a5a9bae68cd35dfa` |
 | gmm_alltoallv | 6144→3584 | false | `40cfbabfd445b46c` |
 
+## QuantMatmulAllToAll
+
+QMMA 的 [50 个单卡形状](framework/qmma_cases.py)由独立的 [精度入口](qmma_run.py)和
+[每 rank 执行脚本](framework/qmma_worker.py)运行，共用原有的 manifest、torchrun 和报告流程。
+原有 `tests.run accuracy --suite qmma` 命令仍可用。
+所有 M/N/K 都是单卡逻辑大小：每个源 rank 输入 `A[M,K]` 和相同的 `B[K,N]`，
+目标只接收其 `N/EP` 列，输出为按源 rank 顺序拼接的 BF16 `[EP*M,N/EP]`。
+覆盖 MXFP8、MXFP4 各 10 条，BF16 的 K=3328 大 M、K=4096 大 M 和小 M 各 10 条。
+结构化输入按行、列和 K 分组变化；测试用 CPU 参考逐块精确比较 BF16 输出，检查量化 scale、源 rank 顺序和列切片。
+各 rank 报告的 `accuracy.metrics` 保存不匹配元素数，以及 `|expected|>1` 的相对误差、
+`|expected|<1` 的绝对误差的最大值、均值和统计数量；通过条件仍是所有元素精确相等。
+
+```bash
+# 只生成用例、manifest 和执行计划，无需 NPU
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 8 --dry-run
+# 在单节点 8 卡 Ascend950 上执行全部 50 条
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 8
+# 单跑 EP8、BF16、M=17（默认 seed）
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 8 --case-id bf16-k4096-small-m17
+```
+
+默认通过 HCCL 进程组交换 SHMEM unique ID。设置 `QMMA_DIRECT_SHMEM=<rank0-IP>:<独立端口>`
+可改用 SHMEM 直接初始化；所有 rank 使用相同地址，端口需与 torchrun 的 `--master-port` 不同。
+启动命令仍使用 torchrun，QMMA worker 不再创建 HCCL 进程组；各 rank 独立判定精度，
+销毁 QMMA 组时执行跨 rank 同步，最终报告仍要求所有 rank 通过。
+
+生成 QMMA 用例时，须显式指定 `--ep-size`，可选 2/4/8/16/32。EP2/4/8/16 可在单节点执行，也支持双节点 2×2、2×4、2×8；
+EP32 使用双节点 2×16。EP 必须等于 `nnodes × nproc-per-node`。
+可用 `--category qmma_mxfp8`、`qmma_mxfp4`、`qmma_bf16_k3328`、
+`qmma_bf16_large_m` 或 `qmma_bf16_small_m` 选择形状组。case ID 根据格式与形状命名；用
+`--cases <cases.json>` 可重放清单，并用 `--case-id` 筛选单条。
+
+运行设备测试需要安装包含 QMMA 的 `ascend-deepep` wheel 和 Ascend950 设备。双节点验证还要求
+两节点间 HCCL 与 RoCE 连通，并使用共享输出目录和相同的 `--run-id`。以下命令在两个节点同时执行，
+`NODE_RANK` 分别为 0 和 1；`MASTER_ADDR` 是 rank 0 的地址：
+
+```bash
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 32 --nnodes 2 --nproc-per-node 16 --node-rank "$NODE_RANK" \
+  --master-addr "$MASTER_ADDR" --master-port 29500 --run-id qmma-ep32-two-node \
+  --case-id mxfp8-m10000 --output /shared/deepep-validation
+```
+
+双机模式最多支持 2 个节点、32 个 rank，并用相同的 `nproc-per-node` 启动两个节点。验证 2×4 或 2×8 时，
+分别把命令中的 `--ep-size` 和 `--nproc-per-node` 改成 `8/4` 或 `16/8`。worker 会校验节点、每个节点的 rank
+数以及 EP 总规模，并在结果中记录 `node_rank`、`ranks_per_node` 和 `cross_node`。
+默认逐 case 估算 SHMEM heap，并为每条 case 建立独立 torchrun 任务；报告和日志遵循统一的
+`benchmark-runs/ep_gmm_fused/<run-id>/` 目录结构。M=300000 的 MXFP8 EP8 case 还需给
+每卡约 9.2 GiB 对称区和约 7.0 GiB 输入/输出数据预留显存，并给运行时和分配器留余量。
+
+### QMMA 操作指南
+
+以下命令均从 DeepEP 仓库根目录执行。`--dry-run` 只生成计划，无需安装 wheel 或配置 NPU。
+
+#### 编译和安装
+
+激活已安装匹配 PyTorch/torch_npu 的 Python 环境，加载 CANN 9.2.0 或更新版本：
+
+```bash
+cd /path/to/DeepEP
+source /path/to/cann/set_env.sh
+export PYTHON=python
+export CMAKE_BUILD_PARALLEL_LEVEL=4
+python -m pip install -r requirements-build.txt -r experiments/ep_gmm_fused/tests/requirements.txt
+git submodule update --init --recursive -- third-party/shmem
+bash scripts/prepare_ep_gmm_fused_dependencies.sh
+# 在当前终端执行依赖准备脚本输出的 export 命令。
+
+# 构建适用于双机 2x8 的 wheel；默认 ENABLE_TIMER=OFF。
+DEEPEP_NPU_ARCH=Ascend950 DEEPEP_BUILD_EP_GMM_FUSED=ON \
+  CATCCOS_HIERARCHICAL_GROUP_SIZE=8 ENABLE_TIMER=OFF \
+  python -m build --wheel --no-isolation --outdir dist/qmma-g8
+
+# 使用构建日志中实际生成的文件名，在每个节点的目标 Python 环境执行。
+python -m pip install --force-reinstall --no-deps dist/qmma-g8/实际文件名.whl
+```
+
+上述命令编译整个 DeepEP wheel，包括核心扩展和三个实验算子。
+如已指定 `CATCCOS_SOURCE_PATH`、`SHMEM_SOURCE_PATH` 或 `SHMEM_ROOT`，复用这些路径并执行现有版本校验。
+同一个共享 checkout 只在一个节点编译，其他节点安装同一个 wheel。
+
+| 运行拓扑 | 编译 group size | EP | 说明 |
+| --- | ---: | ---: | --- |
+| 单机 2/4/8/16 卡 | 不小于实际卡数，默认 16 可覆盖 | 2/4/8/16 | 同机 peer 使用 UDMA |
+| 双机 2×4 | 4 | 8 | 同机 UDMA，跨机 RoCE/RDMA |
+| 双机 2×8 | 8 | 16 | 同机 UDMA，跨机 RoCE/RDMA |
+| 双机 2×16 | 16 | 32 | 同机 UDMA，跨机 RoCE/RDMA |
+
+`CATCCOS_HIERARCHICAL_GROUP_SIZE` 是编译参数，双机必须等于每节点进程数。
+例如，默认 group size=16 的 wheel 用于 2×8 时，`world_size=16` 会被判为单机并只启用 UDMA。
+修改运行时环境变量不会改变已安装 wheel；需要按目标 group size 重新编译并安装。
+编译时设置 `ENABLE_TIMER=ON` 可开启 QMMA 打点，计时数据写到运行工作目录的 `output_timer/`。
+
+#### 单机执行
+
+在目标节点加载 CANN 环境并安装 wheel 后，先运行一条用例，再扩大到全部形状：
+
+```bash
+# 单机 8 卡，先确认计划；删掉 --dry-run 后执行。
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 8 --nproc-per-node 8 --case-id mxfp8-m10000 --timeout 1800 --dry-run
+
+# 全部 50 条；也可加 --category qmma_bf16_small_m 等分类筛选。
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 8 --nproc-per-node 8 --timeout 1800
+```
+
+每个进程使用逻辑设备 `LOCAL_RANK`。选卡时可在启动前设置
+`ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7`，可见卡数须覆盖本机进程数。
+验证单机 4 卡或 16 卡时，将 `--ep-size` 和 `--nproc-per-node` 都设为实际卡数，使用 group size 足够的 wheel。
+
+#### 双机执行
+
+两个节点使用相同代码、Python/框架环境和同一个 wheel；加载各自 CANN 环境。
+`/shared/deepep-validation` 必须是两节点都能读写的同一共享目录，且具有相同绝对路径。
+两个独立本地目录即使名字相同也不能替代共享目录。每次运行使用新的 run ID，
+两节点的 case 筛选、seed、端口及其他测试参数保持一致，并在超时前启动两端。
+
+下面以 2×8 为例，将 `192.0.2.10` 替换为节点 0 可达的真实 IP：
+
+```bash
+# 节点 0
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 16 --nnodes 2 --nproc-per-node 8 --node-rank 0 --master-addr 192.0.2.10 \
+  --run-id qmma-2x8-first --output /shared/deepep-validation \
+  --case-id mxfp8-m10000 --timeout 1800
+```
+
+```bash
+# 节点 1；run ID 和输出目录与节点 0 完全一致。
+python -m experiments.ep_gmm_fused.tests.qmma_run accuracy --ep-size 16 --nnodes 2 --nproc-per-node 8 --node-rank 1 --master-addr 192.0.2.10 \
+  --run-id qmma-2x8-first --output /shared/deepep-validation \
+  --case-id mxfp8-m10000 --timeout 1800
+```
+
+2×4、2×16 分别将 `--ep-size` 和 `--nproc-per-node` 改为 8/4、32/16，并安装 group size=4、16 的 wheel；
+其他启动约定相同。加 `--dry-run` 可检查计划，生成的 run ID 会占用，实际执行时换一个新 ID。
+默认 torchrun 使用端口 29500，可在两节点的命令中同时加上 `--master-port 29510`。
+各 EP 档默认执行 50 条用例，其中 MXFP8 和 MXFP4 各 10 条，BF16 有 30 条。
+BF16 的 `N/EP` 按 128 列对齐，MXFP8/MXFP4 按 256 列对齐。EP32 的 BF16 用例每个目标 rank 接收 384 列。
+
+#### 建链排查和结果
+
+默认顺序为 torchrun TCP rendezvous、HCCL 进程组/UID 广播、SHMEM UDMA+RoCE 初始化，再执行 QMMA。
+torchrun 的 `MASTER_ADDR/MASTER_PORT` 用于控制通信，不是 RDMA 网卡/IP 的配置。
+RoCE 路径还取决于所选 NPU 的网卡亲和、设备拓扑和 RDMA 网络可达性。
+
+两节点可同时设置以下变量，再执行各自的双机启动命令，单独排查 SHMEM 初始化路径：
+
+```bash
+export SHMEM_LOG_LEVEL=INFO
+export SHMEM_LOG_TO_STDOUT=1
+export QMMA_DIRECT_SHMEM=192.0.2.10:29601
+# 使用新的共同 run ID。
+```
+
+该模式保留 torchrun 启动，但跳过 HCCL 进程组及 UID 广播，改用独立 TCP endpoint 初始化 SHMEM；
+29601 必须与 torchrun 端口不同，且两节点能互通。它不会绕过 UDMA/RoCE 建链。
+默认路径需要 HCCL 和 RoCE 都正常；直接 SHMEM 路径可用于区分 HCCL 初始化问题和 SHMEM 建链问题。
+该框架目前只支持 QMMA 的 `accuracy`，不支持 `bench/profile`。
+
+结果保存在 `<output>/<run-id>/`：每个 case 的 `worker-node-0.log`、`worker-node-1.log` 是两节点日志，
+`rank-*.json` 记录各 rank 的精度结果、包路径和构建参数。失败时先查看最早的底层报错。
+两节点结束后可重新汇总共享目录：
+
+```bash
+python -m experiments.ep_gmm_fused.tests.qmma_run report \
+  --output /shared/deepep-validation/qmma-2x8-first
+```
+
+`summary.json` 的 `passed=true` 才表示所有预期 rank 均报告通过。编译成功和 dry-run 成功均不代表设备验证通过。
+
 ## 性能
 
 ```bash
