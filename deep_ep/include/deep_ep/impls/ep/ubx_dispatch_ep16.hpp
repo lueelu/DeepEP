@@ -43,8 +43,9 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
                 mem.bs,w,epoch,trace);
         }
         const uint64_t owner=uint64_t(ctx.view.peer_ptr(u::RouteOwner(rank,source)));
-        // All remote reads use a fragmented, epoch-protected symmetric copy.
-        ReadLocalRoute(0U,owner+mem.localRoutes,mem.bs,16U,source,w,epoch,trace);
+        // Own-rank routes remain live in the input tensor for this launch.
+        // Other sources still use the epoch-protected symmetric copy.
+        ReadLocalRoute(uint64_t(ctx.expert_ids),owner+mem.localRoutes,mem.bs,rank,source,w,epoch,trace);
         const u::ReceiverLaunchArgs args{local+mem.recv,uint64_t(ctx.expand_x),local+mem.descriptor,
             0U,16U*mem.bs*8U,rank,mem.bs,local+mem.plan};
         ReceiverDeviceIo io{w,&pipe,&ctx,&mem};io.Init();
