@@ -306,10 +306,11 @@ struct ReceiverDeviceIo {
         ReadGm(plan+32U+u::kDensePrefixes,workspace[prefixOffset],u::kDensePrefixBytes);
         ReadGm(plan+u::kDenseGroupBases,workspace[basesOffset],u::kDenseGroupBasesBytes);
         for(uint32_t e=0U;e<24U;++e) {
+            const uint32_t base=bases.GetValue(e);
             uint32_t total=0U;
             for(uint32_t source=0U;source<16U;++source) {
                 const uint32_t n=counts.GetValue(source*32U+e);
-                output.SetValue(e*16U+source,bases.GetValue(e)+prefix.GetValue(source*32U+e)+n);
+                output.SetValue(e*16U+source,base+prefix.GetValue(source*32U+e)+n);
                 total+=n;
             }
             totals.SetValue(e,total);
