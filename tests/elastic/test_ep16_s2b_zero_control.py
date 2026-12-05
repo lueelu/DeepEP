@@ -1,6 +1,9 @@
 """Actual zero count producer/relay control flow under host DMA endpoints."""
 from pathlib import Path
 import subprocess
+import runpy
+_bitmap = runpy.run_path(str(Path(__file__).with_name("test_ep16_zero_polish_bitmap.py")))
+bitmap_model, bitmap_production = _bitmap["bitmap_model"], _bitmap["bitmap_production"]
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -18,7 +21,7 @@ def test_zero_control_topology_layout_and_actual_workers(tmp_path):
     control = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_zero_control.hpp').read_text()
     workers = extract(control, 'ProduceZeroCounts') + extract(control, 'RelayZeroCounts')
     source = tmp_path / 'zero_control.cpp'
-    source.write_text(r'''
+    source.write_text(bitmap_model() + r'''
 #define __aicore__
 #define PIPE_V 0
 #include <deep_ep/layout/ep/ubx_dispatch_ep16.hpp>
@@ -33,13 +36,6 @@ def test_zero_control_topology_layout_and_actual_workers(tmp_path):
 namespace u=deep_ep::ubx_ep16;
 namespace AscendC {
  enum class HardEvent{S_V,V_S,S_MTE3,V_MTE3,MTE3_S};
- template<int>void PipeBarrier(){}
- template<class T>struct LocalTensor{unsigned char* p;
-  LocalTensor<T>operator[](unsigned i)const{return {p+i*sizeof(T)};}
-  template<class Q>LocalTensor<Q>ReinterpretCast()const{return {p};}
-  T GetValue(unsigned i)const{T x;std::memcpy(&x,p+i*sizeof(T),sizeof(T));return x;}
-  void SetValue(unsigned i,T x)const{std::memcpy(p+i*sizeof(T),&x,sizeof(T));}
- };
  template<class T>void Duplicate(LocalTensor<T> w,T x,unsigned n){for(unsigned i=0;i<n;++i)w.SetValue(i,x);}
 }
 namespace deep_ep::ubx_ep16 {
@@ -72,7 +68,7 @@ void CountZeroDestination(Bytes routes,unsigned bs,unsigned target,Bytes frame){
  for(unsigned e=0;e<24;++e)output.SetValue(e,0);
  for(unsigned i=0;i<bs*8;++i){unsigned e=input.GetValue(i);if(e<384&&e/24==target)output.SetValue(e%24,output.GetValue(e%24)+1);}
 }
-''' + workers + r'''
+''' + bitmap_production().replace(' constexpr unsigned kExpertsPerRank=24;', '') + workers + r'''
 int main(){
  for(unsigned s=0;s<16;++s){unsigned seen[16]{};
   for(unsigned i=0;i<6;++i){unsigned target=u::zero::TwoHopTargetRank(s,i);
@@ -112,7 +108,7 @@ int main(){
 }
 ''')
     binary = tmp_path / 'zero_control'
-    subprocess.run(['c++', '-std=c++17', '-O2', '-pthread', '-Wall', '-Wextra', '-Werror', '-I',
+    subprocess.run(['c++', '-std=c++17', '-O2', '-fno-strict-aliasing', '-pthread', '-Wall', '-Wextra', '-Werror', '-I',
                     str(ROOT / 'deep_ep/include'), str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=60)
 

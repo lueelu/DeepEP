@@ -11,7 +11,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_actual_zero_sender_source_and_relay(tmp_path):
+@pytest.mark.parametrize("debug_validate", [0, 1])
+def test_actual_zero_sender_source_and_relay(tmp_path, debug_validate):
     compiler = shutil.which('c++')
     if not compiler:
         pytest.skip('requires C++17 compiler')
@@ -41,7 +42,8 @@ std::map<uint64_t,std::vector<uint8_t>> gm;
 std::vector<Copy> output;
 std::vector<std::pair<uint64_t,std::vector<uint8_t>>> writes;
 std::vector<std::function<void()>> input;
-unsigned readTokens=0,loads=0,waits=0,records=0,scalarJoins=0,reuses=0;
+unsigned readTokens=0,loads=0,waits=0,records=0,scalarJoins=0,reuses=0,vectorJoins=0,probes=0,bitmapWaits=0;
+bool tryReady=false;
 bool scalarReady=true,vectorReady=true,vectorTailDone=true,headerPublished=true;
 uint8_t* payloadBegin=nullptr;
 void Flush(){for(auto c:output){std::vector<uint8_t> v(c.src,c.src+c.size);gm[c.dst]=v;writes.emplace_back(c.dst,v);}output.clear();}
@@ -102,7 +104,7 @@ struct VectorEpoch {
 };
 template<AscendC::HardEvent E>void Sync(){
  if constexpr(E==AscendC::HardEvent::MTE2_S){model::Load();model::scalarReady=true;++model::scalarJoins;}
- if constexpr(E==AscendC::HardEvent::V_S){model::vectorTailDone=true;model::scalarReady=true;}
+ if constexpr(E==AscendC::HardEvent::V_S){model::vectorTailDone=true;model::scalarReady=true;++model::vectorJoins;}
  if constexpr(E==AscendC::HardEvent::S_MTE3)model::headerPublished=true;
 }
 }
@@ -122,8 +124,14 @@ void CopyOutGm(uint64_t addr,AscendC::LocalTensor<uint8_t> src,unsigned n){
  assert(model::input.empty() && model::headerPublished);model::output.push_back({addr,src.p,n});
 }
 void WaitLocalRoute(uint64_t addr,unsigned n,AscendC::LocalTensor<uint8_t>,u::VectorEpoch& epoch){
- assert(n==8 || n==1);auto& b=model::gm.at(addr);assert(b.size()==n*512);
+ assert(n==8 || n==1);if(n==1)++model::bitmapWaits;auto& b=model::gm.at(addr);assert(b.size()==n*512);
  for(unsigned f=0;f<n;++f)for(unsigned i=0;i<8;++i){uint32_t v;std::memcpy(&v,b.data()+f*512+480+i*4,4);assert(v==epoch.value);}
+}
+bool TryLocalRoute(uint64_t addr,unsigned n,AscendC::LocalTensor<uint8_t> scratch,u::VectorEpoch& epoch){
+ ++model::probes;if(!model::tryReady)return false;
+ auto& b=model::gm.at(addr);assert(n==1&&b.size()==512);(void)scratch;
+ for(unsigned i=0;i<8;++i){uint32_t x;std::memcpy(&x,b.data()+480+i*4,4);assert(x==epoch.value);}
+ return true;
 }
 struct LocalSenderIo {
  AscendC::LocalTensor<uint8_t> workspace,tokens;const u::BankLayout* mem;u::VectorEpoch* epoch;
@@ -185,7 +193,15 @@ void Run(const std::vector<uint32_t>& route,unsigned source,unsigned bs,unsigned
   ep::LocalSenderLaunchArgs args{};args.bs=bs;args.rank=source;
   args.expertIds=uint64_t(route.data());args.recvBases=uint64_t(bases.data());
   ep::ZeroBankLayout mem(bs,bank);ep::VectorEpoch ev{epoch};Trace trace;
+  unsigned joins=model::vectorJoins,probes=model::probes,waits=model::bitmapWaits;
   RunZeroSender(args,worker,mem,{bytes.data()},ev,trace);
+  assert(model::vectorJoins-joins==2); // seed join + one batch init, never per-token
+  auto segment=ep::Ep16TokenSegment(bs,worker);
+  bool nonempty=false;
+  for(unsigned t=segment.first;t<segment.first+segment.count;++t)
+   for(unsigned k=0;k<8;++k)nonempty|=route[t*8+k]<384;
+  assert(model::probes-probes==unsigned(nonempty));
+  assert(model::bitmapWaits-waits==unsigned(!nonempty||!model::tryReady));
   assert(model::output.empty() && model::input.empty());model::payloadBegin=nullptr;
  }
 }
@@ -193,7 +209,7 @@ int main(){
  std::array<uint64_t,16>bases;for(unsigned s=0;s<16;++s)bases[s]=(uint64_t(s)+1)<<44;
  for(unsigned bs:{32U,64U,128U})for(unsigned source=0;source<16;++source)
  for(unsigned mode=0;mode<4;++mode){
-  unsigned bank=mode&1,epoch=mode==3?0xfffffffeU:mode+1;
+  unsigned bank=mode&1,epoch=mode==3?0xfffffffeU:mode+1;model::tryReady=(mode&1)==0;
   model::gm.clear();model::writes.clear();model::readTokens=model::loads=model::waits=model::records=model::scalarJoins=model::reuses=0;
   std::vector<uint32_t> route(bs*8),peer(bs*8),empty(bs*8,UINT32_MAX);
   std::vector<unsigned> direct,relay;
@@ -242,7 +258,10 @@ int main(){
    if(header[0]){AscendC::LocalTensor<uint32_t> h{header};assert(ValidateZeroRelayHeader(h,bs,s));
     auto count=header[0];header[0]=9;assert(!ValidateZeroRelayHeader(h,bs,s));header[0]=count;
     header[23]=1;assert(!ValidateZeroRelayHeader(h,bs,s));header[23]=0;
+    assert(ValidZeroRelayTarget(header[1],bs,s));
+    assert(!ValidZeroRelayTarget(header[1],bs,s^2));
     header[1]=UINT32_MAX;assert(!ValidateZeroRelayHeader(h,bs,s));
+    assert(!ValidZeroRelayTarget(header[1],bs,s));
    }
   }
   assert(wanted.empty() && model::loads==model::waits && model::records==model::loads);
@@ -253,5 +272,5 @@ int main(){
 ''')
     binary = tmp_path / 'sender'
     subprocess.run([compiler, '-std=c++17', '-O2', '-fno-strict-aliasing', '-Wall', '-Wextra', '-Werror',
-                    '-I', str(ROOT / 'deep_ep/include'), str(source), '-o', str(binary)], check=True)
+                    '-DDEEPEP_EP16_ZERO_DEBUG_VALIDATE=' + str(debug_validate), '-I', str(ROOT / 'deep_ep/include'), str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

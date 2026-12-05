@@ -83,6 +83,12 @@ __aicore__ inline bool BuildZeroTokenHeader(const Routes& routes,const Counts& s
     }
     return true;
 }
+// Keep address bounds on every production transfer; the quadratic duplicate
+// and reserved-padding audit remains available to diagnostic builds and CPU tests.
+__aicore__ inline bool ValidZeroRelayTarget(uint32_t descriptor,uint32_t bs,uint32_t source) {
+    const uint32_t dest=descriptor&15U,slot=descriptor>>4U;
+    return slot<24U*16U*bs && (slot/bs)%16U==source && u::zero::TwoHop(source,dest);
+}
 template<class Header>
 __aicore__ inline bool ValidateZeroRelayHeader(const Header& h,uint32_t bs,uint32_t source) {
     const uint32_t count=h.GetValue(0);
@@ -114,6 +120,15 @@ __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32
     u::Sync<AscendC::HardEvent::V_S>();
     LocalSenderIo io{w,w[u::kLocalTokenOffset],&mem,&epoch};
     io.BeginTokens();
+    // All source slots are first-use: BS<=128 gives at most six tokens/core.
+    // Retire one batch of Vector zero/epoch initialization before any Scalar
+    // header store or MTE3 use. No per-token V_S or unaligned tail clearing.
+    for(uint32_t slot=0U;slot<segment.count;++slot)
+        io.InitializeToken(u::kLocalTokenOffset+slot*u::kLocalSlotBytes);
+    u::Sync<AscendC::HardEvent::V_S>();
+    const uint64_t local=bases[args.rank];
+    const uint64_t countFrame=local+mem.countRecv+uint64_t(paired)*512U;
+    bool bitmapAttempted=false,bitmapReady=false;
     uint32_t nextSlot=0U;
     trace.Mark(u::profile::LocalIssueBegin);
     for(uint32_t token=segment.first;token<segment.first+segment.count;++token) {
@@ -123,12 +138,8 @@ __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32
         if(!header[0] && !directCount) continue;
         const uint32_t slot=nextSlot++,offset=u::kLocalTokenOffset+slot*u::kLocalSlotBytes;
         io.Acquire(slot);
-        io.InitializeToken(offset);
-        // Direct-only packets retain InitializeToken's all-zero tail.
+        // The source initialization batch is complete; this slot is not reused.
         if(header[0]) {
-            // Source <=6 tokens never reuses a slot. Retire Vector zero-fill
-            // before Scalar header stores; publish those stores to MTE3 below.
-            u::Sync<AscendC::HardEvent::V_S>();
             const auto tail=w[offset+u::zero::kHeaderPhysical].ReinterpretCast<uint32_t>();
             for(uint32_t word=0U;word<9U;++word) tail.SetValue(word,header[word]);
         }
@@ -144,12 +155,21 @@ __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32
         if(header[0]) CopyOutGm(bases[paired]+mem.mirror+uint64_t(token)*u::kLocalSlotBytes,
             w[offset],u::kLocalSlotBytes);
         io.Record(slot);
+        // One nonblocking probe after the first submitted packet. A miss never
+        // waits for count publication or delays later source packets on that wait.
+        if(!bitmapAttempted) {
+            bitmapAttempted=true;
+            if(TryLocalRoute(countFrame,1U,w[u::kLocalIndexOffset],epoch)) {
+                ReadGm(countFrame+96U,w[kZeroSenderBitmap],32U);
+                bitmapReady=true;
+            }
+        }
     }
     trace.Mark(u::profile::LocalIssueEnd);
-    const uint64_t local=bases[args.rank];
-    const uint64_t countFrame=local+mem.countRecv+uint64_t(paired)*512U;
-    WaitLocalRoute(countFrame,1U,w[u::kLocalIndexOffset],epoch);
-    ReadGm(countFrame+96U,w[kZeroSenderBitmap],32U);
+    if(!bitmapReady) {
+        WaitLocalRoute(countFrame,1U,w[u::kLocalIndexOffset],epoch);
+        ReadGm(countFrame+96U,w[kZeroSenderBitmap],32U);
+    }
     const auto bitmap=w[kZeroSenderBitmap].ReinterpretCast<uint32_t>();
     for(uint32_t i=4U;i<8U;++i) EP_DEVICE_ASSERT(bitmap.GetValue(i)==0U);
     for(uint32_t token=args.bs;token<128U;++token)
@@ -166,10 +186,14 @@ __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32
         // this separate dependency. First candidate uses a ready batch of one.
         u::Sync<AscendC::HardEvent::MTE2_S>();
         const auto header=w[offset+u::zero::kHeaderPhysical].ReinterpretCast<uint32_t>();
+#if defined(DEEPEP_EP16_ZERO_DEBUG_VALIDATE) && DEEPEP_EP16_ZERO_DEBUG_VALIDATE
         EP_DEVICE_ASSERT(ValidateZeroRelayHeader(header,args.bs,paired));
+#endif
         const uint32_t relay=header.GetValue(0);
+        EP_DEVICE_ASSERT(relay>0U && relay<=8U);
         for(uint32_t k=0U;k<relay;++k) {
             const uint32_t descriptor=header.GetValue(1U+k);
+            EP_DEVICE_ASSERT(ValidZeroRelayTarget(descriptor,args.bs,paired));
             CopyOutGm(bases[descriptor&15U]+mem.recv+uint64_t(descriptor>>4U)*u::kLocalSlotBytes,
                 w[offset],u::kLocalSlotBytes);
         }

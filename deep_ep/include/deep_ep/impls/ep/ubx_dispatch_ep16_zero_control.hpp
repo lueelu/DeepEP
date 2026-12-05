@@ -1,6 +1,7 @@
 // S2b-Zero control plane: 16 independent count producers and six relays.
 #pragma once
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_io.hpp>
+#include <deep_ep/impls/ep/ubx_ep16/zero_bitmap.h>
 namespace deep_ep::ubx_dispatch_ep16 {
 __aicore__ inline void CountZeroDestination(const AscendC::LocalTensor<uint8_t>& w,
     uint32_t bs,uint32_t target,const AscendC::LocalTensor<uint8_t>& body) {
@@ -63,21 +64,9 @@ __aicore__ inline void ProduceZeroCounts(DispatchContext& ctx,uint32_t core,
     AscendC::Duplicate(frame.ReinterpretCast<uint32_t>(),uint32_t(0),128U);
     AscendC::PipeBarrier<PIPE_V>();
     CountZeroDestination(w,mem.bs,target,frame);
-    u::Sync<AscendC::HardEvent::V_S>();
-    if(target==paired) {
-        const auto routes=w.ReinterpretCast<uint32_t>();
-        const auto bitmap=frame[96U].ReinterpretCast<uint32_t>();
-        for(uint32_t token=0U;token<mem.bs;++token) {
-            bool relay=false;
-            for(uint32_t k=0U;k<8U;++k) {
-                const uint32_t e=routes.GetValue(token*8U+k);
-                relay|=e<384U && u::zero::TwoHop(rank,e/24U);
-            }
-            if(relay) bitmap.SetValue(token/32U,bitmap.GetValue(token/32U)|(1U<<(token%32U)));
-        }
-    }
+    if(target==paired) u::BuildZeroBitmap(w,mem.bs,rank,frame[96U]);
     epoch.Copy(frame[480U].ReinterpretCast<uint32_t>(),8U);
-    // Join both Scalar bitmap and Vector histogram/flag producers to MTE3.
+    // Publish Vector histogram, bitmap, and epoch flags before the frame write.
     u::Sync<AscendC::HardEvent::S_MTE3>();
     u::Sync<AscendC::HardEvent::V_MTE3>();
     const bool cross=u::zero::TwoHop(rank,target);
