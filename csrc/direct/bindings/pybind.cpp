@@ -15,10 +15,30 @@
 #include "ops/dispatch_device_timing.h"
 #include "ops/dispatch_channel_metadata.h"
 #include "ops/combine.h"
+#include "ops/expand.h"
+#include "ops/aggregate.h"
+#include "ops/local_context.h"
 #include <pybind11/stl.h>
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
+    // No Buffer/SHMEM object is constructed. Launch and allocate on the current
+    // NPU stream; StreamAllocator records incoming storage on that stream.
+    m.def("local_expand", [](torch::Tensor x, c10::optional<torch::Tensor> scales, c10::optional<torch::Tensor> topk,
+                             c10::optional<torch::Tensor> weights, std::vector<int64_t> counts, int64_t alignment,
+                             int64_t cached_rows, c10::optional<torch::Tensor> offsets,
+                             c10::optional<torch::Tensor> actual_counts, c10::optional<torch::Tensor> mapping,
+                             int64_t num_sms) {
+        return ascend_deepep::ops::Expand(x, scales, topk, weights, std::move(counts), alignment, cached_rows, offsets,
+                                          actual_counts, mapping, ascend_deepep::ops::ResolveLocalNumAiv(num_sms),
+                                          ascend_deepep::ops::LocalFftsAddr());
+    });
+    m.def("local_aggregate", [](torch::Tensor x, c10::optional<torch::Tensor> weights,
+                                c10::optional<torch::Tensor> values, torch::Tensor mapping, int64_t num_sms) {
+        return ascend_deepep::ops::Aggregate(x, weights, values, mapping,
+                                             ascend_deepep::ops::ResolveLocalNumAiv(num_sms),
+                                             ascend_deepep::ops::LocalFftsAddr());
+    });
     m.def("get_shmem_unique_id", &GetShmemUniqueId);
     m.def("get_shmem_bootstrap", &GetShmemBootstrap);
     m.attr("fused_layout_notify_version") = 2;

@@ -267,7 +267,8 @@ MTE、token 调度和 V1 保留原有默认核数规则，不支持独立 notify
 `num_sms=8, expand_num_sms=32`，combine 设置 `combine_num_sms=8, aggregate_num_sms=32`。
 逻辑 channel、handle 的通信默认值及 reduce 核数不变。全核不保证双流端到端更快，
 需要与计算重叠时可显式限制本地算子核数。
-early-single 和 aggregate pipeline 保留原来的耦合核数，暂不接受显式 `aggregate_num_sms`。
+展开 combine 统一先生成连续 aggregate 输出，旧的私有 early-single 和 aggregate pipeline
+实验开关会被拒绝。无需 Buffer 的独立接口见 [本地 expand/aggregate](api.md#独立-expand--aggregate)。
 单独调用 `Buffer.expand/aggregate` 时，省略 `config` 同样使用全部设备 AIV；显式
 `Config(num_aiv=...)` 仍优先。不再用 `Buffer.set_num_sms` 控制这两个本地算子的默认值。
 

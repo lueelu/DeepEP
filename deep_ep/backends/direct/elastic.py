@@ -314,12 +314,9 @@ class ElasticBuffer:
         self._handle_token = object()
 
         self.transport = transport
-        # Internal baseline switch; not part of the public ElasticBuffer API.
-        self._use_single_source_combine = True
-        # Private experimental A/B switch. Keep the serial path as the default;
-        # both choices retain peer/QP ownership and final completion semantics.
+        # Retained only to reject obsolete private overlap experiments: expanded
+        # combine now always consumes a fully materialized aggregate tensor.
         self._use_early_single_source_combine = False
-        # Experimental aggregate/send pipeline. 0 retains the serial baseline.
         self._aggregate_pipeline_chunk_tokens = 0
         _validate_group_consensus(resolved_group, "udma_peers_per_worker", udma_peers_per_worker)
         _validate_group_consensus(resolved_group, "udma_wqes_per_visit", udma_wqes_per_visit)
@@ -851,8 +848,8 @@ class ElasticBuffer:
                 raise ValueError("independent notify cores require UDMA peer dispatch")
             if getattr(load_native_module(), "dispatch_notify_cores_version", 0) != 1:
                 raise RuntimeError("rebuild Host/kernel libraries for independent notify cores")
-        if split_notify and do_expand and self._aggregate_pipeline_chunk_tokens:
-            raise ValueError("independent notify cores do not support aggregate pipeline dispatch")
+        if do_expand and (self._use_early_single_source_combine or self._aggregate_pipeline_chunk_tokens):
+            raise ValueError("expanded dispatch/combine requires contiguous serial aggregation")
         notify_args = (resolved_notify_sms,) if split_notify else ()
         policy = (
             self._udma_auto_policy.for_launch(
@@ -870,10 +867,6 @@ class ElasticBuffer:
         if not cached_mode and self.num_max_tokens_per_rank == 0:
             self.num_max_tokens_per_rank = resolved_capacity
 
-        single_source_slots = getattr(handle, "_single_source_slots", None) if cached_mode else None
-        make_single_source = (
-            not cached_mode and do_expand and self.transport == "udma" and self._use_single_source_combine
-        )
         fused_layout = "1" if self.fused_layout_notify and not cached_mode else "0"
         # Independent V2 layout follows dispatch's resolved core count by default.
         # Explicit fusion owns layout itself; it needs no separate layout launch.
@@ -900,7 +893,7 @@ class ElasticBuffer:
                 raise ValueError("notify HOST_PREP/DEFER_PLAN require fused layout notify")
             if getattr(load_native_module(), "fused_notify_pipeline_version", 0) != 1:
                 raise RuntimeError("rebuild native/device libraries for notify pipeline options")
-        if make_single_source or (fused_layout == "1" and host_prep == "0"):
+        if fused_layout == "1" and host_prep == "0":
             import torch
 
             allocation_stream = self._communication_stream if allocate_on_comm_stream else _current_npu_stream()
@@ -1080,11 +1073,6 @@ class ElasticBuffer:
                     aligned_counts = list(num_recv_tokens_per_expert_list)
                     offsets = actual_counts = mapping = None
                     expand_topk_idx = recv_topk_idx
-                    if make_single_source:
-                        with _use_comm_stream(allocation_stream):
-                            single_source_slots = torch.empty(
-                                (num_recv_tokens,), dtype=torch.int32, device=recv_x.device
-                            )
                 (
                     recv_x,
                     recv_x_scales,
@@ -1107,7 +1095,7 @@ class ElasticBuffer:
                     allocation_stream_id,
                     None if cached_mode else public_handle[1],
                     None if cached_mode else public_handle[3],
-                    None if cached_mode else single_source_slots,
+                    None,
                 )
                 recv_topk_idx = None
                 num_expanded_tokens = int(recv_x.size(0))
@@ -1147,7 +1135,6 @@ class ElasticBuffer:
             handle.num_channels = resolved_notify_sms
             handle._dispatch_plan = dispatch_plan
             handle._expand_layout = expand_layout
-            handle._single_source_slots = single_source_slots
 
         # Only returned data is registered on the caller/consumer stream.
         # Handle metadata remains owned and protected for communication-stream use.
@@ -1248,16 +1235,10 @@ class ElasticBuffer:
         _validate_num_sms(aggregate_sms, self.num_device_aiv, communication=False)
         if aggregate_num_sms and not handle.do_expand:
             raise ValueError("aggregate_num_sms requires an expanded handle")
-        if aggregate_num_sms and (self._use_early_single_source_combine or self._aggregate_pipeline_chunk_tokens):
-            raise ValueError("independent aggregate cores require ordinary serial aggregation")
+        if handle.do_expand and (self._use_early_single_source_combine or self._aggregate_pipeline_chunk_tokens):
+            raise ValueError("expanded dispatch/combine requires contiguous serial aggregation")
         if self.transport != "udma" and (comm_sms != handle.num_sms or reduce_sms != handle.num_sms):
             raise ValueError("independent combine/reduce core counts require UDMA")
-        if (
-            comm_sms != getattr(handle, "num_channels", handle.num_sms)
-            and handle.do_expand
-            and self._aggregate_pipeline_chunk_tokens
-        ):
-            raise ValueError("aggregate pipeline requires combine cores to match dispatch channels")
         policy = (
             self._udma_auto_policy.for_launch(
                 comm_sms,
@@ -1265,9 +1246,7 @@ class ElasticBuffer:
                 "weighted" if topk_weights is not None else "combine",
                 bf16=str(x.dtype) == "torch.bfloat16",
                 # Serial aggregate completes on this stream before communication.
-                # Only overlapping aggregate paths retain the expanded fallback.
-                expanded=handle.do_expand
-                and (self._use_early_single_source_combine or bool(self._aggregate_pipeline_chunk_tokens)),
+                expanded=False,
             )
             if self._udma_auto_policy is not None
             else None
@@ -1287,34 +1266,10 @@ class ElasticBuffer:
             send_head,
         ) = handle._dispatch_layout
 
-        pipeline_chunk = self._aggregate_pipeline_chunk_tokens if handle.do_expand else 0
-        if pipeline_chunk:
-            if self._udma_qps_per_worker != 1:
-                raise ValueError("aggregate pipeline requires udma_qps_per_worker=1")
-            if pipeline_chunk not in (32, 64):
-                raise ValueError("aggregate pipeline chunk must be 32 or 64")
-            if (
-                self.transport != "udma"
-                or self._udma_schedule not in ("peer", "token")
-                or comm_sms not in (32, 64)
-                or not self._use_single_source_combine
-                or self._use_early_single_source_combine
-            ):
-                raise ValueError("aggregate pipeline requires expanded UDMA, 32/64 AIV and serial baseline selection")
-            if self._udma_schedule == "token" and (comm_sms != 32 or self.num_ranks > 8):
-                raise ValueError("self-send aggregate pipeline requires 32 AIV and EP <= 8")
         dependency = previous_event or _try_record_event(None)
         with _use_stream_after_event(self._communication_stream, dependency):
             combine_x, combine_topk_weights = x, topk_weights
-            single_source_slots = (
-                getattr(handle, "_single_source_slots", None)
-                if handle.do_expand and self.transport == "udma" and self._use_single_source_combine
-                else None
-            )
-            early_aggregate_map = None
-            if single_source_slots is not None and (self._use_early_single_source_combine or pipeline_chunk):
-                _, _, early_aggregate_map, _ = handle._expand_layout
-            elif handle.do_expand:
+            if handle.do_expand:
                 _, _, recv_to_expanded_idx, _ = handle._expand_layout
                 # Preserve combine's separate weight output. Passing these as
                 # aggregate's route weights would multiply them into x.
@@ -1325,8 +1280,8 @@ class ElasticBuffer:
                     recv_to_expanded_idx,
                     aggregate_sms,
                     allocation_stream_id,
-                    single_source_slots,
-                    rank_prefix_matrix if single_source_slots is not None else None,
+                    None,
+                    None,
                 )
             epilogue = self._native._intranode_combine_begin(
                 combine_x,
@@ -1344,10 +1299,10 @@ class ElasticBuffer:
                 handle.num_max_tokens_per_rank,
                 config.udma_peers_per_worker,
                 config.udma_wqes_per_visit,
-                x if single_source_slots is not None else None,
-                single_source_slots,
-                early_aggregate_map,
-                pipeline_chunk,
+                None,
+                None,
+                None,
+                0,
                 reduce_sms,
                 policy.native_plan() if policy else [],
                 send_channel_prefix_matrix,

@@ -349,6 +349,7 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
             get_buffer_size_hint=lambda *a: 0, group=None, allow_hybrid_mode=True,
             _udma_auto_policy=SimpleNamespace(for_launch=resolve), transport='udma',
             _udma_schedule='peer', _communication_stream=None, _aggregate_pipeline_chunk_tokens=0,
+            _use_early_single_source_combine=False,
             _native=SimpleNamespace(intranode_dispatch_with_plan=native))
         # Reuse one handle after changing the launch size, then restore its default.
         for requested in (8, 64, 32, 0):
@@ -421,13 +422,67 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
             try:
                 ElasticBuffer.dispatch(obj, x, handle=handle, num_sms=8, do_expand=True)
             except ValueError as exc:
-                assert 'aggregate pipeline' in str(exc)
+                assert 'contiguous serial aggregation' in str(exc)
             else:
                 raise AssertionError('pipeline layout mismatch accepted')
     """)
 
 
-def test_standalone_expand_aggregate_use_native_device_default_or_explicit_config():
+def test_local_operators_accept_explicit_tensors_without_buffer_or_distributed_state():
+    run_host("""
+        import deep_ep
+        from deep_ep import local
+        # These doubles expose only the local entrypoints: no runtime object,
+        # communication stream, rank, process group or device readback exists.
+        x = SimpleNamespace(size=lambda dim: (3,65)[dim])
+        topk = SimpleNamespace(size=lambda dim: (3,2)[dim])
+        output, scales, weights, offsets, counts, mapping = (object() for _ in range(6))
+        calls = []
+        def expand(*args):
+            calls.append(('expand',args))
+            return output, scales if args[1] is not None else None, weights, offsets, counts, mapping
+        def aggregate(*args):
+            calls.append(('aggregate',args))
+            return output, weights
+        local.load_native_module = lambda: SimpleNamespace(local_expand=expand,local_aggregate=aggregate)
+        out,w,h = deep_ep.expand(x,topk,[2,2])
+        assert (out,w) == (output,weights)
+        assert calls[-1][1][-1] == 0
+        assert (h.num_recv_tokens,h.num_expanded_tokens,h.num_topk) == (3,4,2)
+        assert h.recv_to_expanded_idx is mapping
+        out,w,same = deep_ep.expand((x,scales),handle=h,num_sms=8)
+        assert same is h and out == (output,scales)
+        assert calls[-1][1][2:10] == (None,None,[],1,4,offsets,counts,mapping)
+        expanded = SimpleNamespace(size=lambda dim: (4,65)[dim])
+        assert deep_ep.aggregate(expanded,handle=h,expanded_values=weights) == (output,weights)
+        assert calls[-1][1] == (expanded,None,weights,mapping,0)
+        deep_ep.aggregate(expanded,mapping,topk_weights=weights,num_sms=32)
+        assert calls[-1][1] == (expanded,weights,None,mapping,32)
+        for bad in (-2,3,True,8.0):
+            before = len(calls)
+            for op in (lambda: deep_ep.expand(x,topk,[2,2],num_sms=bad),
+                       lambda: deep_ep.aggregate(expanded,mapping,num_sms=bad)):
+                try: op()
+                except (ValueError,TypeError): pass
+                else: raise AssertionError('invalid local core count accepted')
+            assert len(calls) == before
+        for op in (lambda: deep_ep.expand(x),
+                   lambda: deep_ep.expand(x,topk,[2,-1]),
+                   lambda: deep_ep.expand(x,topk,[2,3],expert_alignment=2),
+                   lambda: deep_ep.expand(x,topk,[2,2],handle=h),
+                   lambda: deep_ep.expand(expanded,handle=h),
+                   lambda: deep_ep.aggregate(x,handle=h),
+                   lambda: deep_ep.aggregate(expanded,mapping,handle=h),
+                   lambda: deep_ep.aggregate(expanded)):
+            before = len(calls)
+            try: op()
+            except (ValueError,TypeError): pass
+            else: raise AssertionError('invalid layout accepted')
+            assert len(calls) == before
+    """)
+
+
+def test_buffer_expand_aggregate_use_native_device_default_or_explicit_config():
     run_host("""
         from contextlib import nullcontext
         from deep_ep.backends.direct import buffer as m
@@ -634,7 +689,7 @@ def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
         try:
             b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h, combine_num_sms=8)
         except ValueError as e:
-            assert 'pipeline' in str(e)
+            assert 'contiguous serial aggregation' in str(e)
         else:
             raise AssertionError('pipeline accepted changed channel count')
         assert len(calls) == before
@@ -698,22 +753,31 @@ def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
                     events, calls = [], []
                     def aggregate(*args):
                         events.append('aggregate')
+                        assert args[2] is weights
+                        assert args[3] is h._expand_layout[2]
+                        assert args[6:] == (None, None)
                         return x,weights
                     def begin(*args):
                         events.append('begin')
                         calls.append(args)
                         return SimpleNamespace(run=lambda: (x,weights))
                     b._native = SimpleNamespace(aggregate=aggregate,_intranode_combine_begin=begin)
+                    if early or chunk:
+                        try:
+                            b.combine(x,h,topk_weights=weights)
+                        except ValueError as exc:
+                            assert 'contiguous serial aggregation' in str(exc)
+                        else:
+                            raise AssertionError('mixed expanded source addresses accepted')
+                        assert events == []
+                        continue
                     b.combine(x,h,topk_weights=weights)
-                    overlap = early or bool(chunk)
                     expected = base.for_launch(32,5632,'weighted' if weights is not None else 'combine',
-                                               bf16=True,expanded=overlap)
+                                               bf16=True,expanded=False)
                     assert calls[-1][-2] == expected.native_plan()
                     assert calls[-1][-1] is h._dispatch_layout[1]
-                    assert events == (['begin'] if single and overlap else ['aggregate','begin'])
-                    assert calls[-1][15] is (x if single else None)
-                    assert calls[-1][16] is (h._single_source_slots if single else None)
-                    assert calls[-1][17] is (h._expand_layout[2] if single and overlap else None)
+                    assert events == ['aggregate','begin']
+                    assert calls[-1][15:19] == (None, None, None, 0)
         b._destroyed = True
     """)
 
@@ -1101,7 +1165,7 @@ def test_benchmark_reports_separate_launch_plans():
             from dataclasses import asdict
             for op in ('dispatch','combine','weighted'):
                 expected = base.for_launch(8,5632,op,bf16=True,
-                    expanded=op == 'dispatch' or early or bool(chunk))
+                    expanded=op == 'dispatch')
                 assert report['operation_plans'][op] == asdict(expected)
     """)
 

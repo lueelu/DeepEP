@@ -1,18 +1,16 @@
-"""Device regression: torchrun --nproc_per_node=2 check_aggregate_fastpaths.py.
+"""Device regression: python check_aggregate_fastpaths.py --device 0.
 
-One Buffer per rank. No communication timing claims; checks aggregate against
-an independent ordered CPU reference and fresh/cached expand across core counts.
+No Buffer, process group or SHMEM initialization. Checks aggregate against an
+independent ordered CPU reference and fresh/cached expand across NPU streams.
 """
 
 import argparse
 import os
 
 import torch
-import torch.distributed as dist
 import torch_npu  # noqa: F401
 
-from deep_ep import Buffer, Config
-from deep_ep.backends.direct.expand import ExpandHandle
+from deep_ep import aggregate, expand
 
 
 def reference(x, mapping, weights):
@@ -32,7 +30,7 @@ def reference(x, mapping, weights):
     return out
 
 
-def check(buffer, hidden, dtype, repeats):
+def check(hidden, dtype, repeats):
     # Interleave empty, single and multi-contribution rows within each core's
     # ownership. Odd hidden sizes exercise compact GM strides and DMA tails.
     mapping = torch.tensor(
@@ -43,10 +41,8 @@ def check(buffer, hidden, dtype, repeats):
     weights = torch.tensor([0.5, -0.25, 1.0, 2.0, 0.0, -1.0, 0.125])
     values = torch.arange(7, dtype=torch.float32).div(4)
     mapping_npu = mapping.npu()
-    handle = ExpandHandle(None, None, mapping_npu, [7], len(mapping), 7, 4, 1)
-    device_cores = buffer._native.num_device_aiv()
-    for cores in dict.fromkeys([8, min(32, device_cores), device_cores, 0]):
-        config = Config(cores) if cores else None
+    # Zero queries the native device AIV count rather than assuming 64 cores.
+    for cores in (8, 0):
         for weighted in (False, True):
             source = x.clone()
             if not weighted:
@@ -66,16 +62,13 @@ def check(buffer, hidden, dtype, repeats):
             weights_npu = weights.npu() if weighted else None
             values_npu = values.npu()
             for _ in range(repeats):
-                actual, returned, event = buffer.aggregate(
+                actual, returned = aggregate(
                     source_npu,
-                    handle,
+                    mapping_npu,
                     topk_weights=weights_npu,
                     expanded_values=values_npu,
-                    config=config,
-                    async_finish=True,
-                    allocate_on_comm_stream=True,
+                    num_sms=cores,
                 )
-                event.current_stream_wait()
                 host = actual.cpu()
                 torch.testing.assert_close(host, reference_x, rtol=0, atol=0, equal_nan=True)
                 if not weighted:
@@ -86,15 +79,11 @@ def check(buffer, hidden, dtype, repeats):
     # Empty partitions must drain only initialized events, with no source reads.
     for count in (0, 1):
         empty_map = torch.full((count, 4), -1, dtype=torch.int32).npu()
-        empty_handle = ExpandHandle(None, None, empty_map, [0], count, 0, 4, 1)
-        out, returned, event = buffer.aggregate(
+        out, returned = aggregate(
             x[:0].npu(),
-            empty_handle,
-            config=Config(8),
-            async_finish=True,
-            allocate_on_comm_stream=True,
+            empty_map,
+            num_sms=8,
         )
-        event.current_stream_wait()
         assert returned is None
         assert torch.equal(out.cpu(), torch.zeros((count, hidden), dtype=dtype))
 
@@ -103,33 +92,62 @@ def check(buffer, hidden, dtype, repeats):
     rows = x[:3].npu()
     routes = torch.tensor([[0, 1], [1, -1], [0, -1]], dtype=torch.int64)
     expected = x[[0, 2, 0, 1]]
-    for config in (None, Config(8)):
-        expanded, _, h, event = buffer.expand(
+    for cores in (0, 8):
+        expanded, _, h = expand(
             rows,
-            recv_topk_idx=routes.npu(),
+            topk_idx=routes.npu(),
             num_tokens_per_expert=[2, 2],
-            config=config,
-            async_finish=True,
-            allocate_on_comm_stream=True,
+            num_sms=cores,
         )
-        event.current_stream_wait()
         torch.testing.assert_close(expanded.cpu(), expected, rtol=0, atol=0)
-        cached, _, same_handle, event = buffer.expand(
+        cached, _, same_handle = expand(
             rows,
             handle=h,
-            config=Config(8) if config is None else None,
-            async_finish=True,
-            allocate_on_comm_stream=True,
+            num_sms=8 if cores == 0 else 0,
         )
-        event.current_stream_wait()
         assert same_handle is h
         torch.testing.assert_close(cached.cpu(), expected, rtol=0, atol=0)
+
+
+def check_cross_stream():
+    producer, local, consumer = (torch.npu.Stream() for _ in range(3))
+    cpu_x = torch.arange(3 * 65).reshape(3, 65).remainder(32).to(torch.bfloat16)
+    routes = torch.tensor([[0, 1], [1, -1], [0, -1]], dtype=torch.int64)
+    weights = torch.tensor([[0.25, 0.5], [1.0, 0.0], [2.0, 0.0]], dtype=torch.float32)
+    expected = cpu_x.clone()
+    expected[0] *= 2
+    for _ in range(20):
+        with torch.npu.stream(producer):
+            source = cpu_x.npu()
+            routing = routes.npu()
+            route_weights = weights.npu()
+            ready = torch.npu.Event()
+            ready.record()
+        with torch.npu.stream(local):
+            ready.wait()
+            expanded, expanded_weights, handle = expand(source, routing, [2, 2], topk_weights=route_weights)
+            # Record a reusable mapping on the consuming stream through the
+            # aggregate entry below; callers provide ordering, not SHMEM state.
+            done = torch.npu.Event()
+            done.record()
+        del source, routing, route_weights
+        with torch.npu.stream(consumer):
+            done.wait()
+            result, result_weights = aggregate(expanded, handle=handle, expanded_values=expanded_weights, num_sms=8)
+            # Drop producer-owned inputs before completion to exercise allocator
+            # stream registration, including the layout tensors.
+            del expanded, expanded_weights, handle
+            for _ in range(4):
+                torch.empty((1024, 65), device="npu", dtype=torch.bfloat16).fill_(17)
+            torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+            torch.testing.assert_close(result_weights.cpu(), weights, rtol=0, atol=0)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hidden", nargs="+", type=int, default=[1, 65, 2816, 4096, 32769])
     parser.add_argument("--repeats", type=int, default=10)
+    parser.add_argument("--device", type=int, default=int(os.environ.get("LOCAL_RANK", "0")))
     args = parser.parse_args()
     if args.repeats < 1 or any(hidden < 1 for hidden in args.hidden):
         parser.error("hidden and repeats must be positive")
@@ -140,19 +158,14 @@ def main():
         pass
     else:
         raise AssertionError("precision checker did not detect corruption")
-    torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
-    dist.init_process_group("hccl")
-    buffer = Buffer(dist.group.WORLD, num_nvl_bytes=64 << 20, machine_type="global_clos", explicitly_destroy=True)
-    try:
-        for dtype in (torch.bfloat16, torch.float16):
-            for hidden in args.hidden:
-                check(buffer, hidden, dtype, args.repeats)
-                print(f"PASS rank={dist.get_rank()} dtype={dtype} hidden={hidden}", flush=True)
-        torch.npu.synchronize()
-        dist.barrier()
-    finally:
-        buffer.destroy()
-        dist.destroy_process_group()
+    torch.npu.set_device(args.device)
+    for dtype in (torch.bfloat16, torch.float16):
+        for hidden in args.hidden:
+            check(hidden, dtype, args.repeats)
+            print(f"PASS device={args.device} dtype={dtype} hidden={hidden}", flush=True)
+    check_cross_stream()
+    torch.npu.synchronize()
+    print("PASS standalone operators and cross-stream lifetime", flush=True)
 
 
 if __name__ == "__main__":

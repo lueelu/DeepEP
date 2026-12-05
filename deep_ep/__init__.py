@@ -13,10 +13,14 @@ from .buffer import Buffer
 from .buffers.elastic import ElasticBuffer, EPHandle
 from .utils import EventHandle, EventOverlap
 
-__all__ = ["Buffer", "ElasticBuffer", "EPHandle", "Config", "EventHandle", "EventOverlap"]
+__all__ = ["Buffer", "ElasticBuffer", "EPHandle", "Config", "EventHandle", "EventOverlap", "expand", "aggregate"]
 
 
 def __getattr__(name):
+    if name in {"expand", "aggregate"}:
+        from . import local
+
+        return getattr(local, name)
     # Keep package import metadata-only; Direct helpers load Torch on demand.
     if name in {"topk_idx_t", "ExpandHandle", "Handle", "Slot", "SlotState"}:
         from .backends import direct
