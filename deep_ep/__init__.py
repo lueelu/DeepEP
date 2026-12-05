@@ -18,9 +18,9 @@ __all__ = ["Buffer", "ElasticBuffer", "EPHandle", "Config", "EventHandle", "Even
 
 def __getattr__(name):
     if name in {"expand", "aggregate"}:
-        from . import local
+        from . import expand_aggregate
 
-        return getattr(local, name)
+        return getattr(expand_aggregate, name)
     # Keep package import metadata-only; Direct helpers load Torch on demand.
     if name in {"topk_idx_t", "ExpandHandle", "Handle", "Slot", "SlotState"}:
         from .backends import direct

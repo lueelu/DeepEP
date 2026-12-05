@@ -26,10 +26,10 @@ def test_public_exports_and_type_identity():
     # The offline contract covers communication objects; the local operators
     # are project extensions and do not require a communication runtime.
     assert deep_ep.__all__ == BASELINE["exports"] + ["expand", "aggregate"]
-    from deep_ep import local
+    from deep_ep import expand_aggregate
 
-    assert deep_ep.expand is local.expand
-    assert deep_ep.aggregate is local.aggregate
+    assert deep_ep.expand is expand_aggregate.expand
+    assert deep_ep.aggregate is expand_aggregate.aggregate
     for name, spec in BASELINE["objects"].items():
         assert getattr(deep_ep, name) is getattr(importlib.import_module(spec["module"]), name)
     from deep_ep.buffers import Buffer, ElasticBuffer, EPHandle

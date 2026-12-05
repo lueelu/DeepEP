@@ -431,7 +431,7 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
 def test_local_operators_accept_explicit_tensors_without_buffer_or_distributed_state():
     run_host("""
         import deep_ep
-        from deep_ep import local
+        from deep_ep import expand_aggregate
         # These doubles expose only the local entrypoints: no runtime object,
         # communication stream, rank, process group or device readback exists.
         x = SimpleNamespace(size=lambda dim: (3,65)[dim])
@@ -444,7 +444,7 @@ def test_local_operators_accept_explicit_tensors_without_buffer_or_distributed_s
         def aggregate(*args):
             calls.append(('aggregate',args))
             return output, weights
-        local.load_native_module = lambda: SimpleNamespace(local_expand=expand,local_aggregate=aggregate)
+        expand_aggregate.load_native_module = lambda: SimpleNamespace(local_expand=expand,local_aggregate=aggregate)
         out,w,h = deep_ep.expand(x,topk,[2,2])
         assert (out,w) == (output,weights)
         assert calls[-1][1][-1] == 0
