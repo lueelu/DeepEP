@@ -341,7 +341,6 @@ def worker(args):
                 api="v1",
                 flush_l2_cache=args.flush_l2_cache,
                 sample_markers=True,
-                require_combine_notify=True,
             )
             profile["sampling"]["host_sync_each_iteration"] = True
             profile["sampling"]["combine_notify"] = True

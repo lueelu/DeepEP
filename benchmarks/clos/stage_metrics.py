@@ -13,19 +13,6 @@ PROFILE_SAMPLE_RANGE = "deepep_benchmark_sample/"
 PROFILE_GUARD_ITERS = 2
 
 
-def normalize_kernel_rows(rows):
-    """Canonicalize archived kernel names without modifying source captures."""
-    result = []
-    for row in rows:
-        name = row["Name"]
-        if name.startswith(("v1_dispatch", "v1_combine")) and "kernel" in name:
-            row = dict(row, Name="direct_" + name[3:])
-        elif name in {"expand_kernel", "aggregate_kernel"}:
-            row = dict(row, Name={"expand_kernel": "permute_kernel", "aggregate_kernel": "unpermute_kernel"}[name])
-        result.append(row)
-    return result
-
-
 class ProfileSamples:
     """Device event boundaries, linked to explicit sample IDs by profiler flows.
 
@@ -494,7 +481,6 @@ def parse_profile(
     api="v2",
     flush_l2_cache=False,
     sample_markers=False,
-    require_combine_notify=False,
     all_rank_sync_each_iteration=False,
     notify_aiv=0,
     permute_aiv=0,
@@ -514,7 +500,6 @@ def parse_profile(
         raise ValueError("empty profiler artifact")
     with csvs[0].open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
-    rows = normalize_kernel_rows(rows)
     rows.sort(key=lambda r: Decimal(r["Start Time(us)"].strip()))
     sample_intervals, sample_host_ranges, discarded = [], None, 0
     flush_intervals, flush_kernels = [], []
@@ -557,13 +542,8 @@ def parse_profile(
     if fused:
         main = "direct_combine_udma_kernel"
     required = [main]
-    # New V1/V2 profiles require a separate all-AIV entry rendezvous. Archived reports
-    # without it remain readable; partial/mixed sequences always fail below.
-    combine_notify = (
-        ["cached_notify_combine_kernel"]
-        if early or counts["cached_notify_combine_kernel"] or (combine and require_combine_notify)
-        else []
-    )
+    # Current benchmarks always enable the separate combine entry rendezvous.
+    combine_notify = ["cached_notify_combine_kernel"] if combine else []
     required += (
         combine_notify + ([] if fused else ["direct_combine_udma_reduce_kernel"])
         if combine

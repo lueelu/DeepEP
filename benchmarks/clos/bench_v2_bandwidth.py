@@ -55,7 +55,7 @@ def arguments(argv=None, *, description=None):
     p = argparse.ArgumentParser(
         description=description or __doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.set_defaults(udma_auto_policy=True)
+    p.set_defaults(api="v2", udma_auto_policy=True)
     p.add_argument(
         "--flush-l2-cache",
         action=argparse.BooleanOptionalAction,
@@ -441,7 +441,7 @@ def worker(args):
             use_1g_huge_pages=args.huge_pages,
         )
         # Local operators default to the supported device core count, not the
-        # communication core count. Save it for both live and archived parsing.
+        # communication core count. Save it for live parsing and saved reports.
         from deep_ep.backends.direct.config import _MAX_NUM_AIV
 
         args.permute_aiv = args.unpermute_aiv = min(buffer.num_device_aiv, _MAX_NUM_AIV)
@@ -666,7 +666,6 @@ def worker(args):
                 args.num_aiv,
                 flush_l2_cache=args.flush_l2_cache,
                 sample_markers=True,
-                require_combine_notify=True,
                 all_rank_sync_each_iteration=True,
                 notify_aiv=args.notify_aiv,
                 permute_aiv=args.permute_aiv,
@@ -763,7 +762,9 @@ def verify_collection(root):
 def report(root):
     root = Path(root).resolve()
     plan = json.loads((root / "plan.json").read_text(encoding="utf-8"))
-    api = plan.get("api", "v2")
+    if plan["format_version"] != 2:
+        raise ValueError("unsupported benchmark report format")
+    api = plan["api"]
     if api not in ("v1", "v2"):
         raise ValueError("unknown benchmark API")
     limits = V1_LIMITS if api == "v1" else LIMITS
@@ -813,7 +814,7 @@ def report(root):
             for key in ROUTE_DEFAULTS:
                 if config.get(key) != plan["arguments"].get(key):
                     raise ValueError(f"route configuration mismatch: {key}")
-            if config.get("api", "v2") != api:
+            if config["api"] != api:
                 raise ValueError("mixed V1/V2 rank results")
             if (config["num_aiv"], config["dtype"], config["expand"][0]) != (
                 case["aiv"],
@@ -906,13 +907,12 @@ def report(root):
                     record["device"],
                     case["aiv"],
                     api=api,
-                    flush_l2_cache=config.get("flush_l2_cache", False),
-                    sample_markers=config.get("profile_sample_markers", False),
-                    require_combine_notify=config.get("combine_notify", False),
-                    notify_aiv=config.get("notify_aiv", 0),
-                    permute_aiv=config.get("permute_aiv", 0),
-                    unpermute_aiv=config.get("unpermute_aiv", 0),
-                    all_rank_sync_each_iteration=config.get("all_rank_sync_each_iteration", False),
+                    flush_l2_cache=config["flush_l2_cache"],
+                    sample_markers=config["profile_sample_markers"],
+                    notify_aiv=config["notify_aiv"] if api == "v2" else case["aiv"],
+                    permute_aiv=config["permute_aiv"] if api == "v2" else case["aiv"],
+                    unpermute_aiv=config["unpermute_aiv"] if api == "v2" else case["aiv"],
+                    all_rank_sync_each_iteration=config["all_rank_sync_each_iteration"] if api == "v2" else False,
                 )
                 import_size = plan["topk_idx_bytes"]
                 expected = byte_ledger(
@@ -925,14 +925,8 @@ def report(root):
                     idx_bytes=import_size,
                     op=op,
                 )
-                recorded_contract = expected
-                if plan.get("format_version", 1) == 1:
-                    recorded_contract = {k: v for k, v in expected.items() if not k.startswith("official_")}
-                if data["bytes"] != recorded_contract:
+                if data["bytes"] != expected:
                     raise ValueError("byte ledger changed")
-                # The v1 report format predated the official logical numerator;
-                # derive it from verified raw routes, without rerunning NPU work.
-                data["bytes"] = expected
                 raw_samples.extend(dict(case=case["name"], rank=rank, op=op, **s) for s in data["profile"]["samples"])
                 kernels.extend(dict(case=case["name"], rank=rank, op=op, **s) for s in data["profile"]["kernels"])
             records.append(record)

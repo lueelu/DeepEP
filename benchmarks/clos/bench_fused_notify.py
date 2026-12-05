@@ -107,9 +107,6 @@ def parse_capture(directory, fused, samples, expanded=False, guards=0, simt_layo
         raise RuntimeError(f"expected one kernel_details.csv, found {len(paths)}")
     with paths[0].open(encoding="utf-8-sig", newline="") as f:
         rows = sorted(csv.DictReader(f), key=lambda r: float(r["Start Time(us)"]))
-    from stage_metrics import normalize_kernel_rows
-
-    rows = normalize_kernel_rows(rows)
     names = ["cached_notify_combine_kernel"]
     if not fused:
         names.append("dispatch_layout_simt_kernel" if simt_layout else "dispatch_layout_kernel")
