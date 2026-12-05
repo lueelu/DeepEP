@@ -307,7 +307,7 @@ assert Buffer is ascend_deepep.Buffer is deep_ep.Buffer
 assert ElasticBuffer is ascend_deepep.ElasticBuffer is deep_ep.ElasticBuffer
 assert Config is ascend_deepep.Config is deep_ep.Config
 assert EventHandle is deep_ep.EventHandle
-for name in ('expand', 'resources', 'dtypes', 'utils'):
+for name in ('token_layout', 'resources', 'dtypes', 'utils'):
     module = importlib.import_module('ascend_deepep.' + name)
     assert module is getattr(ascend_deepep, name)
 assert 'torch' not in sys.modules and 'deep_ep._C' not in sys.modules
@@ -319,10 +319,10 @@ torch.int32, torch.int64 = 'int32', 'int64'
 sys.modules['torch'] = torch
 from ascend_deepep.utils import align_up
 from ascend_deepep.dtypes import topk_idx_t
-from ascend_deepep.expand import ExpandHandle
+from ascend_deepep.token_layout import PermuteHandle
 from ascend_deepep.resources import Handle, Slot, SlotState
 assert align_up(33, 32) == 64
-for name in ('topk_idx_t', 'ExpandHandle', 'Handle', 'Slot', 'SlotState'):
+for name in ('topk_idx_t', 'PermuteHandle', 'Handle', 'Slot', 'SlotState'):
     assert globals()[name] is getattr(deep_ep, name)
 """
     result = subprocess.run(

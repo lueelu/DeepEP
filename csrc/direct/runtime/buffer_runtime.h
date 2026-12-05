@@ -147,23 +147,24 @@ public:
         c10::optional<int64_t> num_max_tokens_per_rank = c10::nullopt, int64_t udma_peers_per_worker = 4,
         int64_t udma_wqes_per_visit = 8, c10::optional<torch::Tensor> expanded_x = c10::nullopt,
         c10::optional<torch::Tensor> single_source_slots = c10::nullopt,
-        c10::optional<torch::Tensor> early_aggregate_map = c10::nullopt, int64_t pipeline_chunk_tokens = 0,
+        c10::optional<torch::Tensor> early_unpermute_map = c10::nullopt, int64_t pipeline_chunk_tokens = 0,
         int64_t reduce_num_aiv = 0, const std::vector<int64_t>& launch_plan = {},
         c10::optional<torch::Tensor> send_channel_prefix_matrix = c10::nullopt);
 
     std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor,
                torch::Tensor>
-    Expand(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
-           c10::optional<torch::Tensor> topk_weights, std::vector<int64_t> num_tokens_per_expert,
-           int64_t expert_alignment, int64_t cached_num_expanded_tokens,
-           c10::optional<torch::Tensor> cached_expert_offsets, c10::optional<torch::Tensor> cached_actual_expert_counts,
-           c10::optional<torch::Tensor> cached_recv_to_expanded_idx, int64_t num_aiv,
-           c10::optional<int64_t> allocation_stream_id = c10::nullopt,
-           c10::optional<torch::Tensor> public_expert_prefix = c10::nullopt,
-           c10::optional<torch::Tensor> public_src_metadata = c10::nullopt,
-           c10::optional<torch::Tensor> single_source_slots = c10::nullopt);
+    Permute(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
+            c10::optional<torch::Tensor> topk_weights, std::vector<int64_t> num_tokens_per_expert,
+            int64_t expert_alignment, int64_t cached_num_expanded_tokens,
+            c10::optional<torch::Tensor> cached_expert_offsets,
+            c10::optional<torch::Tensor> cached_actual_expert_counts,
+            c10::optional<torch::Tensor> cached_recv_to_expanded_idx, int64_t num_aiv,
+            c10::optional<int64_t> allocation_stream_id = c10::nullopt,
+            c10::optional<torch::Tensor> public_expert_prefix = c10::nullopt,
+            c10::optional<torch::Tensor> public_src_metadata = c10::nullopt,
+            c10::optional<torch::Tensor> single_source_slots = c10::nullopt);
 
-    std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Aggregate(
+    std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Unpermute(
         torch::Tensor x, c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> expanded_values,
         torch::Tensor recv_to_expanded_idx, int64_t num_aiv, c10::optional<int64_t> allocation_stream_id = c10::nullopt,
         c10::optional<torch::Tensor> single_source_slots = c10::nullopt,

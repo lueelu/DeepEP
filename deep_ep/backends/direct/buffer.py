@@ -13,7 +13,7 @@ from deep_ep._backend_lock import LOCK as _BOOTSTRAP_LOCK
 from ._native import get_native_class, load_native_module
 from .config import Config, _MAX_NUM_AIV
 from .event import EventHandle, EventOverlap
-from .expand import ExpandHandle
+from deep_ep.token_layout import PermuteHandle
 from .resources import Handle, Slot, SlotState
 from .udma_policy import resolve_udma_policy, validate_manual_config
 
@@ -775,14 +775,14 @@ class Buffer:
         event = self._finish_comm_event(async_finish, (recv_x, recv_topk_weights))
         return recv_x, recv_topk_weights, event
 
-    def expand(
+    def permute(
         self,
         x: Union[Any, Tuple[Any, Any]],
         recv_topk_idx: Optional[Any] = None,
         topk_weights: Optional[Any] = None,
         num_tokens_per_expert: Optional[List[int]] = None,
         expert_alignment: Optional[int] = None,
-        handle: Optional[ExpandHandle] = None,
+        handle: Optional[PermuteHandle] = None,
         config: Optional[Config] = None,
         previous_event: Optional[EventOverlap] = None,
         async_finish: bool = False,
@@ -790,10 +790,10 @@ class Buffer:
     ) -> Tuple[
         Union[Any, Tuple[Any, Any]],
         Optional[Any],
-        ExpandHandle,
+        PermuteHandle,
         EventOverlap,
     ]:
-        """Expand rows using all device AIVs unless config explicitly selects cores."""
+        """Permute rows using all device AIVs unless config explicitly selects cores."""
 
         self._ensure_alive()
         _validate_operation_flags(async_finish, allocate_on_comm_stream)
@@ -804,27 +804,27 @@ class Buffer:
 
         if handle is None:
             if recv_topk_idx is None:
-                raise ValueError("recv_topk_idx is required for non-cached expand")
+                raise ValueError("recv_topk_idx is required for non-cached permute")
             if num_tokens_per_expert is None:
-                raise ValueError("num_tokens_per_expert is required for non-cached expand")
+                raise ValueError("num_tokens_per_expert is required for non-cached permute")
             if expert_alignment is None:
                 expert_alignment = 1
-            aligned_counts = _validate_expand_counts(num_tokens_per_expert, expert_alignment)
+            aligned_counts = _validate_permute_counts(num_tokens_per_expert, expert_alignment)
             cached_num_expanded_tokens = 0
             cached_expert_offsets = None
             cached_actual_expert_counts = None
             cached_mapping = None
         else:
-            if not isinstance(handle, ExpandHandle):
-                raise TypeError("handle must be an ExpandHandle")
+            if not isinstance(handle, PermuteHandle):
+                raise TypeError("handle must be an PermuteHandle")
             if int(x_tensor.size(0)) != handle.num_recv_tokens:
-                raise ValueError("cached expand x must match the handle num_recv_tokens")
+                raise ValueError("cached permute x must match the handle num_recv_tokens")
             if recv_topk_idx is not None:
-                raise ValueError("cached expand requires recv_topk_idx=None")
+                raise ValueError("cached permute requires recv_topk_idx=None")
             if num_tokens_per_expert is not None:
-                raise ValueError("cached expand requires num_tokens_per_expert=None")
+                raise ValueError("cached permute requires num_tokens_per_expert=None")
             if expert_alignment is not None and (expert_alignment != handle.expert_alignment):
-                raise ValueError("cached expand expert_alignment must match the handle")
+                raise ValueError("cached permute expert_alignment must match the handle")
             expert_alignment = handle.expert_alignment
             aligned_counts = []
             cached_num_expanded_tokens = handle.num_expanded_tokens
@@ -840,7 +840,7 @@ class Buffer:
                 expert_offsets,
                 actual_expert_counts,
                 recv_to_expanded_idx,
-            ) = self._native.expand(
+            ) = self._native.permute(
                 x_tensor,
                 x_scales,
                 recv_topk_idx,
@@ -856,7 +856,7 @@ class Buffer:
             )
 
         if handle is None:
-            handle = ExpandHandle(
+            handle = PermuteHandle(
                 expert_offsets,
                 actual_expert_counts,
                 recv_to_expanded_idx,
@@ -896,10 +896,10 @@ class Buffer:
             event,
         )
 
-    def aggregate(
+    def unpermute(
         self,
         x: Any,
-        handle: ExpandHandle,
+        handle: PermuteHandle,
         topk_weights: Optional[Any] = None,
         expanded_values: Optional[Any] = None,
         config: Optional[Config] = None,
@@ -907,7 +907,7 @@ class Buffer:
         async_finish: bool = False,
         allocate_on_comm_stream: bool = False,
     ) -> Tuple[Any, Optional[Any], EventOverlap]:
-        """Aggregate rows using all device AIVs unless config explicitly selects cores.
+        """Unpermute rows using all device AIVs unless config explicitly selects cores.
 
         One unweighted contributor is copied bit-for-bit, including signed zero
         and NaN payloads. Multiple contributors retain ordered FP32 reduction.
@@ -917,13 +917,13 @@ class Buffer:
         _validate_operation_flags(async_finish, allocate_on_comm_stream)
         allocation_stream_id = _get_allocation_stream_id(allocate_on_comm_stream)
         _validate_previous_event(previous_event)
-        if not isinstance(handle, ExpandHandle):
-            raise TypeError("handle must be an ExpandHandle")
+        if not isinstance(handle, PermuteHandle):
+            raise TypeError("handle must be an PermuteHandle")
         if int(x.size(0)) != handle.num_expanded_tokens:
-            raise ValueError("aggregate x must match the handle num_expanded_tokens")
+            raise ValueError("unpermute x must match the handle num_expanded_tokens")
         num_aiv = 0 if config is None else _config_to_native_args(config)[0]
         with _use_comm_stream_after_dependency(self._communication_stream, previous_event):
-            aggregated_x, aggregated_values = self._native.aggregate(
+            aggregated_x, aggregated_values = self._native.unpermute(
                 x,
                 topk_weights,
                 expanded_values,
@@ -1147,7 +1147,7 @@ def _config_to_native_args(config: Any) -> Tuple[int, int, int]:
     return int(num_aiv), int(nvl_send), int(nvl_recv)
 
 
-def _validate_expand_counts(counts: List[int], expert_alignment: int) -> List[int]:
+def _validate_permute_counts(counts: List[int], expert_alignment: int) -> List[int]:
     if not isinstance(expert_alignment, int) or isinstance(expert_alignment, bool):
         raise TypeError("expert_alignment must be an integer")
     if expert_alignment <= 0:

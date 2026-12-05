@@ -247,7 +247,7 @@ def _dispatch_reference(
     return result
 
 
-def _expand_reference(
+def _permute_reference(
     recv_x: DispatchX,
     recv_topk_idx: torch.Tensor,
     recv_topk_weights: torch.Tensor,

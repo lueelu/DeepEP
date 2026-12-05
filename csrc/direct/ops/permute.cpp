@@ -1,4 +1,4 @@
-#include "ops/expand.h"
+#include "ops/permute.h"
 
 #include <cstdint>
 #include <limits>
@@ -10,7 +10,7 @@
 
 namespace {
 
-constexpr int64_t kMaxExpandTopk = 128;
+constexpr int64_t kMaxPermuteTopk = 128;
 constexpr int64_t kMaxLocalExperts = 1024;
 
 void CheckNpuContiguous(const torch::Tensor& tensor, const char* name)
@@ -49,13 +49,13 @@ namespace ascend_deepep::ops {
 
 std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor,
            torch::Tensor>
-Expand(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
-       c10::optional<torch::Tensor> topk_weights, std::vector<int64_t> num_tokens_per_expert, int64_t expert_alignment,
-       int64_t cached_num_expanded_tokens, c10::optional<torch::Tensor> cached_expert_offsets,
-       c10::optional<torch::Tensor> cached_actual_expert_counts,
-       c10::optional<torch::Tensor> cached_recv_to_expanded_idx, int64_t num_aiv, uint64_t ffts_addr,
-       c10::optional<int64_t> allocation_stream_id, c10::optional<torch::Tensor> public_expert_prefix,
-       c10::optional<torch::Tensor> public_src_metadata, c10::optional<torch::Tensor> single_source_slots)
+Permute(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
+        c10::optional<torch::Tensor> topk_weights, std::vector<int64_t> num_tokens_per_expert, int64_t expert_alignment,
+        int64_t cached_num_expanded_tokens, c10::optional<torch::Tensor> cached_expert_offsets,
+        c10::optional<torch::Tensor> cached_actual_expert_counts,
+        c10::optional<torch::Tensor> cached_recv_to_expanded_idx, int64_t num_aiv, uint64_t ffts_addr,
+        c10::optional<int64_t> allocation_stream_id, c10::optional<torch::Tensor> public_expert_prefix,
+        c10::optional<torch::Tensor> public_src_metadata, c10::optional<torch::Tensor> single_source_slots)
 {
     StreamAllocator allocator(allocation_stream_id);
     allocator.Record({x, x_scales, topk_idx, topk_weights, cached_expert_offsets, cached_actual_expert_counts,
@@ -76,7 +76,7 @@ Expand(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<tor
     const bool cached_mode = cached_recv_to_expanded_idx.has_value();
     TORCH_CHECK(
         cached_mode == cached_expert_offsets.has_value() && cached_mode == cached_actual_expert_counts.has_value(),
-        "cached expand metadata must be provided together");
+        "cached permute metadata must be provided together");
 
     int64_t num_topk = 0;
     int64_t num_local_experts = 0;
@@ -87,8 +87,8 @@ Expand(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<tor
 
     auto int_options = x.options().dtype(torch::kInt32);
     if (cached_mode) {
-        TORCH_CHECK(!topk_idx.has_value(), "cached expand requires topk_idx=None");
-        TORCH_CHECK(num_tokens_per_expert.empty(), "cached expand does not accept num_tokens_per_expert");
+        TORCH_CHECK(!topk_idx.has_value(), "cached permute requires topk_idx=None");
+        TORCH_CHECK(num_tokens_per_expert.empty(), "cached permute does not accept num_tokens_per_expert");
         expert_offsets = *cached_expert_offsets;
         actual_expert_counts = *cached_actual_expert_counts;
         recv_to_expanded_idx = *cached_recv_to_expanded_idx;
@@ -108,7 +108,7 @@ Expand(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<tor
         num_expanded_tokens = cached_num_expanded_tokens;
         TORCH_CHECK(num_expanded_tokens >= 0, "cached_num_expanded_tokens must be nonnegative");
     } else {
-        TORCH_CHECK(topk_idx.has_value(), "topk_idx is required for expand");
+        TORCH_CHECK(topk_idx.has_value(), "topk_idx is required for permute");
         TORCH_CHECK(cached_num_expanded_tokens == 0, "cached_num_expanded_tokens is only valid in cached mode");
         TORCH_CHECK(topk_idx->dim() == 2 && topk_idx->size(0) == x.size(0),
                     "topk_idx must have shape [num_recv_tokens, num_topk]");
@@ -129,14 +129,14 @@ Expand(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<tor
     }
 
     TORCH_CHECK(num_topk > 0, "num_topk must be positive");
-    TORCH_CHECK(num_topk <= kMaxExpandTopk, "num_topk must not exceed ", kMaxExpandTopk);
+    TORCH_CHECK(num_topk <= kMaxPermuteTopk, "num_topk must not exceed ", kMaxPermuteTopk);
     TORCH_CHECK(num_local_experts <= kMaxLocalExperts, "num_local_experts must not exceed ", kMaxLocalExperts);
     TORCH_CHECK(x.size(0) <= std::numeric_limits<uint32_t>::max() &&
                     x.size(1) <= std::numeric_limits<uint32_t>::max() &&
                     num_topk <= std::numeric_limits<uint32_t>::max() &&
                     num_local_experts <= std::numeric_limits<uint32_t>::max() &&
                     num_expanded_tokens <= std::numeric_limits<uint32_t>::max(),
-                "expand dimensions must fit uint32");
+                "permute dimensions must fit uint32");
 
     if (topk_weights.has_value()) {
         TORCH_CHECK(topk_weights->dim() == 2 && topk_weights->size(0) == x.size(0) && topk_weights->size(1) == num_topk,
@@ -168,9 +168,9 @@ Expand(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<tor
         cached_mode ? recv_to_expanded_idx : allocator.Empty({2 * resolved_num_aiv * num_local_experts}, int_options);
 
     TORCH_CHECK(public_expert_prefix.has_value() == public_src_metadata.has_value(),
-                "both V2 expand metadata outputs are required");
+                "both V2 permute metadata outputs are required");
     if (public_expert_prefix.has_value()) {
-        TORCH_CHECK(!cached_mode, "cached expand reuses public metadata");
+        TORCH_CHECK(!cached_mode, "cached permute reuses public metadata");
         CheckOptionalNpuContiguous(public_expert_prefix, "public_expert_prefix");
         CheckOptionalNpuContiguous(public_src_metadata, "public_src_metadata");
         TORCH_CHECK(public_expert_prefix->scalar_type() == torch::kInt32 && public_expert_prefix->dim() == 1 &&
@@ -182,7 +182,7 @@ Expand(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<tor
     }
     if (single_source_slots.has_value()) {
         CheckNpuContiguous(*single_source_slots, "single_source_slots");
-        TORCH_CHECK(!cached_mode, "cached expand reuses single-source metadata");
+        TORCH_CHECK(!cached_mode, "cached permute reuses single-source metadata");
         TORCH_CHECK(single_source_slots->device() == x.device() &&
                         single_source_slots->scalar_type() == torch::kInt32 && single_source_slots->dim() == 1 &&
                         single_source_slots->size(0) == x.size(0),
@@ -190,7 +190,7 @@ Expand(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<tor
         TORCH_CHECK(num_expanded_tokens <= std::numeric_limits<int32_t>::max(),
                     "single-source expanded row index must fit int32");
     }
-    ascend_deepep::ExpandTilingData tiling{};
+    ascend_deepep::PermuteTilingData tiling{};
     if (single_source_slots.has_value())
         tiling.single_source_slots = reinterpret_cast<uint64_t>(single_source_slots->data_ptr());
     if (public_expert_prefix.has_value()) {
@@ -211,8 +211,8 @@ Expand(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<tor
     tiling.scale_element_bytes = static_cast<uint32_t>(scale_element_bytes);
     tiling.num_scales = static_cast<uint32_t>(num_scales);
 
-    LaunchExpandKernel(x, x_scales, topk_idx, topk_weights, expanded_x, expanded_x_scales, expanded_topk_weights,
-                       expert_offsets, actual_expert_counts, recv_to_expanded_idx, scratch_buffer, tiling, ffts_addr);
+    LaunchPermuteKernel(x, x_scales, topk_idx, topk_weights, expanded_x, expanded_x_scales, expanded_topk_weights,
+                        expert_offsets, actual_expert_counts, recv_to_expanded_idx, scratch_buffer, tiling, ffts_addr);
 
     return {expanded_x,     expanded_x_scales,    expanded_topk_weights,
             expert_offsets, actual_expert_counts, recv_to_expanded_idx};

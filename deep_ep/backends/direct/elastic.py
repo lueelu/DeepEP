@@ -315,9 +315,9 @@ class ElasticBuffer:
 
         self.transport = transport
         # Retained only to reject obsolete private overlap experiments: expanded
-        # combine now always consumes a fully materialized aggregate tensor.
+        # combine now always consumes a fully materialized unpermute tensor.
         self._use_early_single_source_combine = False
-        self._aggregate_pipeline_chunk_tokens = 0
+        self._unpermute_pipeline_chunk_tokens = 0
         _validate_group_consensus(resolved_group, "udma_peers_per_worker", udma_peers_per_worker)
         _validate_group_consensus(resolved_group, "udma_wqes_per_visit", udma_wqes_per_visit)
         native_type = get_native_class("BufferRuntime")
@@ -695,11 +695,11 @@ class ElasticBuffer:
         do_zero_padding: bool = False,
         use_tma_aligned_col_major_sf: bool = False,
         notify_num_sms: Optional[int] = None,
-        expand_num_sms: int = 0,
+        permute_num_sms: int = 0,
     ) -> Tuple[Any, Optional[Any], Optional[Any], EPHandle, EventOverlap]:
         """Dispatch through the intranode kernel, optionally expanding rows.
 
-        num_sms selects communication AIVs. expand_num_sms independently selects
+        num_sms selects communication AIVs. permute_num_sms independently selects
         expansion AIVs; zero uses all available device AIVs. notify_num_sms
         selects fresh notify AIVs/logical channels (default 32 for UDMA
         peer dispatch). None inherits cached channels; zero explicitly follows
@@ -825,11 +825,11 @@ class ElasticBuffer:
                 f"{self.num_bytes}"
             )
         _validate_num_sms(resolved_num_sms, self.num_device_aiv)
-        _validate_nonnegative_int("expand_num_sms", expand_num_sms)
-        expand_sms = expand_num_sms or min(_MAX_NUM_AIV, self.num_device_aiv)
-        _validate_num_sms(expand_sms, self.num_device_aiv, communication=False)
-        if expand_num_sms and not do_expand:
-            raise ValueError("expand_num_sms requires do_expand=True")
+        _validate_nonnegative_int("permute_num_sms", permute_num_sms)
+        permute_sms = permute_num_sms or min(_MAX_NUM_AIV, self.num_device_aiv)
+        _validate_num_sms(permute_sms, self.num_device_aiv, communication=False)
+        if permute_num_sms and not do_expand:
+            raise ValueError("permute_num_sms requires do_expand=True")
         if notify_num_sms is not None:
             _validate_nonnegative_int("notify_num_sms", notify_num_sms)
         handle_channels = getattr(handle, "num_channels", handle.num_sms) if cached_mode else resolved_num_sms
@@ -848,7 +848,7 @@ class ElasticBuffer:
                 raise ValueError("independent notify cores require UDMA peer dispatch")
             if getattr(load_native_module(), "dispatch_notify_cores_version", 0) != 1:
                 raise RuntimeError("rebuild Host/kernel libraries for independent notify cores")
-        if do_expand and (self._use_early_single_source_combine or self._aggregate_pipeline_chunk_tokens):
+        if do_expand and (self._use_early_single_source_combine or self._unpermute_pipeline_chunk_tokens):
             raise ValueError("expanded dispatch/combine requires contiguous serial aggregation")
         notify_args = (resolved_notify_sms,) if split_notify else ()
         policy = (
@@ -1034,7 +1034,7 @@ class ElasticBuffer:
                     *notify_args,
                 )
             else:
-                # Expand writes the final expert prefix before this API returns.
+                # Permute writes the final expert prefix before this API returns.
                 result, public_handle = self._native.intranode_dispatch_with_handle(
                     *dispatch_args, do_expand, policy.native_plan() if policy else [], *notify_args
                 )
@@ -1065,14 +1065,14 @@ class ElasticBuffer:
                 previous_event_before_epilogue.current_stream_wait()
             if do_expand:
                 if cached_mode:
-                    offsets, actual_counts, mapping, aligned_counts = handle._expand_layout
-                    expand_topk_idx = None
+                    offsets, actual_counts, mapping, aligned_counts = handle._permute_layout
+                    permute_topk_idx = None
                 else:
                     if not num_recv_tokens_per_expert_list:
                         raise RuntimeError("expanded dispatch requires per-expert counts")
                     aligned_counts = list(num_recv_tokens_per_expert_list)
                     offsets = actual_counts = mapping = None
-                    expand_topk_idx = recv_topk_idx
+                    permute_topk_idx = recv_topk_idx
                 (
                     recv_x,
                     recv_x_scales,
@@ -1080,10 +1080,10 @@ class ElasticBuffer:
                     offsets,
                     actual_counts,
                     mapping,
-                ) = self._native.expand(
+                ) = self._native.permute(
                     recv_x,
                     recv_x_scales,
-                    expand_topk_idx,
+                    permute_topk_idx,
                     recv_topk_weights,
                     [] if cached_mode else aligned_counts,
                     resolved_alignment,
@@ -1091,7 +1091,7 @@ class ElasticBuffer:
                     offsets,
                     actual_counts,
                     mapping,
-                    expand_sms,
+                    permute_sms,
                     allocation_stream_id,
                     None if cached_mode else public_handle[1],
                     None if cached_mode else public_handle[3],
@@ -1099,10 +1099,10 @@ class ElasticBuffer:
                 )
                 recv_topk_idx = None
                 num_expanded_tokens = int(recv_x.size(0))
-                expand_layout = (offsets, actual_counts, mapping, aligned_counts)
+                permute_layout = (offsets, actual_counts, mapping, aligned_counts)
             else:
                 num_expanded_tokens = 0
-                expand_layout = None
+                permute_layout = None
             if cached_mode:
                 # The routing indices came from the handle, not this call.
                 recv_topk_idx = None
@@ -1134,7 +1134,7 @@ class ElasticBuffer:
             handle._dispatch_layout = dispatch_layout
             handle.num_channels = resolved_notify_sms
             handle._dispatch_plan = dispatch_plan
-            handle._expand_layout = expand_layout
+            handle._permute_layout = permute_layout
 
         # Only returned data is registered on the caller/consumer stream.
         # Handle metadata remains owned and protected for communication-stream use.
@@ -1194,7 +1194,7 @@ class ElasticBuffer:
         *,
         combine_num_sms: int = 0,
         reduce_num_sms: int = 0,
-        aggregate_num_sms: int = 0,
+        unpermute_num_sms: int = 0,
     ) -> Tuple[Any, Optional[Any], EventOverlap]:
         """Combine intranode rows, aggregating expanded rows first.
 
@@ -1203,10 +1203,10 @@ class ElasticBuffer:
         communication stream after communication and before final reduction.
         combine_num_sms/reduce_num_sms independently select UDMA communication
         and final reduction AIVs. Zero inherits num_sms (or the handle when it
-        is also zero). aggregate_num_sms independently selects ordinary
+        is also zero). unpermute_num_sms independently selects ordinary
         pre-combine aggregation AIVs; zero uses all available device AIVs.
-        Early-single/pipeline modes retain their existing coupled core counts
-        and reject explicit aggregate_num_sms overrides.
+        Private early-single/pipeline modes are rejected: unpermute always
+        materializes contiguous rows before combine.
         """
 
         self._ensure_alive()
@@ -1230,12 +1230,12 @@ class ElasticBuffer:
         reduce_sms = reduce_num_sms or resolved_num_sms
         _validate_num_sms(comm_sms, self.num_device_aiv)
         _validate_num_sms(reduce_sms, self.num_device_aiv, communication=False)
-        _validate_nonnegative_int("aggregate_num_sms", aggregate_num_sms)
-        aggregate_sms = aggregate_num_sms or min(_MAX_NUM_AIV, self.num_device_aiv)
-        _validate_num_sms(aggregate_sms, self.num_device_aiv, communication=False)
-        if aggregate_num_sms and not handle.do_expand:
-            raise ValueError("aggregate_num_sms requires an expanded handle")
-        if handle.do_expand and (self._use_early_single_source_combine or self._aggregate_pipeline_chunk_tokens):
+        _validate_nonnegative_int("unpermute_num_sms", unpermute_num_sms)
+        unpermute_sms = unpermute_num_sms or min(_MAX_NUM_AIV, self.num_device_aiv)
+        _validate_num_sms(unpermute_sms, self.num_device_aiv, communication=False)
+        if unpermute_num_sms and not handle.do_expand:
+            raise ValueError("unpermute_num_sms requires an expanded handle")
+        if handle.do_expand and (self._use_early_single_source_combine or self._unpermute_pipeline_chunk_tokens):
             raise ValueError("expanded dispatch/combine requires contiguous serial aggregation")
         if self.transport != "udma" and (comm_sms != handle.num_sms or reduce_sms != handle.num_sms):
             raise ValueError("independent combine/reduce core counts require UDMA")
@@ -1245,7 +1245,7 @@ class ElasticBuffer:
                 int(x.size(1)) * x.element_size(),
                 "weighted" if topk_weights is not None else "combine",
                 bf16=str(x.dtype) == "torch.bfloat16",
-                # Serial aggregate completes on this stream before communication.
+                # Serial unpermute completes on this stream before communication.
                 expanded=False,
             )
             if self._udma_auto_policy is not None
@@ -1270,15 +1270,15 @@ class ElasticBuffer:
         with _use_stream_after_event(self._communication_stream, dependency):
             combine_x, combine_topk_weights = x, topk_weights
             if handle.do_expand:
-                _, _, recv_to_expanded_idx, _ = handle._expand_layout
+                _, _, recv_to_expanded_idx, _ = handle._permute_layout
                 # Preserve combine's separate weight output. Passing these as
-                # aggregate's route weights would multiply them into x.
-                combine_x, combine_topk_weights = self._native.aggregate(
+                # unpermute's route weights would multiply them into x.
+                combine_x, combine_topk_weights = self._native.unpermute(
                     x,
                     None,
                     topk_weights,
                     recv_to_expanded_idx,
-                    aggregate_sms,
+                    unpermute_sms,
                     allocation_stream_id,
                     None,
                     None,

@@ -134,7 +134,7 @@ void LaunchCombineKernel(torch::Tensor x, const c10::optional<torch::Tensor>& to
     } else if (phase == CombinePhase::Reduction) {
         combine_kernel_do = use_udma ? &direct_combine_udma_reduce_kernel_do : &direct_combine_reduce_kernel_do;
     } else if (phase == CombinePhase::Pipeline) {
-        TORCH_CHECK(use_udma, "aggregate pipeline requires UDMA");
+        TORCH_CHECK(use_udma, "unpermute pipeline requires UDMA");
         combine_kernel_do = &direct_combine_udma_pipeline_kernel_do;
     } else if (phase == CombinePhase::EarlySingles) {
         TORCH_CHECK(use_udma, "early single-source combine requires UDMA");
@@ -156,32 +156,33 @@ void LaunchCombineKernel(torch::Tensor x, const c10::optional<torch::Tensor>& to
     launch(combine_kernel_do);
 }
 
-void LaunchExpandKernel(torch::Tensor x, const c10::optional<torch::Tensor>& x_scales,
-                        const c10::optional<torch::Tensor>& topk_idx, const c10::optional<torch::Tensor>& topk_weights,
-                        torch::Tensor expanded_x, const c10::optional<torch::Tensor>& expanded_x_scales,
-                        const c10::optional<torch::Tensor>& expanded_topk_weights, torch::Tensor expert_offsets,
-                        torch::Tensor actual_expert_counts, torch::Tensor recv_to_expanded_idx,
-                        torch::Tensor scratch_buffer, const ascend_deepep::ExpandTilingData& tiling, uint64_t ffts_addr)
+void LaunchPermuteKernel(torch::Tensor x, const c10::optional<torch::Tensor>& x_scales,
+                         const c10::optional<torch::Tensor>& topk_idx, const c10::optional<torch::Tensor>& topk_weights,
+                         torch::Tensor expanded_x, const c10::optional<torch::Tensor>& expanded_x_scales,
+                         const c10::optional<torch::Tensor>& expanded_topk_weights, torch::Tensor expert_offsets,
+                         torch::Tensor actual_expert_counts, torch::Tensor recv_to_expanded_idx,
+                         torch::Tensor scratch_buffer, const ascend_deepep::PermuteTilingData& tiling,
+                         uint64_t ffts_addr)
 {
     aclrtStream stream = GetCurrentAclStream();
-    expand_kernel_do(tiling.block_dim, stream, BytePtr(x.data_ptr()), OptionalTensorPtr(x_scales),
-                     OptionalTensorPtr(topk_idx), OptionalTensorPtr(topk_weights), BytePtr(expanded_x.data_ptr()),
-                     OptionalTensorPtr(expanded_x_scales), OptionalTensorPtr(expanded_topk_weights),
-                     BytePtr(expert_offsets.data_ptr()), BytePtr(actual_expert_counts.data_ptr()),
-                     BytePtr(recv_to_expanded_idx.data_ptr()), BytePtr(scratch_buffer.data_ptr()),
-                     reinterpret_cast<uint8_t*>(const_cast<ascend_deepep::ExpandTilingData*>(&tiling)), ffts_addr);
+    permute_kernel_do(tiling.block_dim, stream, BytePtr(x.data_ptr()), OptionalTensorPtr(x_scales),
+                      OptionalTensorPtr(topk_idx), OptionalTensorPtr(topk_weights), BytePtr(expanded_x.data_ptr()),
+                      OptionalTensorPtr(expanded_x_scales), OptionalTensorPtr(expanded_topk_weights),
+                      BytePtr(expert_offsets.data_ptr()), BytePtr(actual_expert_counts.data_ptr()),
+                      BytePtr(recv_to_expanded_idx.data_ptr()), BytePtr(scratch_buffer.data_ptr()),
+                      reinterpret_cast<uint8_t*>(const_cast<ascend_deepep::PermuteTilingData*>(&tiling)), ffts_addr);
 }
 
-void LaunchAggregateKernel(torch::Tensor x, const c10::optional<torch::Tensor>& topk_weights,
+void LaunchUnpermuteKernel(torch::Tensor x, const c10::optional<torch::Tensor>& topk_weights,
                            const c10::optional<torch::Tensor>& expanded_values, torch::Tensor recv_to_expanded_idx,
-                           torch::Tensor aggregated_x, const c10::optional<torch::Tensor>& aggregated_values,
-                           const ascend_deepep::AggregateTilingData& tiling, uint64_t ffts_addr)
+                           torch::Tensor unpermuted_x, const c10::optional<torch::Tensor>& unpermuted_values,
+                           const ascend_deepep::UnpermuteTilingData& tiling, uint64_t ffts_addr)
 {
     aclrtStream stream = GetCurrentAclStream();
-    aggregate_kernel_do(tiling.block_dim, stream, BytePtr(x.data_ptr()), OptionalTensorPtr(topk_weights),
+    unpermute_kernel_do(tiling.block_dim, stream, BytePtr(x.data_ptr()), OptionalTensorPtr(topk_weights),
                         OptionalTensorPtr(expanded_values), BytePtr(recv_to_expanded_idx.data_ptr()),
-                        BytePtr(aggregated_x.data_ptr()), OptionalTensorPtr(aggregated_values),
-                        reinterpret_cast<uint8_t*>(const_cast<ascend_deepep::AggregateTilingData*>(&tiling)),
+                        BytePtr(unpermuted_x.data_ptr()), OptionalTensorPtr(unpermuted_values),
+                        reinterpret_cast<uint8_t*>(const_cast<ascend_deepep::UnpermuteTilingData*>(&tiling)),
                         ffts_addr);
 }
 

@@ -1,7 +1,7 @@
-"""Device regression: python check_aggregate_fastpaths.py --device 0.
+"""Device regression: python check_token_layout.py --device 0.
 
-No Buffer, process group or SHMEM initialization. Checks aggregate against an
-independent ordered CPU reference and fresh/cached expand across NPU streams.
+No Buffer, process group or SHMEM initialization. Checks unpermute against an
+independent ordered CPU reference and fresh/cached permute across NPU streams.
 """
 
 import argparse
@@ -10,7 +10,7 @@ import os
 import torch
 import torch_npu  # noqa: F401
 
-from deep_ep import aggregate, expand
+from deep_ep import unpermute, permute
 
 
 def reference(x, mapping, weights):
@@ -62,7 +62,7 @@ def check(hidden, dtype, repeats):
             weights_npu = weights.npu() if weighted else None
             values_npu = values.npu()
             for _ in range(repeats):
-                actual, returned = aggregate(
+                actual, returned = unpermute(
                     source_npu,
                     mapping_npu,
                     topk_weights=weights_npu,
@@ -79,7 +79,7 @@ def check(hidden, dtype, repeats):
     # Empty partitions must drain only initialized events, with no source reads.
     for count in (0, 1):
         empty_map = torch.full((count, 4), -1, dtype=torch.int32).npu()
-        out, returned = aggregate(
+        out, returned = unpermute(
             x[:0].npu(),
             empty_map,
             num_sms=8,
@@ -87,20 +87,20 @@ def check(hidden, dtype, repeats):
         assert returned is None
         assert torch.equal(out.cpu(), torch.zeros((count, hidden), dtype=dtype))
 
-    # The same expert-major mapping must remain valid when cached expand uses
+    # The same expert-major mapping must remain valid when cached permute uses
     # a different core count. Check output against a CPU stable expert grouping.
     rows = x[:3].npu()
     routes = torch.tensor([[0, 1], [1, -1], [0, -1]], dtype=torch.int64)
     expected = x[[0, 2, 0, 1]]
     for cores in (0, 8):
-        expanded, _, h = expand(
+        expanded, _, h = permute(
             rows,
             topk_idx=routes.npu(),
             num_tokens_per_expert=[2, 2],
             num_sms=cores,
         )
         torch.testing.assert_close(expanded.cpu(), expected, rtol=0, atol=0)
-        cached, _, same_handle = expand(
+        cached, _, same_handle = permute(
             rows,
             handle=h,
             num_sms=8 if cores == 0 else 0,
@@ -125,15 +125,15 @@ def check_cross_stream():
             ready.record()
         with torch.npu.stream(local):
             ready.wait()
-            expanded, expanded_weights, handle = expand(source, routing, [2, 2], topk_weights=route_weights)
+            expanded, expanded_weights, handle = permute(source, routing, [2, 2], topk_weights=route_weights)
             # Record a reusable mapping on the consuming stream through the
-            # aggregate entry below; callers provide ordering, not SHMEM state.
+            # unpermute entry below; callers provide ordering, not SHMEM state.
             done = torch.npu.Event()
             done.record()
         del source, routing, route_weights
         with torch.npu.stream(consumer):
             done.wait()
-            result, result_weights = aggregate(expanded, handle=handle, expanded_values=expanded_weights, num_sms=8)
+            result, result_weights = unpermute(expanded, handle=handle, expanded_values=expanded_weights, num_sms=8)
             # Drop producer-owned inputs before completion to exercise allocator
             # stream registration, including the layout tensors.
             del expanded, expanded_weights, handle

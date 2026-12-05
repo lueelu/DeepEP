@@ -177,6 +177,10 @@ def test_shared_kernel_names_accept_archived_profiles():
             "v1_combine_udma_comm_kernel",
             "direct_combine_udma_reduce_kernel",
             "cached_notify_combine_kernel",
+            "expand_kernel",
+            "aggregate_kernel",
+            "permute_kernel",
+            "unpermute_kernel",
         )
     ]
     assert [r["Name"] for r in normalize_kernel_rows(rows)] == [
@@ -184,17 +188,62 @@ def test_shared_kernel_names_accept_archived_profiles():
         "direct_combine_udma_comm_kernel",
         "direct_combine_udma_reduce_kernel",
         "cached_notify_combine_kernel",
+        "permute_kernel",
+        "unpermute_kernel",
+        "permute_kernel",
+        "unpermute_kernel",
     ]
     assert rows[0]["Name"] == "v1_dispatch_udma_kernel"
+    assert rows[4]["Name"] == "expand_kernel"
+    assert rows[5]["Name"] == "aggregate_kernel"
+
+
+@pytest.mark.parametrize("stage", ["permute", "unpermute"])
+@pytest.mark.parametrize("archived", [False, True])
+def test_local_profile_stage_uses_independent_device_cores(tmp_path, stage, archived):
+    from benchmarks.clos.stage_metrics import parse_profile
+
+    local = stage + "_kernel"
+    names = (
+        ["cached_notify_dispatch_kernel", "direct_dispatch_udma_kernel", local]
+        if stage == "permute"
+        else [
+            local,
+            "cached_notify_combine_kernel",
+            "direct_combine_udma_comm_kernel",
+            "direct_combine_udma_reduce_kernel",
+        ]
+    )
+    fields = ["Name", "Start Time(us)", "Duration(us)", "Device_id", "Step Id", "Block Num"]
+    with (tmp_path / "kernel_details.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        for i, name in enumerate(names):
+            cores = 48 if name == local else 8
+            if archived and name == local:
+                name = "expand_kernel" if stage == "permute" else "aggregate_kernel"
+            writer.writerow(dict(zip(fields, (name, i * 10, 3, 0, 1, cores))))
+    (tmp_path / "trace_view.json").write_text("{}")
+    (tmp_path / "profiler_info_0.json").write_text("{}")
+    op = "cached-dispatch" if stage == "permute" else "combine_unweighted"
+    with pytest.raises(ValueError, match="permute/unpermute AIV count"):
+        parse_profile(tmp_path, op, True, 1, 0, 8)
+    result = parse_profile(tmp_path, op, True, 1, 0, 8, **{stage + "_aiv": 48})
+    assert result["samples"][0][stage + "_us"] == "3"
+    assert result["samples"][0]["comm_us"] == "3"
+    assert result["kernel_sequence"] == names
 
 
 @pytest.mark.parametrize("expanded", [False, True])
 @pytest.mark.parametrize("api", ["v1", "v2"])
-def test_clos_combine_notify_is_separate_and_complete(tmp_path, expanded, api):
+@pytest.mark.parametrize("archived", [False, True])
+def test_clos_combine_notify_is_separate_and_complete(tmp_path, expanded, api, archived):
     from benchmarks.clos.stage_metrics import parse_profile
 
     columns = ["Name", "Start Time(us)", "Duration(us)", "Device_id", "Step Id", "Block Num"]
-    names = (["aggregate_kernel"] if expanded else []) + ["cached_notify_combine_kernel"]
+    names = (["unpermute_kernel"] if expanded else []) + ["cached_notify_combine_kernel"]
+    if archived:
+        names = ["aggregate_kernel" if name == "unpermute_kernel" else name for name in names]
     names += (
         ["direct_combine_udma_kernel"]
         if api == "v1"

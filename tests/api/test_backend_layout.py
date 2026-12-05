@@ -68,7 +68,7 @@ for name in ("buffer", "elastic", "config", "_native", "event", "resources", "dt
     importlib.import_module("deep_ep.backends.direct." + name)
 assert issubclass(_clos_adapter.Buffer, clos.Buffer)
 assert issubclass(_clos_adapter.ElasticBuffer, clos.ElasticBuffer)
-assert deep_ep.ExpandHandle is clos.ExpandHandle
+assert deep_ep.PermuteHandle is clos.PermuteHandle
 assert deep_ep.Config(num_sms=32).num_sms == 32
 assert isinstance(object.__new__(clos.EPHandle), deep_ep.EPHandle)
 assert not any(n == "ascend_deepep" or n.startswith("ascend_deepep.") for n in sys.modules)

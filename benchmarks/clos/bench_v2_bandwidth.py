@@ -440,6 +440,11 @@ def worker(args):
             transport="udma",
             use_1g_huge_pages=args.huge_pages,
         )
+        # Local operators default to the supported device core count, not the
+        # communication core count. Save it for both live and archived parsing.
+        from deep_ep.backends.direct.config import _MAX_NUM_AIV
+
+        args.permute_aiv = args.unpermute_aiv = min(buffer.num_device_aiv, _MAX_NUM_AIV)
         args.effective_udma_config = effective_udma_config(
             buffer,
             num_aiv=args.num_aiv,
@@ -500,14 +505,14 @@ def worker(args):
             recv, recv_idx, recv_weights, handle, _ = result
             ref = golden._dispatch_reference(rank, args, delta=delta)
             if expanded:
-                exp = golden._expand_reference(
+                exp = golden._permute_reference(
                     ref["recv_x"], ref["recv_topk_idx"], ref["recv_topk_weights"], ref["expert_counts"]
                 )
                 expected = exp["expanded_x"]
                 expected_weights = exp["expanded_topk_weights"]
                 if recv_idx is not None:
                     raise AssertionError("expanded output unexpectedly has rank topk indices")
-                offsets, actual, mapping, aligned = handle._expand_layout
+                offsets, actual, mapping, aligned = handle._permute_layout
                 for name, value, wanted in [
                     ("offsets", offsets, exp["expert_offsets"]),
                     ("expert counts", actual, exp["actual_expert_counts"]),
@@ -573,7 +578,7 @@ def worker(args):
                 async_with_compute_stream=True,
             )
 
-        # Reproduce BF16 rounding at the expert aggregate boundary before rank reduction.
+        # Reproduce BF16 rounding at the expert unpermute boundary before rank reduction.
         source = golden._dequantize_x(golden._make_dispatch_x(rank, args), torch.bfloat16)
         for weighted in (False, True):
             result = wait(combine(weighted))
@@ -664,6 +669,8 @@ def worker(args):
                 require_combine_notify=True,
                 all_rank_sync_each_iteration=True,
                 notify_aiv=args.notify_aiv,
+                permute_aiv=args.permute_aiv,
+                unpermute_aiv=args.unpermute_aiv,
             )
             # Independent caller-stream samples; do not subtract from profiler kernel times.
             profile["sampling"]["host_sync_each_iteration"] = True
@@ -903,6 +910,8 @@ def report(root):
                     sample_markers=config.get("profile_sample_markers", False),
                     require_combine_notify=config.get("combine_notify", False),
                     notify_aiv=config.get("notify_aiv", 0),
+                    permute_aiv=config.get("permute_aiv", 0),
+                    unpermute_aiv=config.get("unpermute_aiv", 0),
                     all_rank_sync_each_iteration=config.get("all_rank_sync_each_iteration", False),
                 )
                 import_size = plan["topk_idx_bytes"]
@@ -1011,8 +1020,8 @@ def report(root):
     columns = [
         "comm_us",
         "notify_us",
-        "expand_us",
-        "aggregate_us",
+        "permute_us",
+        "unpermute_us",
         "reduce_us",
         "official_logical_GBps",
         "remote_payload_GBps",
@@ -1041,13 +1050,13 @@ def print_auto_summary(rows, ep_size, policies):
     )
     for case, policy in policies.items():
         print("AUTO_POLICY", case, json.dumps(policy, sort_keys=True))
-    print("case / operator / GBps_per_rank / comm_us / notify_us / reduce_us / layout_us / aggregate_us / expand_us")
+    print("case / operator / GBps_per_rank / comm_us / notify_us / reduce_us / layout_us / unpermute_us / permute_us")
     for row in rows:
         if row["rank"] != "all":
             continue
         bw = row["official_logical_GBps"]
         values = [None if bw is None else bw / ep_size] + [
-            row[k] for k in ("comm_us", "notify_us", "reduce_us", "layout_us", "aggregate_us", "expand_us")
+            row[k] for k in ("comm_us", "notify_us", "reduce_us", "layout_us", "unpermute_us", "permute_us")
         ]
         print(
             f"{row['case']} / {row['op']} / "

@@ -12,55 +12,55 @@ using namespace AscendC;
 
 namespace {
 
-constexpr uint32_t kExpandUbBytes = static_cast<uint32_t>(ascend_deepep::platform::kKernelUbBytes);
-constexpr uint32_t kExpandAlignmentBytes = 32;
-constexpr uint32_t kExpandMaxDataCopyBytes = 65504;
-constexpr uint32_t kExpandMaxLocalExperts = 1024;
-constexpr uint32_t kExpandMaxTopk = 128;
-constexpr uint32_t kExpandWeightScatterThreads = 128;
+constexpr uint32_t kPermuteUbBytes = static_cast<uint32_t>(ascend_deepep::platform::kKernelUbBytes);
+constexpr uint32_t kPermuteAlignmentBytes = 32;
+constexpr uint32_t kPermuteMaxDataCopyBytes = 65504;
+constexpr uint32_t kPermuteMaxLocalExperts = 1024;
+constexpr uint32_t kPermuteMaxTopk = 128;
+constexpr uint32_t kPermuteWeightScatterThreads = 128;
 
-constexpr uint32_t ExpandAlignUp32(uint32_t value)
+constexpr uint32_t PermuteAlignUp32(uint32_t value)
 {
-    return (value + kExpandAlignmentBytes - 1U) / kExpandAlignmentBytes * kExpandAlignmentBytes;
+    return (value + kPermuteAlignmentBytes - 1U) / kPermuteAlignmentBytes * kPermuteAlignmentBytes;
 }
 
-constexpr uint32_t kExpandCountOffset = 0;
-constexpr uint32_t kExpandCountBytes = kExpandMaxLocalExperts * sizeof(int32_t);
-constexpr uint32_t kExpandTailOffset = ExpandAlignUp32(kExpandCountOffset + kExpandCountBytes);
-constexpr uint32_t kExpandTailBytes = kExpandCountBytes;
-constexpr uint32_t kExpandTemporaryOffset = ExpandAlignUp32(kExpandTailOffset + kExpandTailBytes);
-constexpr uint32_t kExpandTemporaryBytes = kExpandCountBytes;
-constexpr uint32_t kExpandExpertOffsetsOffset = ExpandAlignUp32(kExpandTemporaryOffset + kExpandTemporaryBytes);
-constexpr uint32_t kExpandExpertOffsetsBytes = ExpandAlignUp32((kExpandMaxLocalExperts + 1U) * sizeof(int32_t));
-constexpr uint32_t kExpandTopkOffset = ExpandAlignUp32(kExpandExpertOffsetsOffset + kExpandExpertOffsetsBytes);
-constexpr uint32_t kExpandTopkBytes = ExpandAlignUp32(kExpandMaxTopk * sizeof(ascend_deepep::topk_idx_t));
-constexpr uint32_t kExpandMappingOffset = ExpandAlignUp32(kExpandTopkOffset + kExpandTopkBytes);
-constexpr uint32_t kExpandMappingBytes = ExpandAlignUp32(kExpandMaxTopk * sizeof(int32_t));
-constexpr uint32_t kExpandWeightOffset = ExpandAlignUp32(kExpandMappingOffset + kExpandMappingBytes);
-constexpr uint32_t kExpandWeightBytes = ExpandAlignUp32(kExpandMaxTopk * sizeof(float));
-constexpr uint32_t kExpandStageOffset = ExpandAlignUp32(kExpandWeightOffset + kExpandWeightBytes);
-constexpr uint32_t kExpandStageBufferBytes =
-    (kExpandUbBytes - kExpandStageOffset) / 2U / kExpandAlignmentBytes * kExpandAlignmentBytes;
-constexpr uint32_t kExpandNormalTopkTileBytes = kExpandCountBytes;
-constexpr uint32_t kExpandNormalMappingTileOffset = kExpandTemporaryOffset;
-constexpr uint32_t kExpandNormalMappingTileBytes = kExpandStageOffset - kExpandNormalMappingTileOffset;
+constexpr uint32_t kPermuteCountOffset = 0;
+constexpr uint32_t kPermuteCountBytes = kPermuteMaxLocalExperts * sizeof(int32_t);
+constexpr uint32_t kPermuteTailOffset = PermuteAlignUp32(kPermuteCountOffset + kPermuteCountBytes);
+constexpr uint32_t kPermuteTailBytes = kPermuteCountBytes;
+constexpr uint32_t kPermuteTemporaryOffset = PermuteAlignUp32(kPermuteTailOffset + kPermuteTailBytes);
+constexpr uint32_t kPermuteTemporaryBytes = kPermuteCountBytes;
+constexpr uint32_t kPermuteExpertOffsetsOffset = PermuteAlignUp32(kPermuteTemporaryOffset + kPermuteTemporaryBytes);
+constexpr uint32_t kPermuteExpertOffsetsBytes = PermuteAlignUp32((kPermuteMaxLocalExperts + 1U) * sizeof(int32_t));
+constexpr uint32_t kPermuteTopkOffset = PermuteAlignUp32(kPermuteExpertOffsetsOffset + kPermuteExpertOffsetsBytes);
+constexpr uint32_t kPermuteTopkBytes = PermuteAlignUp32(kPermuteMaxTopk * sizeof(ascend_deepep::topk_idx_t));
+constexpr uint32_t kPermuteMappingOffset = PermuteAlignUp32(kPermuteTopkOffset + kPermuteTopkBytes);
+constexpr uint32_t kPermuteMappingBytes = PermuteAlignUp32(kPermuteMaxTopk * sizeof(int32_t));
+constexpr uint32_t kPermuteWeightOffset = PermuteAlignUp32(kPermuteMappingOffset + kPermuteMappingBytes);
+constexpr uint32_t kPermuteWeightBytes = PermuteAlignUp32(kPermuteMaxTopk * sizeof(float));
+constexpr uint32_t kPermuteStageOffset = PermuteAlignUp32(kPermuteWeightOffset + kPermuteWeightBytes);
+constexpr uint32_t kPermuteStageBufferBytes =
+    (kPermuteUbBytes - kPermuteStageOffset) / 2U / kPermuteAlignmentBytes * kPermuteAlignmentBytes;
+constexpr uint32_t kPermuteNormalTopkTileBytes = kPermuteCountBytes;
+constexpr uint32_t kPermuteNormalMappingTileOffset = kPermuteTemporaryOffset;
+constexpr uint32_t kPermuteNormalMappingTileBytes = kPermuteStageOffset - kPermuteNormalMappingTileOffset;
 
-static_assert(kExpandStageBufferBytes > 0);
-static_assert(kExpandStageOffset + 2U * kExpandStageBufferBytes <= kExpandUbBytes);
-static_assert(2U * kExpandStageBufferBytes >= kExpandTopkBytes);
-static_assert(kExpandMaxDataCopyBytes >= kExpandTopkBytes);
-static_assert(kExpandStageOffset >= kExpandMappingBytes);
-static_assert(kExpandNormalTopkTileBytes >= kExpandTopkBytes);
-static_assert(kExpandNormalMappingTileBytes >= kExpandMappingBytes);
+static_assert(kPermuteStageBufferBytes > 0);
+static_assert(kPermuteStageOffset + 2U * kPermuteStageBufferBytes <= kPermuteUbBytes);
+static_assert(2U * kPermuteStageBufferBytes >= kPermuteTopkBytes);
+static_assert(kPermuteMaxDataCopyBytes >= kPermuteTopkBytes);
+static_assert(kPermuteStageOffset >= kPermuteMappingBytes);
+static_assert(kPermuteNormalTopkTileBytes >= kPermuteTopkBytes);
+static_assert(kPermuteNormalMappingTileBytes >= kPermuteMappingBytes);
 
-__aicore__ inline int32_t ExpandMin(int32_t lhs, int32_t rhs)
+__aicore__ inline int32_t PermuteMin(int32_t lhs, int32_t rhs)
 {
     return lhs < rhs ? lhs : rhs;
 }
 
 // Mapping slots are globally unique. Scatter all route weights once per AIV
 // instead of issuing one 4-byte MTE3 transfer for every valid route.
-__simt_vf__ __launch_bounds__(kExpandWeightScatterThreads) inline void ExpandWeightScatterSimtVf(
+__simt_vf__ __launch_bounds__(kPermuteWeightScatterThreads) inline void PermuteWeightScatterSimtVf(
     __gm__ float* topk_weights, __gm__ int32_t* recv_to_expanded_idx, __gm__ float* expanded_topk_weights,
     int32_t token_begin, int32_t token_end, int32_t num_topk)
 {
@@ -68,7 +68,7 @@ __simt_vf__ __launch_bounds__(kExpandWeightScatterThreads) inline void ExpandWei
     const int64_t route_end = static_cast<int64_t>(token_end) * num_topk;
     const int64_t thread_index = static_cast<int64_t>(threadIdx.x);
     for (int64_t route = route_begin + thread_index; route < route_end;
-         route += static_cast<int64_t>(kExpandWeightScatterThreads)) {
+         route += static_cast<int64_t>(kPermuteWeightScatterThreads)) {
         const int32_t expanded_slot = recv_to_expanded_idx[route];
         if (expanded_slot >= 0) {
             expanded_topk_weights[expanded_slot] = topk_weights[route];
@@ -79,7 +79,7 @@ __simt_vf__ __launch_bounds__(kExpandWeightScatterThreads) inline void ExpandWei
 
 // One thread owns an expert column. Core order is unchanged, so the resulting
 // expert-major slots retain the original deterministic token/route order.
-__simt_vf__ __launch_bounds__(128) inline void ExpandCountTotalsSimtVf(
+__simt_vf__ __launch_bounds__(128) inline void PermuteCountTotalsSimtVf(
     __ubuf__ int32_t* counts, __ubuf__ int32_t* totals, int32_t cores, int32_t expert_begin, int32_t experts,
     int32_t stride)
 {
@@ -92,7 +92,7 @@ __simt_vf__ __launch_bounds__(128) inline void ExpandCountTotalsSimtVf(
     }
 }
 
-__simt_vf__ __launch_bounds__(128) inline void ExpandCoreOffsetsSimtVf(
+__simt_vf__ __launch_bounds__(128) inline void PermuteCoreOffsetsSimtVf(
     __ubuf__ int32_t* counts, __ubuf__ int32_t* starts, __ubuf__ int32_t* offsets, int32_t cores, int32_t expert_begin,
     int32_t experts, int32_t stride)
 {
@@ -107,10 +107,10 @@ __simt_vf__ __launch_bounds__(128) inline void ExpandCoreOffsetsSimtVf(
 
 } // namespace
 
-extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void expand_kernel(
+extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void permute_kernel(
     GM_ADDR x, GM_ADDR x_scales, GM_ADDR topk_idx, GM_ADDR topk_weights, GM_ADDR expanded_x, GM_ADDR expanded_x_scales,
     GM_ADDR expanded_topk_weights, GM_ADDR expert_offsets, GM_ADDR actual_expert_counts, GM_ADDR recv_to_expanded_idx,
-    GM_ADDR scratch_buffer, ascend_deepep::ExpandTilingData tiling, uint64_t ffts_addr)
+    GM_ADDR scratch_buffer, ascend_deepep::PermuteTilingData tiling, uint64_t ffts_addr)
 {
     util_set_ffts_config(ffts_addr);
     if ASCEND_IS_AIC {
@@ -126,21 +126,21 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     const int32_t token_grain = tiling.v2_src_metadata ? 8 : 1;
     const int32_t tokens_per_core =
         ((num_recv_tokens + token_grain * core_num - 1) / (token_grain * core_num)) * token_grain;
-    const int32_t token_begin = ExpandMin(core_idx * tokens_per_core, num_recv_tokens);
-    const int32_t token_end = ExpandMin(token_begin + tokens_per_core, num_recv_tokens);
+    const int32_t token_begin = PermuteMin(core_idx * tokens_per_core, num_recv_tokens);
+    const int32_t token_end = PermuteMin(token_begin + tokens_per_core, num_recv_tokens);
 
     ascend_deepep::UbWorkspace resource;
-    AscendC::LocalTensor<int32_t> count_ub = resource.template GetBufferByByte<int32_t>(kExpandCountOffset);
-    AscendC::LocalTensor<int32_t> tail_ub = resource.template GetBufferByByte<int32_t>(kExpandTailOffset);
+    AscendC::LocalTensor<int32_t> count_ub = resource.template GetBufferByByte<int32_t>(kPermuteCountOffset);
+    AscendC::LocalTensor<int32_t> tail_ub = resource.template GetBufferByByte<int32_t>(kPermuteTailOffset);
     AscendC::LocalTensor<int32_t> expert_offsets_ub =
-        resource.template GetBufferByByte<int32_t>(kExpandExpertOffsetsOffset);
+        resource.template GetBufferByByte<int32_t>(kPermuteExpertOffsetsOffset);
     AscendC::LocalTensor<uint8_t> normal_topk_tile_bytes_ub = resource.template GetBufferByByte<uint8_t>(0);
     AscendC::LocalTensor<ascend_deepep::topk_idx_t> normal_topk_tile_ub =
         resource.template GetBufferByByte<ascend_deepep::topk_idx_t>(0);
     AscendC::LocalTensor<int32_t> normal_mapping_tile_ub =
-        resource.template GetBufferByByte<int32_t>(kExpandNormalMappingTileOffset);
+        resource.template GetBufferByByte<int32_t>(kPermuteNormalMappingTileOffset);
     AscendC::LocalTensor<int32_t> cached_mapping_tile_ub = resource.template GetBufferByByte<int32_t>(0);
-    AscendC::LocalTensor<uint8_t> stage_ub = resource.template GetBufferByByte<uint8_t>(kExpandStageOffset);
+    AscendC::LocalTensor<uint8_t> stage_ub = resource.template GetBufferByByte<uint8_t>(kPermuteStageOffset);
 
     AscendC::GlobalTensor<uint8_t> x_bytes_gm;
     AscendC::GlobalTensor<uint8_t> x_scales_bytes_gm;
@@ -175,14 +175,14 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
 
-        const uint32_t count_tile_capacity_bytes = ExpandMin(
-            static_cast<int32_t>(2U * kExpandStageBufferBytes), static_cast<int32_t>(kExpandMaxDataCopyBytes));
+        const uint32_t count_tile_capacity_bytes = PermuteMin(
+            static_cast<int32_t>(2U * kPermuteStageBufferBytes), static_cast<int32_t>(kPermuteMaxDataCopyBytes));
         const int32_t count_tile_tokens = static_cast<int32_t>(count_tile_capacity_bytes / topk_row_bytes);
         AscendC::LocalTensor<uint8_t> count_topk_tile_bytes_ub = stage_ub;
         AscendC::LocalTensor<ascend_deepep::topk_idx_t> count_topk_tile_ub =
             stage_ub.ReinterpretCast<ascend_deepep::topk_idx_t>();
         for (int32_t tile_begin = token_begin; tile_begin < token_end; tile_begin += count_tile_tokens) {
-            const int32_t tile_end = ExpandMin(tile_begin + count_tile_tokens, token_end);
+            const int32_t tile_end = PermuteMin(tile_begin + count_tile_tokens, token_end);
             const uint32_t tile_bytes = static_cast<uint32_t>(tile_end - tile_begin) * topk_row_bytes;
             AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
@@ -220,12 +220,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             // bounded count matrix and its per-core exclusive prefixes.
             // Pad each UB row to 32 bytes, including a short expert tile.
             auto prefix_counts_ub = stage_ub.ReinterpretCast<int32_t>();
-            auto prefix_starts_ub = stage_ub[kExpandStageBufferBytes].ReinterpretCast<int32_t>();
+            auto prefix_starts_ub = stage_ub[kPermuteStageBufferBytes].ReinterpretCast<int32_t>();
             const int32_t prefix_bytes =
-                ExpandMin(static_cast<int32_t>(kExpandStageBufferBytes), static_cast<int32_t>(kExpandMaxDataCopyBytes));
+                PermuteMin(static_cast<int32_t>(kPermuteStageBufferBytes), static_cast<int32_t>(kPermuteMaxDataCopyBytes));
             const int32_t experts_per_tile = prefix_bytes / (core_num * static_cast<int32_t>(sizeof(int32_t))) / 8 * 8;
             for (int32_t expert_begin = 0; expert_begin < num_local_experts; expert_begin += experts_per_tile) {
-                const int32_t experts = ExpandMin(experts_per_tile, num_local_experts - expert_begin);
+                const int32_t experts = PermuteMin(experts_per_tile, num_local_experts - expert_begin);
                 const int32_t stride = (experts + 7) / 8 * 8;
                 AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
@@ -235,7 +235,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                 AscendC::DataCopyPad(prefix_counts_ub, scratch_gm[expert_begin], partial_copy_params, int32_pad_params);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-                asc_vf_call<ExpandCountTotalsSimtVf>(
+                asc_vf_call<PermuteCountTotalsSimtVf>(
                     dim3(128), reinterpret_cast<__ubuf__ int32_t*>(prefix_counts_ub.GetPhyAddr()),
                     reinterpret_cast<__ubuf__ int32_t*>(count_ub.GetPhyAddr()), core_num, expert_begin, experts,
                     stride);
@@ -276,7 +276,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
 
             for (int32_t expert_begin = 0; expert_begin < num_local_experts; expert_begin += experts_per_tile) {
-                const int32_t experts = ExpandMin(experts_per_tile, num_local_experts - expert_begin);
+                const int32_t experts = PermuteMin(experts_per_tile, num_local_experts - expert_begin);
                 const int32_t stride = (experts + 7) / 8 * 8;
                 AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
@@ -286,7 +286,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                 AscendC::DataCopyPad(prefix_counts_ub, scratch_gm[expert_begin], partial_copy_params, int32_pad_params);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-                asc_vf_call<ExpandCoreOffsetsSimtVf>(
+                asc_vf_call<PermuteCoreOffsetsSimtVf>(
                     dim3(128), reinterpret_cast<__ubuf__ int32_t*>(prefix_counts_ub.GetPhyAddr()),
                     reinterpret_cast<__ubuf__ int32_t*>(prefix_starts_ub.GetPhyAddr()),
                     reinterpret_cast<__ubuf__ int32_t*>(expert_offsets_ub.GetPhyAddr()), core_num, expert_begin,
@@ -317,24 +317,24 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
     int32_t stage_buffer_idx = 0;
     const int32_t normal_topk_tile_tokens =
-        static_cast<int32_t>(kExpandNormalTopkTileBytes) / static_cast<int32_t>(topk_row_bytes);
+        static_cast<int32_t>(kPermuteNormalTopkTileBytes) / static_cast<int32_t>(topk_row_bytes);
     const int32_t normal_mapping_tile_tokens =
-        static_cast<int32_t>(kExpandNormalMappingTileBytes) / static_cast<int32_t>(mapping_row_bytes);
+        static_cast<int32_t>(kPermuteNormalMappingTileBytes) / static_cast<int32_t>(mapping_row_bytes);
     const int32_t cached_mapping_tile_tokens =
-        static_cast<int32_t>(kExpandStageOffset) / static_cast<int32_t>(mapping_row_bytes);
+        static_cast<int32_t>(kPermuteStageOffset) / static_cast<int32_t>(mapping_row_bytes);
     const int32_t mapping_tile_tokens = tiling.cached_mode == 0 ?
-                                            ExpandMin(normal_topk_tile_tokens, normal_mapping_tile_tokens) :
+                                            PermuteMin(normal_topk_tile_tokens, normal_mapping_tile_tokens) :
                                             cached_mapping_tile_tokens;
     const uint32_t x_row_bytes = static_cast<uint32_t>(hidden) * tiling.x_element_bytes;
     const uint32_t scale_row_bytes = tiling.num_scales * tiling.scale_element_bytes;
     // Batch compact rows only when every row starts at a 32-byte UB address.
     // Oversized or unaligned rows keep the chunked single-row path below.
-    const bool batch_x_rows = x_row_bytes <= kExpandStageBufferBytes && x_row_bytes % kExpandAlignmentBytes == 0;
-    const int32_t x_rows_per_stage = batch_x_rows ? static_cast<int32_t>(kExpandStageBufferBytes / x_row_bytes) : 1;
+    const bool batch_x_rows = x_row_bytes <= kPermuteStageBufferBytes && x_row_bytes % kPermuteAlignmentBytes == 0;
+    const int32_t x_rows_per_stage = batch_x_rows ? static_cast<int32_t>(kPermuteStageBufferBytes / x_row_bytes) : 1;
     // Normal mode creates the mapping; cached mode reuses it. Payload rows are
     // loaded once and scattered to all local expert slots selected by a token.
     for (int32_t tile_begin = token_begin; tile_begin < token_end; tile_begin += mapping_tile_tokens) {
-        const int32_t tile_end = ExpandMin(tile_begin + mapping_tile_tokens, token_end);
+        const int32_t tile_end = PermuteMin(tile_begin + mapping_tile_tokens, token_end);
         const int32_t tile_token_count = tile_end - tile_begin;
         const int32_t tile_route_count = tile_token_count * num_topk;
         const uint32_t mapping_tile_bytes = static_cast<uint32_t>(tile_route_count) * sizeof(int32_t);
@@ -383,7 +383,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             if (tiling.v2_src_metadata) {
                 AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID6);
                 AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID6);
-                asc_vf_call<ascend_deepep::V2HandleExpandMappingVf>(dim3(128),
+                asc_vf_call<ascend_deepep::V2HandlePermuteMappingVf>(dim3(128),
                     reinterpret_cast<__ubuf__ int32_t*>(normal_mapping_tile_ub.GetPhyAddr()),
                     reinterpret_cast<__gm__ int32_t*>(tiling.v2_src_metadata),
                     uint32_t(tile_begin), uint32_t(tile_token_count), uint32_t(num_topk));
@@ -416,11 +416,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         }
 
         for (int32_t payload_begin = tile_begin; payload_begin < tile_end; payload_begin += x_rows_per_stage) {
-            const int32_t payload_end = ExpandMin(payload_begin + x_rows_per_stage, tile_end);
+            const int32_t payload_end = PermuteMin(payload_begin + x_rows_per_stage, tile_end);
             if (batch_x_rows) {
                 const uint32_t payload_bytes = static_cast<uint32_t>(payload_end - payload_begin) * x_row_bytes;
                 const auto event_id = stage_buffer_idx == 0 ? EVENT_ID0 : EVENT_ID1;
-                AscendC::LocalTensor<uint8_t> input_stage_ub = stage_ub[stage_buffer_idx * kExpandStageBufferBytes];
+                AscendC::LocalTensor<uint8_t> input_stage_ub = stage_ub[stage_buffer_idx * kPermuteStageBufferBytes];
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event_id);
                 AscendC::DataCopyExtParams payload_copy_params(1, payload_bytes, 0, 0, 0);
                 AscendC::DataCopyPad(
@@ -450,11 +450,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                 AscendC::LocalTensor<int32_t> payload_mapping_ub =
                     active_mapping_tile_ub[(token - tile_begin) * num_topk];
                 const uint64_t input_x_row_offset = static_cast<uint64_t>(token) * x_row_bytes;
-                for (uint32_t byte_begin = 0; byte_begin < x_row_bytes; byte_begin += kExpandStageBufferBytes) {
-                    const uint32_t copy_bytes = static_cast<uint32_t>(ExpandMin(
-                        static_cast<int32_t>(kExpandStageBufferBytes), static_cast<int32_t>(x_row_bytes - byte_begin)));
+                for (uint32_t byte_begin = 0; byte_begin < x_row_bytes; byte_begin += kPermuteStageBufferBytes) {
+                    const uint32_t copy_bytes = static_cast<uint32_t>(PermuteMin(
+                        static_cast<int32_t>(kPermuteStageBufferBytes), static_cast<int32_t>(x_row_bytes - byte_begin)));
                     const auto event_id = stage_buffer_idx == 0 ? EVENT_ID0 : EVENT_ID1;
-                    AscendC::LocalTensor<uint8_t> input_stage_ub = stage_ub[stage_buffer_idx * kExpandStageBufferBytes];
+                    AscendC::LocalTensor<uint8_t> input_stage_ub = stage_ub[stage_buffer_idx * kPermuteStageBufferBytes];
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event_id);
                     AscendC::DataCopyExtParams copy_params(1, copy_bytes, 0, 0, 0);
                     AscendC::DataCopyPad(
@@ -480,13 +480,13 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                     AscendC::LocalTensor<int32_t> payload_mapping_ub =
                         active_mapping_tile_ub[(token - tile_begin) * num_topk];
                     const uint64_t input_scale_row_offset = static_cast<uint64_t>(token) * scale_row_bytes;
-                    for (uint32_t byte_begin = 0; byte_begin < scale_row_bytes; byte_begin += kExpandStageBufferBytes) {
-                        const uint32_t copy_bytes = static_cast<uint32_t>(ExpandMin(
-                            static_cast<int32_t>(kExpandStageBufferBytes),
+                    for (uint32_t byte_begin = 0; byte_begin < scale_row_bytes; byte_begin += kPermuteStageBufferBytes) {
+                        const uint32_t copy_bytes = static_cast<uint32_t>(PermuteMin(
+                            static_cast<int32_t>(kPermuteStageBufferBytes),
                             static_cast<int32_t>(scale_row_bytes - byte_begin)));
                         const auto event_id = stage_buffer_idx == 0 ? EVENT_ID0 : EVENT_ID1;
                         AscendC::LocalTensor<uint8_t> input_stage_ub =
-                            stage_ub[stage_buffer_idx * kExpandStageBufferBytes];
+                            stage_ub[stage_buffer_idx * kPermuteStageBufferBytes];
                         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event_id);
                         AscendC::DataCopyExtParams copy_params(1, copy_bytes, 0, 0, 0);
                         AscendC::DataCopyPad(
@@ -517,8 +517,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     if (tiling.has_topk_weights != 0) {
         AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID3);
         AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID3);
-        asc_vf_call<ExpandWeightScatterSimtVf>(
-            dim3(kExpandWeightScatterThreads), reinterpret_cast<__gm__ float*>(topk_weights),
+        asc_vf_call<PermuteWeightScatterSimtVf>(
+            dim3(kPermuteWeightScatterThreads), reinterpret_cast<__gm__ float*>(topk_weights),
             reinterpret_cast<__gm__ int32_t*>(recv_to_expanded_idx),
             reinterpret_cast<__gm__ float*>(expanded_topk_weights), token_begin, token_end, num_topk);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID3);
@@ -527,14 +527,14 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     }
 }
 
-extern "C" ASCEND_DEEPEP_EXPORT void expand_kernel_do(
+extern "C" ASCEND_DEEPEP_EXPORT void permute_kernel_do(
     uint32_t block_dim, void* stream, uint8_t* x, uint8_t* x_scales, uint8_t* topk_idx, uint8_t* topk_weights,
     uint8_t* expanded_x, uint8_t* expanded_x_scales, uint8_t* expanded_topk_weights, uint8_t* expert_offsets,
     uint8_t* actual_expert_counts, uint8_t* recv_to_expanded_idx, uint8_t* scratch_buffer, uint8_t* tiling_host,
     uint64_t ffts_addr)
 {
-    auto* td = reinterpret_cast<ascend_deepep::ExpandTilingData*>(tiling_host);
-    expand_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kExpandUbBytes), stream>>>(
+    auto* td = reinterpret_cast<ascend_deepep::PermuteTilingData*>(tiling_host);
+    permute_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kPermuteUbBytes), stream>>>(
         x, x_scales, topk_idx, topk_weights, expanded_x, expanded_x_scales, expanded_topk_weights, expert_offsets,
         actual_expert_counts, recv_to_expanded_idx, scratch_buffer, *td, ffts_addr);
 }

@@ -6,6 +6,43 @@ The installed native libraries are still required. Callers own stream ordering.
 
 from __future__ import annotations
 
+from typing import Any, List
+
+
+class PermuteHandle:
+    """Reusable mapping between rank-deduplicated and expert-major rows."""
+
+    __slots__ = (
+        "expert_offsets",
+        "actual_expert_counts",
+        "recv_to_expanded_idx",
+        "num_tokens_per_expert_list",
+        "num_recv_tokens",
+        "num_expanded_tokens",
+        "num_topk",
+        "expert_alignment",
+    )
+
+    def __init__(
+        self,
+        expert_offsets: Any,
+        actual_expert_counts: Any,
+        recv_to_expanded_idx: Any,
+        num_tokens_per_expert_list: List[int],
+        num_recv_tokens: int,
+        num_expanded_tokens: int,
+        num_topk: int,
+        expert_alignment: int,
+    ) -> None:
+        self.expert_offsets = expert_offsets
+        self.actual_expert_counts = actual_expert_counts
+        self.recv_to_expanded_idx = recv_to_expanded_idx
+        self.num_tokens_per_expert_list = list(num_tokens_per_expert_list)
+        self.num_recv_tokens = int(num_recv_tokens)
+        self.num_expanded_tokens = int(num_expanded_tokens)
+        self.num_topk = int(num_topk)
+        self.expert_alignment = int(expert_alignment)
+
 
 def load_native_module():
     # Importing the public functions must remain possible without Torch/CANN.
@@ -21,7 +58,7 @@ def _validate_num_sms(num_sms):
         raise ValueError("num_sms must be zero or a positive even count")
 
 
-def expand(
+def permute(
     x,
     topk_idx=None,
     num_tokens_per_expert=None,
@@ -42,8 +79,6 @@ def expand(
     counts then. The layout holds tensors only, with no Buffer/stream ownership.
     Cross-stream producers must be waited for before calling this function.
     """
-    from .backends.direct.expand import ExpandHandle
-
     _validate_num_sms(num_sms)
     if isinstance(x, tuple):
         if len(x) != 2:
@@ -53,7 +88,7 @@ def expand(
         payload, scales = x, None
     if handle is None:
         if topk_idx is None or num_tokens_per_expert is None:
-            raise ValueError("fresh expand requires topk_idx and num_tokens_per_expert")
+            raise ValueError("fresh permute requires topk_idx and num_tokens_per_expert")
         alignment = 1 if expert_alignment is None else expert_alignment
         if isinstance(alignment, bool) or not isinstance(alignment, int) or alignment < 1:
             raise ValueError("expert_alignment must be a positive integer")
@@ -63,12 +98,12 @@ def expand(
         offsets = actual_counts = mapping = None
         cached_rows = 0
     else:
-        if not isinstance(handle, ExpandHandle):
-            raise TypeError("handle must be an ExpandHandle")
+        if not isinstance(handle, PermuteHandle):
+            raise TypeError("handle must be a PermuteHandle")
         if topk_idx is not None or num_tokens_per_expert is not None:
-            raise ValueError("cached expand reuses handle routes; omit topk_idx and counts")
+            raise ValueError("cached permute reuses handle routes; omit topk_idx and counts")
         if int(payload.size(0)) != handle.num_recv_tokens:
-            raise ValueError("cached expand row count must match handle")
+            raise ValueError("cached permute row count must match handle")
         if expert_alignment is not None and expert_alignment != handle.expert_alignment:
             raise ValueError("cached expert_alignment must match handle")
         alignment = handle.expert_alignment
@@ -79,7 +114,7 @@ def expand(
             handle.recv_to_expanded_idx,
         )
         cached_rows = handle.num_expanded_tokens
-    result = load_native_module().local_expand(
+    result = load_native_module().local_permute(
         payload,
         scales,
         topk_idx,
@@ -94,33 +129,31 @@ def expand(
     )
     output, output_scales, weights, offsets, actual_counts, mapping = result
     if handle is None:
-        handle = ExpandHandle(
+        handle = PermuteHandle(
             offsets, actual_counts, mapping, counts, int(payload.size(0)), sum(counts), int(topk_idx.size(1)), alignment
         )
     return (output, output_scales) if scales is not None else output, weights, handle
 
 
-def aggregate(x, recv_to_expanded_idx=None, *, handle=None, topk_weights=None, expanded_values=None, num_sms=0):
+def unpermute(x, recv_to_expanded_idx=None, *, handle=None, topk_weights=None, expanded_values=None, num_sms=0):
     """Return (contiguous token-major payload, optional per-route values).
 
-    Supply an int32 [tokens, topk] mapping, or the layout returned by expand.
+    Supply an int32 [tokens, topk] mapping, or the layout returned by permute.
     Mapping entries are expert-output row IDs; -1 denotes an absent route.
     topk_weights, when supplied, multiply payload contributions. expanded_values
     are gathered separately and never multiply payload. Single unweighted rows
     are copied bitwise; multi-contribution rows use ordered FP32 accumulation.
     Every output row is materialized, including zeros for empty routes.
     """
-    from .backends.direct.expand import ExpandHandle
-
     _validate_num_sms(num_sms)
     if handle is not None:
-        if not isinstance(handle, ExpandHandle):
-            raise TypeError("handle must be an ExpandHandle")
+        if not isinstance(handle, PermuteHandle):
+            raise TypeError("handle must be a PermuteHandle")
         if recv_to_expanded_idx is not None:
             raise ValueError("provide either mapping or handle, not both")
         if int(x.size(0)) != handle.num_expanded_tokens:
-            raise ValueError("aggregate input row count must match handle")
+            raise ValueError("unpermute input row count must match handle")
         recv_to_expanded_idx = handle.recv_to_expanded_idx
     if recv_to_expanded_idx is None:
-        raise ValueError("aggregate requires recv_to_expanded_idx or handle")
-    return load_native_module().local_aggregate(x, topk_weights, expanded_values, recv_to_expanded_idx, num_sms)
+        raise ValueError("unpermute requires recv_to_expanded_idx or handle")
+    return load_native_module().local_unpermute(x, topk_weights, expanded_values, recv_to_expanded_idx, num_sms)

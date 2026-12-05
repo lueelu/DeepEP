@@ -3,7 +3,7 @@
 一个安装包包含两个独立实现，共用 `dependencies.lock.json` 固定的 CANN SHMEM。
 Mesh+Clos 保留本仓已有的 HT、LL、
 实验组件和接口限制。Direct 实现包含 V1 Buffer、V2 ElasticBuffer、
-MTE/UDMA、fresh/cached、FP8/BF16、expand/aggregate 以及资源接口。
+MTE/UDMA、fresh/cached、FP8/BF16、permute/unpermute 以及资源接口。
 各实现继续使用自己的 kernel、工作区、QP 调度和 handle，功能范围不互相推导。
 Mesh+PCIe（`mesh_pcie`，当前适配 board `0x6c`）使用 Direct 的 MTE kernel，
 Global Clos（`global_clos`）使用 Direct 的 UDMA kernel，不复制公共实现或 SHMEM。
@@ -140,7 +140,7 @@ Mesh+Clos 保留其 endpoint/MPI bootstrap；Clos 保留默认 UID 与显式 `sh
 
 | 环境变量 | 默认值 | 等待范围 |
 |---|---:|---|
-| `DEEPEP_NPU_TIMEOUT_SECONDS` | DeepEP 轮询 10 秒，SHMEM 首次初始化 60 秒 | Dispatch/Combine completion flag、FP8 scale ready、流水 Combine aggregate ready，以及 SHMEM 集合和本卡软件同步 |
+| `DEEPEP_NPU_TIMEOUT_SECONDS` | DeepEP 轮询 10 秒，SHMEM 首次初始化 60 秒 | Dispatch/Combine completion flag、FP8 scale ready、流水 Combine unpermute ready，以及 SHMEM 集合和本卡软件同步 |
 | `DEEPEP_CPU_TIMEOUT_SECONDS` | 120 | Fresh Notify 后，CPU 等待映射到 Host 的接收计数 |
 
 `DEEPEP_NPU_TIMEOUT_SECONDS` 显式设置时接受 1–4294 秒，DeepEP 和 SHMEM 使用同一阈值，
@@ -202,7 +202,7 @@ SHMEM Host barrier 内部的设备 barrier kernel 仅在采样区间之外排除
 Direct 原生实现集中在 `csrc/direct/`：`bindings/` 提供 Python 注册，`runtime/`
 管理 Buffer 和 SHMEM，`ops/` 处理参数、tensor 分配和 kernel 下发，`common/`
 存放 host/device 共用定义。设备实现位于 `kernels/`，按 dispatch、combine、notify、
-expand、aggregate 分组。`ops/stream_allocator.h` 由 V1/V2 共用，保持分配流与
+permute、unpermute 分组。`ops/stream_allocator.h` 由 V1/V2 共用，保持分配流与
 执行流的生命周期约束。dispatch/combine 中无 `_udma` 后缀的通信 kernel 使用 MTE，
 带 `_udma` 后缀的 kernel 使用 UDMA；`ops/launcher.cpp` 按选定引擎下发。
 
@@ -234,7 +234,7 @@ NPU 精度与稳定性尚待实机验证；不能将 Mesh+Clos 环境结果视�
 ## Global Clos V2 的 notify 与通信核数
 
 UDMA peer 路径的 fresh dispatch 默认使用32个 notify AIV 和32个逻辑 channel，
-通信、独立 layout 及 expand 的核数仍由 `num_sms` 决定。融合 layout/notify 时整个融合
+通信与独立 layout 的核数仍由 `num_sms` 决定，permute 可通过 `permute_num_sms` 独立指定。融合 layout/notify 时整个融合
 kernel 使用 notify 核数；发送 P/W/Q、visit 和 QP 分配仍按通信核数选择。
 
 ```python
@@ -254,36 +254,36 @@ plan 如需重建则按逻辑 channel 数启动。
 channel 前缀、发送列表和接收布局；省略或传0仍继承 fresh 时保存的 `handle.num_sms`。
 例如 fresh 使用 `num_sms=32, notify_num_sms=64` 后，cached 可以使用 `num_sms=8`；
 原 handle 仍为32个默认通信核、64个逻辑 channel，不影响后续 combine 的默认设置。
-普通展开和非展开都支持；aggregate/通信重叠流水模式仍要求通信核数等于 channel 数。
+普通展开和非展开都支持；展开路径统一先完成 unpermute，再提交 combine。
 MTE、token 调度和 V1 保留原有默认核数规则，不支持独立 notify 核数。
 
 `combine_num_sms`、`reduce_num_sms` 继续独立控制 combine 和 reduce，默认继承
 `handle.num_sms`，不继承 notify 核数。独立 notify 更快不代表完整 dispatch 更快；通信
 仍包含 metadata、本卡处理和 handle 构建。需要重新编译安装 Host/kernel 后验证精度。
 
-普通展开路径的本地算子独立控核：`dispatch(..., do_expand=True, expand_num_sms=0)`
-和 `combine(..., aggregate_num_sms=0)` 默认使用设备可用的全部 AIV，不继承通信核数。
+普通展开路径的本地算子独立控核：`dispatch(..., do_expand=True, permute_num_sms=0)`
+和 `combine(..., unpermute_num_sms=0)` 默认使用设备可用的全部 AIV，不继承通信核数。
 非零值可指定设备支持的偶数核数（最少2核）；例如通信8核、本地重排32核可以设置
-`num_sms=8, expand_num_sms=32`，combine 设置 `combine_num_sms=8, aggregate_num_sms=32`。
+`num_sms=8, permute_num_sms=32`，combine 设置 `combine_num_sms=8, unpermute_num_sms=32`。
 逻辑 channel、handle 的通信默认值及 reduce 核数不变。全核不保证双流端到端更快，
 需要与计算重叠时可显式限制本地算子核数。
-展开 combine 统一先生成连续 aggregate 输出，旧的私有 early-single 和 aggregate pipeline
-实验开关会被拒绝。无需 Buffer 的独立接口见 [本地 expand/aggregate](api.md#独立-expand--aggregate)。
-单独调用 `Buffer.expand/aggregate` 时，省略 `config` 同样使用全部设备 AIV；显式
+展开 combine 统一先生成连续 unpermute 输出，旧的私有 early-single 和 unpermute pipeline
+实验开关会被拒绝。无需 Buffer 的独立接口见 [本地 permute/unpermute](api.md#独立-permute--unpermute)。
+单独调用 `Buffer.permute/unpermute` 时，省略 `config` 同样使用全部设备 AIV；显式
 `Config(num_aiv=...)` 仍优先。不再用 `Buffer.set_num_sms` 控制这两个本地算子的默认值。
 
-aggregate 对零贡献行直接写正零；单贡献且无 payload 乘权时直接复制原始位模式，
+unpermute 对零贡献行直接写正零；单贡献且无 payload 乘权时直接复制原始位模式，
 保留负零、NaN payload，不再执行 FP32 转换和加零。带乘权或多贡献行仍按原路由顺序
 在 FP32 中累加。独立返回的 FP32 权重值不属于 payload 乘权，不影响单贡献复制条件。
 
 设备回归入口（每 rank 复用一个 Buffer）：
 
 ```bash
-torchrun --standalone --nproc_per_node=2 tests/clos/source/check_aggregate_fastpaths.py
+torchrun --standalone --nproc_per_node=2 tests/clos/source/check_token_layout.py
 ```
 
 检查 BF16/FP16、零/单/多贡献、乘权与独立权重输出、空分区、非对齐及跨 UB 分块的
-hidden、负零/NaN 位模式，以及 fresh/cached expand 跨核数复用映射。
+hidden、负零/NaN 位模式，以及 fresh/cached permute 跨核数复用映射。
 
 带宽入口 `benchmarks/clos/bench_v2_bandwidth.py` 新增 `--notify-aiv`（默认32），
 可用 `--aiv 8 --notify-aiv 0` 对照跟随通信核数的配置；`--expand 0 1` 验证两种布局。

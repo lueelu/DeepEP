@@ -1,4 +1,4 @@
-#include "ops/aggregate.h"
+#include "ops/unpermute.h"
 
 #include <cstdint>
 #include <limits>
@@ -10,9 +10,9 @@
 
 namespace {
 
-constexpr int64_t kMaxAggregateTopk = 128;
-constexpr uint32_t kAggregateDtypeBfloat16 = 0;
-constexpr uint32_t kAggregateDtypeFloat16 = 1;
+constexpr int64_t kMaxUnpermuteTopk = 128;
+constexpr uint32_t kUnpermuteDtypeBfloat16 = 0;
+constexpr uint32_t kUnpermuteDtypeFloat16 = 1;
 
 void CheckNpuContiguous(const torch::Tensor& tensor, const char* name)
 {
@@ -41,7 +41,7 @@ int64_t ResolveNumAiv(int64_t num_aiv)
 
 namespace ascend_deepep::ops {
 
-AggregatePlan PrepareAggregate(torch::Tensor x, c10::optional<torch::Tensor> topk_weights,
+UnpermutePlan PrepareUnpermute(torch::Tensor x, c10::optional<torch::Tensor> topk_weights,
                                c10::optional<torch::Tensor> expanded_values, torch::Tensor recv_to_expanded_idx,
                                int64_t num_aiv, uint64_t ffts_addr, c10::optional<int64_t> allocation_stream_id,
                                c10::optional<torch::Tensor> single_source_slots,
@@ -56,14 +56,14 @@ AggregatePlan PrepareAggregate(torch::Tensor x, c10::optional<torch::Tensor> top
 
     TORCH_CHECK(x.dim() == 2, "x must have shape [num_expanded_tokens, hidden]");
     TORCH_CHECK(x.scalar_type() == torch::kBFloat16 || x.scalar_type() == torch::kFloat16,
-                "aggregate x must be bfloat16 or float16");
+                "unpermute x must be bfloat16 or float16");
     TORCH_CHECK(x.size(1) > 0, "x hidden dimension must be positive");
     TORCH_CHECK(recv_to_expanded_idx.dim() == 2 && recv_to_expanded_idx.scalar_type() == torch::kInt32,
                 "recv_to_expanded_idx must be a two-dimensional int32 tensor");
     const int64_t num_recv_tokens = recv_to_expanded_idx.size(0);
     const int64_t num_topk = recv_to_expanded_idx.size(1);
     TORCH_CHECK(num_topk > 0, "num_topk must be positive");
-    TORCH_CHECK(num_topk <= kMaxAggregateTopk, "num_topk must not exceed ", kMaxAggregateTopk);
+    TORCH_CHECK(num_topk <= kMaxUnpermuteTopk, "num_topk must not exceed ", kMaxUnpermuteTopk);
 
     if (topk_weights.has_value()) {
         TORCH_CHECK(topk_weights->dim() == 1 && topk_weights->size(0) == x.size(0),
@@ -80,17 +80,17 @@ AggregatePlan PrepareAggregate(torch::Tensor x, c10::optional<torch::Tensor> top
     TORCH_CHECK(
         num_recv_tokens <= std::numeric_limits<uint32_t>::max() && x.size(0) <= std::numeric_limits<uint32_t>::max() &&
             x.size(1) <= std::numeric_limits<uint32_t>::max() && num_topk <= std::numeric_limits<uint32_t>::max(),
-        "aggregate dimensions must fit uint32");
+        "unpermute dimensions must fit uint32");
 
-    auto aggregated_x = allocator.Empty({num_recv_tokens, x.size(1)}, x.options());
-    c10::optional<torch::Tensor> aggregated_values = c10::nullopt;
+    auto unpermuted_x = allocator.Empty({num_recv_tokens, x.size(1)}, x.options());
+    c10::optional<torch::Tensor> unpermuted_values = c10::nullopt;
     if (expanded_values.has_value()) {
-        aggregated_values = allocator.Empty({num_recv_tokens, num_topk}, expanded_values->options());
+        unpermuted_values = allocator.Empty({num_recv_tokens, num_topk}, expanded_values->options());
     }
 
     TORCH_CHECK(single_source_slots.has_value() == rank_prefix_matrix.has_value(),
-                "single-source aggregate requires both slots and rank prefix");
-    ascend_deepep::AggregateTilingData tiling{};
+                "single-source unpermute requires both slots and rank prefix");
+    ascend_deepep::UnpermuteTilingData tiling{};
     if (single_source_slots.has_value()) {
         TORCH_CHECK(!topk_weights.has_value(), "single-source mode cannot multiply route weights");
         CheckNpuContiguous(*single_source_slots, "single_source_slots");
@@ -116,26 +116,26 @@ AggregatePlan PrepareAggregate(torch::Tensor x, c10::optional<torch::Tensor> top
     tiling.block_dim = static_cast<uint32_t>(resolved_num_aiv);
     tiling.has_topk_weights = topk_weights.has_value() ? 1U : 0U;
     tiling.has_expanded_values = expanded_values.has_value() ? 1U : 0U;
-    tiling.x_dtype = x.scalar_type() == torch::kBFloat16 ? kAggregateDtypeBfloat16 : kAggregateDtypeFloat16;
+    tiling.x_dtype = x.scalar_type() == torch::kBFloat16 ? kUnpermuteDtypeBfloat16 : kUnpermuteDtypeFloat16;
     tiling.x_element_bytes = static_cast<uint32_t>(x.element_size());
 
     auto launch = [=] {
         // Retain owners of addresses embedded in the tiling.
         (void)single_source_slots;
         (void)rank_prefix_matrix;
-        LaunchAggregateKernel(x, topk_weights, expanded_values, recv_to_expanded_idx, aggregated_x, aggregated_values,
+        LaunchUnpermuteKernel(x, topk_weights, expanded_values, recv_to_expanded_idx, unpermuted_x, unpermuted_values,
                               tiling, ffts_addr);
     };
-    return {aggregated_x, aggregated_values, std::move(launch)};
+    return {unpermuted_x, unpermuted_values, std::move(launch)};
 }
 
-std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Aggregate(
+std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Unpermute(
     torch::Tensor x, c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> expanded_values,
     torch::Tensor recv_to_expanded_idx, int64_t num_aiv, uint64_t ffts_addr,
     c10::optional<int64_t> allocation_stream_id, c10::optional<torch::Tensor> single_source_slots,
     c10::optional<torch::Tensor> rank_prefix_matrix, int rank, int world_size)
 {
-    auto plan = PrepareAggregate(x, topk_weights, expanded_values, recv_to_expanded_idx, num_aiv, ffts_addr,
+    auto plan = PrepareUnpermute(x, topk_weights, expanded_values, recv_to_expanded_idx, num_aiv, ffts_addr,
                                  allocation_stream_id, single_source_slots, rank_prefix_matrix, rank, world_size);
     plan.launch();
     return {plan.x, plan.values};
