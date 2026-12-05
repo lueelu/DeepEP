@@ -196,6 +196,25 @@ __aicore__ inline void PublishLocalRoute(uint64_t input,uint64_t localTarget,uin
     u::Sync<AscendC::HardEvent::MTE3_S>();
     trace.Mark(u::profile::LocalRoutePublishEnd);
 }
+// One complete epoch sample; never wait for remote publication here.
+__aicore__ inline bool TryLocalRoute(uint64_t slot,uint32_t count,
+    const AscendC::LocalTensor<uint8_t>& scratch,u::VectorEpoch& epoch) {
+    const uint32_t words=count*8U,lanes=(words+63U)&~63U;
+    const auto flags=scratch.ReinterpretCast<uint32_t>();
+    const auto mask=scratch[512U];
+    AscendC::Duplicate(flags,uint32_t(0),lanes);
+    u::Sync<AscendC::HardEvent::V_MTE2>();
+    CopyLocalRouteBlocks(slot+u::kLocalRouteFragmentDataBytes,scratch,count,32U,
+        u::kLocalRouteFragmentDataBytes,0U);
+    u::Sync<AscendC::HardEvent::MTE2_V>();
+    u::MatchEpoch(mask,flags,lanes,UINT32_MAX,&epoch);
+    AscendC::PipeBarrier<PIPE_V>();
+    uint64_t ready=0U;
+    AscendC::GatherMask(scratch[768U].ReinterpretCast<uint32_t>(),flags,
+        mask.ReinterpretCast<uint32_t>(),true,words,AscendC::GatherMaskParams{1U,1U,8U,0U},ready);
+    u::Sync<AscendC::HardEvent::V_S>();
+    return ready==words;
+}
 __aicore__ inline void WaitLocalRoute(uint64_t slot,uint32_t count,
     const AscendC::LocalTensor<uint8_t>& scratch,u::VectorEpoch& epoch) {
     const uint32_t words=count*8U,lanes=(words+63U)&~63U;

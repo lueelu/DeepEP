@@ -223,7 +223,7 @@ def test_two_hop_task_execution(tmp_path):
     """Execute production task issue loops with deterministic in-memory DMA."""
     text = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_send.hpp').read_text()
     issue = text[text.index('__aicore__ inline uint64_t Ep16RecvAddress'):
-                 text.index('// 跨区路由副本')]
+                 text.index('__aicore__ inline void CopyEp16RelaySegment')]
     run_cpp(tmp_path, r'''
 #include <map>
 #define __gm__
@@ -246,6 +246,10 @@ bool busy[8]{},acquireQueued[8]{},loadEvent[8]{},initialized[8]{};
 uint8_t* packetBase=nullptr;
 unsigned loads=0,loadSets=0,loadWaits=0,firstInits=0,acquires=0,records=0;
 unsigned sourceCopies=0;
+struct AfterTokenProbe {
+    unsigned calls=0;
+    void Run() {assert(records==++calls);}
+};
 constexpr uint32_t epochValue=0xfffffff1U;
 std::map<uint64_t,unsigned> writes;
 std::vector<uint64_t> writeOrder;
@@ -323,10 +327,11 @@ int main() {
                 }
                 unsigned slot=0;Ep16SourcePacketCache cache;cache.Init();
                 auto* selected=strategy==1U?&cache:nullptr;
+                AfterTokenProbe afterToken;
                 writeOrder.clear();
                 if(strategy==2U) {
                     IssueEp16MemTasks<Ep16MemPhase::SourceFused>(args,routes,source,segment.first,local.size(),
-                        {experts.data()},{local.data()},w,epoch,io,slot,trace,nullptr);
+                        {experts.data()},{local.data()},w,epoch,io,slot,trace,nullptr,&afterToken);
                 } else {
                 IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,source,segment.first,local.size(),
                     {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
@@ -337,7 +342,7 @@ int main() {
                 if(strategy==2U) {
                     unsigned expected=0;
                     for(unsigned t=0;t<segment.count;++t)expected+=(segment.first+t)%4!=3;
-                    assert(sourceLoads==expected && records==expected);
+                    assert(sourceLoads==expected && records==expected && afterToken.calls==expected);
                     std::vector<uint64_t> expectedOrder;
                     for(unsigned t=0;t<segment.count;++t) {
                         bool firstHop=false;
@@ -397,7 +402,7 @@ int main() {
 def test_route_published_once_to_both_destinations(tmp_path):
     text = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_io.hpp').read_text()
     begin = text.index('template<class Trace>\n__aicore__ inline void PublishLocalRoute(')
-    method = text[begin:text.index('__aicore__ inline void WaitLocalRoute(', begin)]
+    method = text[begin:text.index('// One complete epoch sample;', begin)]
     run_cpp(tmp_path, r'''
 #define PIPE_V 0
 namespace AscendC {
@@ -693,7 +698,8 @@ int main() {
 
 def test_source_issue_precedes_relay_planning(tmp_path):
     header = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_send.hpp').read_text()
-    plan = header[header.index('struct Ep16SendPlan {'):header.rfind('\n}')]
+    copy = header[header.index('__aicore__ inline void CopyEp16RelaySegment'):header.index('// 跨区路由副本')]
+    plan = copy + header[header.index('struct Ep16SendPlan {'):header.rfind('\n}')]
     cache = header[header.index('struct Ep16SourcePacketCache {'):header.index('template<Ep16MemPhase Phase')]
     layout = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_ep16/ep16_send_plan.h').read_text()
     constants = layout[layout.index('constexpr uint32_t kEp16SegmentTokens='):layout.index('template<bool Relay>')]
@@ -706,7 +712,8 @@ template<class T> struct LocalTensor {
 }
 namespace u=ep16;
 std::vector<unsigned> events;
-bool sourceEmpty=false,relayEmpty=false;
+bool sourceEmpty=false,relayEmpty=false,earlyReady=false,owned=false,signaled=false;
+unsigned probes=0,earlyWaits=0;
 unsigned sourceCount=0,relayCount=0;
 uint8_t* base=nullptr;
 std::vector<uint8_t> live;
@@ -730,7 +737,23 @@ unsigned BuildEp16SegmentTasks(AscendC::LocalTensor<uint8_t> workspace,
     (Relay?relayCount:sourceCount)=count;return count;
 }
 }
-struct Ep16RouteArgs {};
+struct Ep16RouteArgs {uint64_t relayRoute=0,mirrorTarget=0,mirrorLocal=0;};
+namespace AscendC {
+enum class HardEvent {MTE2_S};
+template<HardEvent E> void SetFlag(int) {assert(owned && !signaled);signaled=true;}
+template<HardEvent E> void WaitFlag(int) {assert(owned && signaled);signaled=false;++earlyWaits;}
+}
+struct Pipe {
+    template<AscendC::HardEvent E>int AllocEventID(){assert(!owned);owned=true;return 3;}
+    template<AscendC::HardEvent E>void ReleaseEventID(int id){assert(id==3 && owned && !signaled);owned=false;}
+};
+Pipe* GetTPipePtr(){static Pipe p;return &p;}
+bool TryLocalRoute(uint64_t,unsigned,const AscendC::LocalTensor<uint8_t>&,u::VectorEpoch&) {
+    assert(events==std::vector<unsigned>({0,1,2,3}));++probes;CheckPackets();return earlyReady;
+}
+void CopyRouteIn(uint64_t,AscendC::LocalTensor<uint8_t> dst,unsigned bytes) {
+    std::fill(dst.p,dst.p+bytes,0x37);CheckPackets();
+}
 struct Trace {template<class... T> void Mark(T...) {}};
 void ReadGm(uint64_t address,AscendC::LocalTensor<uint8_t> dst,unsigned bytes) {
     events.push_back(0);std::memcpy(dst.p,reinterpret_cast<void*>(address),bytes);
@@ -754,11 +777,11 @@ struct LocalSenderIo {
 enum class Ep16MemPhase { FirstHop,Direct,Relay,SourceFused };
 ''' + cache + r'''
 unsigned* sharedSlot=nullptr;Ep16SourcePacketCache* sharedCache=nullptr;LocalSenderIo* sharedIo=nullptr;
-template<Ep16MemPhase Phase,class T>
+template<Ep16MemPhase Phase,class T,class AfterToken=Ep16NoAfterToken>
 void IssueEp16MemTasks(const u::LocalSenderLaunchArgs&,const Ep16RouteArgs&,unsigned source,
     unsigned,unsigned count,AscendC::LocalTensor<uint32_t>,AscendC::LocalTensor<uint32_t>,
     AscendC::LocalTensor<uint8_t>,u::VectorEpoch&,LocalSenderIo& io,unsigned& slot,T&,
-    Ep16SourcePacketCache* cache) {
+    Ep16SourcePacketCache* cache,AfterToken* afterToken=nullptr) {
     assert(cache==nullptr);
     if constexpr(Phase==Ep16MemPhase::SourceFused) {
         assert(events==std::vector<unsigned>({0,1,2}));events.push_back(3);
@@ -768,7 +791,8 @@ void IssueEp16MemTasks(const u::LocalSenderLaunchArgs&,const Ep16RouteArgs&,unsi
     } else {
         static_assert(Phase==Ep16MemPhase::Relay);
         assert(&slot==sharedSlot && cache==sharedCache && &io==sharedIo);
-        assert(events==std::vector<unsigned>({0,1,2,3,6,5}));events.push_back(7);
+        const std::vector<unsigned> expected=(earlyReady && !sourceEmpty)?std::vector<unsigned>{0,1,2,3,5}:std::vector<unsigned>{0,1,2,3,6,5};
+        assert(events==expected);events.push_back(7);
         assert(slot==(sourceCount?2U:0U) && count==relayCount && source==(5U^u::kRelayPairedRankBit));
         CheckPackets();
     }
@@ -776,13 +800,14 @@ void IssueEp16MemTasks(const u::LocalSenderLaunchArgs&,const Ep16RouteArgs&,unsi
         if(count) {
             std::fill(io.packet.p,io.packet.p+u::kLocalSlotBytes,uint8_t(events.back()));
             live.assign(io.packet.p,io.packet.p+8*u::kLocalSlotBytes);
+            if(afterToken)afterToken->Run();
         }
     }
 }
 ''' + plan + r'''
 int main() {
-    for(unsigned bs:{32U,64U,128U,256U})for(bool emptySource:{false,true})for(bool emptyRelay:{false,true}) {
-        sourceEmpty=emptySource;relayEmpty=emptyRelay;events.clear();
+    for(bool tryReady:{false,true})for(unsigned bs:{32U,64U,128U,256U})for(bool emptySource:{false,true})for(bool emptyRelay:{false,true}) {
+        sourceEmpty=emptySource;relayEmpty=emptyRelay;earlyReady=tryReady;events.clear();probes=earlyWaits=0;owned=signaled=false;
         std::vector<uint8_t> workspace(u::kLocalWorkspaceBytes,0xa5),routes(bs*32,0x13);
         base=workspace.data();live.assign(base+u::kLocalTokenOffset,base+u::kLocalTokenOffset+8*u::kLocalSlotBytes);
         AscendC::LocalTensor<uint8_t> w{base};u::LocalSenderLaunchArgs args{};
@@ -791,7 +816,10 @@ int main() {
         auto prepared=PrepareEp16Source(args,0,w,trace);
         assert(prepared.sourceCount==sourceCount && events==std::vector<unsigned>({0,1}));
         SendEp16Mem(args,Ep16RouteArgs{},mem,prepared,w,epoch,trace);
-        assert(events==std::vector<unsigned>({0,1,2,3,6,5,7,8,9}));
+        const bool used=earlyReady && !sourceEmpty;
+        const std::vector<unsigned> expected=used?std::vector<unsigned>{0,1,2,3,5,7,8,9}:std::vector<unsigned>{0,1,2,3,6,5,7,8,9};
+        assert(events==expected && probes==unsigned(!sourceEmpty) && earlyWaits==unsigned(used));
+        assert(!owned && !signaled);
     }
 }
 ''')
