@@ -34,11 +34,13 @@ static_assert(kEpServerDedupCountGmStride % kEpServerDedupCountRecordBytes == 0U
 struct EpServerDedupCountLayout {
     uint64_t cntOffset;
     uint64_t cumsumOffset;
-    // 完成标记必须保持“写列、读行、清本行”的转置结构：每个核只读自己那一行，
-    // 清理对其它核不可见。合并成共享槽位会让清理影响他核读取，需要额外的 epoch。
+    // General completion uses a transposed matrix with private-row cleanup.
+    // Same-host Smooth uses writer-owned slots tagged with a dispatch generation;
+    // consumers never clear those slots. Preserve the matrix reservation.
     uint64_t cumsumFlagOffset;
-    uint64_t prefixOffset;  // One shared, read-only prefix begins here.
-    uint64_t prefixStride;  // Retained replica reservation: keep control offsets/capacity unchanged.
+    uint64_t prefixOffset;   // One shared, read-only prefix begins here.
+    uint64_t qPrefixOffset;  // Q (receiver quantization work) prefix, trailing C.
+    uint64_t prefixStride;   // Retained replica reservation: keep control offsets/capacity unchanged.
     uint64_t counterOffset;  // Retired counter: preserve its reserved layout, never read/write it.
     uint64_t stateBytes;
 };
@@ -54,7 +56,7 @@ constexpr __aicore__ __forceinline__ uint64_t DispatchServerDedupWindowOffset(in
 
 // Pure shape formula: usable in host and device static_assert and constexpr.
 constexpr __aicore__ __forceinline__ EpServerDedupCountLayout DispatchServerDedupCountLayout(uint32_t experts,
-                                                                                            uint32_t coreNum)
+                                                                                             uint32_t coreNum)
 {
     EpServerDedupCountLayout layout{};
     const uint32_t recvCores = coreNum / 2U;
@@ -66,6 +68,10 @@ constexpr __aicore__ __forceinline__ EpServerDedupCountLayout DispatchServerDedu
     layout.cumsumOffset = uint64_t(experts) * kEpServerDedupCountGmStride;
     layout.prefixOffset = layout.cumsumOffset + matrixBytes;
     layout.prefixStride = (uint64_t(experts) * sizeof(int32_t) + 31U) / 32U * 32U;
+    // Smooth mode publishes a second full prefix for Q directly after C. The
+    // replica reservation below always holds at least two copies (recvCores>=8),
+    // so this does not move readiness controls or change the window layout.
+    layout.qPrefixOffset = layout.prefixOffset + layout.prefixStride;
     // Only the first prefixStride is used. Retain the old reservation so this
     // optimization does not move readiness controls or change the wire layout.
     layout.cumsumFlagOffset = layout.prefixOffset + recvCores * layout.prefixStride;
@@ -80,9 +86,9 @@ constexpr __aicore__ __forceinline__ EpServerDedupCountLayout DispatchServerDedu
 // Sender/receive scratch overlays those four buffers and the histogram after
 // filtering; the records remain reserved until the asynchronous writes retire.
 __aicore__ __forceinline__ uint64_t DispatchServerDedupCountSendUbBytes(uint64_t routes, uint32_t experts,
-                                                                            uint32_t countCores,
-                                                                            uint32_t remoteRecords = 0U,
-                                                                            bool packedFrames = false)
+                                                                        uint32_t countCores,
+                                                                        uint32_t remoteRecords = 0U,
+                                                                        bool packedFrames = false)
 {
     const uint64_t routeBytes = (routes * sizeof(int32_t) + 255U) / 256U * 256U;
     const uint32_t records = (experts + countCores - 1U) / countCores;

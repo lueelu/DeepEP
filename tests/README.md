@@ -202,6 +202,11 @@ MTE 完成后再发布 generation 的顺序，以及出口完成协议保持不�
 
 ## LL 正确性与性能
 
+同一 `test_ep_low_latency.py` 支持 `--smooth shared`（`[1,H]`）和
+`--smooth per-expert`（`[E,H]`），需同时使用 `--dtype bf16 --dispatch-only`。
+测试生成各 rank 一致的 FP32 Smooth 系数，检查 INT8 payload、逐行 FP32
+dequant scale、路由行关联和 LL handle；性能采样仍调用原 dispatch 路径。
+
 LL 要求 EP16/32/64/128、`0 < B ≤ M ≤ 256`、固定 8 GiB 工作区。默认 `M=B`；BS32/96/256 均可进入 LL，其他 shape 与选项仍须通过检查。先在无设备环境检查矩阵：
 
 ```bash

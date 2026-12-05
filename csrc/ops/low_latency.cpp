@@ -52,7 +52,8 @@ uint8_t* peer_buffer_base(Session& session, int peer)
 {
     if (peer < 0 || peer >= session.world()) throw std::invalid_argument("Invalid LL peer");
     if (session.ll_rdma() && !deep_ep::LlSameHost(session.rank(), peer)) return nullptr;
-    auto* original = static_cast<uint8_t*>(peer == session.rank() ? session.workspace() : aclshmem_ptr(session.workspace(), peer));
+    auto* original =
+        static_cast<uint8_t*>(peer == session.rank() ? session.workspace() : aclshmem_ptr(session.workspace(), peer));
     if (original == nullptr) throw std::invalid_argument("Invalid LL peer mapping");
     if (session.capacity() != (8ULL << 30)) return original;
     // Translate the original symmetric pointer before applying the destination-rank
@@ -93,16 +94,14 @@ uint8_t* reference_profile(py::dict tensors, uint32_t cores)
         throw std::invalid_argument("LL reference profile requires 512-byte alignment");
     return pointer;
 }
-deep_ep::EpMemoryServerDedupLayout layout(int p, int b, int h, int k, int e, bool fp8)
+deep_ep::EpMemoryServerDedupLayout layout(int p, int b, int h, int k, int e, deep_ep::EpServerDedupInputMode mode)
 {
     const uint32_t coreNum = query_ll_core_config().active;
-    const auto mode = fp8 ? deep_ep::EpServerDedupInputMode::PrequantizedFp8Packs
-                         : deep_ep::EpServerDedupInputMode::Plain16;
     if (b <= 0 || b > 65536) {
         throw std::invalid_argument("LL dispatch exceeds topology, shape, UB or workspace limits");
     }
-    auto result = deep_ep::get_dispatch_buffer_size(uint32_t(p), uint32_t(b), uint32_t(h), uint32_t(k),
-                                                    uint32_t(e), mode, coreNum);
+    auto result = deep_ep::get_dispatch_buffer_size(uint32_t(p), uint32_t(b), uint32_t(h), uint32_t(k), uint32_t(e),
+                                                    mode, coreNum);
     if (result.capacityRows > INT32_MAX) {
         throw std::invalid_argument("LL dispatch exceeds topology, shape, UB or workspace limits");
     }
@@ -166,13 +165,15 @@ void bind_low_latency(py::module_& module)
         throw std::runtime_error("LL Host/device core protocol mismatch; rebuild and reinstall the complete wheel");
     module.attr("low_latency_put_route_tag") = deep_ep::kEpServerDedupPutRouteTag;
     module.attr("low_latency_core_protocol") = deep_ep::kLlCoreProtocolVersion;
-    module.attr("low_latency_roce_qps_per_peer") = 0; // actual active physical cores
+    module.attr("low_latency_roce_qps_per_peer") = 0;  // actual active physical cores
     module.attr("low_latency_implementation") = "ndr-hns1825";
 #ifdef DEEPEP_LL_RDMA
-    if (!deepep_ll_rdma_enabled()) throw std::runtime_error("LL Host/device RDMA build mismatch; rebuild complete wheel");
+    if (!deepep_ll_rdma_enabled())
+        throw std::runtime_error("LL Host/device RDMA build mismatch; rebuild complete wheel");
     module.attr("low_latency_rdma_enabled") = true;
 #else
-    if (deepep_ll_rdma_enabled()) throw std::runtime_error("LL Host/device RDMA build mismatch; rebuild complete wheel");
+    if (deepep_ll_rdma_enabled())
+        throw std::runtime_error("LL Host/device RDMA build mismatch; rebuild complete wheel");
     module.attr("low_latency_rdma_enabled") = false;
 #endif
     const bool reference_enabled = bool(deepep_ll_reference_profile_enabled());
@@ -192,9 +193,12 @@ void bind_low_latency(py::module_& module)
     module.def("low_latency_core_config", []() {
         const auto cfg = query_ll_core_config();
         py::dict result;
-        result["platform_aiv"] = cfg.platform; result["available_aiv"] = cfg.available;
-        result["active_aiv"] = cfg.active; result["send_cores"] = cfg.active / 2U;
-        result["recv_cores"] = cfg.active / 2U; result["device"] = cfg.device;
+        result["platform_aiv"] = cfg.platform;
+        result["available_aiv"] = cfg.available;
+        result["active_aiv"] = cfg.active;
+        result["send_cores"] = deep_ep::LlDispatchSendCores(cfg.active);
+        result["recv_cores"] = deep_ep::LlDispatchRecvCores(cfg.active);
+        result["device"] = cfg.device;
         result["runtime_device_queried"] = cfg.device >= 0;
         result["control_capacity_aiv"] = cfg.device >= 0 ? deep_ep::jit_num_vec_cores() : 0;
         return result;
@@ -206,38 +210,28 @@ void bind_low_latency(py::module_& module)
     module.attr("low_latency_clock_alignment_version") = clock_alignment::kVersion;
     module.attr("low_latency_clock_cycles_per_second") = clock_alignment::kCyclesPerSecond;
     module.attr("low_latency_clock_wait_record_words") = deep_ep::kClockWaitRecordWords;
-    module.attr("low_latency_clock_wait_record_fields") = std::vector<std::string>{
-        "enter", "release", "batch", "core"};
+    module.attr("low_latency_clock_wait_record_fields") = std::vector<std::string>{"enter", "release", "batch", "core"};
     module.attr("low_latency_clock_wait_schema") = deep_ep::kClockWaitRecordSchema;
-    module.attr("low_latency_clock_wait_record_stride_words") =
-        deep_ep::kClockWaitRecordStrideWords;
-    module.attr("low_latency_clock_wait_record_stride_bytes") =
-        deep_ep::kClockWaitRecordStrideBytes;
-    module.attr("low_latency_clock_wait_record_alignment_bytes") =
-        deep_ep::kClockWaitRecordAlignmentBytes;
+    module.attr("low_latency_clock_wait_record_stride_words") = deep_ep::kClockWaitRecordStrideWords;
+    module.attr("low_latency_clock_wait_record_stride_bytes") = deep_ep::kClockWaitRecordStrideBytes;
+    module.attr("low_latency_clock_wait_record_alignment_bytes") = deep_ep::kClockWaitRecordAlignmentBytes;
     module.attr("low_latency_clock_wait_arg_bytes") = deep_ep::kClockWaitArgBytes;
-    module.def("low_latency_clock_sync",
-               [](Session& session, py::object comm_args, py::object samples, uint32_t sample_count,
-                  uint32_t warmup_sample_count, uint64_t magic, uint64_t timeout_cycles,
-                  uintptr_t stream_address) {
-                   if (!session.ll_rdma() || !stream_address || !magic || !timeout_cycles ||
-                       sample_count == 0U || sample_count > clock_alignment::kMaxSamples ||
-                       warmup_sample_count > clock_alignment::kMaxWarmupSamples) {
-                       throw std::invalid_argument("Invalid LL clock synchronization configuration");
-                   }
-                   auto* comm = tensor(
-                       comm_args, {sizeof(deep_ep::CommArgs)}, "uint8");
-                   auto* output = tensor(
-                       samples, {sample_count, clock_alignment::kSampleWords}, "int64");
-                   session.workspace();
-                   py::gil_scoped_release release;
-                   deepep_clock_sync_kernel_do(
-                       reinterpret_cast<void*>(stream_address), comm, output, sample_count,
-                       warmup_sample_count, magic, timeout_cycles);
-               });
+    module.def("low_latency_clock_sync", [](Session& session, py::object comm_args, py::object samples,
+                                            uint32_t sample_count, uint32_t warmup_sample_count, uint64_t magic,
+                                            uint64_t timeout_cycles, uintptr_t stream_address) {
+        if (!session.ll_rdma() || !stream_address || !magic || !timeout_cycles || sample_count == 0U ||
+            sample_count > clock_alignment::kMaxSamples || warmup_sample_count > clock_alignment::kMaxWarmupSamples) {
+            throw std::invalid_argument("Invalid LL clock synchronization configuration");
+        }
+        auto* comm = tensor(comm_args, {sizeof(deep_ep::CommArgs)}, "uint8");
+        auto* output = tensor(samples, {sample_count, clock_alignment::kSampleWords}, "int64");
+        session.workspace();
+        py::gil_scoped_release release;
+        deepep_clock_sync_kernel_do(reinterpret_cast<void*>(stream_address), comm, output, sample_count,
+                                    warmup_sample_count, magic, timeout_cycles);
+    });
     module.def("low_latency_clock_sleep_at",
-               [](Session& session, uint64_t local_deadline, py::object release_cycle,
-                  uintptr_t stream_address) {
+               [](Session& session, uint64_t local_deadline, py::object release_cycle, uintptr_t stream_address) {
                    if (!session.ll_rdma() || !stream_address) {
                        throw std::invalid_argument("Invalid LL clock sleep-at configuration");
                    }
@@ -247,8 +241,7 @@ void bind_low_latency(py::module_& module)
                    }
                    session.workspace();
                    py::gil_scoped_release release;
-                   deepep_clock_sleep_at_kernel_do(
-                       reinterpret_cast<void*>(stream_address), local_deadline, output);
+                   deepep_clock_sleep_at_kernel_do(reinterpret_cast<void*>(stream_address), local_deadline, output);
                });
     // In-graph wait shared by every captured call: the deadline lives in a GM
     // table and the call index is a runtime argument, so a replay only needs to
@@ -256,52 +249,63 @@ void bind_low_latency(py::module_& module)
     // because the record stride is a function of the participating core count.
     // Each record owns a 128-byte physical slot (schema 2); a narrower slot let
     // neighbouring cores overwrite each other's evidence.
-    module.def("low_latency_clock_wait_table",
-               [](Session& session, py::object deadlines, int64_t num_iters, int64_t index,
-                  py::object records, int64_t batch, bool diagnostic, uintptr_t stream_address) {
-                   if (!session.ll_rdma() || !stream_address || num_iters <= 0 || num_iters > INT32_MAX ||
-                       index < 0 || index >= num_iters) {
-                       throw std::invalid_argument("Invalid LL clock wait-table configuration");
-                   }
-                   const uint32_t cores = pin_session_cores(session);
-                   if (cores == 0U) throw std::invalid_argument("LL clock wait-table has no active cores");
-                   auto* table = tensor(deadlines, {num_iters}, "int64");
-                   require_npu(deadlines, "deadlines");
-                   uint8_t* output = nullptr;
-                   if (diagnostic) {
-                       output = tensor(records, {num_iters, int64_t(cores),
-                                                 int64_t(deep_ep::kClockWaitRecordStrideWords)}, "int64");
-                       require_npu(records, "records");
-                       if (reinterpret_cast<uintptr_t>(output) % deep_ep::kClockWaitRecordAlignmentBytes) {
-                           throw std::invalid_argument(
-                               "LL clock wait records require 128-byte alignment");
-                       }
-                   }
-                   py::gil_scoped_release release;
-                   deep_ep::launch_clock_wait_table(cores, reinterpret_cast<void*>(stream_address),
-                                                    table, index, output, batch, diagnostic);
-               },
-               "Wait until deadlines[index] (device cycles) on every active AIV core; "
-               "records, when requested, are int64[num_iters][cores][16] with the four "
-               "leading words per slot holding enter, release, batch and core.");
-    module.def("low_latency_layout", [](int p, int b, int h, int k, int e, const std::string& dtype) {
-        // A rejected shape is a Host-only capability result, not a launch failure.
-        check_dispatch_dtype(dtype);
-        try {
-            auto plan = layout(p, b, h, k, e, dtype == "float8_e4m3fn");
-            py::dict result;
-            result["capacity_rows"] = plan.capacityRows;
-            result["scale_packs"] = (h + 127) / 128;
-            return py::object(result);
-        } catch (const std::invalid_argument&) {
-            return py::object(py::none());
-        }
-    });
+    module.def(
+        "low_latency_clock_wait_table",
+        [](Session& session, py::object deadlines, int64_t num_iters, int64_t index, py::object records, int64_t batch,
+           bool diagnostic, uintptr_t stream_address) {
+            if (!session.ll_rdma() || !stream_address || num_iters <= 0 || num_iters > INT32_MAX || index < 0 ||
+                index >= num_iters) {
+                throw std::invalid_argument("Invalid LL clock wait-table configuration");
+            }
+            const uint32_t cores = pin_session_cores(session);
+            if (cores == 0U) throw std::invalid_argument("LL clock wait-table has no active cores");
+            auto* table = tensor(deadlines, {num_iters}, "int64");
+            require_npu(deadlines, "deadlines");
+            uint8_t* output = nullptr;
+            if (diagnostic) {
+                output = tensor(records, {num_iters, int64_t(cores), int64_t(deep_ep::kClockWaitRecordStrideWords)},
+                                "int64");
+                require_npu(records, "records");
+                if (reinterpret_cast<uintptr_t>(output) % deep_ep::kClockWaitRecordAlignmentBytes) {
+                    throw std::invalid_argument("LL clock wait records require 128-byte alignment");
+                }
+            }
+            py::gil_scoped_release release;
+            deep_ep::launch_clock_wait_table(cores, reinterpret_cast<void*>(stream_address), table, index, output,
+                                             batch, diagnostic);
+        },
+        "Wait until deadlines[index] (device cycles) on every active AIV core; "
+        "records, when requested, are int64[num_iters][cores][16] with the four "
+        "leading words per slot holding enter, release, batch and core.");
+    module.def(
+        "low_latency_layout",
+        [](int p, int b, int h, int k, int e, const std::string& dtype, bool smooth) {
+            // A rejected shape is a Host-only capability result, not a launch failure.
+            check_dispatch_dtype(dtype);
+            if (smooth && dtype != "bfloat16") return py::object(py::none());
+            const auto mode = smooth ? deep_ep::EpServerDedupInputMode::SmoothInt8
+                                     : (dtype == "float8_e4m3fn" ? deep_ep::EpServerDedupInputMode::PrequantizedFp8Packs
+                                                                 : deep_ep::EpServerDedupInputMode::Plain16);
+            try {
+                auto plan = layout(p, b, h, k, e, mode);
+                py::dict result;
+                result["capacity_rows"] = plan.capacityRows;
+                // Smooth INT8 emits one FP32 scale per expanded row; the legacy
+                // per-128 packing only applies to prequantized FP8.
+                result["scale_packs"] = smooth ? 1 : (h + 127) / 128;
+                result["smooth_int8"] = smooth;
+                return py::object(result);
+            } catch (const std::invalid_argument&) {
+                return py::object(py::none());
+            }
+        },
+        py::arg("world"), py::arg("tokens"), py::arg("hidden"), py::arg("topk"), py::arg("experts"), py::arg("dtype"),
+        py::arg("smooth") = false);
     module.def("low_latency_comm_args", [](Session& session) {
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
         if (session.capacity() != deep_ep::kEpServerDedupPeerBytes ||
-            session.world() > deep_ep::DISPATCH_DEDUP_MAX_RANK_SIZE ||
-            session.world() < 16 || session.world() % deep_ep::LlGroupForWorld(session.world()) != 0) {
+            session.world() > deep_ep::DISPATCH_DEDUP_MAX_RANK_SIZE || session.world() < 16 ||
+            session.world() % deep_ep::LlGroupForWorld(session.world()) != 0) {
             throw std::invalid_argument("LL requires exactly 8 GiB of symmetric workspace");
         }
         pin_session_cores(session);
@@ -328,41 +332,50 @@ void bind_low_latency(py::module_& module)
         }
         return bytes(args);
     });
-    module.def("low_latency_combine_tiling",
-               [](int p, int b, int h, int k, int e, const std::string& dtype, int num_max_tokens_per_rank, bool rdma) {
-                   if (rdma) {
-                       return bytes(ubx::v2_tiling(p, b, h, k, e, combine_dtype_code(dtype), num_max_tokens_per_rank,
-                                                 query_ll_core_config().active, deep_ep::kNumRanksPerHost,
-                                                 device_combine_ub_bytes()));
-                   }
-                   CombineDedup::Layout plan{};
-                   if ((dtype != "bfloat16" && dtype != "float16") ||
-                       !CombineDedup::BuildLayout(p, b, h, k, e, plan, query_ll_core_config().active)) {
-                       throw std::invalid_argument("LL combine exceeds dtype, topology, UB or workspace limits");
-                   }
-                   CombineDedup::EpServerDedupCombineTilingData data{};
-                   data.bs = b;
-                   data.h = h;
-                   data.numMaxTokensPerRank = num_max_tokens_per_rank;
-                   data.topK = k;
-                   data.moeExpertNum = e;
-                   data.dtype = combine_dtype_code(dtype);
-                   return bytes(data);
-               },
-               py::arg("world"), py::arg("tokens"), py::arg("hidden"), py::arg("topk"), py::arg("experts"),
-               py::arg("dtype"), py::arg("capacity"), py::arg("rdma") = false);
+    module.def(
+        "low_latency_combine_tiling",
+        [](int p, int b, int h, int k, int e, const std::string& dtype, int num_max_tokens_per_rank, bool rdma) {
+            if (rdma) {
+                return bytes(ubx::v2_tiling(p, b, h, k, e, combine_dtype_code(dtype), num_max_tokens_per_rank,
+                                            query_ll_core_config().active, deep_ep::kNumRanksPerHost,
+                                            device_combine_ub_bytes()));
+            }
+            CombineDedup::Layout plan{};
+            if ((dtype != "bfloat16" && dtype != "float16") ||
+                !CombineDedup::BuildLayout(p, b, h, k, e, plan, query_ll_core_config().active)) {
+                throw std::invalid_argument("LL combine exceeds dtype, topology, UB or workspace limits");
+            }
+            CombineDedup::EpServerDedupCombineTilingData data{};
+            data.bs = b;
+            data.h = h;
+            data.numMaxTokensPerRank = num_max_tokens_per_rank;
+            data.topK = k;
+            data.moeExpertNum = e;
+            data.dtype = combine_dtype_code(dtype);
+            return bytes(data);
+        },
+        py::arg("world"), py::arg("tokens"), py::arg("hidden"), py::arg("topk"), py::arg("experts"), py::arg("dtype"),
+        py::arg("capacity"), py::arg("rdma") = false);
     module.def("dispatch_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int rows,
-                                          int capacity, const std::string& dtype, uintptr_t stream_address) {
+                                          int capacity, const std::string& dtype, py::object smooth,
+                                          uintptr_t stream_address) {
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
         check_dispatch_dtype(dtype);
-        // DeepEP-Ascend carries no dtype enum: FP8 is exactly "scales present",
-        // everything else is plain BF16 on the same kernel.
+        // DeepEP-Ascend carries no dtype enum: FP8 is exactly "scales present".
+        // Smooth quantization is a separate optional tensor, never inferred from
+        // scales, and only consumes BF16 input.
         const bool fp8 = dtype == "float8_e4m3fn";
+        const bool smooth_int8 = !smooth.is_none();
+        if (smooth_int8 && dtype != "bfloat16") {
+            throw std::invalid_argument("Smooth INT8 dispatch requires BF16 input");
+        }
+        if (smooth_int8 && fp8) throw std::invalid_argument("Smooth INT8 cannot reuse prequantized FP8 input");
         const uint32_t cores = pin_session_cores(session);
-        const auto mode = fp8 ? deep_ep::EpServerDedupInputMode::PrequantizedFp8Packs
-                              : deep_ep::EpServerDedupInputMode::Plain16;
-        const auto plan = deep_ep::get_dispatch_buffer_size(
-            uint32_t(session.world()), uint32_t(capacity), uint32_t(h), uint32_t(k), uint32_t(e), mode, cores);
+        const auto mode = smooth_int8 ? deep_ep::EpServerDedupInputMode::SmoothInt8
+                                      : (fp8 ? deep_ep::EpServerDedupInputMode::PrequantizedFp8Packs
+                                             : deep_ep::EpServerDedupInputMode::Plain16);
+        const auto plan = deep_ep::get_dispatch_buffer_size(uint32_t(session.world()), uint32_t(capacity), uint32_t(h),
+                                                            uint32_t(k), uint32_t(e), mode, cores);
         const uint32_t group = deep_ep::LlGroupForWorld(uint32_t(session.world()));
         const int64_t c = plan.capacityRows;
         if (!stream_address || rows < c || b <= 0 || b > int(capacity) ||
@@ -382,7 +395,7 @@ void bind_low_latency(py::module_& module)
         void* x = get("input", {b, h}, dtype.c_str());
         void* expert_ids = get("indices", {b, k}, "int32");
         void* expert_scales = get("weights", {b, k}, "float32");
-        void* expand_x_out = get("output", {rows, h}, dtype.c_str());
+        void* expand_x_out = get("output", {rows, h}, smooth_int8 ? "int8" : dtype.c_str());
         // Both formats occupy four bytes per 128 hidden elements. The kernel
         // transports opaque bytes: FP32 per-128 or packed E8M0 per-32.
         const char* scale_dtype = "int32";
@@ -392,7 +405,9 @@ void bind_low_latency(py::module_& module)
                 scale_dtype = "float32";
             }
         }
-        void* dynamic_scales_out = fp8 ? get("output_scales", {rows, (h + 127) / 128}, scale_dtype) : nullptr;
+        void* dynamic_scales_out = smooth_int8
+                                       ? get("output_scales", {rows, 1}, "float32")
+                                       : (fp8 ? get("output_scales", {rows, (h + 127) / 128}, scale_dtype) : nullptr);
         void* expert_token_nums_out = get("expert_recv_counts", {e / session.world()}, "int64");
         void* send_counts_out = get("send_counts", {e}, "int32");
         void* token_type_out = get("token_type", {c}, "int32");
@@ -402,26 +417,46 @@ void bind_low_latency(py::module_& module)
         // kernel only fills the first B rows.
         void* source_mask_out = get("source_mask", {capacity}, "int32");
         void* source_weights_out = get("source_weights", {capacity, k}, "float32");
-        void* input_scales = fp8 ? get("scales", {b, (h + 127) / 128}, scale_dtype) : nullptr;
+        // The smooth table rides in the input-scales slot: BF16 input has no
+        // per-token scales of its own. [E, H] uses one row per expert; [1, H]
+        // shares row 0 across every expert and reuses one quantized payload.
+        // Native entry revalidates dtype, contiguity, NPU device and same-device
+        // because Python validation can be bypassed.
+        bool shared_smooth = false;
+        void* smooth_ptr = nullptr;
+        if (smooth_int8) {
+            auto torch = py::module_::import("torch");
+            if (!torch.attr("is_tensor")(smooth).cast<bool>())
+                throw std::invalid_argument("Smooth INT8 dispatch requires a tensor smooth table");
+            auto obj = py::reinterpret_borrow<py::object>(smooth);
+            const auto shape = obj.attr("shape").cast<Shape>();
+            shared_smooth = shape == Shape{1, h};
+            if (!shared_smooth && shape != Shape{e, h})
+                throw std::invalid_argument("Smooth INT8 dispatch requires a [1, H] or [E, H] FP32 table");
+            if (!obj.attr("is_contiguous")().cast<bool>() || !obj.attr("dtype").is(torch.attr("float32")))
+                throw std::invalid_argument("Smooth INT8 dispatch requires a contiguous FP32 table");
+            if (obj.attr("device").attr("type").cast<std::string>() != "npu" ||
+                !obj.attr("device").attr("__eq__")(tensors["input"].attr("device")).cast<bool>())
+                throw std::invalid_argument("Smooth INT8 dispatch requires the table on the input NPU");
+            smooth_ptr = reinterpret_cast<uint8_t*>(obj.attr("data_ptr")().cast<uintptr_t>());
+        }
+        void* input_scales =
+            smooth_int8 ? smooth_ptr : (fp8 ? get("scales", {b, (h + 127) / 128}, scale_dtype) : nullptr);
         void* profile_out = reference_profile(tensors, cores);
         void* rdma_remote_base = session.ll_rdma() ? session.workspace() : nullptr;
         void* rdma_stage_base = session.ll_rdma() ? session.ll_rdma_stage() : nullptr;
         session.workspace();  // Validate the owning context before launch.
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
-        deep_ep::launch_dispatch(
-            x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out,
-            expert_token_nums_out, send_counts_out, token_type_out, destination_index_out,
-            relay_read_index_out, source_mask_out, source_weights_out, input_scales,
-            peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out,
-            session.rank(), b, deep_ep::kNumRanksPerHost,
-            session.ll_rdma() ? int(deep_ep::rdma::kBackend) : 0,
-            session.ll_rdma() ? int(session.ll_rdma_qps()) : 0,
-            int64_t(session.capacity()), shmemx_get_ffts_config(),
-            session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
-            int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),
-            int(group), fp8, dedup, session.ll_rdma(),
-            reinterpret_cast<void*>(stream_address));
+        deep_ep::launch_dispatch(x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out, expert_token_nums_out,
+                                 send_counts_out, token_type_out, destination_index_out, relay_read_index_out,
+                                 source_mask_out, source_weights_out, input_scales, peer_ptrs, rdma_remote_base,
+                                 rdma_stage_base, profile_out, session.rank(), b, deep_ep::kNumRanksPerHost,
+                                 session.ll_rdma() ? int(deep_ep::rdma::kBackend) : 0,
+                                 session.ll_rdma() ? int(session.ll_rdma_qps()) : 0, int64_t(session.capacity()),
+                                 shmemx_get_ffts_config(), session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
+                                 int(deep_ep::jit_num_ubuf_bytes_per_vec_core()), int(group), fp8, smooth_int8, dedup,
+                                 session.ll_rdma(), shared_smooth, reinterpret_cast<void*>(stream_address));
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {
@@ -440,8 +475,8 @@ void bind_low_latency(py::module_& module)
         if (session.ll_rdma()) {
             cores = pin_session_cores(session);
             ub_bytes = device_combine_ub_bytes();
-            put_plan = ubx::v2_plan(session.world(), b, h, k, e, cores, deep_ep::kNumRanksPerHost, ub_bytes,
-                                    input_shape[0]);
+            put_plan =
+                ubx::v2_plan(session.world(), b, h, k, e, cores, deep_ep::kNumRanksPerHost, ub_bytes, input_shape[0]);
         } else {
             CombineDedup::Layout plan{};
             if (!CombineDedup::BuildLayout(session.world(), b, h, k, e, plan, query_ll_core_config().active))
@@ -451,8 +486,8 @@ void bind_low_latency(py::module_& module)
         // still works row-by-row over the actual B tokens.
         const uint64_t world = uint64_t(session.world());
         const uint64_t perRankExperts = uint64_t(e) / world;
-        const int64_t c = int64_t(world * uint64_t(capacity) *
-                                  (uint64_t(k) < perRankExperts ? uint64_t(k) : perRankExperts));
+        const int64_t c =
+            int64_t(world * uint64_t(capacity) * (uint64_t(k) < perRankExperts ? uint64_t(k) : perRankExperts));
         int32_t device = -1;
         if (session.ll_rdma() && aclrtGetDevice(&device) != 0)
             throw std::runtime_error("LL Combine requires a current NPU");
@@ -460,7 +495,7 @@ void bind_low_latency(py::module_& module)
             auto value = py::reinterpret_borrow<py::object>(tensors[name]);
             auto* pointer = tensor(value, shape, type);
             if (session.ll_rdma() && (value.attr("device").attr("type").cast<std::string>() != "npu" ||
-                                     value.attr("device").attr("index").cast<int>() != device))
+                                      value.attr("device").attr("index").cast<int>() != device))
                 throw std::invalid_argument("LL Combine tensors must be on the current NPU");
             return pointer;
         };
@@ -481,10 +516,10 @@ void bind_low_latency(py::module_& module)
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
         if (session.ll_rdma()) {
-            deep_ep::launch_combine_put(
-                reinterpret_cast<void*>(stream_address), cores, deep_ep::LlGroupForWorld(world), ub_bytes, h, k, e,
-                put_plan, args.commArgs, args.expertOut, args.destinationIndex, args.sendCounts, args.expertScales,
-                args.tokenType, args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData);
+            deep_ep::launch_combine_put(reinterpret_cast<void*>(stream_address), cores, deep_ep::LlGroupForWorld(world),
+                                        ub_bytes, h, k, e, put_plan, args.commArgs, args.expertOut,
+                                        args.destinationIndex, args.sendCounts, args.expertScales, args.tokenType,
+                                        args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData);
         } else {
             combine_server_dedup_kernel_do(reinterpret_cast<void*>(stream_address), &args);
         }
