@@ -299,6 +299,18 @@ Direct 后端（Global Clos 的 V1/V2）增加 `abort_host_wait()` 和 `reinitia
   销毁失败不会开始新建；新建失败时旧对象保持已销毁。
   不支持成员替换、切换 EP group 或重置失效的设备运行时。
 
+**设备强制停止后的限制：** `abort_host_wait()` 只中断 CPU 轮询，与上层的设备停止、
+kernel 强制终止或设备 reset 不同。如果设备 kernel 在 SHMEM 同步过程中被停止，
+各 rank 的 barrier 轮次和信号槽可能只完成部分更新。旧实例上的下一次设备 barrier
+不具备修复这些状态的能力，可能继续等待或超时；不能把“再做一次全卡同步”作为恢复保证。
+
+设备同步返回错误不等于通信已安全结束；即使本地任务已停止，也不能据此证明远端访问已结束。
+SHMEM finalize 内部的 Host control barrier 只协调清理进度，不修复设备侧同步状态。
+当前 `reinitialize()` 仍走正常设备同步、barrier 和 SHMEM finalize 路径，
+不绕过这些步骤强行释放资源。因此 **CPU 取消与正常 Buffer 重建是两个独立能力，
+不是强制停止 kernel 后的完整恢复协议**。强制停止、死对端或成员替换后的可靠清理和重建，
+需要 SHMEM 与设备运行时提供相应支持，本接口暂不保证。
+
 ```python
 from deep_ep import NotifyWaitAborted
 
@@ -311,7 +323,8 @@ except NotifyWaitAborted:
 # 停止线程：只中断当前 Buffer 的 host 计数等待。
 buffer.abort_host_wait()
 
-# 独立的正常重建流程：所有 rank 都可用，host 调用已退出、设备工作可正常结束。
+# 独立的正常重建流程：所有 rank 都可用，上层已停止提交并 join 所有 host 调用，
+# 已确认既有设备工作正常完成，且没有强制停止 kernel/reset 设备。
 # 不要将这行无条件放到上面的异常处理里。
 buffer = buffer.reinitialize()
 ```

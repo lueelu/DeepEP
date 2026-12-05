@@ -53,6 +53,8 @@ class BufferLifecycle:
         This is local and sticky until replacement. It does not stop device
         kernels, abort transfers, or interrupt SDK calls such as a blocking
         count readback. It takes no operation/bootstrap lock.
+        Returning from the host wait does not establish device completion or
+        guarantee that collective teardown can finish on every rank.
         """
         native = getattr(self, "_native", None)
         if getattr(self, "_destroyed", True) or native is None:
@@ -68,7 +70,10 @@ class BufferLifecycle:
         users of old SHMEM-backed outputs. The caller must stop submissions and
         join all host calls first: operations do not take the lifecycle lock.
         Device work must still complete normally. This does not support
-        a dead peer or membership changes. Old handles belong to the old object.
+        a dead peer, membership changes, or recovery after forcibly stopping
+        device kernels. A device stop can leave SHMEM barrier generations and
+        signals inconsistent; another barrier does not repair that state.
+        Old handles belong to the old object.
         A teardown failure propagates without attempting construction.
         """
         from .buffer import _is_capturing
