@@ -8,6 +8,7 @@ from contextlib import contextmanager, nullcontext
 from typing import Any, List, Optional, Tuple, Union
 
 from ._native import get_native_class, load_native_module
+from ._lifecycle import BufferLifecycle, buffer_operation, exclusive, remember_init
 from .buffer import (
     _BOOTSTRAP_LOCK,
     _compact_extra_tensors,
@@ -100,7 +101,7 @@ class EPHandle:
         return self.num_sms
 
 
-class ElasticBuffer:
+class ElasticBuffer(BufferLifecycle):
     """DeepEP V2 intranode buffer with an API independent from V1 ``Buffer``.
 
     Fresh dispatch defaults to 32 communication AIVs; UDMA peer notify
@@ -129,6 +130,7 @@ class ElasticBuffer:
         """Whether fresh UDMA dispatch fuses layout into notify (read-only)."""
         return self._fused_layout_notify
 
+    @remember_init
     def __init__(
         self,
         group: Any,
@@ -547,6 +549,10 @@ class ElasticBuffer:
         )
         return _checked_align(total, _ELASTIC_BUFFER_ALIGNMENT, "elastic buffer")
 
+    def _destroy_for_reinitialize(self) -> None:
+        self._destroy_runtime()
+
+    @exclusive
     def destroy(self) -> None:
         """Synchronize and release an explicit-lifetime V2 runtime."""
 
@@ -554,6 +560,7 @@ class ElasticBuffer:
             raise RuntimeError("destroy() requires explicitly_destroy=True at construction")
         self._destroy_runtime()
 
+    @exclusive
     def _destroy_runtime(self) -> None:
         """Run DeepEP's collective teardown path once."""
 
@@ -567,6 +574,7 @@ class ElasticBuffer:
             self._native = None
             self._communication_stream = None
 
+    @exclusive
     def barrier(
         self,
         use_comm_stream: bool = True,
@@ -676,6 +684,7 @@ class ElasticBuffer:
         _validate_nonnegative_int("num_sms", num_sms)
         return 0
 
+    @buffer_operation
     def dispatch(
         self,
         x: Union[Any, Tuple[Any, Any]],
@@ -1182,6 +1191,7 @@ class ElasticBuffer:
             return bias[0], bias[1]
         return bias, None
 
+    @buffer_operation
     def combine(
         self,
         x: Any,

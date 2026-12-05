@@ -11,6 +11,7 @@ from typing import Any, List, Optional, Tuple, Union
 from deep_ep._backend_lock import LOCK as _BOOTSTRAP_LOCK
 
 from ._native import get_native_class, load_native_module
+from ._lifecycle import BufferLifecycle, buffer_operation, exclusive, remember_init
 from .config import Config, _MAX_NUM_AIV
 from .event import EventHandle, EventOverlap
 from .expand import ExpandHandle
@@ -39,7 +40,7 @@ def _is_blackwell() -> bool:
     return False
 
 
-class Buffer:
+class Buffer(BufferLifecycle):
     """Own one CANN SHMEM communication session and symmetric workspace.
 
     UDMA defaults to automatic peer/rank host tuning. Core counts
@@ -84,6 +85,7 @@ class Buffer:
         """Whether this Buffer requests a separate combine rendezvous (read-only)."""
         return self._combine_notify
 
+    @remember_init
     def __init__(
         self,
         group: Any,
@@ -368,10 +370,15 @@ class Buffer:
         self._ensure_alive()
         handle.validate(self)
 
+    @exclusive
     def barrier(self) -> None:
         self._ensure_alive()
         self._native.barrier()
 
+    def _destroy_for_reinitialize(self) -> None:
+        self.destroy()
+
+    @exclusive
     def destroy(self) -> None:
         """Free the communication workspace when no operation is active."""
 
@@ -442,6 +449,7 @@ class Buffer:
             raise
         return EventOverlap()
 
+    @buffer_operation
     def get_dispatch_layout(
         self,
         topk_idx: Any,
@@ -487,6 +495,7 @@ class Buffer:
             event,
         )
 
+    @buffer_operation
     def dispatch(
         self,
         x: Union[Any, Tuple[Any, Any]],
@@ -704,6 +713,7 @@ class Buffer:
             event,
         )
 
+    @buffer_operation
     def combine(
         self,
         x: Any,
@@ -775,6 +785,7 @@ class Buffer:
         event = self._finish_comm_event(async_finish, (recv_x, recv_topk_weights))
         return recv_x, recv_topk_weights, event
 
+    @buffer_operation
     def expand(
         self,
         x: Union[Any, Tuple[Any, Any]],
@@ -897,6 +908,7 @@ class Buffer:
             event,
         )
 
+    @buffer_operation
     def aggregate(
         self,
         x: Any,

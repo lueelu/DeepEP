@@ -1167,3 +1167,153 @@ def test_shmem_init_timeout_rank_disagreement_rejected_before_uid(endpoint):
         else:
             raise AssertionError('timeout rank mismatch accepted')
     """)
+
+
+@pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])
+def test_notify_abort_and_collective_reinitialize(api):
+    run_host(f"""
+        from threading import Thread, Event
+        from deep_ep import NotifyWaitAborted
+        from deep_ep.backends.direct import buffer as v1, elastic as v2, api as public
+        from deep_ep.backends.direct._lifecycle import buffer_operation
+        m = v1 if {api!r} == 'Buffer' else v2
+        cls = getattr(public, {api!r})
+        calls, natives = [], []
+        group = object()
+        m._resolve_group_or_comm = lambda group, comm: (0, 2, group)
+        m.get_global_comm_stream = lambda: SimpleNamespace(synchronize=lambda: calls.append('sync'))
+        v1._is_capturing = lambda: False
+        v2._validate_group_consensus = lambda *args: None
+        v2.ElasticBuffer.barrier = lambda *args, **kwargs: calls.append('barrier')
+        def bootstrap(*args, **kwargs):
+            calls.append('bootstrap')
+            return [len(natives) + 1], 'same-group'
+        m._prepare_shmem_bootstrap = bootstrap
+        class Native:
+            fail_destroy = False
+            fail_init = False
+            def __init__(self, *args):
+                if Native.fail_init:
+                    raise RuntimeError('injected init failure')
+                self.args = args
+                self.aborted = Event()
+                natives.append(self)
+                calls.append('init')
+            def num_device_aiv(self):
+                return 64
+            def abort_host_wait(self):
+                self.aborted.set()
+            def destroy(self):
+                calls.append('destroy')
+                if self.fail_destroy:
+                    raise RuntimeError('injected finalize failure')
+        m.get_native_class = lambda _: Native
+        options = dict(num_bytes=128 << 20, transport='udma', udma_auto_policy=False,
+                       udma_schedule='peer', udma_dispatch_peer_order='rank',
+                       udma_combine_peer_order='rank', udma_workers_per_peer=1, udma_qps_per_worker=1,
+                       combine_notify=True, shmem_init_timeout_secs=900)
+        if {api!r} == 'ElasticBuffer':
+            options.update(udma_peers_per_worker=1, udma_wqes_per_visit=8)
+        b = cls(group, **options)
+        b.machine_type = 'global_clos'
+        b.machine_selection = dict(machine_type='global_clos', source='explicit')
+        old_native = b._native
+        b.abort_host_wait()
+        b.abort_host_wait()
+        assert old_native.aborted.is_set()
+        try:
+            b.dispatch(None)
+        except NotifyWaitAborted:
+            pass
+        else:
+            raise AssertionError('aborted Buffer reused')
+        if {api!r} == 'ElasticBuffer':
+            old_token = b._handle_token
+        c = b.reinitialize()
+        assert c is not b and type(c) is cls and b._destroyed
+        assert c.group is group and c.combine_notify and c.shmem_init_timeout_secs == 900
+        assert c.machine_type == b.machine_type and c.machine_selection == b.machine_selection
+        assert c.machine_selection is not b.machine_selection
+        assert not c._host_wait_aborted and not c._native.aborted.is_set()
+        assert calls.index('destroy') < calls.index('init', calls.index('init') + 1)
+        assert old_native.args[:7] == c._native.args[:7]
+        assert old_native.args[7] != c._native.args[7]  # fresh UID
+        assert old_native.args[8:] == c._native.args[8:]
+        if {api!r} == 'ElasticBuffer':
+            assert c._handle_token is not old_token
+            stale = object.__new__(v2.EPHandle)
+            stale._buffer_token = old_token
+            try:
+                c._validate_handle(stale)
+            except ValueError as exc:
+                assert 'different ElasticBuffer' in str(exc)
+            else:
+                raise AssertionError('old handle accepted after reinitialization')
+        try:
+            b.reinitialize()
+        except RuntimeError as exc:
+            assert 'already replaced' in str(exc)
+        else:
+            raise AssertionError('old Buffer created a second replacement')
+        # A failed teardown must not enter bootstrap or construct a new runtime.
+        c._native.fail_destroy = True
+        before = len(natives)
+        try:
+            c.reinitialize()
+        except RuntimeError as exc:
+            assert 'finalize failure' in str(exc)
+        else:
+            raise AssertionError('finalize failure swallowed')
+        assert len(natives) == before and not c._destroyed
+        c._native.fail_destroy = False
+        # Simulate a host dispatch waiting in native code while a stop thread aborts.
+        entered, errors = Event(), []
+        @buffer_operation
+        def polling(obj):
+            entered.set()
+            assert obj._native.aborted.wait(5), 'stop thread could not abort'
+            raise RuntimeError('[DEEPEP_NOTIFY_WAIT_ABORTED] test native wait')
+        def worker():
+            try:
+                polling(c)
+            except Exception as exc:
+                errors.append(exc)
+        thread = Thread(target=worker)
+        thread.start()
+        assert entered.wait(5)
+        try:
+            c.reinitialize()
+        except RuntimeError as exc:
+            assert 'active host call' in str(exc)
+        else:
+            raise AssertionError('destroy ran concurrently with dispatch')
+        c.abort_host_wait()
+        thread.join(5)
+        assert not thread.is_alive() and len(errors) == 1
+        assert isinstance(errors[0], NotifyWaitAborted)
+        # Failed reconstruction leaves the original object destroyed, never resurrected.
+        Native.fail_init = True
+        try:
+            c.reinitialize()
+        except RuntimeError as exc:
+            assert 'init failure' in str(exc)
+        else:
+            raise AssertionError('init failure swallowed')
+        assert c._destroyed
+        Native.fail_init = False
+        d = c.reinitialize()
+        assert not d._destroyed and not d._host_wait_aborted
+        d._destroy_for_reinitialize()
+    """)
+
+
+def test_notify_abort_exception_is_available_without_torch():
+    run_host(
+        """
+        import sys
+        from deep_ep import NotifyWaitAborted
+        assert issubclass(NotifyWaitAborted, RuntimeError)
+        assert 'torch' not in sys.modules
+    """,
+        dtypes=False,
+    )
