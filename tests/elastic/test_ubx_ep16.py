@@ -248,11 +248,12 @@ unsigned loads=0,loadSets=0,loadWaits=0,firstInits=0,acquires=0,records=0;
 unsigned sourceCopies=0;
 constexpr uint32_t epochValue=0xfffffff1U;
 std::map<uint64_t,unsigned> writes;
+std::vector<uint64_t> writeOrder;
 void CopyOutGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes) {
     assert(bytes==4096);unsigned slot=unsigned(packet.p-packetBase)/4096;
     assert(!loadEvent[slot] && !busy[slot]);
     Packet value;std::memcpy(value.data(),packet.p,4096);
-    memory[address]=value;++writes[address];
+    memory[address]=value;++writes[address];writeOrder.push_back(address);
 }
 void CopyInGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes) {
     assert(bytes==4096 && memory.count(address));unsigned slot=unsigned(packet.p-packetBase)/4096;assert((!busy[slot] || acquireQueued[slot]) && !loadEvent[slot]);
@@ -322,6 +323,7 @@ int main() {
                 }
                 unsigned slot=0;Ep16SourcePacketCache cache;cache.Init();
                 auto* selected=strategy==1U?&cache:nullptr;
+                writeOrder.clear();
                 if(strategy==2U) {
                     IssueEp16MemTasks<Ep16MemPhase::SourceFused>(args,routes,source,segment.first,local.size(),
                         {experts.data()},{local.data()},w,epoch,io,slot,trace,nullptr);
@@ -336,6 +338,21 @@ int main() {
                     unsigned expected=0;
                     for(unsigned t=0;t<segment.count;++t)expected+=(segment.first+t)%4!=3;
                     assert(sourceLoads==expected && records==expected);
+                    std::vector<uint64_t> expectedOrder;
+                    for(unsigned t=0;t<segment.count;++t) {
+                        bool firstHop=false;
+                        for(unsigned task:local) {
+                            if((task&~u::kRelayFirstHopPosition)/8!=t)continue;
+                            if(task&u::kRelayFirstHopPosition)firstHop=true;
+                            else {
+                                const unsigned expert=experts[task];
+                                expectedOrder.push_back(peers[expert/24]+mem.recv+
+                                    u::LocalSlotOffset(expert%24,source,segment.first+t,bs));
+                            }
+                        }
+                        if(firstHop)expectedOrder.push_back(routes.mirrorTarget+uint64_t(segment.first+t)*4096);
+                    }
+                    assert(writeOrder==expectedOrder);
                 }
                 assert(firstInits==std::min(sourceLoads,8U));
                 IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,source,segment.first,relay.size(),
