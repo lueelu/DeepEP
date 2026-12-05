@@ -38,4 +38,41 @@ struct BankLayout {
 };
 static_assert(BankLayout(128U).end<ubx::kWindowBytes,"EP16 bank capacity");
 static_assert(kSenderCount+32U==kCores,"EP16 sender/receiver partition");
+// Independent S2b-Zero candidate; unique valid experts within each token.
+struct ZeroBankLayout : BankLayout {
+    uint32_t bank,capacity;
+    uint64_t countRecv,countRelay;
+    __aicore__ constexpr explicit ZeroBankLayout(uint32_t tokens,uint32_t selectedBank=0U)
+        : BankLayout(tokens,selectedBank),bank(selectedBank),capacity(tokens),
+          countRecv(recv+uint64_t(24U)*16U*tokens*kLocalSlotBytes+uint64_t(tokens)*kLocalSlotBytes),
+          countRelay(countRecv+16U*512U) {
+        mirror=recv+uint64_t(24U)*16U*tokens*kLocalSlotBytes;
+        end=countRelay+6U*512U;
+        localRoutes=plan=descriptor=0U;
+    }
+};
+namespace zero {
+__aicore__ constexpr bool TwoHop(uint32_t source,uint32_t target) {
+    return ((source^target)&2U)!=0U && source/4U!=target/4U;
+}
+__aicore__ constexpr uint32_t TwoHopTargetRank(uint32_t source,uint32_t index) {
+    const uint32_t group=source/4U,g=index/2U;
+    return ((g+uint32_t(g>=group))<<2U)|((source^2U)&2U)|(index&1U);
+}
+__aicore__ constexpr uint32_t RelayIndex(uint32_t source,uint32_t target) {
+    const uint32_t sourceGroup=source/4U,targetGroup=target/4U;
+    return (targetGroup-uint32_t(targetGroup>sourceGroup))*2U+(target&1U);
+}
+__aicore__ constexpr uint32_t Slot(uint32_t bs,uint32_t expert,uint32_t source,uint32_t q) {
+    return (expert*16U+source)*bs+q;
+}
+__aicore__ constexpr uint32_t Descriptor(uint32_t bs,uint32_t target,uint32_t expert,uint32_t source,uint32_t q) {
+    return (Slot(bs,expert,source,q)<<4U)|target;
+}
+struct RelayHeader {uint32_t count,targets[8];};
+static_assert(sizeof(RelayHeader)==36U,"zero relay header wire bytes");
+constexpr uint32_t kHeaderPhysical=3968U;
+}
+static_assert(ZeroBankLayout(128U,1U).end<2U*ubx::kWindowBytes,"S2b zero bank bounds");
+
 }
