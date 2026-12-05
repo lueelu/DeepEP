@@ -294,7 +294,9 @@ Direct 后端（Global Clos 的 V1/V2）增加 `abort_host_wait()` 和 `reinitia
   旧 handle、图捕获及 SHMEM-backed Tensor 不能用于新对象。新 UID 使用原初始化流程生成，
   显式 endpoint 配置也保持原值；构造时依赖的环境配置应保持不变。
 - `reinitialize()` 不要求 `explicitly_destroy=True`，但保留正常销毁的同步和全员参与要求。
-  若仍有本对象的 host 操作在执行则报错，销毁失败不会开始新建；新建失败时旧对象保持已销毁。
+  正常 dispatch/combine 不获取新增的生命周期锁；上层必须先停止提交并 join 所有 host 调用，
+  库不自动检测它们是否仍在执行。生命周期锁只防止销毁／重建互相并发。
+  销毁失败不会开始新建；新建失败时旧对象保持已销毁。
   不支持成员替换、切换 EP group 或重置失效的设备运行时。
 
 ```python

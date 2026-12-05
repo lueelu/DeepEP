@@ -20,7 +20,7 @@ def remember_init(method):
 
 
 def exclusive(method):
-    """Reject concurrent lifecycle/operation calls; permit same-thread nesting."""
+    """Serialize lifecycle calls only; callers must stop and join operations first."""
 
     @wraps(method)
     def wrapped(self, *args, **kwargs):
@@ -29,7 +29,7 @@ def exclusive(method):
             # Also tolerate partial construction during interpreter cleanup.
             lock = self.__dict__.setdefault("_lifecycle_lock", RLock())
         if not lock.acquire(blocking=False):
-            raise RuntimeError("Buffer has an active host call; abort its wait and join that call before teardown")
+            raise RuntimeError("Another Buffer lifecycle call is active")
         try:
             return method(self, *args, **kwargs)
         finally:
@@ -38,21 +38,12 @@ def exclusive(method):
     return wrapped
 
 
-def buffer_operation(method):
-    @wraps(method)
-    def wrapped(self, *args, **kwargs):
-        if getattr(self, "_host_wait_aborted", False):
-            raise NotifyWaitAborted("Notify wait was aborted; reinitialize the Buffer before reuse")
-        try:
-            return method(self, *args, **kwargs)
-        except Exception as exc:
-            # TorchScript can wrap native exceptions in torch.jit.Error.
-            if "[DEEPEP_NOTIFY_WAIT_ABORTED]" in str(exc):
-                self._host_wait_aborted = True
-                raise NotifyWaitAborted(str(exc)) from exc
-            raise
-
-    return exclusive(wrapped)
+def raise_if_notify_aborted(buffer, error):
+    """Translate only cancellation; called from native dispatch exception exits."""
+    # TorchScript can wrap native exceptions in torch.jit.Error.
+    if "[DEEPEP_NOTIFY_WAIT_ABORTED]" in str(error):
+        buffer._host_wait_aborted = True
+        raise NotifyWaitAborted(str(error)) from error
 
 
 class BufferLifecycle:
@@ -74,8 +65,9 @@ class BufferLifecycle:
         """Collectively destroy this Buffer and return a new one with the same arguments.
 
         All peers must participate, with no active calls, captured graphs or
-        users of old SHMEM-backed outputs. Join any cancelled dispatch call
-        first; device work must still complete normally. This does not support
+        users of old SHMEM-backed outputs. The caller must stop submissions and
+        join all host calls first: operations do not take the lifecycle lock.
+        Device work must still complete normally. This does not support
         a dead peer or membership changes. Old handles belong to the old object.
         A teardown failure propagates without attempting construction.
         """
