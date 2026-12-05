@@ -181,12 +181,12 @@ static auto buffer_runtime_registry =
               torch::arg("udma_wqes_per_visit") = 8,
               torch::arg("expanded_x") = c10::IValue(),
               torch::arg("single_source_slots") = c10::IValue(),
-              torch::arg("early_aggregate_map") = c10::IValue(),
+              torch::arg("early_unpermute_map") = c10::IValue(),
               torch::arg("pipeline_chunk_tokens") = int64_t(0),
               torch::arg("reduce_num_aiv") = int64_t(0),
               torch::arg("launch_plan") = std::vector<int64_t>{},
               torch::arg("send_channel_prefix_matrix") = c10::IValue()})
-        .def("expand", &BufferRuntime::Expand, "",
+        .def("permute", &BufferRuntime::Permute, "",
              {torch::arg("x"), torch::arg("x_scales"), torch::arg("topk_idx"), torch::arg("topk_weights"),
               torch::arg("num_tokens_per_expert"), torch::arg("expert_alignment"),
               torch::arg("cached_num_expanded_tokens"), torch::arg("cached_expert_offsets"),
@@ -194,7 +194,7 @@ static auto buffer_runtime_registry =
               torch::arg("num_aiv"), torch::arg("allocation_stream_id") = c10::IValue(),
               torch::arg("public_expert_prefix") = c10::IValue(), torch::arg("public_src_metadata") = c10::IValue(),
               torch::arg("single_source_slots") = c10::IValue()})
-        .def("aggregate", &BufferRuntime::Aggregate, "",
+        .def("unpermute", &BufferRuntime::Unpermute, "",
              {torch::arg("x"), torch::arg("topk_weights"), torch::arg("expanded_values"),
               torch::arg("recv_to_expanded_idx"), torch::arg("num_aiv"),
               torch::arg("allocation_stream_id") = c10::IValue(), torch::arg("single_source_slots") = c10::IValue(),

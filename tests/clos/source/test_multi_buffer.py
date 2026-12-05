@@ -70,7 +70,7 @@ def check_dispatch(out, args, rank, delta=0.0, cached=False):
     expected_x = ref["recv_x"]
     expected_weights = ref["recv_topk_weights"]
     if args.expand:
-        expanded = golden._expand_reference(expected_x, ref["recv_topk_idx"], expected_weights, ref["expert_counts"])
+        expanded = golden._permute_reference(expected_x, ref["recv_topk_idx"], expected_weights, ref["expert_counts"])
         expected_x = expanded["expanded_x"]
         expected_weights = expanded["expanded_topk_weights"]
     if args.inject_error:

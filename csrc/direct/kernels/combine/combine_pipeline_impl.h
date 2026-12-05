@@ -1,12 +1,12 @@
 #pragma once
 
-#include "kernels/aggregate/aggregate_impl.h"
+#include "kernels/unpermute/unpermute_impl.h"
 #include "kernels/combine/udma_combine_schedule.h"
 
 namespace ascend_deepep::udma {
 
 template <uint32_t ReservedUbBytes = 0, class Resource>
-__aicore__ inline void CopyAggregateSelf(
+__aicore__ inline void CopyUnpermuteSelf(
     Resource& resource, GM_ADDR x, GM_ADDR weights, GM_ADDR src_idx, GM_ADDR workspace,
     const CombineTilingData& td, uint32_t begin, uint32_t end)
 {
@@ -26,7 +26,7 @@ __aicore__ inline void CopyAggregateSelf(
         const uint64_t slot = uint64_t(td.rank) * td.token_capacity + static_cast<uint32_t>(original);
         for (uint32_t field = 0; field < (td.has_topk_weights ? 2U : 1U); ++field) {
             const uint32_t bytes = field ? weight_bytes : row_bytes;
-            constexpr uint32_t capacity = aggregate::kAggregateUbBytes - ReservedUbBytes;
+            constexpr uint32_t capacity = unpermute::kUnpermuteUbBytes - ReservedUbBytes;
             for (uint32_t offset = 0; offset < bytes; offset += capacity) {
                 const uint32_t count = bytes - offset < capacity ? bytes - offset : capacity;
                 AscendC::DataCopyExtParams copy{1, count, 0, 0, 0};
@@ -46,8 +46,8 @@ __aicore__ inline void CopyAggregateSelf(
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
 }
 
-// All AIVs own their aggregate rows and an independent QP. Persistent sender
-// metadata occupies the UB prefix; aggregate/self-copy may only use its suffix.
+// All AIVs own their unpermute rows and an independent QP. Persistent sender
+// metadata occupies the UB prefix; unpermute/self-copy may only use its suffix.
 template <typename T>
 __aicore__ inline void CombineSelfPipelineImpl(
     GM_ADDR x, GM_ADDR weights, GM_ADDR src_idx, GM_ADDR rank_prefix,
@@ -69,7 +69,7 @@ __aicore__ inline void CombineSelfPipelineImpl(
     AscendC::GlobalTensor<int32_t> prefix, original;
     prefix.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix));
     original.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(src_idx));
-    AggregateTilingData a{};
+    UnpermuteTilingData a{};
     a.num_recv_tokens = td.num_recv_tokens;
     a.num_expanded_tokens = td.num_expanded_tokens;
     a.hidden = td.hidden;
@@ -102,7 +102,7 @@ __aicore__ inline void CombineSelfPipelineImpl(
                     // changes. Payload stays in full GM storage until quiet.
                     sender.Flush();
                     chunk_end[p] = row[p] + chunk < end[p] ? row[p] + chunk : end[p];
-                    aggregate::AggregateRange<T, reserved>(resource, reinterpret_cast<GM_ADDR>(td.expanded_x), nullptr,
+                    unpermute::UnpermuteRange<T, reserved>(resource, reinterpret_cast<GM_ADDR>(td.expanded_x), nullptr,
                         reinterpret_cast<GM_ADDR>(td.pipeline_values), reinterpret_cast<GM_ADDR>(td.pipeline_mapping),
                         x, weights, a, static_cast<int32_t>(row[p]), static_cast<int32_t>(chunk_end[p]));
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
@@ -130,7 +130,7 @@ __aicore__ inline void CombineSelfPipelineImpl(
                     chunk_end[p] = 0;
                 }
             }
-            // Publish this visit before doing more aggregate work on another
+            // Publish this visit before doing more unpermute work on another
             // peer, so NIC progress overlaps the next local calculation.
             sender.Flush();
             pending |= row[p] < end[p];
@@ -140,10 +140,10 @@ __aicore__ inline void CombineSelfPipelineImpl(
     const uint32_t self_end = prefix.GetValue(td.rank * td.world_size + td.rank);
     for (uint32_t begin = self_begin + core * chunk; begin < self_end; begin += cores * chunk) {
         const uint32_t end = begin + chunk < self_end ? begin + chunk : self_end;
-        aggregate::AggregateRange<T, reserved>(resource, reinterpret_cast<GM_ADDR>(td.expanded_x), nullptr,
+        unpermute::UnpermuteRange<T, reserved>(resource, reinterpret_cast<GM_ADDR>(td.expanded_x), nullptr,
             reinterpret_cast<GM_ADDR>(td.pipeline_values), reinterpret_cast<GM_ADDR>(td.pipeline_mapping),
             x, weights, a, static_cast<int32_t>(begin), static_cast<int32_t>(end));
-        CopyAggregateSelf<reserved>(resource, x, weights, src_idx, workspace, td, begin, end);
+        CopyUnpermuteSelf<reserved>(resource, x, weights, src_idx, workspace, td, begin, end);
     }
     // Every core, including empty row partitions, publishes its own marker.
     // Independent QPs require all markers; one writer's SO cannot cover others.
@@ -170,7 +170,7 @@ __aicore__ inline void CombinePipelineImpl(
     ascend_deepep::UbWorkspace resource;
     auto flag = resource.template GetBufferByByte<uint64_t>(0);
     for (uint32_t chunk = core; chunk < chunks; chunk += cores)
-        StoreAggregateReady(td.pipeline_ready, chunk, 0, flag);
+        StoreUnpermuteReady(td.pipeline_ready, chunk, 0, flag);
     // The existing Begin collective also orders ready-slot reset. No new
     // cross-rank collective is inserted into the communication protocol.
     Begin(workspace, td.udma_completion_signal_offset, td.rank, td.world_size, core, cores, flag, td.udma_workers_per_peer);
@@ -180,7 +180,7 @@ __aicore__ inline void CombinePipelineImpl(
         prefix.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix));
         const uint32_t self_begin = td.rank ? prefix.GetValue((td.rank - 1) * td.world_size + td.rank) : 0;
         const uint32_t self_end = prefix.GetValue(td.rank * td.world_size + td.rank);
-        AggregateTilingData a{};
+        UnpermuteTilingData a{};
         a.num_recv_tokens = td.num_recv_tokens;
         a.num_expanded_tokens = td.num_expanded_tokens;
         a.hidden = td.hidden;
@@ -197,16 +197,16 @@ __aicore__ inline void CombinePipelineImpl(
             const uint32_t begin = chunk * td.pipeline_chunk_tokens;
             const uint32_t end = begin + td.pipeline_chunk_tokens < td.num_recv_tokens ?
                 begin + td.pipeline_chunk_tokens : td.num_recv_tokens;
-            aggregate::AggregateRange<T>(resource, reinterpret_cast<GM_ADDR>(td.expanded_x), nullptr,
+            unpermute::UnpermuteRange<T>(resource, reinterpret_cast<GM_ADDR>(td.expanded_x), nullptr,
                 reinterpret_cast<GM_ADDR>(td.pipeline_values), reinterpret_cast<GM_ADDR>(td.pipeline_mapping),
                 x, weights, a, static_cast<int32_t>(begin), static_cast<int32_t>(end));
             // Range drains every actual MTE3/V operation, including mapped
             // values, before the ordered ready store on the same MTE3 pipeline.
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
-            StoreAggregateReady(td.pipeline_ready, chunk, 1, flag);
+            StoreUnpermuteReady(td.pipeline_ready, chunk, 1, flag);
         }
-        // Publish all aggregate chunks before independent local copies so a
+        // Publish all unpermute chunks before independent local copies so a
         // self row cannot delay a remote producer's ready notification.
         for (uint32_t chunk = core - senders; chunk < chunks; chunk += cores - senders) {
             const uint32_t begin = chunk * td.pipeline_chunk_tokens;
@@ -215,7 +215,7 @@ __aicore__ inline void CombinePipelineImpl(
             const uint32_t local_begin = begin > self_begin ? begin : self_begin;
             const uint32_t local_end = end < self_end ? end : self_end;
             if (local_begin < local_end)
-                CopyAggregateSelf(resource, x, weights, src_idx, workspace, td, local_begin, local_end);
+                CopyUnpermuteSelf(resource, x, weights, src_idx, workspace, td, local_begin, local_end);
         }
     }
     // Producers have no QP peers, but must join all original completion waits.

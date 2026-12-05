@@ -13,17 +13,6 @@ PROFILE_SAMPLE_RANGE = "deepep_benchmark_sample/"
 PROFILE_GUARD_ITERS = 2
 
 
-def normalize_kernel_rows(rows):
-    """Canonicalize archived V1-prefixed shared kernels without modifying files."""
-    result = []
-    for row in rows:
-        name = row["Name"]
-        if name.startswith(("v1_dispatch", "v1_combine")) and "kernel" in name:
-            row = dict(row, Name="direct_" + name[3:])
-        result.append(row)
-    return result
-
-
 class ProfileSamples:
     """Device event boundaries, linked to explicit sample IDs by profiler flows.
 
@@ -102,8 +91,8 @@ STAGES = {
     "direct_combine_udma_remaining_kernel": "comm",
     "direct_combine_udma_reduce_kernel": "reduce",
     "direct_combine_udma_kernel": "fused_combine",
-    "expand_kernel": "expand",
-    "aggregate_kernel": "aggregate",
+    "permute_kernel": "permute",
+    "unpermute_kernel": "unpermute",
 }
 LIMITS = [
     "New captures use two guard iterations on each side and fixed sample IDs linked to caller-stream "
@@ -118,11 +107,11 @@ LIMITS = [
     "metadata and (dispatch) GM output copy; it is not an isolated NIC transfer timer.",
     "device_sum_us sums all API device kernels. device_span_us includes gaps between those kernels; "
     "caller_us is measured separately without profiler and includes host submission/event waits.",
-    "combine_stage_us = aggregate_us + comm_us; excludes notify and final reduce. "
+    "combine_stage_us = unpermute_us + comm_us; excludes notify and final reduce. "
     "It is reported separately from comm_us and full API time.",
     "For early single-source combine, comm_us is early_submit_us + late_comm_us. "
-    "The NIC can progress during aggregate; comm_us alone is not the full transfer interval. "
-    "Use combine_stage_us for aggregate plus communication, or combine_stage_span_us including kernel gaps.",
+    "The NIC can progress during unpermute; comm_us alone is not the full transfer interval. "
+    "Use combine_stage_us for unpermute plus communication, or combine_stage_span_us including kernel gaps.",
     "Algorithm bytes = T*K*H*element_bytes, including invalid top-k slots. "
     "valid_algorithm_bytes excludes invalid slots. Combine payload is always BF16.",
     "L2 eviction mode is recorded in flush_l2_cache/l2_flush_bytes. When enabled, eviction precedes "
@@ -133,13 +122,13 @@ LIMITS = [
 ]
 V1_LIMITS = [s for s in LIMITS if not s.startswith(("combine_stage_us", "For early single-source"))] + [
     "V1 uses public Buffer APIs: fresh dispatch includes get_dispatch_layout; expanded "
-    "dispatch adds Buffer.expand; expanded combine adds unweighted Buffer.aggregate. "
+    "dispatch adds Buffer.permute; expanded combine adds unweighted Buffer.unpermute. "
     "Top-k weights are returned metadata (expanded_values), not payload multipliers.",
     "Public V1 combine fuses transfer and final rank reduction. fused_combine_us measures "
     "that entire kernel; comm_us/reduce_us/combine_stage_us and their bandwidths are null, "
     "not zero. logical_fused_combine_GBps uses the official logical numerator but INCLUDES "
     "reduce, so it is not the official communication bandwidth. combine_with_reduce_us "
-    "adds aggregate to that fused kernel; notify is still separate.",
+    "adds unpermute to that fused kernel; notify is still separate.",
 ]
 
 
@@ -492,9 +481,10 @@ def parse_profile(
     api="v2",
     flush_l2_cache=False,
     sample_markers=False,
-    require_combine_notify=False,
     all_rank_sync_each_iteration=False,
     notify_aiv=0,
+    permute_aiv=0,
+    unpermute_aiv=0,
 ):
     """Fail closed on missing, duplicated or unrecognizable profiler samples."""
     if api not in ("v1", "v2") or iterations <= 0:
@@ -510,7 +500,6 @@ def parse_profile(
         raise ValueError("empty profiler artifact")
     with csvs[0].open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
-    rows = normalize_kernel_rows(rows)
     rows.sort(key=lambda r: Decimal(r["Start Time(us)"].strip()))
     sample_intervals, sample_host_ranges, discarded = [], None, 0
     flush_intervals, flush_kernels = [], []
@@ -553,13 +542,8 @@ def parse_profile(
     if fused:
         main = "direct_combine_udma_kernel"
     required = [main]
-    # New V1/V2 profiles require a separate all-AIV entry rendezvous. Archived reports
-    # without it remain readable; partial/mixed sequences always fail below.
-    combine_notify = (
-        ["cached_notify_combine_kernel"]
-        if early or counts["cached_notify_combine_kernel"] or (combine and require_combine_notify)
-        else []
-    )
+    # Current benchmarks always enable the separate combine entry rendezvous.
+    combine_notify = ["cached_notify_combine_kernel"] if combine else []
     required += (
         combine_notify + ([] if fused else ["direct_combine_udma_reduce_kernel"])
         if combine
@@ -568,7 +552,7 @@ def parse_profile(
         else ["cached_notify_dispatch_kernel"]
     )
     if expanded:
-        required.append("aggregate_kernel" if combine else "expand_kernel")
+        required.append("unpermute_kernel" if combine else "permute_kernel")
     if early:
         required.append("direct_combine_udma_early_kernel")
         if counts["direct_combine_udma_comm_kernel"]:
@@ -578,9 +562,9 @@ def parse_profile(
     if any(name in STAGES and name not in required for name in counts):
         raise ValueError(f"unexpected known stage for {api}/{op}: {counts}")
     forbidden = (
-        ["expand_kernel", "dispatch_layout_kernel", "notify_dispatch_kernel"]
+        ["permute_kernel", "dispatch_layout_kernel", "notify_dispatch_kernel"]
         if combine
-        else ["aggregate_kernel", "direct_combine_udma_reduce_kernel"]
+        else ["unpermute_kernel", "direct_combine_udma_reduce_kernel"]
     )
     forbidden += (
         [
@@ -593,7 +577,7 @@ def parse_profile(
         else ["direct_combine_udma_kernel"]
     )
     if not expanded:
-        forbidden += ["aggregate_kernel", "expand_kernel"]
+        forbidden += ["unpermute_kernel", "permute_kernel"]
     if op == "cached-dispatch":
         forbidden += ["dispatch_layout_kernel", "notify_dispatch_kernel"]
     if any(counts[n] for n in forbidden):
@@ -607,16 +591,16 @@ def parse_profile(
     if combine and not fused and sequence.index(main) >= sequence.index("direct_combine_udma_reduce_kernel"):
         raise ValueError("reduce precedes communication")
     if expanded and (
-        (combine and sequence.index("aggregate_kernel") >= sequence.index(main))
-        or (not combine and sequence.index(main) >= sequence.index("expand_kernel"))
+        (combine and sequence.index("unpermute_kernel") >= sequence.index(main))
+        or (not combine and sequence.index(main) >= sequence.index("permute_kernel"))
     ):
         raise ValueError("local stage order mismatch")
     if early and not (
         sequence.index("cached_notify_combine_kernel")
         < sequence.index("direct_combine_udma_early_kernel")
-        < sequence.index("aggregate_kernel")
+        < sequence.index("unpermute_kernel")
     ):
-        raise ValueError("early send must follow initialization and precede aggregate")
+        raise ValueError("early send must follow initialization and precede unpermute")
     notify = (
         "cached_notify_combine_kernel"
         if combine
@@ -650,8 +634,8 @@ def parse_profile(
                 "notify",
                 "early_submit",
                 "comm",
-                "expand",
-                "aggregate",
+                "permute",
+                "unpermute",
                 "reduce",
                 "fused_combine",
                 "other",
@@ -669,8 +653,12 @@ def parse_profile(
             if name in ("notify_dispatch_kernel", "cached_dispatch_plan_kernel"):
                 if int(row["Block Num"]) != (notify_aiv or aiv):
                     raise ValueError("unexpected notify/plan AIV count")
+            if name in ("permute_kernel", "unpermute_kernel"):
+                local_aiv = permute_aiv if name == "permute_kernel" else unpermute_aiv
+                if int(row["Block Num"]) != (local_aiv or aiv):
+                    raise ValueError("unexpected permute/unpermute AIV count")
             if (
-                STAGES.get(name) in ("early_submit", "comm", "expand", "aggregate", "reduce", "fused_combine")
+                STAGES.get(name) in ("early_submit", "comm", "reduce", "fused_combine")
                 or name
                 in ("cached_notify_combine_kernel", "cached_notify_dispatch_kernel", "dispatch_layout_simt_kernel")
             ) and int(row["Block Num"]) != aiv:
@@ -694,8 +682,8 @@ def parse_profile(
         starts = [Decimal(r["Start Time(us)"].strip()) for r in chunk]
         ends = [s + Decimal(r["Duration(us)"]) for s, r in zip(starts, chunk)]
         times["device_span_us"] = max(ends) - min(starts)
-        times["combine_stage_us"] = times["aggregate_us"] + times["comm_us"] if combine else None
-        stage_rows = [r for r in chunk if STAGES.get(r["Name"]) in ("early_submit", "aggregate", "comm")]
+        times["combine_stage_us"] = times["unpermute_us"] + times["comm_us"] if combine else None
+        stage_rows = [r for r in chunk if STAGES.get(r["Name"]) in ("early_submit", "unpermute", "comm")]
         times["combine_stage_span_us"] = (
             (
                 max(Decimal(r["Start Time(us)"]) + Decimal(r["Duration(us)"]) for r in stage_rows)
@@ -704,7 +692,7 @@ def parse_profile(
             if combine and not fused
             else None
         )
-        times["combine_with_reduce_us"] = times["aggregate_us"] + times["fused_combine_us"] if fused else None
+        times["combine_with_reduce_us"] = times["unpermute_us"] + times["fused_combine_us"] if fused else None
         if fused:
             for key in ("comm_us", "late_comm_us", "reduce_us", "combine_stage_us", "combine_stage_span_us"):
                 times[key] = None
@@ -718,7 +706,7 @@ def parse_profile(
         unseparated_stages=["comm", "reduce"] if fused else [],
         absent_stages=[
             k
-            for k in ("layout", "expand", "aggregate", "reduce")
+            for k in ("layout", "permute", "unpermute", "reduce")
             if not (fused and k == "reduce") and not any(STAGES.get(n) == k for n in sequence)
         ],
     )
@@ -788,8 +776,8 @@ def summarize(records):
             "early_submit_us",
             "late_comm_us",
             "comm_us",
-            "expand_us",
-            "aggregate_us",
+            "permute_us",
+            "unpermute_us",
             "reduce_us",
             "fused_combine_us",
             "combine_with_reduce_us",

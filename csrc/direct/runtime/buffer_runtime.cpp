@@ -10,6 +10,7 @@
 #include "runtime/buffer_runtime.h"
 #include "runtime/instances.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -18,11 +19,12 @@
 
 #include "common/check.h"
 #include "common/dispatch_output.h"
+#include "common/platform.h"
 #include "ops/launcher.h"
-#include "ops/aggregate.h"
+#include "ops/unpermute.h"
 #include "ops/combine.h"
 #include "ops/dispatch.h"
-#include "ops/expand.h"
+#include "ops/permute.h"
 #include "shmem.h"
 #include "tiling/platform/platform_ascendc.h"
 
@@ -486,7 +488,7 @@ c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BufferRuntime::BeginComb
     int64_t num_max_nvl_chunked_send_tokens, int64_t num_max_nvl_chunked_recv_tokens,
     c10::optional<int64_t> allocation_stream_id, c10::optional<int64_t> num_max_tokens_per_rank,
     int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit, c10::optional<torch::Tensor> expanded_x,
-    c10::optional<torch::Tensor> single_source_slots, c10::optional<torch::Tensor> early_aggregate_map,
+    c10::optional<torch::Tensor> single_source_slots, c10::optional<torch::Tensor> early_unpermute_map,
     int64_t pipeline_chunk_tokens, int64_t reduce_num_aiv, const std::vector<int64_t>& launch_plan,
     c10::optional<torch::Tensor> send_channel_prefix_matrix)
 {
@@ -496,26 +498,26 @@ c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BufferRuntime::BeginComb
                 "combine communication num_aiv must be zero or >=8 and must not exceed the device AIV core count ",
                 num_device_aiv_, ", got ", num_aiv);
     TORCH_CHECK(pipeline_chunk_tokens == 0 || pipeline_chunk_tokens == 32 || pipeline_chunk_tokens == 64,
-                "aggregate pipeline chunk must be 0, 32 or 64");
-    TORCH_CHECK(!pipeline_chunk_tokens || (RequireShmem().QpsPerWorker() == 1 && early_aggregate_map.has_value() &&
+                "unpermute pipeline chunk must be 0, 32 or 64");
+    TORCH_CHECK(!pipeline_chunk_tokens || (RequireShmem().QpsPerWorker() == 1 && early_unpermute_map.has_value() &&
                                            (!RequireShmem().TokenSchedule() || (num_aiv == 32 && num_ranks_ <= 8)) &&
                                            (num_aiv == 32 || num_aiv == 64)),
-                "aggregate pipeline requires expanded peer-schedule UDMA with 32/64 AIV");
+                "unpermute pipeline requires expanded peer-schedule UDMA with 32/64 AIV");
     const auto original_values = topk_weights;
-    std::function<void()> aggregate;
-    if (early_aggregate_map.has_value()) {
+    std::function<void()> unpermute;
+    if (early_unpermute_map.has_value()) {
         TORCH_CHECK((data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0 && expanded_x.has_value() &&
                         single_source_slots.has_value(),
-                    "early aggregate requires the expanded single-source UDMA path");
-        TORCH_CHECK(x.is_same(*expanded_x), "early aggregate must consume the original expanded tensor");
-        // Preserve the dispatch-sized pre-aggregate when communication cores change.
-        auto plan = ascend_deepep::ops::PrepareAggregate(x, c10::nullopt, topk_weights, *early_aggregate_map,
+                    "early unpermute requires the expanded single-source UDMA path");
+        TORCH_CHECK(x.is_same(*expanded_x), "early unpermute must consume the original expanded tensor");
+        // Preserve the dispatch-sized pre-unpermute when communication cores change.
+        auto plan = ascend_deepep::ops::PrepareUnpermute(x, c10::nullopt, topk_weights, *early_unpermute_map,
                                                          channel_prefix_matrix.size(1), RequireShmem().FftsAddr(),
                                                          allocation_stream_id, single_source_slots, rank_prefix_matrix,
                                                          static_cast<int>(rank_), static_cast<int>(num_ranks_));
         x = plan.x;
         topk_weights = plan.values;
-        if (!pipeline_chunk_tokens) aggregate = std::move(plan.launch);
+        if (!pipeline_chunk_tokens) unpermute = std::move(plan.launch);
     }
     c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> epilogue;
     ascend_deepep::ops::Combine(
@@ -524,7 +526,7 @@ c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BufferRuntime::BeginComb
         static_cast<int>(num_ranks_), static_cast<std::size_t>(num_bytes_ > 0 ? num_bytes_ : kCommMetaBytes),
         notify_workspace_bytes_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(), KernelWorkspace(),
         allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit, &epilogue,
-        expanded_x, single_source_slots, aggregate, pipeline_chunk_tokens ? early_aggregate_map : c10::nullopt,
+        expanded_x, single_source_slots, unpermute, pipeline_chunk_tokens ? early_unpermute_map : c10::nullopt,
         pipeline_chunk_tokens ? original_values : c10::nullopt, pipeline_chunk_tokens, reduce_num_aiv, launch_plan,
         send_channel_prefix_matrix);
     symmetric_workspace_active_ = true;
@@ -534,33 +536,35 @@ c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BufferRuntime::BeginComb
 
 std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor,
            torch::Tensor>
-BufferRuntime::Expand(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
-                      c10::optional<torch::Tensor> topk_weights, std::vector<int64_t> num_tokens_per_expert,
-                      int64_t expert_alignment, int64_t cached_num_expanded_tokens,
-                      c10::optional<torch::Tensor> cached_expert_offsets,
-                      c10::optional<torch::Tensor> cached_actual_expert_counts,
-                      c10::optional<torch::Tensor> cached_recv_to_expanded_idx, int64_t num_aiv,
-                      c10::optional<int64_t> allocation_stream_id, c10::optional<torch::Tensor> public_expert_prefix,
-                      c10::optional<torch::Tensor> public_src_metadata,
-                      c10::optional<torch::Tensor> single_source_slots)
+BufferRuntime::Permute(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
+                       c10::optional<torch::Tensor> topk_weights, std::vector<int64_t> num_tokens_per_expert,
+                       int64_t expert_alignment, int64_t cached_num_expanded_tokens,
+                       c10::optional<torch::Tensor> cached_expert_offsets,
+                       c10::optional<torch::Tensor> cached_actual_expert_counts,
+                       c10::optional<torch::Tensor> cached_recv_to_expanded_idx, int64_t num_aiv,
+                       c10::optional<int64_t> allocation_stream_id, c10::optional<torch::Tensor> public_expert_prefix,
+                       c10::optional<torch::Tensor> public_src_metadata,
+                       c10::optional<torch::Tensor> single_source_slots)
 {
-    TORCH_CHECK(num_aiv == 0 || num_aiv <= num_device_aiv_, "expand num_aiv must not exceed the device AIV core count ",
+    num_aiv = num_aiv == 0 ? std::min(num_device_aiv_, ascend_deepep::platform::kMaxNumAiv) : num_aiv;
+    TORCH_CHECK(num_aiv <= num_device_aiv_, "permute num_aiv must not exceed the device AIV core count ",
                 num_device_aiv_, ", got ", num_aiv);
-    return ascend_deepep::ops::Expand(x, x_scales, topk_idx, topk_weights, std::move(num_tokens_per_expert),
-                                      expert_alignment, cached_num_expanded_tokens, cached_expert_offsets,
-                                      cached_actual_expert_counts, cached_recv_to_expanded_idx, num_aiv,
-                                      RequireShmem().FftsAddr(), allocation_stream_id, public_expert_prefix,
-                                      public_src_metadata, single_source_slots);
+    return ascend_deepep::ops::Permute(x, x_scales, topk_idx, topk_weights, std::move(num_tokens_per_expert),
+                                       expert_alignment, cached_num_expanded_tokens, cached_expert_offsets,
+                                       cached_actual_expert_counts, cached_recv_to_expanded_idx, num_aiv,
+                                       RequireShmem().FftsAddr(), allocation_stream_id, public_expert_prefix,
+                                       public_src_metadata, single_source_slots);
 }
 
-std::tuple<torch::Tensor, c10::optional<torch::Tensor>> BufferRuntime::Aggregate(
+std::tuple<torch::Tensor, c10::optional<torch::Tensor>> BufferRuntime::Unpermute(
     torch::Tensor x, c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> expanded_values,
     torch::Tensor recv_to_expanded_idx, int64_t num_aiv, c10::optional<int64_t> allocation_stream_id,
     c10::optional<torch::Tensor> single_source_slots, c10::optional<torch::Tensor> rank_prefix_matrix)
 {
-    TORCH_CHECK(num_aiv == 0 || num_aiv <= num_device_aiv_,
-                "aggregate num_aiv must not exceed the device AIV core count ", num_device_aiv_, ", got ", num_aiv);
-    return ascend_deepep::ops::Aggregate(x, topk_weights, expanded_values, recv_to_expanded_idx, num_aiv,
+    num_aiv = num_aiv == 0 ? std::min(num_device_aiv_, ascend_deepep::platform::kMaxNumAiv) : num_aiv;
+    TORCH_CHECK(num_aiv <= num_device_aiv_, "unpermute num_aiv must not exceed the device AIV core count ",
+                num_device_aiv_, ", got ", num_aiv);
+    return ascend_deepep::ops::Unpermute(x, topk_weights, expanded_values, recv_to_expanded_idx, num_aiv,
                                          RequireShmem().FftsAddr(), allocation_stream_id, single_source_slots,
                                          rank_prefix_matrix, static_cast<int>(rank_), static_cast<int>(num_ranks_));
 }

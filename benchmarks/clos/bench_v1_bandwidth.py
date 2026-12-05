@@ -38,7 +38,7 @@ class V1Operations:
 
     Fresh timing includes get_dispatch_layout, matching V2 fresh dispatch scope.
     Expanded combine carries weights as expanded_values; topk_weights on
-    Buffer.aggregate would multiply payload, which is a different workload.
+    Buffer.unpermute would multiply payload, which is a different workload.
     """
 
     def __init__(self, buffer, config, idx, weights, num_experts, expanded):
@@ -70,7 +70,7 @@ class V1Operations:
                 config=self.config, async_finish=True, allocate_on_comm_stream=False, previous_event=dispatched[-1]
             )
             if handles is None:
-                expanded = self.buffer.expand(
+                expanded = self.buffer.permute(
                     dispatched[0],
                     recv_topk_idx=dispatched[1],
                     topk_weights=dispatched[2],
@@ -79,14 +79,14 @@ class V1Operations:
                     **options,
                 )
             else:
-                expanded = self.buffer.expand(dispatched[0], handle=handles[1], **options)
+                expanded = self.buffer.permute(dispatched[0], handle=handles[1], **options)
         return dispatched, expanded, layout, (expanded if self.expanded else dispatched)[-1]
 
     def combine(self, x, handles, weights=None, bias=None):
         aggregated = None
         options = dict(config=self.config, async_finish=True, allocate_on_comm_stream=False)
         if self.expanded:
-            aggregated = self.buffer.aggregate(x, handles[1], expanded_values=weights, **options)
+            aggregated = self.buffer.unpermute(x, handles[1], expanded_values=weights, **options)
             x, weights = aggregated[:2]
             options["previous_event"] = aggregated[-1]
         combined = self.buffer.combine(x, handles[0], topk_weights=weights, bias=bias, **options)
@@ -209,7 +209,7 @@ def worker(args):
                 raise AssertionError("independent route count disagrees with actual receive rows")
             expected = ref["recv_x"]
             if expanded:
-                exp = golden._expand_reference(
+                exp = golden._permute_reference(
                     ref["recv_x"], ref["recv_topk_idx"], ref["recv_topk_weights"], ref["expert_counts"]
                 )
                 expected = exp["expanded_x"]
@@ -253,7 +253,7 @@ def worker(args):
         def combine(weighted):
             return operations.combine(owned, handles, recv_weights if weighted else None, bias if weighted else None)
 
-        # Independent FP32 accumulation with BF16 rounding at each aggregate boundary.
+        # Independent FP32 accumulation with BF16 rounding at each unpermute boundary.
         source = golden._dequantize_x(golden._make_dispatch_x(rank, args), torch.bfloat16)
         for weighted in (False, True):
             result = wait(combine(weighted))[1]
@@ -341,7 +341,6 @@ def worker(args):
                 api="v1",
                 flush_l2_cache=args.flush_l2_cache,
                 sample_markers=True,
-                require_combine_notify=True,
             )
             profile["sampling"]["host_sync_each_iteration"] = True
             profile["sampling"]["combine_notify"] = True

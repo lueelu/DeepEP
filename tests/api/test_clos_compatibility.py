@@ -93,7 +93,7 @@ def test_topology_entries_share_direct_implementation_without_native_loading():
     ["deep_ep", "ascend_deepep"]
     + [
         f"ascend_deepep.{name}"
-        for name in ("buffer", "elastic", "config", "event", "expand", "resources", "dtypes", "utils")
+        for name in ("buffer", "elastic", "config", "event", "token_layout", "resources", "dtypes", "utils")
     ],
 )
 def test_legacy_first_import_is_lazy_and_uses_public_entries(first):
@@ -123,11 +123,11 @@ def test_legacy_extra_exports_reuse_backend_objects():
     run_host("""
         import ascend_deepep as old, deep_ep as new
         from deep_ep.backends import direct as clos
-        from ascend_deepep.expand import ExpandHandle
+        from ascend_deepep.token_layout import PermuteHandle
         from ascend_deepep.resources import Handle, Slot, SlotState
         from ascend_deepep.dtypes import topk_idx_t
         from ascend_deepep.utils import align_up
-        for name in ('ExpandHandle', 'Handle', 'Slot', 'SlotState', 'topk_idx_t'):
+        for name in ('PermuteHandle', 'Handle', 'Slot', 'SlotState', 'topk_idx_t'):
             assert getattr(old, name) is getattr(new, name) is getattr(clos, name)
         assert align_up is clos.utils.align_up
         assert align_up(33, 32) == 64
@@ -144,7 +144,7 @@ def test_consolidated_submodules_preserve_imports_and_exports():
             'elastic': ('deep_ep.buffers.elastic', ('ElasticBuffer', 'EPHandle')),
             'config': ('deep_ep', ('Config',)),
             'event': ('deep_ep.utils.event', ('EventHandle', 'EventOverlap')),
-            'expand': ('deep_ep.backends.direct.expand', ('ExpandHandle',)),
+            'token_layout': ('deep_ep.token_layout', ('PermuteHandle',)),
             'resources': ('deep_ep.backends.direct.resources', ('Handle', 'Slot', 'SlotState')),
             'dtypes': ('deep_ep.backends.direct.dtypes', ('topk_idx_t',)),
             'utils': ('deep_ep.backends.direct.utils', ('align_up',)),
@@ -277,7 +277,7 @@ def test_v2_core_defaults_and_handle_inheritance(operation, requested):
             _communication_stream=None, _unpack_bias=lambda _: (None, None),
             _udma_config=SimpleNamespace(udma_peers_per_worker=1, udma_wqes_per_visit=8))
         requested = {requested!r}
-        mismatch = {operation!r} != 'fresh' and requested in (8, 32)
+        mismatch = {operation!r} == 'combine' and requested in (8, 32)
         kwargs = {{}} if requested is None else {{'num_sms': requested}}
         try:
             if {operation!r} == 'combine':
@@ -288,11 +288,228 @@ def test_v2_core_defaults_and_handle_inheritance(operation, requested):
                 ElasticBuffer.dispatch(obj, x, topk_idx=topk, num_experts=256, **kwargs)
         except ReadyForDevice:
             assert not mismatch
-            assert counts == [({requested} or 32) if {operation!r} == 'fresh' else 64]
+            assert counts == [(requested or 32) if {operation!r} == 'fresh' else (requested or 64)]
         except ValueError as exc:
             assert mismatch and 'must match' in str(exc), str(exc)
         else:
             raise AssertionError('did not stop at native submission boundary')
+    """)
+
+
+@pytest.mark.parametrize("channels", [32, 64])
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("expanded", [False, True])
+def test_cached_core_override_preserves_handle_and_native_channel_layout(channels, weighted, expanded):
+    run_host(f"""
+        from contextlib import nullcontext
+        from deep_ep.backends.direct import elastic as m
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from deep_ep.backends.direct.api import ElasticBuffer
+        class Submitted(Exception): pass
+        for name in ('_validate_dispatch_scope', '_validate_dispatch_tensors'):
+            setattr(m, name, lambda *a: None)
+        m.load_native_module = lambda: SimpleNamespace(
+            dispatch_notify_cores_version=1, dispatch_metadata_output_version=2)
+        m._get_allocation_stream_id = lambda _: 0
+        m._try_record_event = lambda _: None
+        m._use_stream_after_event = lambda *a: nullcontext()
+        m.torch = torch
+        torch.empty = lambda *a, **k: object()
+        x = SimpleNamespace(size=lambda dim: (129, 2816)[dim], element_size=lambda: 2,
+                            dtype='torch.bfloat16', device='npu:0')
+        topk = SimpleNamespace(size=lambda dim: (129, 8)[dim])
+        weights = object() if {weighted} else None
+        layout = tuple(object() for _ in range(6))
+        plan = object()
+        handle = SimpleNamespace(num_sms=32, num_channels={channels}, num_experts=256,
+            num_max_tokens_per_rank=129, expert_alignment=1, do_expand={expanded},
+            topk_idx=topk, num_recv_tokens=200, _dispatch_layout=layout, _dispatch_plan=plan)
+        snapshot = dict(vars(handle))
+        policy = resolve_udma_policy(True, 8, 'udma', None, None, None, None, None)
+        counts = []
+        def resolve(count, *a, **k):
+            counts.append(count)
+            return policy.for_num_aiv(count)
+        submitted = []
+        def native(*args):
+            submitted.append(args)
+            assert args[8] is layout[0] and args[9] is layout[1]
+            assert args[5] is layout[4] and args[20] is plan
+            assert args[3] is weights
+            assert args[12] == counts[-1]
+            split = counts[-1] != {channels}
+            assert len(args) == (25 if split else 24 if {weighted} else 22)
+            if split: assert args[-1] == {channels}
+            if {weighted}: assert args[22] is layout[5] and args[23] == (not {expanded})
+            elif split: assert args[22:24] == (None, False)
+            raise Submitted
+        obj = SimpleNamespace(_ensure_alive=lambda: None, _validate_handle=lambda _: None,
+            use_fp8_dispatch=False, fused_layout_notify=False, num_max_tokens_per_rank=129,
+            num_ranks=8, hidden=2816, num_topk=8, num_bytes=1, num_device_aiv=64,
+            get_buffer_size_hint=lambda *a: 0, group=None, allow_hybrid_mode=True,
+            _udma_auto_policy=SimpleNamespace(for_launch=resolve), transport='udma',
+            _udma_schedule='peer', _communication_stream=None, _unpermute_pipeline_chunk_tokens=0,
+            _use_early_single_source_combine=False,
+            _native=SimpleNamespace(intranode_dispatch_with_plan=native))
+        # Reuse one handle after changing the launch size, then restore its default.
+        for requested in (8, 64, 32, 0):
+            try:
+                ElasticBuffer.dispatch(obj, x, handle=handle, num_sms=requested,
+                                      topk_weights=weights, do_expand={expanded})
+            except Submitted:
+                pass
+            else:
+                raise AssertionError('native dispatch was not reached')
+            assert counts[-1] == (requested or 32)
+            assert vars(handle) == snapshot
+        assert len(submitted) == 4
+        if {expanded}:
+            handle._permute_layout = (object(), object(), object(), [200])
+            handle.num_expanded_tokens = 200
+            obj._native.intranode_dispatch_with_plan = lambda *a: (
+                x, None, None, weights, [], *layout[:4], layout[5], plan)
+            expansion = []
+            def permute(*args):
+                expansion.append(args)
+                assert args[9] is None or args[9] is handle._permute_layout[2]
+                raise Submitted
+            obj._native.permute = permute
+            for device in (48, 64):
+                if device < {channels}: continue
+                obj.num_device_aiv = device
+                for cores in (0, 2, 8, 32):
+                    try:
+                        ElasticBuffer.dispatch(obj, x, handle=handle, num_sms=8,
+                                              topk_weights=weights, do_expand=True, permute_num_sms=cores)
+                    except Submitted: pass
+                    else: raise AssertionError('permute not reached')
+                    assert expansion[-1][10] == (cores or device)
+                    assert handle.num_sms == 32 and handle.num_channels == {channels}
+            obj.num_device_aiv = 64
+            for cores in (-2, 3, 66, True, 8.0):
+                before = len(expansion)
+                try:
+                    ElasticBuffer.dispatch(obj, x, handle=handle, num_sms=8,
+                                          do_expand=True, permute_num_sms=cores)
+                except (TypeError, ValueError): pass
+                else: raise AssertionError('invalid permute core count accepted')
+                assert len(expansion) == before
+            obj._use_single_source_combine = False
+            obj._native.get_dispatch_layout = lambda *a: (None,) * 4
+            obj._native.get_dispatch_layout_v2_simt = obj._native.get_dispatch_layout
+            m.load_native_module = lambda: SimpleNamespace(dispatch_notify_cores_version=1, v2_simt_layout_version=1)
+            obj._native.intranode_dispatch_with_handle = lambda *a: (
+                (x, None, topk, weights, [200], *layout[:4], layout[5], plan), (None,) * 4)
+            for cores in (0, 8, 32):
+                try:
+                    ElasticBuffer.dispatch(obj, x, topk_idx=topk, num_experts=256,
+                                          num_sms=8, do_expand=True, permute_num_sms=cores)
+                except Submitted: pass
+                else: raise AssertionError('fresh permute not reached')
+                assert expansion[-1][10] == (cores or 64)
+                assert expansion[-1][9] is None
+        for transport, schedule in [('mte', 'peer'), ('udma', 'token')]:
+            obj.transport, obj._udma_schedule = transport, schedule
+            try:
+                ElasticBuffer.dispatch(obj, x, handle=handle, num_sms=8, do_expand={expanded})
+            except ValueError as exc:
+                assert 'independent cached dispatch cores require UDMA peer' in str(exc)
+            else:
+                raise AssertionError('unsupported override accepted')
+        obj.transport, obj._udma_schedule = 'udma', 'peer'
+        obj._unpermute_pipeline_chunk_tokens = 64
+        if {expanded}:
+            try:
+                ElasticBuffer.dispatch(obj, x, handle=handle, num_sms=8, do_expand=True)
+            except ValueError as exc:
+                assert 'contiguous serial aggregation' in str(exc)
+            else:
+                raise AssertionError('pipeline layout mismatch accepted')
+    """)
+
+
+def test_local_operators_accept_explicit_tensors_without_buffer_or_distributed_state():
+    run_host("""
+        import deep_ep
+        from deep_ep import token_layout
+        # These doubles expose only the local entrypoints: no runtime object,
+        # communication stream, rank, process group or device readback exists.
+        x = SimpleNamespace(size=lambda dim: (3,65)[dim])
+        topk = SimpleNamespace(size=lambda dim: (3,2)[dim])
+        output, scales, weights, offsets, counts, mapping = (object() for _ in range(6))
+        calls = []
+        def permute(*args):
+            calls.append(('permute',args))
+            return output, scales if args[1] is not None else None, weights, offsets, counts, mapping
+        def unpermute(*args):
+            calls.append(('unpermute',args))
+            return output, weights
+        token_layout.load_native_module = lambda: SimpleNamespace(local_permute=permute,local_unpermute=unpermute)
+        out,w,h = deep_ep.permute(x,topk,[2,2])
+        assert (out,w) == (output,weights)
+        assert calls[-1][1][-1] == 0
+        assert (h.num_recv_tokens,h.num_expanded_tokens,h.num_topk) == (3,4,2)
+        assert h.recv_to_expanded_idx is mapping
+        out,w,same = deep_ep.permute((x,scales),handle=h,num_sms=8)
+        assert same is h and out == (output,scales)
+        assert calls[-1][1][2:10] == (None,None,[],1,4,offsets,counts,mapping)
+        expanded = SimpleNamespace(size=lambda dim: (4,65)[dim])
+        assert deep_ep.unpermute(expanded,handle=h,expanded_values=weights) == (output,weights)
+        assert calls[-1][1] == (expanded,None,weights,mapping,0)
+        deep_ep.unpermute(expanded,mapping,topk_weights=weights,num_sms=32)
+        assert calls[-1][1] == (expanded,weights,None,mapping,32)
+        for bad in (-2,3,True,8.0):
+            before = len(calls)
+            for op in (lambda: deep_ep.permute(x,topk,[2,2],num_sms=bad),
+                       lambda: deep_ep.unpermute(expanded,mapping,num_sms=bad)):
+                try: op()
+                except (ValueError,TypeError): pass
+                else: raise AssertionError('invalid local core count accepted')
+            assert len(calls) == before
+        for op in (lambda: deep_ep.permute(x),
+                   lambda: deep_ep.permute(x,topk,[2,-1]),
+                   lambda: deep_ep.permute(x,topk,[2,3],expert_alignment=2),
+                   lambda: deep_ep.permute(x,topk,[2,2],handle=h),
+                   lambda: deep_ep.permute(expanded,handle=h),
+                   lambda: deep_ep.unpermute(x,handle=h),
+                   lambda: deep_ep.unpermute(expanded,mapping,handle=h),
+                   lambda: deep_ep.unpermute(expanded)):
+            before = len(calls)
+            try: op()
+            except (ValueError,TypeError): pass
+            else: raise AssertionError('invalid layout accepted')
+            assert len(calls) == before
+    """)
+
+
+def test_buffer_token_layout_use_native_device_default_or_explicit_config():
+    run_host("""
+        from contextlib import nullcontext
+        from deep_ep.backends.direct import buffer as m
+        from deep_ep.token_layout import PermuteHandle
+        class Submitted(Exception): pass
+        m._get_allocation_stream_id = lambda *a: None
+        m._use_comm_stream_after_dependency = lambda *a: nullcontext()
+        calls = []
+        def native(*args):
+            calls.append(args)
+            raise Submitted
+        b = SimpleNamespace(_ensure_alive=lambda: None, _communication_stream=None,
+                            _native=SimpleNamespace(permute=native, unpermute=native))
+        x = SimpleNamespace(size=lambda dim: 4)
+        h = PermuteHandle(object(), object(), object(), [4], 4, 4, 2, 1)
+        for config, cores in ((None,0), (m.Config(8),8), (m.Config(32),32)):
+            for op in ('fresh', 'cached', 'unpermute'):
+                try:
+                    if op == 'unpermute':
+                        m.Buffer.unpermute(b, x, h, config=config)
+                    elif op == 'cached':
+                        m.Buffer.permute(b, x, handle=h, config=config)
+                    else:
+                        m.Buffer.permute(b, x, recv_topk_idx=object(), num_tokens_per_expert=[4], config=config)
+                except Submitted: pass
+                else: raise AssertionError('native operation not reached')
+                assert calls[-1][4 if op == 'unpermute' else 10] == cores
     """)
 
 
@@ -395,7 +612,7 @@ def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
         b.transport = "udma"
         b._udma_auto_policy = SimpleNamespace(for_launch=lambda n, *a, **kw: (
             policies.append(n) or SimpleNamespace(peers_per_worker=4, wqes_per_visit=8, native_plan=lambda: [])))
-        b._aggregate_pipeline_chunk_tokens = 0
+        b._unpermute_pipeline_chunk_tokens = 0
         b._use_early_single_source_combine = False
         b._communication_stream = None
         b._validate_handle = lambda h: None
@@ -430,26 +647,54 @@ def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
                 else:
                     raise AssertionError((field,value))
                 assert len(calls) == before
-        # Expanded input aggregation retains the original core count.
+        # Ordinary aggregation defaults to all device AIVs, independently of
+        # communication/reduce, and allows explicit local-operation overrides.
         aggregates = []
-        b._native.aggregate = lambda *args: (aggregates.append(args) or (args[0], None))
+        b._native.unpermute = lambda *args: (aggregates.append(args) or (args[0], None))
         b._use_single_source_combine = False
         h.do_expand = True
-        h._expand_layout = (None, None, object(), None)
+        h._permute_layout = (None, None, object(), None)
         b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h, combine_num_sms=8, reduce_num_sms=16)
-        assert aggregates[-1][4] == 48
+        assert aggregates[-1][4] == 64
         assert (calls[-1][8], calls[-1][-3]) == (8,16)
+        for cores in (2, 8, 32, 48, 64):
+            b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h,
+                      combine_num_sms=8, reduce_num_sms=16, unpermute_num_sms=cores)
+            assert aggregates[-1][4] == cores
+            assert (calls[-1][8], calls[-1][-3]) == (8,16)
+            assert h.num_sms == 48
+        b.num_device_aiv = 48
+        b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h)
+        assert aggregates[-1][4] == 48
+        b.num_device_aiv = 64
+        for cores in (-2, 3, 66, True, 8.0):
+            before = len(aggregates)
+            try:
+                b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h,
+                          unpermute_num_sms=cores)
+            except (ValueError, TypeError): pass
+            else: raise AssertionError('invalid unpermute cores accepted')
+            assert len(aggregates) == before
+        for early, chunk in ((True,0), (False,32)):
+            b._use_early_single_source_combine = early
+            b._unpermute_pipeline_chunk_tokens = chunk
+            try:
+                b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h,
+                          unpermute_num_sms=32)
+            except ValueError as e: assert 'serial aggregation' in str(e)
+            else: raise AssertionError('coupled unpermute override accepted')
+        b._use_early_single_source_combine = False
         before = len(calls)
-        b._aggregate_pipeline_chunk_tokens = 32
+        b._unpermute_pipeline_chunk_tokens = 32
         try:
             b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h, combine_num_sms=8)
         except ValueError as e:
-            assert 'pipeline' in str(e)
+            assert 'contiguous serial aggregation' in str(e)
         else:
             raise AssertionError('pipeline accepted changed channel count')
         assert len(calls) == before
         h.do_expand = False
-        b._aggregate_pipeline_chunk_tokens = 0
+        b._unpermute_pipeline_chunk_tokens = 0
         b.num_device_aiv = 56
         for field in ('combine_num_sms', 'reduce_num_sms'):
             try:
@@ -494,36 +739,45 @@ def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
         x = SimpleNamespace(size=lambda dim: (128,2816)[dim],element_size=lambda:2,dtype='torch.bfloat16')
         h = SimpleNamespace(num_sms=32,do_expand=True,num_max_tokens_per_rank=128,
             _dispatch_layout=tuple(object() for _ in range(6)),
-            _expand_layout=(None,None,object(),None),_single_source_slots=object())
+            _permute_layout=(None,None,object(),None),_single_source_slots=object())
         base = replace(resolve_udma_policy(True,4,'udma',None,None,None,None,None),
                        ranks_per_group=4,topology_known=True)
         b._udma_auto_policy = base
         for early, chunk in ((False,0),(True,0),(False,32)):
             b._use_early_single_source_combine = early
-            b._aggregate_pipeline_chunk_tokens = chunk
+            b._unpermute_pipeline_chunk_tokens = chunk
             for single in (False,True):
                 if chunk and not single: continue
                 b._use_single_source_combine = single
                 for weights in (None,object()):
                     events, calls = [], []
-                    def aggregate(*args):
-                        events.append('aggregate')
+                    def unpermute(*args):
+                        events.append('unpermute')
+                        assert args[2] is weights
+                        assert args[3] is h._permute_layout[2]
+                        assert args[6:] == (None, None)
                         return x,weights
                     def begin(*args):
                         events.append('begin')
                         calls.append(args)
                         return SimpleNamespace(run=lambda: (x,weights))
-                    b._native = SimpleNamespace(aggregate=aggregate,_intranode_combine_begin=begin)
+                    b._native = SimpleNamespace(unpermute=unpermute,_intranode_combine_begin=begin)
+                    if early or chunk:
+                        try:
+                            b.combine(x,h,topk_weights=weights)
+                        except ValueError as exc:
+                            assert 'contiguous serial aggregation' in str(exc)
+                        else:
+                            raise AssertionError('mixed expanded source addresses accepted')
+                        assert events == []
+                        continue
                     b.combine(x,h,topk_weights=weights)
-                    overlap = early or bool(chunk)
                     expected = base.for_launch(32,5632,'weighted' if weights is not None else 'combine',
-                                               bf16=True,expanded=overlap)
+                                               bf16=True,expanded=False)
                     assert calls[-1][-2] == expected.native_plan()
                     assert calls[-1][-1] is h._dispatch_layout[1]
-                    assert events == (['begin'] if single and overlap else ['aggregate','begin'])
-                    assert calls[-1][15] is (x if single else None)
-                    assert calls[-1][16] is (h._single_source_slots if single else None)
-                    assert calls[-1][17] is (h._expand_layout[2] if single and overlap else None)
+                    assert events == ['unpermute','begin']
+                    assert calls[-1][15:19] == (None, None, None, 0)
         b._destroyed = True
     """)
 
@@ -906,12 +1160,12 @@ def test_benchmark_reports_separate_launch_plans():
         assert plans['combine']['self_copy'] == 2
         for early, chunk in ((False,0),(True,0),(False,32)):
             b._use_early_single_source_combine = early
-            b._aggregate_pipeline_chunk_tokens = chunk
+            b._unpermute_pipeline_chunk_tokens = chunk
             report = effective_udma_config(b,num_aiv=8,row_bytes=5632,bf16=True,expanded=True)
             from dataclasses import asdict
             for op in ('dispatch','combine','weighted'):
                 expected = base.for_launch(8,5632,op,bf16=True,
-                    expanded=op == 'dispatch' or early or bool(chunk))
+                    expanded=op == 'dispatch')
                 assert report['operation_plans'][op] == asdict(expected)
     """)
 
@@ -937,8 +1191,9 @@ def test_benchmark_worker_reports_the_expand_mode_passed_to_dispatch(expand):
         policy = replace(resolve_udma_policy(True,32,'udma',None,None,None,None,None),
                          ranks_per_group=8, topology_known=True)
         buffer = Mock(udma_auto_policy=policy)
+        buffer.num_device_aiv = 48
         buffer._use_early_single_source_combine = False
-        buffer._aggregate_pipeline_chunk_tokens = 0
+        buffer._unpermute_pipeline_chunk_tokens = 0
         for name in ('schedule', 'dispatch_peer_order', 'combine_peer_order', 'ranks_per_group',
                      'peers_per_group_per_worker', 'workers_per_peer', 'qps_per_worker'):
             setattr(buffer, 'udma_' + name, None)
@@ -968,6 +1223,7 @@ def test_benchmark_worker_reports_the_expand_mode_passed_to_dispatch(expand):
             except DispatchReached:
                 actual = buffer.dispatch.call_args.kwargs['do_expand']
                 assert actual is bool(expand)
+                assert args.permute_aiv == args.unpermute_aiv == 48
                 assert args.effective_udma_config['operation_plans'] == {
                     op: asdict(policy.for_launch(32,5632,op,bf16=True,expanded=actual and op == 'dispatch'))
                     for op in ('dispatch','combine','weighted')

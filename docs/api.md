@@ -18,6 +18,7 @@ Modified by Joyce_An 2026
 | `Buffer` | `deep_ep`、`deep_ep.buffers`、`deep_ep.buffers.legacy` | 按机型选择 V1 后端；Clos/CARD 支持高吞吐 dispatch/combine，Mesh+Clos 仅支持资源构造、通信流、事件与销毁 |
 | `Config` | `deep_ep` | Clos V1 的核数、分块配置与容量查询，默认 32 AIV；不表示 Mesh+Clos 已支持 V1 通信 |
 | `EventHandle`、`EventOverlap` | `deep_ep`、`deep_ep.utils`、`deep_ep.utils.event` | 记录 NPU 事件、建立流依赖和保留相关 Tensor |
+| `permute`、`unpermute`、`PermuteHandle` | `deep_ep` | 本地专家展开、聚合与可复用映射，不要求构造 Buffer 或初始化通信组 |
 
 同一对象的不同导入路径指向同一个类。普通 `import deep_ep` 不加载 Torch、torch_npu 或原生扩展；通信运行时调用按需加载当前安装目录的扩展并校验 SHMEM 库身份。普通导入成功不表示运行环境、算法或设备验证通过。
 
@@ -37,6 +38,61 @@ Mesh+Clos 与 Direct 的同步调用均先建立计算流依赖，再返回 `eve
 有效事件。hook 成功执行一次后清除，等待返回 hook 的结果。`release_handle=True`
 清除事件与内部资源，但保留用户传入的 `extra_tensors`，与官方保持一致。NPU Tensor
 的生产/消费流登记和后端资源保活作为内部适配保留，不改变这些公共语义。
+
+## 独立 permute / unpermute
+
+两者使用 Direct 本地 kernel，在调用方当前 NPU 流执行，不初始化 SHMEM、不切换到通信流、
+不等待 CPU 完成。仍需安装原生 Host/kernel 及其动态库依赖。`num_sms=0` 默认使用当前设备
+可用且当前编译目标支持的全部 AIV；也可传入合法的偶数核数，不继承 dispatch/combine 核数。
+
+```python
+import torch
+import torch_npu
+from deep_ep import permute, unpermute
+
+torch.npu.set_device(0)
+x = torch.ones((3, 2816), device="npu", dtype=torch.bfloat16)
+routes = torch.tensor([[0, 1], [1, -1], [0, -1]], device="npu", dtype=torch.int64)
+# counts 是每个本地专家的对齐后容量，来自调用方；接口不从 NPU 回读计数。
+expert_x, expert_weights, layout = permute(x, routes, [2, 2])
+# expert_x 可送入本地专家计算。聚合返回连续 [3, 2816]，第 0 行有两份贡献。
+token_x, route_values = unpermute(expert_x, handle=layout)
+# 不需要 PermuteHandle 时可直接传 int32 [tokens, topk] 映射；-1 表示无效路由。
+token_x, _ = unpermute(expert_x, layout.recv_to_expanded_idx, num_sms=8)
+```
+
+`permute` 返回 `(expert_x, expert_weights, layout)`；输入也可为 `(payload, scales)`，
+此时第一个返回值也是二元组。`topk_idx` 必须是本地专家编号，`-1` 为无效槽位；
+`num_tokens_per_expert` 是 Host 整数列表，各项必须与路由及 `expert_alignment` 一致。
+对齐 padding 内容未定义，不应参与计算。相同 token 顺序及路由可调用
+`permute(new_x, handle=layout)` 复用映射，不能同时传入新路由或计数。
+
+`unpermute` 返回 `(token_x, route_values)`：可选 `topk_weights` 是一维 FP32 的展开行权重，
+会乘入 payload；可选 `expanded_values` 仅按映射回收为 `[tokens, topk]`，不乘入 payload。
+无权单来源行保持原始位模式，空路由行清零，多来源按原路由次序以 FP32 累加后转换。
+所有输出行均物化，不依赖 Buffer、rank prefix、single-source 表或通信 handle。
+
+跨流时显式建立 event 依赖；算子内部登记输入存储在执行流上的使用，输出由当前流分配：
+
+```python
+producer = torch.npu.current_stream()
+ready = torch.npu.Event()
+ready.record(producer)
+local_stream = torch.npu.Stream()
+with torch.npu.stream(local_stream):
+    ready.wait()
+    expert_x, _, layout = permute(x, routes, [2, 2])
+    token_x, _ = unpermute(expert_x, handle=layout)
+    done = torch.npu.Event()
+    done.record()
+done.wait(producer)
+token_x.record_stream(producer)  # 后续在 producer 流消费
+```
+
+V2 `do_expand=True` 的 combine 同样先完整生成连续 unpermute 输出，再使用普通 combine
+发送布局；不再从 expanded 原始输入跳读单来源行。Buffer 成员方法也统一命名为 permute/unpermute，其通信流和
+返回事件约定不变。单卡精度及跨流生命周期检查：
+`python tests/clos/source/check_token_layout.py --device 0`。
 
 ## 初始化与资源
 
@@ -107,7 +163,7 @@ python tests/clos/source/test_multi_buffer.py \
     --hidden 6144 --num-aiv 32 --cycles 20 --allocate-on-comm-stream
 ```
 
-`--api v1` 验证 V1；V2 可加 `--expand` 覆盖专家展开与 aggregate/combine，`--dtype fp8` 覆盖量化 payload 和 scale。每项会逐 rank 输出 `MULTI_BUFFER_PASSED`，同时要求整个命令退出码为 0。`--trace-workers` 保存各阶段及计算/通信 stream ID；旧 `--serialize-streams` 参数保留兼容，当前始终按一致顺序提交。
+`--api v1` 验证 V1；V2 可加 `--expand` 覆盖专家展开与 unpermute/combine，`--dtype fp8` 覆盖量化 payload 和 scale。每项会逐 rank 输出 `MULTI_BUFFER_PASSED`，同时要求整个命令退出码为 0。`--trace-workers` 保存各阶段及计算/通信 stream ID；旧 `--serialize-streams` 参数保留兼容，当前始终按一致顺序提交。
 
 多机 EP64 在 8 台节点上分别执行同一命令；`NODE_RANK` 取 0～7，
 `MASTER_ADDR` 为 0 号节点的可达 IP，`MASTER_PORT` 为该作业独占的空闲端口。

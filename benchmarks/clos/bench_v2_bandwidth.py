@@ -55,7 +55,7 @@ def arguments(argv=None, *, description=None):
     p = argparse.ArgumentParser(
         description=description or __doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.set_defaults(udma_auto_policy=True)
+    p.set_defaults(api="v2", udma_auto_policy=True)
     p.add_argument(
         "--flush-l2-cache",
         action=argparse.BooleanOptionalAction,
@@ -328,13 +328,7 @@ def effective_udma_config(
                     row_bytes if op == "dispatch" else (combine_row_bytes or row_bytes),
                     op,
                     bf16=bf16 if op == "dispatch" else True,
-                    expanded=expanded
-                    and (
-                        op == "dispatch"
-                        or not v2
-                        or getattr(buffer, "_use_early_single_source_combine", False)
-                        or bool(getattr(buffer, "_aggregate_pipeline_chunk_tokens", 0))
-                    ),
+                    expanded=expanded and (op == "dispatch" or not v2),
                     v2=v2,
                 )
                 for op in ("dispatch", "combine", "weighted")
@@ -446,6 +440,11 @@ def worker(args):
             transport="udma",
             use_1g_huge_pages=args.huge_pages,
         )
+        # Local operators default to the supported device core count, not the
+        # communication core count. Save it for live parsing and saved reports.
+        from deep_ep.backends.direct.config import _MAX_NUM_AIV
+
+        args.permute_aiv = args.unpermute_aiv = min(buffer.num_device_aiv, _MAX_NUM_AIV)
         args.effective_udma_config = effective_udma_config(
             buffer,
             num_aiv=args.num_aiv,
@@ -506,14 +505,14 @@ def worker(args):
             recv, recv_idx, recv_weights, handle, _ = result
             ref = golden._dispatch_reference(rank, args, delta=delta)
             if expanded:
-                exp = golden._expand_reference(
+                exp = golden._permute_reference(
                     ref["recv_x"], ref["recv_topk_idx"], ref["recv_topk_weights"], ref["expert_counts"]
                 )
                 expected = exp["expanded_x"]
                 expected_weights = exp["expanded_topk_weights"]
                 if recv_idx is not None:
                     raise AssertionError("expanded output unexpectedly has rank topk indices")
-                offsets, actual, mapping, aligned = handle._expand_layout
+                offsets, actual, mapping, aligned = handle._permute_layout
                 for name, value, wanted in [
                     ("offsets", offsets, exp["expert_offsets"]),
                     ("expert counts", actual, exp["actual_expert_counts"]),
@@ -579,7 +578,7 @@ def worker(args):
                 async_with_compute_stream=True,
             )
 
-        # Reproduce BF16 rounding at the expert aggregate boundary before rank reduction.
+        # Reproduce BF16 rounding at the expert unpermute boundary before rank reduction.
         source = golden._dequantize_x(golden._make_dispatch_x(rank, args), torch.bfloat16)
         for weighted in (False, True):
             result = wait(combine(weighted))
@@ -667,9 +666,10 @@ def worker(args):
                 args.num_aiv,
                 flush_l2_cache=args.flush_l2_cache,
                 sample_markers=True,
-                require_combine_notify=True,
                 all_rank_sync_each_iteration=True,
                 notify_aiv=args.notify_aiv,
+                permute_aiv=args.permute_aiv,
+                unpermute_aiv=args.unpermute_aiv,
             )
             # Independent caller-stream samples; do not subtract from profiler kernel times.
             profile["sampling"]["host_sync_each_iteration"] = True
@@ -762,7 +762,9 @@ def verify_collection(root):
 def report(root):
     root = Path(root).resolve()
     plan = json.loads((root / "plan.json").read_text(encoding="utf-8"))
-    api = plan.get("api", "v2")
+    if plan["format_version"] != 2:
+        raise ValueError("unsupported benchmark report format")
+    api = plan["api"]
     if api not in ("v1", "v2"):
         raise ValueError("unknown benchmark API")
     limits = V1_LIMITS if api == "v1" else LIMITS
@@ -812,7 +814,7 @@ def report(root):
             for key in ROUTE_DEFAULTS:
                 if config.get(key) != plan["arguments"].get(key):
                     raise ValueError(f"route configuration mismatch: {key}")
-            if config.get("api", "v2") != api:
+            if config["api"] != api:
                 raise ValueError("mixed V1/V2 rank results")
             if (config["num_aiv"], config["dtype"], config["expand"][0]) != (
                 case["aiv"],
@@ -905,11 +907,12 @@ def report(root):
                     record["device"],
                     case["aiv"],
                     api=api,
-                    flush_l2_cache=config.get("flush_l2_cache", False),
-                    sample_markers=config.get("profile_sample_markers", False),
-                    require_combine_notify=config.get("combine_notify", False),
-                    notify_aiv=config.get("notify_aiv", 0),
-                    all_rank_sync_each_iteration=config.get("all_rank_sync_each_iteration", False),
+                    flush_l2_cache=config["flush_l2_cache"],
+                    sample_markers=config["profile_sample_markers"],
+                    notify_aiv=config["notify_aiv"] if api == "v2" else case["aiv"],
+                    permute_aiv=config["permute_aiv"] if api == "v2" else case["aiv"],
+                    unpermute_aiv=config["unpermute_aiv"] if api == "v2" else case["aiv"],
+                    all_rank_sync_each_iteration=config["all_rank_sync_each_iteration"] if api == "v2" else False,
                 )
                 import_size = plan["topk_idx_bytes"]
                 expected = byte_ledger(
@@ -922,14 +925,8 @@ def report(root):
                     idx_bytes=import_size,
                     op=op,
                 )
-                recorded_contract = expected
-                if plan.get("format_version", 1) == 1:
-                    recorded_contract = {k: v for k, v in expected.items() if not k.startswith("official_")}
-                if data["bytes"] != recorded_contract:
+                if data["bytes"] != expected:
                     raise ValueError("byte ledger changed")
-                # The v1 report format predated the official logical numerator;
-                # derive it from verified raw routes, without rerunning NPU work.
-                data["bytes"] = expected
                 raw_samples.extend(dict(case=case["name"], rank=rank, op=op, **s) for s in data["profile"]["samples"])
                 kernels.extend(dict(case=case["name"], rank=rank, op=op, **s) for s in data["profile"]["kernels"])
             records.append(record)
@@ -1017,8 +1014,8 @@ def report(root):
     columns = [
         "comm_us",
         "notify_us",
-        "expand_us",
-        "aggregate_us",
+        "permute_us",
+        "unpermute_us",
         "reduce_us",
         "official_logical_GBps",
         "remote_payload_GBps",
@@ -1047,13 +1044,13 @@ def print_auto_summary(rows, ep_size, policies):
     )
     for case, policy in policies.items():
         print("AUTO_POLICY", case, json.dumps(policy, sort_keys=True))
-    print("case / operator / GBps_per_rank / comm_us / notify_us / reduce_us / layout_us / aggregate_us / expand_us")
+    print("case / operator / GBps_per_rank / comm_us / notify_us / reduce_us / layout_us / unpermute_us / permute_us")
     for row in rows:
         if row["rank"] != "all":
             continue
         bw = row["official_logical_GBps"]
         values = [None if bw is None else bw / ep_size] + [
-            row[k] for k in ("comm_us", "notify_us", "reduce_us", "layout_us", "aggregate_us", "expand_us")
+            row[k] for k in ("comm_us", "notify_us", "reduce_us", "layout_us", "unpermute_us", "permute_us")
         ]
         print(
             f"{row['case']} / {row['op']} / "

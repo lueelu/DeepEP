@@ -13,12 +13,16 @@ from .buffer import Buffer
 from .buffers.elastic import ElasticBuffer, EPHandle
 from .utils import EventHandle, EventOverlap
 
-__all__ = ["Buffer", "ElasticBuffer", "EPHandle", "Config", "EventHandle", "EventOverlap"]
+__all__ = ["Buffer", "ElasticBuffer", "EPHandle", "Config", "EventHandle", "EventOverlap", "permute", "unpermute"]
 
 
 def __getattr__(name):
+    if name in {"permute", "unpermute", "PermuteHandle"}:
+        from . import token_layout
+
+        return getattr(token_layout, name)
     # Keep package import metadata-only; Direct helpers load Torch on demand.
-    if name in {"topk_idx_t", "ExpandHandle", "Handle", "Slot", "SlotState"}:
+    if name in {"topk_idx_t", "Handle", "Slot", "SlotState"}:
         from .backends import direct
 
         return getattr(direct, name)
