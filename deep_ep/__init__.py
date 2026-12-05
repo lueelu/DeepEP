@@ -17,6 +17,10 @@ __all__ = ["Buffer", "ElasticBuffer", "EPHandle", "Config", "EventHandle", "Even
 
 
 def __getattr__(name):
+    if name == "NotifyWaitAborted":
+        from .errors import NotifyWaitAborted
+
+        return NotifyWaitAborted
     # Keep package import metadata-only; Direct helpers load Torch on demand.
     if name in {"topk_idx_t", "ExpandHandle", "Handle", "Slot", "SlotState"}:
         from .backends import direct

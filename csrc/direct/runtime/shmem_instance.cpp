@@ -570,6 +570,11 @@ void ShmemInstance::Destroy()
     DestroyImpl(true);
 }
 
+void ShmemInstance::DestroyAfterBarrier()
+{
+    DestroyImpl(false);
+}
+
 void ShmemInstance::DestroyImpl(bool synchronize)
 {
     if (!initialized_ && !acquired_global_runtime_ && workspace_source_ptr_ == nullptr &&
@@ -653,6 +658,7 @@ bool ShmemInstance::Use1gHugePages() const
 
 void* ShmemInstance::PrepareNotifyHostCounts(std::size_t count)
 {
+    notify_host_wait_->Check();
     TORCH_CHECK(initialized_, "Notify host counts require an initialized Buffer");
     TORCH_CHECK(!notify_host_pending_, "previous Notify host-count publication did not complete");
     if (notify_host_unavailable_) return nullptr;
@@ -690,34 +696,8 @@ void* ShmemInstance::PrepareNotifyHostCounts(std::size_t count)
 std::vector<int32_t> ShmemInstance::WaitNotifyHostCounts(std::size_t count, int64_t* total_observed_ns)
 {
     TORCH_CHECK(notify_host_pending_ && count <= notify_count_capacity_, "Notify host counts were not prepared");
-    const auto start = std::chrono::steady_clock::now();
-    const auto timeout = std::chrono::seconds(notify_host_timeout_seconds_);
-    const auto* slots = static_cast<const uint32_t*>(notify_host_counts_);
-    std::vector<int32_t> counts(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        uint32_t value;
-        while ((value = __atomic_load_n(slots + i, __ATOMIC_ACQUIRE)) == 0) {
-            const auto elapsed = std::chrono::steady_clock::now() - start;
-            if (elapsed >= timeout) {
-                const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
-                std::fprintf(stderr,
-                             "[DEEPEP_CPU_TIMEOUT] op=notify_dispatch stage=host_counts rank=%d instance_id=%u "
-                             "count_slot=%zu count_slots=%zu observed=%u elapsed_us=%lld timeout_s=%u\n",
-                             rank_, instance_id_, i, count, value, static_cast<long long>(elapsed_us),
-                             notify_host_timeout_seconds_);
-                std::fflush(stderr);
-                TORCH_CHECK(false, "timed out waiting for Notify host counts on rank ", rank_, " at slot ", i,
-                            " after ", notify_host_timeout_seconds_, " seconds");
-            }
-        }
-        TORCH_CHECK(value - 1U <= uint32_t(std::numeric_limits<int32_t>::max()), "invalid Notify host count");
-        counts[i] = static_cast<int32_t>(value - 1U);
-        if (i == 0 && total_observed_ns != nullptr) {
-            *total_observed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                     std::chrono::steady_clock::now().time_since_epoch())
-                                     .count();
-        }
-    }
+    auto counts = notify_host_wait_->Wait(static_cast<const uint32_t*>(notify_host_counts_), count,
+                                          notify_host_timeout_seconds_, rank_, instance_id_, total_observed_ns);
     notify_host_pending_ = false;
     return counts;
 }

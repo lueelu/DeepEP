@@ -144,7 +144,8 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
           rank, num_ranks, ip_port, data_op_engine_type_, use_1g_huge_pages, unique_id, bootstrap_key, shared_jetty,
           token_schedule, udma_dispatch_peer_order, udma_combine_peer_order, udma_ranks_per_group,
           udma_peers_per_group_per_worker, udma_workers_per_peer, udma_qps_per_worker, auto_resources, auto_qp_plans,
-          combine_notify, fused_layout_notify, shmem_init_timeout_secs))
+          combine_notify, fused_layout_notify, shmem_init_timeout_secs)),
+      notify_host_wait_(shmem_->HostWaitControl())
 {
     TORCH_CHECK(direct_multi_instance_abi_4() == ((uint64_t(sizeof(ascend_deepep::DispatchTilingData)) << 32) |
                                                   uint64_t(sizeof(ascend_deepep::CombineTilingData))),
@@ -207,6 +208,12 @@ void BufferRuntime::Destroy()
     ReleaseResources(true);
 }
 
+void BufferRuntime::AbortHostWait()
+{
+    // No instance mutex, device call or synchronization: callable by a stop thread.
+    notify_host_wait_->Abort();
+}
+
 void BufferRuntime::AbortInitialization()
 {
     ReleaseResources(false);
@@ -236,14 +243,15 @@ std::vector<std::string> BufferRuntime::MteMappingErrors() const
 
 void BufferRuntime::ReleaseResources(bool synchronize)
 {
-    if (!initialized_) {
-        return;
+    if (shmem_ == nullptr) return;
+    if (initialized_) {
+        if (synchronize) shmem_->Barrier();
+        FreeResources();
+        initialized_ = false;
     }
-    if (synchronize && shmem_ != nullptr) {
-        shmem_->Barrier();
-    }
-    FreeResources();
-    initialized_ = false;
+    // Explicit teardown must propagate finalize errors. Otherwise the noexcept
+    // destructor can hide a failed cleanup and Python would start a new runtime.
+    if (synchronize) shmem_->DestroyAfterBarrier();
     shmem_.reset();
 }
 
