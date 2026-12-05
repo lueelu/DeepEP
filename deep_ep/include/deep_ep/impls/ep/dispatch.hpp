@@ -1,40 +1,33 @@
 // Copyright (c) 2026, Lu Lu
 #pragma once
 
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
 
 #include <kernel_operator.h>
 #ifdef DEEPEP_LL_RDMA
 #include <shmem.h>
 #endif
 
-#include <deep_ep/common/compiled.hpp>
-#include <deep_ep/common/math.hpp>
-#include <deep_ep/common/exception.hpp>
-#include <deep_ep/common/ub.hpp>
-#include <deep_ep/comm/transport.hpp>
-#include <deep_ep/layout/ep/token.hpp>
-#include <deep_ep/layout/ep/workspace.hpp>
-#include <deep_ep/layout/ep/diagnostics.hpp>
-#include <deep_ep/comm/device_profile.hpp>
-#include <deep_ep/impls/ep/dispatch_quant.hpp>
-#include <kernels/common/ep_packet_receive_layout.h>
-#include <kernels/common/core_context.h>
-#include <kernels/common/ep_server_order.h>
-
-namespace deep_ep {
-// Shared packet layout still lives in the common header for combine.
-namespace PacketReceiveLayout = DispatchDedup::PacketReceiveLayout;
-}  // namespace deep_ep
-
-// Public SHMEM headers: MTE performs UB -> peer symmetric GM on PIPE_MTE3.
-// Completion is tracked by the caller's existing MTE3 events before UB reuse.
-// No SHMEM global barrier is inserted into per-rank, uneven packet loops.
 #include <device/gm2gm/engine/shmem_device_mte.h>
 #include <device/ub2gm/engine/shmem_device_mte.h>
 
+#include <deep_ep/comm/device_profile.hpp>
+#include <deep_ep/comm/transport.hpp>
+#include <deep_ep/common/compiled.hpp>
+#include <deep_ep/common/exception.hpp>
+#include <deep_ep/common/math.hpp>
+#include <deep_ep/common/ub.hpp>
+#include <deep_ep/impls/ep/dispatch_quant.hpp>
+#include <deep_ep/layout/ep/diagnostics.hpp>
+#include <deep_ep/layout/ep/token.hpp>
+#include <deep_ep/layout/ep/workspace.hpp>
+#include <kernels/common/core_context.h>
+#include <kernels/common/ep_packet_receive_layout.h>
+#include <kernels/common/ep_server_order.h>
+
 namespace deep_ep {
+namespace PacketReceiveLayout = DispatchDedup::PacketReceiveLayout;
 using comm::TransportView;
 // Each core owns one local 512B magic slot. Retire its 32B scratch before Counts uses UB0.
 __aicore__ inline uint32_t RotateDispatchServerDedupMagic(const TransportView& view, uint32_t core,
@@ -63,13 +56,12 @@ __aicore__ inline uint32_t RotateDispatchServerDedupMagic(const TransportView& v
     asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
     return magic;
 }
-}  // namespace deep_ep
-
-namespace deep_ep {
 __aicore__ inline uint32_t ServerDedupWireOffset(uint32_t logical)
 {
     return logical + logical / 480U * 32U;
 }
+
+// Views the same tail in packed payloads and in the 480B-body packet wire.
 class ServerDedupPacketTail {
 public:
     __aicore__ inline ServerDedupPacketTail(__ubuf__ uint8_t* wire, uint32_t header, uint32_t index)
@@ -77,22 +69,75 @@ public:
           index_(reinterpret_cast<__ubuf__ uint32_t*>(wire + index))
     {
     }
-    __aicore__ inline __ubuf__ uint32_t* Header()
+    __aicore__ inline uint32_t SourceRank() const
     {
-        return header_;
+        return header_[0U];
     }
-    __aicore__ inline __ubuf__ uint32_t* ReadIndex()
+    __aicore__ inline uint32_t SourceToken() const
+    {
+        return header_[1U];
+    }
+    __aicore__ inline uint32_t SourceTopk() const
+    {
+        return header_[2U];
+    }
+    __aicore__ inline uint32_t Role() const
+    {
+        return header_[3U];
+    }
+    __aicore__ inline void SetRole(EpServerDedupTokenType role)
+    {
+        header_[3U] = uint32_t(role);
+    }
+    __aicore__ inline uint32_t PutOwner() const
+    {
+        return header_[4U];
+    }
+    __aicore__ inline uint32_t PutInboxBase() const
+    {
+        return header_[5U];
+    }
+    __aicore__ inline uint32_t PutRouteTag() const
+    {
+        return header_[6U];
+    }
+    __aicore__ inline uint32_t SourceIndex(uint32_t word) const
+    {
+        return header_[word];
+    }
+    __aicore__ inline void SetSource(uint32_t rank, uint32_t token, uint32_t topk)
+    {
+        header_[0U] = rank;
+        header_[1U] = token;
+        header_[2U] = topk;
+    }
+    __aicore__ inline void SetPutRoute(uint32_t owner, uint32_t inboxBase, uint32_t tag)
+    {
+        header_[4U] = owner;
+        header_[5U] = inboxBase;
+        header_[6U] = tag;
+    }
+    __aicore__ inline __ubuf__ uint32_t* ReadIndex() const
     {
         return index_;
     }
-    __aicore__ inline __ubuf__ uint32_t* Entry(uint32_t index)
+    __aicore__ inline uint32_t MemberCount() const
     {
-        return index_ + (index + 1U) * 2U;
+        return index_[0U];
+    }
+    __aicore__ inline void SetMemberCount(uint32_t count)
+    {
+        index_[0U] = count;
+    }
+    __aicore__ inline uint32_t MemberKey(uint32_t member) const
+    {
+        return index_[(member + 1U) * 2U];
     }
 
 private:
     __ubuf__ uint32_t *header_, *index_;
 };
+
 __aicore__ inline void ReadServerDedupFlags(__gm__ uint8_t* slot, uint32_t blocks, __ubuf__ float* flags,
                                             bool uncached = false)
 {
@@ -133,49 +178,37 @@ __aicore__ inline uint32_t BuildServerDedupMetadata(__ubuf__ uint32_t* type, __u
                                                     ServerDedupPacketTail tail, uint32_t slot, uint32_t capacity,
                                                     uint32_t localExperts, uint32_t rank)
 {
-    auto* header = tail.Header();
-    const uint32_t role = header[3U];
+    const uint32_t role = tail.Role();
     type[0] = role;
     if (role == uint32_t(EpServerDedupTokenType::Terminal)) {
         destination[0] = slot;
         destination[1] = UINT32_MAX;
         destination[2] = UINT32_MAX;
-        // FIRST_HOP packets carry the owner and inbox base. Only a matching tag
-        // exposes the new columns, so older packets keep the legacy sentinel.
-        if (header[6U] == kEpServerDedupPutRouteTag) {
-            // Dispatch physical slots are capacity-M partitions while the PUT
-            // inbox is B-based and capacity >= B. Decode the row's expert and q
-            // with M, then match the packed member key. Column zero keeps the
-            // physical Dispatch slot independently of the B-based PUT address.
+        // The PUT tag enables owner/inbox metadata; untagged packets keep the sentinels.
+        if (tail.PutRouteTag() == kEpServerDedupPutRouteTag) {
+            // Decode the physical slot with capacity M; the PUT inbox uses runtime B.
             const uint32_t q = slot % capacity;
             const uint32_t localExpert = (slot / capacity) % localExperts;
             const uint32_t key = (rank * localExperts + localExpert) | (q << 16U);
-            const uint32_t members = tail.ReadIndex()[0U];
+            const uint32_t members = tail.MemberCount();
             for (uint32_t m = 0; m < members; ++m) {
-                if (tail.Entry(m)[0U] != key) continue;
-                destination[1] = header[4U];
-                destination[2] = header[5U] + m + 1U;
+                if (tail.MemberKey(m) != key) continue;
+                destination[1] = tail.PutOwner();
+                destination[2] = tail.PutInboxBase() + m + 1U;
                 break;
             }
         }
     } else {
-        for (uint32_t i = 0; i < 3U; ++i) destination[i] = header[i];
+        for (uint32_t i = 0; i < 3U; ++i) destination[i] = tail.SourceIndex(i);
     }
     return role;
 }
 __aicore__ inline void PrepareServerDedupForward(ServerDedupPacketTail tail)
 {
-    tail.Header()[3U] = uint32_t(EpServerDedupTokenType::Terminal);
+    tail.SetRole(EpServerDedupTokenType::Terminal);
 }
 
-// Static UB maps live in the layout structs below; no runtime bump allocator.
-}  // namespace deep_ep
-
-namespace deep_ep {
-
-// Smooth work boundary: target = index * totalWork (rows + 2*quant), the first
-// record whose cumulative work * cores is strictly past it wins, and the record
-// is split evenly by rows. All intermediates are 64-bit; the split rounds up.
+// Partition rows + 2*quant work using 64-bit arithmetic and upward row rounding.
 __aicore__ __forceinline__ uint64_t ServerDedupWeightedBoundary(const __ubuf__ int32_t* prefix,
                                                                 const __ubuf__ int32_t* qprefix, uint32_t experts,
                                                                 uint32_t cores, uint32_t index)
@@ -183,8 +216,7 @@ __aicore__ __forceinline__ uint64_t ServerDedupWeightedBoundary(const __ubuf__ i
     const uint64_t totalRows = uint64_t(uint32_t(prefix[experts - 1U]));
     if (index == 0U || totalRows == 0U) return 0U;
     if (index >= cores) return totalRows;
-    // Source-quantized rows have no receiver quantization work. Keep the same
-    // continuous row split without loading or searching an all-zero Q prefix.
+    // Source-quantized rows need no Q prefix.
     if (qprefix == nullptr) return (uint64_t(index) * totalRows + cores - 1U) / cores;
     const uint64_t totalWork = totalRows + 2U * uint64_t(uint32_t(qprefix[experts - 1U]));
     const uint64_t target = uint64_t(index) * totalWork;
@@ -192,7 +224,6 @@ __aicore__ __forceinline__ uint64_t ServerDedupWeightedBoundary(const __ubuf__ i
     while (low < high) {
         const uint32_t middle = low + (high - low) / 2U;
         const uint64_t work = uint64_t(uint32_t(prefix[middle])) + 2U * uint64_t(uint32_t(qprefix[middle]));
-        // Strictly greater: an exact tie stays with the earlier record.
         if (work * cores <= target)
             low = middle + 1U;
         else
@@ -213,7 +244,6 @@ __aicore__ __forceinline__ uint64_t ServerDedupWeightedBoundary(const __ubuf__ i
     return uint64_t(baseRows) + offset;
 }
 
-// First record whose cumulative prefix is strictly past `row`.
 __aicore__ __forceinline__ uint32_t ServerDedupFindRecord(const __ubuf__ int32_t* prefix, uint32_t record,
                                                           uint32_t experts, uint32_t row)
 {
@@ -221,8 +251,6 @@ __aicore__ __forceinline__ uint32_t ServerDedupFindRecord(const __ubuf__ int32_t
     return record;
 }
 
-// Same predicate as ServerDedupFindRecord, located by binary search. Only the
-// first row of a contiguous range needs this; later rows advance linearly.
 __aicore__ __forceinline__ uint32_t ServerDedupFindFirstRecord(const __ubuf__ int32_t* prefix, uint32_t experts,
                                                                uint32_t row)
 {
@@ -237,15 +265,9 @@ __aicore__ __forceinline__ uint32_t ServerDedupFindFirstRecord(const __ubuf__ in
     return low;
 }
 
-// R05-01/R05-02: stable physical slot positions and a compact pending list.
-// The caller supplies the complete, ready prefix in localExpert/source order.
-// Both tables remain in UB until this core has finished clearing its slots.
+// Stable physical slots with a compact pending list; tables survive through slot cleanup.
 class ServerDedupReceiveTasks {
 public:
-    // The caller supplies the complete, ready prefix in localExpert/source order
-    // plus the two static capacity-sized tables from the receiver UB section.
-    // Smooth mode uses a contiguous split. Source-quantized rows can select it
-    // without a Q prefix; ordinary null-Q callers keep the interleaved split.
     __aicore__ inline void Build(__ubuf__ int32_t* prefix, __ubuf__ int32_t* qprefix, uint32_t rank, uint32_t ranks,
                                  uint32_t experts, uint32_t bs, uint32_t receiver, __ubuf__ uint32_t* tokenPos,
                                  __ubuf__ uint32_t* pendingIdx, uint32_t recvCores, uint32_t capacity,
@@ -258,9 +280,7 @@ public:
             return;
         }
         const uint32_t total = uint32_t(prefix[experts - 1U]);
-        // 交错分配：receiver 核拥有全局行号 {receiver, receiver+recvCores, ...}。
-        // 这样每个核同时拿到早到源与晚到源的 token，relay 转发量也随 token 摊平，
-        // 不会再整段继承单个源的到达时刻；输出行由首行和步长直接还原。
+        // Interleave rows across receivers to spread source arrival and relay work.
         begin_ = receiver;
         stride_ = recvCores;
         count_ = begin_ < total ? (total - 1U - begin_) / stride_ + 1U : 0U;
@@ -269,7 +289,6 @@ public:
 
         const uint32_t localExperts = experts / ranks;
         uint32_t record = 0U;
-        // 行号递增，二分只需在剩余 record 区间内进行；小批量下约 1µs。
         for (uint32_t j = 0; j < count_; ++j) {
             const uint32_t row = begin_ + j * stride_;
             record = ServerDedupFindRecord(prefix, record, experts, row);
@@ -286,8 +305,7 @@ public:
     {
         return begin_;
     }
-    // Keep the BS32 continuous split, mapping small per-core ranges with one
-    // vector pass. Concentrated routing retains the capacity-guarded planner.
+    // Concentrated routes fall back to the capacity-guarded planner.
     __aicore__ inline void BuildSmall(__ubuf__ int32_t* prefix, uint32_t rank, uint32_t receiver, uint32_t recvCores,
                                       __ubuf__ uint32_t* tokenPos, __ubuf__ uint32_t* pendingIdx, uint32_t capacity)
     {
@@ -312,7 +330,6 @@ public:
         ub::SmallReceiveTasks640(prefix, tokenPos_, pendingIdx_, rank, begin_, count_);
         count_ub::Sync<PIPE_V, PIPE_S>();
     }
-    // 本核拥有的全局行号步长；输出行 = Begin() + j * Stride()。
     __aicore__ inline uint32_t Stride() const
     {
         return stride_;
@@ -334,8 +351,7 @@ public:
         return pendingIdx_[p];
     }
 
-    // Call only after every required write for PendingIndex(p) has been issued.
-    // Recheck p after removal; output row and cleanup ownership still use j.
+    // Remove only after all writes are issued; recheck p after compaction.
     __aicore__ inline void RemovePending(uint32_t p)
     {
         --pendingCount_;
@@ -343,9 +359,7 @@ public:
     }
 
 private:
-    // Contiguous split used by Smooth. Small ranks compute only their two
-    // boundaries; larger ranks walk from zero with the shared capacity guard so
-    // every clamped right boundary equals the next left boundary.
+    // Capacity-clamped boundaries must remain contiguous across receivers.
     __aicore__ inline void BuildWeighted(__ubuf__ int32_t* prefix, __ubuf__ int32_t* qprefix, uint32_t rank,
                                          uint32_t ranks, uint32_t experts, uint32_t bs, uint32_t receiver,
                                          uint32_t recvCores, uint32_t capacity)
@@ -383,7 +397,6 @@ private:
         if (count_ == 0U) return;
 
         const uint32_t localExperts = experts / ranks;
-        // 首行二分定位，后续行沿用递增扫描，避免每核从 record 0 线性扫到 begin_。
         uint32_t record = ServerDedupFindFirstRecord(prefix, experts, begin_);
         for (uint32_t j = 0; j < count_; ++j) {
             const uint32_t row = begin_ + j;
@@ -400,15 +413,7 @@ private:
     uint32_t begin_ = 0U, stride_ = 1U, count_ = 0U, pendingCount_ = 0U;
     __ubuf__ uint32_t *tokenPos_ = nullptr, *pendingIdx_ = nullptr;
 };
-}  // namespace deep_ep
-
-namespace deep_ep {
-
-/**
- *  for (int i = 0; i < num_i32_elems; ++ i)
- *      if (offset <= data[i] and data[i] < offset + num_bins)
- *          acc[data[i] - offset + 1] ++;
- */
+// One-based bins accumulate in-range IDs; bin 0 is reserved.
 __simd_vf__ void histogram_accumulate_u16(__ubuf__ int32_t* data, __ubuf__ uint16_t* acc, const int num_i32_elems,
                                           const int offset, const int num_bins)
 {
@@ -433,12 +438,7 @@ __simd_vf__ void histogram_accumulate_u16(__ubuf__ int32_t* data, __ubuf__ uint1
     asc_storealign(acc, count_vec, mask_b16);
 }
 
-}  // namespace deep_ep
-
-namespace deep_ep {
-// At most ceil(1024 / 8)=128 logical records per receiver and world>=32.
-// Direct counts can change layout at each 16-source host boundary. A
-// 128-record partition starting mid-host needs at most nine contiguous runs.
+// A 128-record partition can cross nine 16-source host runs.
 constexpr uint32_t kLlCountReadMaxRuns = 9U;
 struct LlCountReadRun {
     uint64_t recordOffset = 0, commitOffset = 0;
@@ -474,12 +474,7 @@ __aicore__ __forceinline__ bool BuildCountReadPlan(uint32_t experts, uint32_t wo
     }
     return true;
 }
-}  // namespace deep_ep
-
-namespace deep_ep {
-// Issue only; caller retains its existing MTE2->Vector->Scalar wait chain.
-// Source-major frames are strided across source ranks. Each expert row becomes
-// one DMA while the UB snapshot remains in the original expert-major order.
+// Issue source-major frame reads into expert-major UB; the caller owns the waits.
 __aicore__ inline void ReadCountFrames(__ubuf__ uint32_t* snapshot, __gm__ uint8_t* state, const LlCountReadPlan& plan,
                                        bool body)
 {
@@ -490,15 +485,11 @@ __aicore__ inline void ReadCountFrames(__ubuf__ uint32_t* snapshot, __gm__ uint8
                        uint64_t(plan.sourceStrideBlocks) * 32U);
     }
 }
-}  // namespace deep_ep
-
-namespace deep_ep {
 struct LlCountAssignment {
     uint32_t first, end, remoteRank, alignedRecords, remoteRecords;
 };
 __aicore__ __forceinline__ uint32_t CountRemotePeer(uint32_t rank, uint32_t world, uint32_t task)
 {
-    // Compact remote-rank enumeration skips this source's physical host.
     const uint32_t hostFirst = rank / kNumRanksPerHost * kNumRanksPerHost;
     return task < world - kNumRanksPerHost ? (task < hostFirst ? task : task + kNumRanksPerHost) : world;
 }
@@ -506,8 +497,7 @@ __aicore__ __forceinline__ LlCountAssignment CountAssignment(uint32_t rank, uint
                                                              uint32_t cores, uint32_t core, bool allCore,
                                                              bool directRanks)
 {
-    // Receive cores start after the send group; the count split uses the same
-    // physical boundary instead of a half-and-half assumption.
+    // Count receivers use the same physical boundary as the send/receive split.
     const uint32_t sendCores = LlDispatchSendCores(cores);
     const uint32_t countCores = allCore ? cores : cores - sendCores;
     const bool counting = allCore || core >= sendCores;
@@ -531,12 +521,7 @@ __aicore__ __forceinline__ LlCountAssignment CountAssignment(uint32_t rank, uint
     const uint32_t remoteRecords = remote < world ? (experts / world + 1U + 7U) / 8U * 8U : 0U;
     return {first, end, remote, (records + 7U) / 8U * 8U, remoteRecords};
 }
-}  // namespace deep_ep
-
-namespace deep_ep {
-// A non-dedup core can own flat routes without owning a token-weight slice.
-// If total routes are fewer than sender cores, only the first routeCount cores
-// own routes; otherwise every sender owns at least one.
+// Flat-route ownership can differ from token-weight ownership.
 __aicore__ __forceinline__ bool LlSenderHasWork(bool dedup, uint32_t tokenCount, uint32_t routeCount, uint32_t core)
 {
     return tokenCount != 0U || (!dedup && core < routeCount);
@@ -565,18 +550,14 @@ public:
     }
 };
 
-// Two old q-reduction scratch arrays provide at least 2*routeCount slots. Use
-// a direct histogram when experts fit, otherwise a <=50%-loaded hash table.
-// A packed entry holds expert+1 in its low 16 bits and count in its high 16:
-// the existing admission bounds E<=1024 and B*K<2^14 make both fields exact.
-// Q remains immutable and independent of packet order after this forward pass.
+// Use a histogram or <=50%-loaded hash table; pack expert+1/count into 16-bit halves.
+// Admission bounds E<=1024 and B*K<2^14 keep both fields exact.
 template <class Ids, class Words>
 __aicore__ __forceinline__ void LlBuildRouteQ(Ids ids, uint32_t routeCount, uint32_t topK, uint32_t experts,
                                               Words firstScratch, Words secondScratch, Words q, uint32_t halfSlots)
 {
     if (routeCount <= topK) {
-        // Every original q call returns zero for the first token. No histogram
-        // or hash state is needed when the complete input is that one token.
+        // First-token Q is zero; a single-token input needs no histogram.
         for (uint32_t index = 0; index < routeCount; ++index) q.SetValue(index, 0U);
         return;
     }
@@ -603,18 +584,11 @@ __aicore__ __forceinline__ void LlBuildRouteQ(Ids ids, uint32_t routeCount, uint
             entry = table.GetValue(slot);
         }
         const uint32_t previous = entry >> 16U;
-        // Preserve the original first-token special case even for repeated IDs.
         q.SetValue(index, index < topK ? 0U : previous);
         table.SetValue(slot, key | ((previous + 1U) << 16U));
     }
 }
-}  // namespace deep_ep
-
-namespace deep_ep {
-// Cache one token in the existing input queue (plain or prequantized).
-// Packet tails are mutable, so a cache hit must retire the prior Vector pack
-// read before Scalar changes that tail. A miss retains the original queue
-// dependencies. No packet lane is used as cached storage.
+// A cache hit must retire the Vector pack reader before Scalar rewrites the tail.
 class LlSenderInputReuse {
     uint32_t token_ = 0;
     bool valid_ = false;
@@ -640,13 +614,6 @@ public:
     }
 };
 
-// Prequantized padding plan moved to layout/ep/token.hpp.
-}  // namespace deep_ep
-
-namespace deep_ep {
-// Rotate an existing permutation; never change route ownership or destination.
-// For a scheduled entry ordinal<count. count==0 has no entries; handle it
-// defensively as well. Only one modulo is needed because ordinal+offset<2*count.
 __aicore__ __forceinline__ uint32_t LlSendStaggerOrdinal(uint32_t count, uint32_t phase, uint32_t ordinal)
 {
     if (count <= 1U) return 0U;
@@ -654,23 +621,17 @@ __aicore__ __forceinline__ uint32_t LlSendStaggerOrdinal(uint32_t count, uint32_
     return index < count ? index : index - count;
 }
 
-// Only rotate the current token's first-hop tasks. Expert selection is owned
-// by the sender's topology policy; this function never changes that selection.
 __aicore__ __forceinline__ uint32_t LlFirstHopOrder(uint32_t count, uint32_t rankInGroup, uint32_t core, uint32_t token,
                                                     uint32_t ordinal)
 {
     return LlSendStaggerOrdinal(count, rankInGroup + core + token, ordinal);
 }
 
-// Each source card/core enters the existing target-group permutation at a
-// different point. Preserve the large-domain half-interleaving policy.
 __aicore__ __forceinline__ uint32_t LlDirectGroupOrder(uint32_t groups, uint32_t ownGroup, uint32_t rankInGroup,
                                                        uint32_t core, uint32_t ordinal, bool remoteFirst = false)
 {
     if (remoteFirst && groups > 1U) {
-        // Post RDMA before local copies so a singleton remote DIRECT is not
-        // delayed by a long local group. Rotate only the remote permutation.
-        // Remove ownGroup from the original order; keep its half-interleaving.
+        // Post remote RDMA before local copies; preserve remote half-interleaving.
         if (ordinal == groups - 1U) return ownGroup;
         const uint32_t split = groups / 2U;
         const uint32_t ownLength = ownGroup < split ? split : groups - split;
@@ -682,13 +643,7 @@ __aicore__ __forceinline__ uint32_t LlDirectGroupOrder(uint32_t groups, uint32_t
     return EpServerOrder::ServerDedupDispatchDirectOrder(groups, ownGroup,
                                                          LlSendStaggerOrdinal(groups, rankInGroup + core, ordinal));
 }
-}  // namespace deep_ep
-
-namespace deep_ep {
-// Each target physical host contains four consecutive
-// full-mesh groups of four ranks. Count actual expert deliveries, not distinct
-// cards: each relay carries one equal-sized token for its target expert.
-// Two scalar words suffice for K<=32; no UB array, route rescan or cross-core work.
+// Count expert deliveries within each four-rank group, rather than distinct cards.
 class LlFullMeshFirstHop {
     uint32_t counts_ = 0U;
     uint32_t first_ = 0U;
@@ -717,29 +672,22 @@ public:
     }
 };
 
-// Classify supplies a mask for exactly one target host. Select independently
-// for each mask; a single token-wide firstK is invalid with multiple hosts.
-// Masks are disjoint, so each grouped route is loaded at most once here.
+// Select a first hop independently for each target-host mask.
 __aicore__ __forceinline__ uint32_t LlRelayMemberMask(uint32_t mask, uint32_t firstK)
 {
     return mask & ~(1U << firstK);
 }
-}  // namespace deep_ep
+using count_ub::Fill;
+using count_ub::GatherWords;
+using count_ub::GatherWords2;
+using count_ub::Load;
+using count_ub::RecordReady;
+using count_ub::Store;
+using count_ub::Sum;
+using count_ub::Sync;
 
-namespace deep_ep {
-using namespace count_ub;
-
-// -------------------------------------------------------------------------------
-// Static UB maps (DeepEP-Ascend shape):
-//   DispatchUBLayout               pure state/scratch, typed arrays, no getters;
-//   DispatchUBLayoutWithBuffer     adds the count-frame prefix and the buffers.
-// Every region is sized from the per-rank capacity, so lanes, stages and the
-// admitted footprint are compile-time facts of this specialization.
-// ---------------------------------------------------------------------------
-// Per-core quantization scratch. Disabled modes keep a one-byte placeholder so
-// their UB lane counts are exactly the previous values. The FP32 token, FP32
-// work and FP16 scratch are single buffers: one token/group is processed at a
-// time. Only smooth rows and receiver output slots are multi-buffered.
+// Static UB maps.
+// Quantization uses single token/work buffers and buffered Smooth rows/output slots.
 template <bool kEnabled, int kFp32Bytes, int kWorkBytes, int kHalfBytes, int kSmoothSlotBytes, uint32_t kSmoothSlots,
           int kPayloadBytes>
 struct DispatchSenderQuantScratch {};
@@ -774,8 +722,7 @@ struct alignas(kNumUbAlignmentBytes) DispatchReceiverQuantScratch<
     alignas(kNumUbAlignmentBytes) float scalar[8];
 };
 
-// Smooth-only Q scratch, used as an empty base so non-Smooth keeps exactly its
-// previous layout (empty base optimization) instead of paying a member slot.
+// Empty bases avoid Q storage in non-Smooth modes.
 template <bool kEnabled, int kExperts>
 struct DispatchCountQScratch {};
 template <int kExperts>
@@ -783,8 +730,6 @@ struct alignas(kNumUbAlignmentBytes) DispatchCountQScratch<true, kExperts> {
     alignas(kNumUbAlignmentBytes) uint32_t dense_q[kExperts];
 };
 
-// Smooth-only Q prefix as an empty base, trailing the C prefix in the receiver
-// phase. Other modes allocate nothing.
 template <bool kEnabled, int kBytes>
 struct DispatchReceiverQPrefix {};
 template <int kBytes>
@@ -809,7 +754,6 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
     static constexpr bool kSmoothInt8Mode = kSmoothInt8;
     static constexpr bool kSharedSmoothMode = kSharedSmooth;
     static constexpr uint32_t kSmoothSlots = kSmoothInt8 ? kQuantSlots : 1U;
-    // Shape-derived axes. Only num_tokens stays a runtime argument.
     static constexpr EpServerDedupInputMode kInputMode =
         kSmoothInt8 ? EpServerDedupInputMode::SmoothInt8
                     : (kPrequantized ? EpServerDedupInputMode::PrequantizedFp8Packs : EpServerDedupInputMode::Plain16);
@@ -825,22 +769,20 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
     static constexpr int kNumPerCoreTokens = math::ceil_div(int(kNumMaxTokensPerRank), kNumSendCores);
     static constexpr int kNumCapacityRows =
         int(kNumRanks) * int(kNumMaxTokensPerRank) * math::min(int(kNumTopk), kNumLocalExperts);
-    // Count participation is shape-derived: small batches use every core.
     static constexpr bool kUseAllCoreCount = kNumMaxTokensPerRank < kEpServerDedupAllCoreCountBsThreshold;
     static constexpr int kNumCountCores = kUseAllCoreCount ? int(kNumVecCores) : kNumRecvCores;
     static constexpr int kNumCountRecords = math::ceil_div(int(kNumExperts), kNumCountCores);
-    // Receivers may own more expert records than a count sender. Keep the
-    // snapshot large enough for either split; BS1 compact needs its 1024B image.
+    // Size snapshots for both count splits; BS1 compact needs 1024B.
     static constexpr int kNumCountRecvRecords = math::ceil_div(int(kNumExperts), kNumRecvCores);
     static constexpr bool kPackedFrames = kRdma && int(kNumRanks) > int(kNumRanksPerHost);
     static constexpr bool kDirectRanks = kRdma && int(kNumRanks) > int(kNumRanksPerHost);
-    // Same-host Smooth packets are quantized by the sender; Q is always zero.
+    // Source-side quantization makes same-host Q zero.
     static constexpr bool kQuantCountEnabled = kSmoothInt8 && kNumRanks > kNumRanksPerHost;
     static constexpr bool kPrefixScoreboard = kSmoothInt8 && kDedup && kNumRanks <= kNumRanksPerHost;
     static constexpr bool kBatchMetadata = kSmoothInt8 && kNumRanks <= kNumRanksPerHost;
     static constexpr uint32_t kMetadataRows = 16U;
     static constexpr int kNumRemoteRecords = kDirectRanks ? math::align(kNumLocalExperts + 1, 8) : 0;
-    // Local count records are the only region MTE3 still reads into payload.
+    // Local count records remain owned by MTE3 into the payload phase.
     static constexpr int kCountTxBytes = kPackedFrames ? int(CountWireBytes(uint32_t(kNumCountRecords)))
                                                        : math::align(kNumCountRecords, 8) * kNumUbAlignmentBytes;
     static constexpr int kNumRouteBytes = math::align(kNumMaxRoutes * 4, 256);
@@ -848,11 +790,9 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
     static constexpr int kNumServerBytes = math::max(math::align(kNumGroups * 4, 32), 64);
     static constexpr int kNumFirstHopMasks = math::max(0, math::min(kNumGroups - 1, int(kNumTopk) / 2));
     static constexpr int kNumBlocks = int(kData.blockCount);
-    // Receiver tables follow the admitted row capacity, not the arrival count.
     static constexpr int kNumTaskRows = math::ceil_div(kNumCapacityRows, kNumRecvCores);
     static constexpr int kNumPrefixBytes = math::align(int(kNumExperts) * 4, 32);
     static constexpr int kNumTaskBytes = math::align(kNumTaskRows * 4, 32);
-    // EP16 BS1 compact count is shape-gated; other shapes never enter it.
     static constexpr bool kCompactCountPath = kSmoothInt8 && kDedup && !kPrequantized && kNumRanks == 16U &&
                                               kNumExperts == 640U && kNumTopk == 8U && kNumMaxTokensPerRank == 256U &&
                                               kNumVecCores >= 16U && kNumRanks <= kNumRanksPerHost;
@@ -869,17 +809,11 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
     static constexpr int kNumProbeBatch = 16;
     static constexpr int kNumFlagsBytes = kNumProbeBatch * kNumBlocks * 32 + 256;
     static constexpr int kNumSumsBytes = kNumProbeBatch * 32;
-    // Probe overlay bytes, also used by the compile-time quantization-slot
-    // chooser before DispatchUBLayoutWithBuffer is instantiated.
     static constexpr int kProbeBytes = kNumFlagsBytes + kNumSumsBytes + kNumProbeBatch * int(sizeof(uint32_t))
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
                                        + int(profile::kPacketTraceCapacity) * 32
 #endif
         ;
-    // Smooth INT8 scratch sizes. Zero (and compiled out by the holder) for the
-    // other modes, which keeps their admitted footprint identical. The FP32
-    // token and work/half buffers are single; smooth rows and receiver output
-    // slots follow the admitted slot count.
     static constexpr int kQuantFp32Bytes =
         kSmoothInt8 ? math::align(int(kNumHiddenElems) * 4, kNumUbAlignmentBytes) : 0;
     static constexpr int kQuantWorkBytes =
@@ -891,9 +825,7 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
     static constexpr int kQuantPayloadBytes = int(kData.int8PackedPayloadBytes);
     static constexpr int kQuantWireBytes = int(kData.int8Stride);
 
-    // Count stage: routes stay shared with the sender's route image. Every
-    // sub-buffer starts on a UB alignment boundary so MTE and vector accesses
-    // keep their 32B granularity.
+    // Count scratch; all sub-buffers are UB-aligned.
     struct alignas(kNumUbAlignmentBytes) CountState : DispatchCountQScratch<kSmoothInt8, int(kNumExperts)> {
         alignas(kNumUbAlignmentBytes) uint16_t histogram[kNumRouteBytes / 2];
         alignas(kNumUbAlignmentBytes) uint8_t work[kNumCountWorkBytes];
@@ -908,7 +840,7 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
         alignas(kNumUbAlignmentBytes) int32_t prefix[int(kNumExperts)];
         alignas(kNumUbAlignmentBytes) int64_t expert_counts[kNumLocalExperts];
     };
-    // Sender stage. Token-slice arrays are capacity-sized (per-core maximum).
+    // Sender scratch.
     struct alignas(kNumUbAlignmentBytes) SenderState {
         alignas(kNumUbAlignmentBytes) uint32_t qdst[kNumMaxRoutes];
         alignas(kNumUbAlignmentBytes) float route_weights[kNumPerCoreTokens * int(kNumTopk)];
@@ -921,8 +853,7 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
                                    kQuantSmoothSlotBytes, kSmoothSlots, kQuantPayloadBytes>
             quant;
     };
-    // Receiver stage. Probe tables live in the receiver buffer overlay so a
-    // sender core never reserves them.
+    // Receiver scratch.
     struct alignas(kNumUbAlignmentBytes) ReceiverState
         : DispatchReceiverQPrefix<kSmoothInt8, kNumPrefixBytes>,
           DispatchReceiverMetadataScratch<kBatchMetadata, kMetadataRows> {
@@ -944,8 +875,7 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
     };
 
     int32_t routes[kNumMaxRoutes];
-    // Sender and receiver run on disjoint cores; overlay their scratch, and the
-    // count scratch, so the admitted footprint keeps the previous lane count.
+    // Count/send/receive scratch shares storage; sender and receiver cores are disjoint.
     alignas(kNumUbAlignmentBytes) union {
         CountState count;
         SenderState sender;
@@ -953,11 +883,32 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
     } phases;
 };
 
+// The slot selector and the concrete buffer layout use the same byte budget.
+template <class ScratchLayout, uint32_t kUbBytes, bool kRdma, bool kSmoothInt8>
+struct DispatchUBBudget {
+    static constexpr int kCountTxBytes = ScratchLayout::kCountTxBytes;
+    static constexpr int kPayloadBytes = int(ScratchLayout::kData.packedPayloadBytes);
+    static constexpr int kTokenStride = int(ScratchLayout::kData.tokenStride);
+    static constexpr int kLaneStride = kTokenStride + 64;
+    static constexpr int kNumInputStages = 2;
+    static constexpr int kRdmaStageSlots = kRdma ? int(rdma::kCoreBytes) / kTokenStride : 0;
+    static constexpr int kRdmaWorkspaceBytes =
+        kRdma ? (kRdmaStageSlots + 1) * int(comm::DispatchRdmaBatch::kWorkspaceBytes) : 0;
+    static constexpr int kProbeBytes = ScratchLayout::kProbeBytes;
+    static constexpr int kSenderStageBytes = kNumInputStages * kPayloadBytes + kRdmaWorkspaceBytes;
+    static constexpr int kSenderFixedBytes = kCountTxBytes + int(sizeof(ScratchLayout)) + kSenderStageBytes;
+    static constexpr int kReceiverFixedBytes = kCountTxBytes + int(sizeof(ScratchLayout)) + kProbeBytes;
+    static constexpr int kSenderLanes = math::min<int>(8, (int(kUbBytes) - kSenderFixedBytes) / kTokenStride);
+    static constexpr int kReceiverLanes =
+        math::min<int>(kSmoothInt8 ? 4 : 8, (int(kUbBytes) - kReceiverFixedBytes) / kLaneStride);
+    static constexpr bool kOneLaneFits =
+        kSenderFixedBytes + kTokenStride <= int(kUbBytes) && kReceiverFixedBytes + kLaneStride <= int(kUbBytes);
+};
+
 template <uint32_t kRanks, uint32_t kTokens, uint32_t kHidden, uint32_t kTopk, uint32_t kExperts, uint32_t kVecCores,
           uint32_t kUbBytes, uint32_t kRanksPerGroup, bool kPrequantized, bool kSmoothInt8, uint32_t kQuantSlots,
           bool kDedup, bool kRdma, bool kSharedSmooth = false>
 struct alignas(kNumUbAlignmentBytes) DispatchUBLayoutWithBuffer {
-    // Axes re-exported for the phase classes, which template on this map.
     static constexpr uint32_t kNumRanks = kRanks;
     static constexpr uint32_t kNumMaxTokensPerRank = kTokens;
     static constexpr uint32_t kNumHiddenElems = kHidden;
@@ -976,26 +927,20 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayoutWithBuffer {
     static constexpr int kNumRecvCores = int(LlDispatchRecvCores(kVecCores));
     using layout_t = DispatchUBLayout<kRanks, kTokens, kHidden, kTopk, kExperts, kVecCores, kRanksPerGroup, kDedup,
                                       kRdma, kPrequantized, kSmoothInt8, kQuantSlots, kSharedSmooth>;
-    static constexpr int kCountTxBytes = layout_t::kCountTxBytes;
-    static constexpr int kPayloadBytes = int(layout_t::kData.packedPayloadBytes);
-    static constexpr int kTokenStride = int(layout_t::kData.tokenStride);
-    // Receiver lanes carry the metadata tail right after the packet.
-    static constexpr int kLaneStride = kTokenStride + 64;
-    // Hidden prefetch depth. The optional N-stage ring (plan P5) can raise this.
-    static constexpr int kNumInputStages = 2;
-    static constexpr int kRdmaStageSlots = kRdma ? int(rdma::kCoreBytes) / kTokenStride : 0;
-    static constexpr int kRdmaWorkspaceBytes =
-        kRdma ? (kRdmaStageSlots + 1) * int(comm::DispatchRdmaBatch::kWorkspaceBytes) : 0;
-    // Role-exclusive buffer overlays: sender cores own the payload stages and
-    // RDMA workspace, receiver cores own the probe tables. Keeping them apart
-    // preserves the sender lane count admitted by the previous implementation.
-    static constexpr int kProbeBytes = layout_t::kProbeBytes;
-    static constexpr int kSenderStageBytes = kNumInputStages * kPayloadBytes + kRdmaWorkspaceBytes;
-    static constexpr int kSenderFixedBytes = kCountTxBytes + int(sizeof(layout_t)) + kSenderStageBytes;
-    static constexpr int kReceiverFixedBytes = kCountTxBytes + int(sizeof(layout_t)) + kProbeBytes;
-    static constexpr int kSenderLanes = math::min<int>(8, (int(kNumUbBytes) - kSenderFixedBytes) / kTokenStride);
-    static constexpr int kReceiverLanes =
-        math::min<int>(kSmoothInt8 ? 4 : 8, (int(kNumUbBytes) - kReceiverFixedBytes) / kLaneStride);
+    using budget_t = DispatchUBBudget<layout_t, kUbBytes, kRdma, kSmoothInt8>;
+    static constexpr int kCountTxBytes = budget_t::kCountTxBytes;
+    static constexpr int kPayloadBytes = budget_t::kPayloadBytes;
+    static constexpr int kTokenStride = budget_t::kTokenStride;
+    static constexpr int kLaneStride = budget_t::kLaneStride;
+    static constexpr int kNumInputStages = budget_t::kNumInputStages;
+    static constexpr int kRdmaStageSlots = budget_t::kRdmaStageSlots;
+    static constexpr int kRdmaWorkspaceBytes = budget_t::kRdmaWorkspaceBytes;
+    static constexpr int kProbeBytes = budget_t::kProbeBytes;
+    static constexpr int kSenderStageBytes = budget_t::kSenderStageBytes;
+    static constexpr int kSenderFixedBytes = budget_t::kSenderFixedBytes;
+    static constexpr int kReceiverFixedBytes = budget_t::kReceiverFixedBytes;
+    static constexpr int kSenderLanes = budget_t::kSenderLanes;
+    static constexpr int kReceiverLanes = budget_t::kReceiverLanes;
     EP_STATIC_ASSERT(kSenderLanes > 0, "Insufficient UB for dispatch sender lanes");
     EP_STATIC_ASSERT(kReceiverLanes > 0, "Insufficient UB for dispatch receiver lanes");
     EP_STATIC_ASSERT(!kRdma || kTokenStride <= int(rdma::kCoreBytes), "Packet exceeds RDMA staging core bytes");
@@ -1006,7 +951,6 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayoutWithBuffer {
 
     alignas(kNumUbAlignmentBytes) uint8_t count_tx[kCountTxBytes];
     alignas(kNumUbAlignmentBytes) layout_t workspace;
-    // Both roles never run on the same core, so their wire and scratch overlay.
     alignas(kNumUbAlignmentBytes) union {
         struct {
             uint8_t wire[kSenderLanes * kTokenStride];
@@ -1020,12 +964,7 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayoutWithBuffer {
     } buffers;
 };
 
-// 中文审计：这里包含跨rank计数交换，不属于four_metadata测得的本地路由阶段。
-// 修改计数协议需联查dispatch_server_dedup_kernel.h中的阶段顺序及Receiver使用的前缀布局。
-// Adapted from Memory's CalAndSendCntByRankAndExpert / WaitDispatch / cumsum
-// chain. Counts cover the complete original routing tensor, including relay routes.
-// P6: one DispatchContext, three stateless phases. No Init/Process lifetime:
-//   count → send → recv run in dispatch_body order on the shared UB map.
+// Count -> send -> receive share one context and UB map.
 struct DispatchContext {
     TransportView view{};
     __gm__ uint8_t* x = nullptr;
@@ -1045,15 +984,12 @@ struct DispatchContext {
     comm::CountRetirement retirement;
     uint32_t rank_idx = 0U, num_tokens = 0U;
     uint64_t generation = 0U;
-    // Bytes between consecutive expert rows of the Smooth table: 0 when every
-    // expert shares row 0, otherwise H FP32 elements.
+    // Smooth row stride in bytes: 0 for shared, H*sizeof(float) for per-expert.
     uint32_t smooth_expert_stride = 0U;
     uint64_t window_offset = 0U;
     CoreContext core{};
 };
 
-// Count-only runtime state: per-core split plus the local control bases.
-// All count arrays are members of the static UB map (phases.count).
 struct CountPhaseState {
     uint64_t state_offset = 0U;
     uint64_t original_overflow_mode = 0U;
@@ -1066,25 +1002,21 @@ struct CountPhaseState {
 #endif
 };
 
-// 摘要：绑定本轮控制区，保存并调整 CTRL[60]，供整数位模式的 FP32 归约使用。
 template <class Layout>
 __aicore__ inline void CountStageBegin(DispatchContext& ctx, CountPhaseState& st)
 {
     using layout_t = typename Layout::layout_t;
     ctx.retirement.Init(ctx.view);
     st.state_offset = ctx.window_offset + layout_t::kCountLayout.cntOffset;
-    // 计数记录与 cumsum 槽位都由本机 L2 可达的写者更新（远端 RDMA 与同机 MTE3），
-    // 读侧保持默认缓存视图才能立即看到新值；绕过 L2 会读到尚未回写的 HBM，
-    // 表现为 ready 轮询多等十几微秒。
+    // Counts/prefixes must read L2: RDMA and MTE3 writers may not have flushed HBM.
     __gm__ uint8_t* local = ctx.view.peer_ptr(ctx.rank_idx) + st.state_offset;
     st.state_gm = local;
     st.recv_cnt_workspace_gm = local + layout_t::kCountLayout.prefixOffset;
-    // Memory's count reductions add integer bit patterns as FP32 subnormals.
+    // Integer bit patterns are reduced as FP32 subnormals; clear CTRL[60].
     st.original_overflow_mode = uint64_t(asc_get_ctrl()) & (1ULL << 60U);
     asc_set_ctrl(uint64_t(asc_get_ctrl()) & ~(1ULL << 60U));
 }
 
-// 摘要：将连续区间均分到各核，余数优先分配给前面的核，返回半开区间及长度。
 __aicore__ inline void CountSplitToCore(uint32_t total, uint32_t cores, uint32_t core, uint32_t& start, uint32_t& end,
                                         uint32_t& count)
 {
@@ -1095,15 +1027,11 @@ __aicore__ inline void CountSplitToCore(uint32_t total, uint32_t cores, uint32_t
     end = start + count;
 }
 
-// Shared first-hop policy; defined with the sender below, declared here for the
-// count Q histogram.
 template <class Layout>
 __aicore__ inline uint32_t LlSelectFirstHop(const __ubuf__ int32_t* routes, uint32_t base, uint32_t mask,
                                             bool fullMesh);
 
-// One Q per route of a packet whose first hop is the selected route (the first
-// hop quantizes its own expert plus every relay member). Bins are one-based so
-// bin 0 stays reserved; only the selected first-hop record receives them.
+// Charge all member quantizations to the selected first hop; Q bins are one-based.
 template <class Layout>
 __aicore__ inline void LlCountTokenQ(const __ubuf__ int32_t* routes, uint32_t base, uint32_t first, uint32_t bins,
                                      uint32_t rank, uint32_t ranksPerHost, __ubuf__ uint16_t* q)
@@ -1115,8 +1043,7 @@ __aicore__ inline void LlCountTokenQ(const __ubuf__ int32_t* routes, uint32_t ba
     constexpr bool fullMesh_ = Group == kNumRanksPerHost && Layout::kRdmaMode;
     const uint32_t hostSize = ranksPerHost ? ranksPerHost : kNumRanksPerHost;
 
-    // Skip the selector unless a remote route of this token touches the
-    // fragment; the first hop is always one of the token's own routes.
+    // Select only when a remote route touches this fragment.
     bool touches = false;
     for (uint32_t k = 0; k < k_; ++k) {
         const uint32_t expert = uint32_t(routes[base + k]);
@@ -1132,7 +1059,6 @@ __aicore__ inline void LlCountTokenQ(const __ubuf__ int32_t* routes, uint32_t ba
         const uint32_t expert = uint32_t(routes[base + k]);
         if (expert >= experts_ || LlSameHost(expert / localExperts_, rank, hostSize)) continue;
         const uint32_t server = expert / localExperts_ / Group;
-        // One packet per target group: handle only its first occurrence.
         bool firstOccurrence = true;
         for (uint32_t j = 0; j < k; ++j) {
             const uint32_t other = uint32_t(routes[base + j]);
@@ -1158,7 +1084,6 @@ __aicore__ inline void LlCountTokenQ(const __ubuf__ int32_t* routes, uint32_t ba
     }
 }
 
-// General Q accumulation over every token owned by the rank.
 template <class Layout>
 __aicore__ inline void CountQHistogram(const __ubuf__ int32_t* routes, uint32_t tokens, uint32_t first, uint32_t bins,
                                        uint32_t rank, uint32_t ranksPerHost, __ubuf__ uint16_t* q)
@@ -1168,13 +1093,8 @@ __aicore__ inline void CountQHistogram(const __ubuf__ int32_t* routes, uint32_t 
         LlCountTokenQ<Layout>(routes, token * k_, first, bins, rank, ranksPerHost, q);
 }
 
-// EP32 merged C/Q vector pass. Each 64-route load feeds the C histogram (raw
-// routes) and the Q histogram (token-local first-hop remap) in separate 16-bit
-// accumulators. Eight tokens are processed in one 64-lane pass: compute each
-// lane's four-card group, count same-group deliveries by gathering the group of
-// candidate k, keep max count / earliest k with a strict-greater update,
-// re-label valid remote lanes with that first-hop expert, then run one C and one
-// Q hardware histogram per batch. Bins are one-based (bin 0 reserved).
+// EP32: histogram 64 raw C routes and first-hop-remapped Q routes per pass.
+// First-hop ties select the earliest k; C/Q use separate one-based 16-bit bins.
 __simd_vf__ inline void HistogramCountAndQuantEP32(__ubuf__ int32_t* routes, __ubuf__ uint16_t* cAcc,
                                                    __ubuf__ uint16_t* qAcc, uint32_t tokens, uint32_t first,
                                                    uint32_t bins, uint32_t localExperts, uint32_t hostBase)
@@ -1202,22 +1122,19 @@ __simd_vf__ inline void HistogramCountAndQuantEP32(__ubuf__ int32_t* routes, __u
         asc_loadalign(batch, routes + base * 8U);
         const uint32_t activeTokens = tokens - base < 8U ? tokens - base : 8U;
         const uint32_t activeRoutes = activeTokens * 8U;
-        // b32 and b8 masks use separate mutable counts: POST_UPDATE mutates the
-        // count, so neither mask may derive from the other's variable.
+        // POST_UPDATE mutates counts; b32 and b8 masks need independent variables.
         uint32_t activeWords = activeRoutes;
         uint32_t activeBytes = activeRoutes * 4U;
         const auto active32 = asc_update_mask_b32(activeWords);
         const auto active8 = asc_update_mask_b8(activeBytes);
 
-        // C over the original routes.
         vector_int32_t cbin;
         asc_max_scalar(cbin, batch, int32_t(first) - 1, active32);
         asc_min_scalar(cbin, cbin, int32_t(first + bins), active32);
         asc_add_scalar(cbin, cbin, int32_t(1) - int32_t(first), active32);
         asc_frequency_histogram_bin0(ccount, (vector_uint8_t&)cbin, active8);
 
-        // Four-card group of each lane inside the destination host; invalid
-        // lanes get a sentinel that no real group can match.
+        // Invalid lanes use an unmatched group sentinel.
         const auto geLo = asc_ge_scalar(batch, int32_t(hostBase), active32);
         const auto ltHi = asc_lt_scalar(batch, int32_t(hostEnd), active32);
         const auto valid = asc_and(geLo, ltHi, all);
@@ -1232,8 +1149,7 @@ __simd_vf__ inline void HistogramCountAndQuantEP32(__ubuf__ int32_t* routes, __u
         asc_add(grp, grp, tmp, active32);
         asc_select(grp, grp, sentinel, valid);
 
-        // Deliveries of each lane's own group inside its token. Candidate groups
-        // are gathered per k; invalid candidates carry the sentinel.
+        // Count group deliveries within each token.
         vector_int32_t deliveries, cand, inc;
         asc_duplicate_scalar(deliveries, int32_t(0), active32);
         for (uint32_t k = 0U; k < 8U; ++k) {
@@ -1247,7 +1163,6 @@ __simd_vf__ inline void HistogramCountAndQuantEP32(__ubuf__ int32_t* routes, __u
             asc_add(deliveries, deliveries, inc, active32);
         }
 
-        // Strictly greater count while k ascends: max deliveries, earliest k.
         vector_int32_t bestCount, bestExpert;
         asc_duplicate_scalar(bestCount, int32_t(0), active32);
         asc_duplicate_scalar(bestExpert, int32_t(-1), active32);
@@ -1263,7 +1178,6 @@ __simd_vf__ inline void HistogramCountAndQuantEP32(__ubuf__ int32_t* routes, __u
             asc_select(bestExpert, candExpert, bestExpert, greater);
         }
 
-        // Re-label every valid remote route of the token with its first hop.
         vector_int32_t remapped, qbin;
         asc_select(remapped, bestExpert, minusOne, valid);
         asc_max_scalar(qbin, remapped, int32_t(first) - 1, active32);
@@ -1275,8 +1189,7 @@ __simd_vf__ inline void HistogramCountAndQuantEP32(__ubuf__ int32_t* routes, __u
     asc_storealign(qAcc, qcount, allB16);
 }
 
-// 本机专家区间与跨机远端 rank 共用：清零对齐槽、批量打 ready，再用一次硬件直方图回填 count。
-// 跨机帧同时初始化尾 ready 记录；本机 wire 初始化所有数据及 Flag 块。
+// Initialize count records and wire flags before filling the histogram.
 template <class Layout>
 __aicore__ inline void CountSlots(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st,
                                   __ubuf__ uint32_t* records, uint32_t first, uint32_t bins, bool wire, bool remoteTail)
@@ -1296,8 +1209,7 @@ __aicore__ inline void CountSlots(DispatchContext& ctx, __ubuf__ Layout* ub, Cou
         const uint64_t c0 = profile_->CountClock(), c1 = profile_->CountClock();
         uint64_t emptyWait = 0U;
         if constexpr (profile::kCountComputeMode == 2U) {
-            // MTE2_V submits a Vector dependency. Retire it before measuring an
-            // idle V_S so the calibration cannot include the initial route DMA.
+            // Retire the route DMA dependency before calibrating idle V_S.
             Sync<PIPE_V, PIPE_S>();
             const uint64_t e0 = profile_->Clock();
             Sync<PIPE_V, PIPE_S>();
@@ -1336,8 +1248,6 @@ __aicore__ inline void CountSlots(DispatchContext& ctx, __ubuf__ Layout* ub, Cou
         qRemote = !LlSameHost(first / localExperts_, rank, hostSize);
         q16 = reinterpret_cast<__ubuf__ uint16_t*>(ub->workspace.phases.count.dense_q);
     }
-    // EP32 cross-host fragments use one merged vector pass; everything else
-    // keeps the original C histogram (Smooth remote then fills Q scalar-wise).
     if (qEnabled_ && ep32_ && qRemote) {
         const uint32_t destination = first / localExperts_;
         const uint32_t hostBase = destination / kNumRanksPerHost * kNumRanksPerHost * localExperts_;
@@ -1369,9 +1279,7 @@ __aicore__ inline void CountSlots(DispatchContext& ctx, __ubuf__ Layout* ub, Cou
 #endif
     for (uint32_t i = 0; i < bins; ++i)
         records[i * UB_ALIGN_DATA_COUNT + 1U] = uint32_t(ub->workspace.phases.count.histogram[i + 1U]);
-    // Q travels in word 2 of the same record. Only a cross-host fragment needs
-    // it; same-host records keep Q=0 (source-side INT8) and terminal rows are
-    // received already quantized. C and Q use separate Smooth-only storage.
+    // Q uses record word 2; source-quantized same-host rows keep it zero.
     if constexpr (qEnabled_) {
         if (qRemote) {
             if constexpr (!ep32_) {
@@ -1405,8 +1313,7 @@ __aicore__ inline void CountPackLocalCountWire(DispatchContext& ctx, __ubuf__ La
     const uint64_t wirePackBegin = profile_ ? profile_->PublishClock() : 0U;
     if (profile_) profile_->CountBoundary<13>();
 #endif
-    // Reverse order preserves dense sources while inserting one 32B flag per
-    // fifteen records. Every destination reads this same image without edits.
+    // Pack backwards to insert one 32B flag per fifteen records.
     for (uint32_t i = count; i > kLlCountWireRecords;) {
         --i;
         const uint32_t value = records[i * UB_ALIGN_DATA_COUNT + 1U];
@@ -1414,8 +1321,7 @@ __aicore__ inline void CountPackLocalCountWire(DispatchContext& ctx, __ubuf__ La
         const uint32_t target = CountWireRecordOffset(i) / sizeof(int32_t);
         records[target] = 0x3f800000U;
         records[target + 1U] = value;
-        // Packed frames over fifteen records must carry Q as well; otherwise
-        // larger expert counts would fall back to the stale/zero word.
+        // Include Q in every packed record.
         records[target + 2U] = quant;
     }
     for (uint32_t block = 0; block < CountWireBytes(count); block += kLlCountWireBlockBytes)
@@ -1432,7 +1338,6 @@ __aicore__ inline void CountPackLocalCountWire(DispatchContext& ctx, __ubuf__ La
     (void)ub;
 }
 
-// 摘要：将专家计数按目标 rank 分组，写到远端“本地专家 × 来源 rank”的 32B 记录槽。
 template <class Layout>
 __aicore__ inline void CountSendExpertCntRange(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st,
                                                uint32_t start, uint32_t end)
@@ -1494,7 +1399,6 @@ __aicore__ inline void CountSendExpertCntRange(DispatchContext& ctx, __ubuf__ La
     }
 }
 
-// 摘要：统计完整原始路由的专家计数并异步发往专家所属 rank，同时保留仍被 MTE3 使用的记录 UB。
 template <class Layout>
 __aicore__ inline void CountSendCnt(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
 {
@@ -1523,9 +1427,7 @@ __aicore__ inline void CountSendCnt(DispatchContext& ctx, __ubuf__ Layout* ub, C
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     const uint64_t routeBegin = profile_ ? profile_->CountClock() : 0U;
 #endif
-    // Same-host work keeps the original expert split. Each counting core owns
-    // remote rank tasks worker, worker+countCores, ... independent of the BS
-    // threshold; the receive group starts after the send cores.
+    // Remote rank tasks are interleaved across count cores independently of BS.
     const uint32_t sendCores_ = LlDispatchSendCores(coreNum_);
     const uint32_t countCores_ = useAllCoreCount_ ? coreNum_ : coreNum_ - sendCores_;
     const uint32_t worker_ = useAllCoreCount_ ? aivId_ : aivId_ - sendCores_;
@@ -1534,14 +1436,12 @@ __aicore__ inline void CountSendCnt(DispatchContext& ctx, __ubuf__ Layout* ub, C
         CountAssignment(epRankId_, epWorldSize_, rscvStatusNum_, coreNum_, aivId_, useAllCoreCount_, directRanks_);
     const uint32_t start = assignment.first, end = assignment.end, count = end - start;
     const bool remoteOwner = assignment.remoteRank < epWorldSize_;
-    // Only local records stay reserved into payload. MTE3_S retires the remote
-    // UB frame copy; its isolated GM source survives independently until CQ retirement.
+    // Retire remote UB copies at MTE3_S; their GM sources survive until CQ retirement.
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     if (profile_) profile_->CountBoundary<1>();
 #endif
     if (count == 0U && !remoteOwner) return;
 
-    // 3. 完整 bs×topK 路由搬入静态 routes，直方图/工作区来自静态 map。
     Load(routes_, ctx.expert_ids, expertIdsCnt_ * sizeof(int32_t));
     Sync<PIPE_MTE2, PIPE_V>();
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
@@ -1598,17 +1498,15 @@ __aicore__ inline void CountSendCnt(DispatchContext& ctx, __ubuf__ Layout* ub, C
                 profile_->PublishAdd<9>(p4 - p3);
                 profile_->CountPublish(true, profile_->CountClock() - publishBegin);
                 if (!firstFrameIssued) {
-                    profile_->Mark<44>();
+                    profile_->Mark<profile::word::kSendCountFirstFrameIssued>();
                     firstFrameIssued = 1U;
                 }  // w44: send_count_first_frame_issued
-                // Only the last frame of this core's stride gets a clock so the
-                // per-frame post cost is not inflated by repeated scalar stores.
+                // Timestamp only the last frame to limit profiling overhead.
                 if (task + countCores_ >= epWorldSize_ - kNumRanksPerHost)
-                    profile_->Mark<45>();  // w45: send_count_last_frame_issued
+                    profile_->Mark<profile::word::kSendCountLastFrameIssued>();
             }
 #endif
-            // Source GM slots are disjoint. Acquire the SDK's retired UB scratch
-            // before the next Vector pass; no network completion wait here.
+            // Acquire retired SDK UB scratch before the next Vector pass.
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
             const uint64_t postSVBegin = profile_ ? profile_->CountClock() : 0U;
             if (profile_) profile_->CountBoundary<12>();
@@ -1623,7 +1521,7 @@ __aicore__ inline void CountSendCnt(DispatchContext& ctx, __ubuf__ Layout* ub, C
         }
     }
 
-    // 4. 本机专家区间统一走硬件直方图；零计数专家也发布 ready=1 和 count=0，避免对端永久等待。
+    // Publish ready even for zero counts.
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     st.count_remote = false;
 #endif
@@ -1632,8 +1530,7 @@ __aicore__ inline void CountSendCnt(DispatchContext& ctx, __ubuf__ Layout* ub, C
         if (packedFrames_) CountPackLocalCountWire(ctx, ub, records_, count);
     }
 
-    // 5. Scalar 填好的记录通过 MTE3 写到目标专家所属 rank。
-    // 此处仅下发，不全量等待：records_ 保持不变，而筛选临时 UB 可以交给后续阶段。
+    // Issue asynchronously; keep records_ immutable until MTE3 retires.
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     const uint64_t localPublishBegin = profile_ ? profile_->CountClock() : 0U;
     const uint64_t l0 = count && profile_ ? profile_->PublishClock() : 0U;
@@ -1653,11 +1550,9 @@ __aicore__ inline void CountSendCnt(DispatchContext& ctx, __ubuf__ Layout* ub, C
         profile_->CountPublish(false, profile_->CountClock() - localPublishBegin);
     }
 #endif
-    // Only records_ is still read by MTE3. V_S retired the shared scratch.
-    // Keep CTRL[60] cleared for the subsequent sender phase.
+    // Shared scratch is retired; keep CTRL[60] cleared for the sender.
 }
 
-// 摘要：清除本核已收取记录的 ready 标记，保留计数字段，为后续窗口复用做准备。
 template <class Layout>
 __aicore__ inline void CountWaitDispatchClearStatus(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
 {
@@ -1676,8 +1571,7 @@ __aicore__ inline void CountWaitDispatchClearStatus(DispatchContext& ctx, __ubuf
     __ubuf__ uint32_t* const snapshot_ = ub->workspace.phases.count.snapshot;
 
     if (packedFrames_) {
-        // Called only after GetCumSum has observed every receiver's snapshot.
-        // Exactly the owner of a frame's first logical record clears its wire.
+        // After all snapshots are acquired, only the frame's first-record owner clears it.
         auto zero = snapshot_;
         Fill(zero, 0U, kLlCountWireBlockBytes / sizeof(float));
         Sync<PIPE_V, PIPE_MTE3>();
@@ -1685,9 +1579,7 @@ __aicore__ inline void CountWaitDispatchClearStatus(DispatchContext& ctx, __ubuf
             const uint32_t expert = logical / epWorldSize_, source = logical % epWorldSize_;
             const auto frame = CountFrame(rscvStatusNum_, epWorldSize_, useAllCoreCount_ ? coreNum_ : aivUsedCumSum_,
                                           epRankId_, source, expert, directRanks_);
-            // Remote frames retain dense-record cleanup. Local copies include
-            // neighbouring source records, so reclaim their entire wire too:
-            // a later shape may put a remote commit at any old record boundary.
+            // Clear the whole local wire: later shapes may reuse any record boundary.
             if (frame.flagWords == 1U) Store(stateGM_ + frame.recordOffset, zero, 32U);
             if (expert == frame.firstExpert) {
                 if (frame.flagWords == 1U)
@@ -1704,15 +1596,12 @@ __aicore__ inline void CountWaitDispatchClearStatus(DispatchContext& ctx, __ubuf
     Sync<PIPE_V, PIPE_MTE3>();
     Store(stateGM_ + startStatusIndex_ * kEpServerDedupCountGmStride, snapshot_, 32U, recStatusNumPerCore_,
           kEpServerDedupCountGmStride - 32U);
-    // The snapshot is no longer modified after this issue. Its DMA can overlap
-    // cumsum; the caller retires all count-stage writes before receiver Reset.
+    // Keep the snapshot immutable and retire count writes before receiver Reset.
 }
 
-// 摘要：提取计数字段，计算本片累计前缀，并向其他接收核发布本片总数。
 template <class Layout>
 __aicore__ inline void CountGatherSumRecvCnt(DispatchContext&, __ubuf__ Layout* ub, CountPhaseState& st);
 
-// 摘要：将本核片段总数和就绪标记写入本 rank 的紧凑记分板；空片段也必须发布。
 template <class Layout>
 __aicore__ inline void CountPublishRecvCntSum(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st,
                                               uint32_t sumOfRecvCnt, uint32_t sumOfQuant)
@@ -1727,23 +1616,16 @@ __aicore__ inline void CountPublishRecvCntSum(DispatchContext& ctx, __ubuf__ Lay
 
     uint32_t newAivId = aivId_ - sendCores_;
 
-    // Compact scoreboard: one writer-owned 32B slot per receiver core, so
-    // consumers read a single contiguous burst instead of a transposed row.
-    // word 0 carries the C subtotal, word 1 the ready bit and word 2 the Q
-    // subtotal, all published by this one store.
+    // Each receiver owns one 32B slot: C, ready and Q in words 0, 1 and 2.
     for (uint32_t i = 0; i < UB_ALIGN_DATA_COUNT; ++i) sumSlot_[i] = 0U;
     sumSlot_[0] = sumOfRecvCnt;
     sumSlot_[1] = 0x3f800000U;
-    // Smooth publishes the Q subtotal in the same 32B slot; other modes keep
-    // the original zero word and never compute Q.
     if constexpr (Layout::kSmoothInt8Mode) sumSlot_[2] = sumOfQuant;
     Sync<PIPE_S, PIPE_MTE3>();
     Store(stateGM_ + layout_t::kCountLayout.cumsumOffset + newAivId * UB_ALIGN, sumSlot_, UB_ALIGN);
-    // sumSlot_ stays immutable until CalRecvAndSetFlag reuses it. Polling
-    // incoming sums must not wait here for this core's outgoing cnt.
+    // Keep sumSlot_ immutable until CalRecvAndSetFlag; outgoing DMA need not block polling.
 }
 
-// 摘要：等待所有接收核总数就绪，求本核之前各片段的 C、Q 之和；槽位回收在后续屏障后执行。
 template <class Layout>
 __aicore__ inline void CountGetCumSum(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st, uint32_t newAivId,
                                       uint32_t& rowsOffset, uint32_t& quantOffset)
@@ -1758,7 +1640,6 @@ __aicore__ inline void CountGetCumSum(DispatchContext& ctx, __ubuf__ Layout* ub,
 
     rowsOffset = 0U;
     quantOffset = 0U;
-    // Subtotals are contiguous 32B slots, so one burst covers every active core.
     Sync<PIPE_S, PIPE_V>();
 
     while (true) {
@@ -1771,7 +1652,6 @@ __aicore__ inline void CountGetCumSum(DispatchContext& ctx, __ubuf__ Layout* ub,
         if (*reinterpret_cast<__ubuf__ float*>(scalar_ + 8U) == float(activeCumSumCores_)) break;
     }
     if (newAivId != 0U) {
-        // C (word 0) and Q (word 2) are separate integer prefixes.
         Sync<PIPE_S, PIPE_V>();
         GatherWords(sumDense_, sumSnapshot_, newAivId, 0);
         asc_sync_pipe(PIPE_V);
@@ -1779,7 +1659,6 @@ __aicore__ inline void CountGetCumSum(DispatchContext& ctx, __ubuf__ Layout* ub,
         Sync<PIPE_V, PIPE_S>();
         rowsOffset = scalar_[8U];
         if constexpr (layout_t::kQuantCountEnabled) {
-            // Q is a separate integer prefix in word 2; other modes skip it.
             GatherWords(sumDense_, sumSnapshot_, newAivId, 2);
             asc_sync_pipe(PIPE_V);
             Sum<false>(scalar_ + 8U, sumDense_, newAivId);
@@ -1788,11 +1667,9 @@ __aicore__ inline void CountGetCumSum(DispatchContext& ctx, __ubuf__ Layout* ub,
         }
     }
 
-    // The subtotal slots are reclaimed after WaitCumSumFlag, when every receiver
-    // has already consumed them; no per-consumer column clear remains here.
+    // Reclaim subtotal slots only after all receivers pass WaitCumSumFlag.
 }
 
-// 摘要：等待所有接收核的前缀写出标记到齐，并清除本核对应的标记行。
 template <class Layout>
 __aicore__ inline void CountWaitCumSumFlag(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
 {
@@ -1809,10 +1686,8 @@ __aicore__ inline void CountWaitCumSumFlag(DispatchContext& ctx, __ubuf__ Layout
     __ubuf__ uint32_t* const clean_ = ub->workspace.phases.count.clean;
 
     if constexpr (layout_t::kPrefixScoreboard) {
-        // Each publisher owns one slot. Matching every current generation
-        // acquires all prefix fragments and proves every subtotal was consumed.
-        // Kernels on this communicator are serialized, so slots need no clear:
-        // the next dispatch uses a different nonzero generation.
+        // Serialized kernels acquire every prefix with the current nonzero generation.
+        // Generation changes make clearing these slots unnecessary.
         while (true) {
             Load(ready_, stateGM_ + layout_t::kCountLayout.cumsumFlagOffset, activeCumSumCores_ * UB_ALIGN);
             Sync<PIPE_MTE2, PIPE_S>();
@@ -1848,16 +1723,13 @@ __aicore__ inline void CountWaitCumSumFlag(DispatchContext& ctx, __ubuf__ Layout
     Sync<PIPE_V, PIPE_MTE3>();
     Store(stateGM_ + cumSumFlagOffset, clean_, activeCumSumCores_ * UB_ALIGN);
 
-    // This barrier opens only after every receiver has completed GetCumSum, so
-    // each publisher may reclaim its own subtotal slot. The next use of this
-    // bank then starts from zeros without an extra epoch tag.
+    // All receivers have consumed the subtotals; publishers may reclaim their slots.
     if (newAivId < activeCumSumCores_) {
         Store(stateGM_ + layout_t::kCountLayout.cumsumOffset + newAivId * UB_ALIGN,
               clean_ + newAivId * UB_ALIGN_DATA_COUNT, UB_ALIGN);
     }
 }
 
-// 摘要：轮询本片所有来源计数的 ready 标记；到齐后提取计数、发布片段总数并清除 ready。
 template <class Layout>
 __aicore__ inline void CountWaitDispatch(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
 {
@@ -1894,7 +1766,7 @@ __aicore__ inline void CountWaitDispatch(DispatchContext& ctx, __ubuf__ Layout* 
     }
 
     Sync<PIPE_S, PIPE_V>();
-    if (profile_) profile_->Mark<24>();  // w24: count_ready_poll_begin
+    if (profile_) profile_->Mark<profile::word::kCountReadyPollBegin>();
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     uint32_t firstReadySeen = 0U, firstIterDone = 0U;
 #endif
@@ -1916,24 +1788,21 @@ __aicore__ inline void CountWaitDispatch(DispatchContext& ctx, __ubuf__ Layout* 
         sumOfFlag = *reinterpret_cast<__ubuf__ float*>(scalar_ + 8U);
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
         if (profile_) {
-            // Partial arrival plus the first full poll iteration separate "count
-            // data is late on the fabric" from "one scan is expensive".
             if (!firstReadySeen && sumOfFlag != 0.0f) {
-                profile_->Mark<46>();
+                profile_->Mark<profile::word::kRecvCountFirstReady>();
                 firstReadySeen = 1U;
             }  // w46: recv_count_first_ready
             if (!firstIterDone) {
-                profile_->Mark<47>();
+                profile_->Mark<profile::word::kRecvCountPollFirstIterEnd>();
                 firstIterDone = 1U;
             }  // w47: recv_count_poll_first_iter_end
         }
 #endif
     }
-    if (profile_) profile_->Mark<25>();  // w25: count_ready_poll_end_after_V_S
+    if (profile_) profile_->Mark<profile::word::kCountReadyPollEnd>();
 
     if (packedFrames_) {
-        // Commit acquired: load the actual dense records, preserving the old
-        // logical expert/source ordering for prefix sums and Receiver metadata.
+        // Acquired records retain expert/source order for prefixes and metadata.
         ReadCountFrames(snapshot_, stateGM_, readPlan, true);
         Sync<PIPE_MTE2, PIPE_V>();
     }
@@ -1952,7 +1821,6 @@ __aicore__ inline void CountGatherSumRecvCnt(DispatchContext& ctx, __ubuf__ Layo
 
     Sync<PIPE_S, PIPE_V>();
     if constexpr (layout_t::kQuantCountEnabled) {
-        // One record-group load extracts C (word 1) and Q (word 2) together.
         denseQ_ = ub->workspace.phases.count.dense_q;
         GatherWords2(dense_, denseQ_, snapshot_, recStatusNumPerCore_, 1, 2);
     } else {
@@ -1971,7 +1839,6 @@ __aicore__ inline void CountGatherSumRecvCnt(DispatchContext& ctx, __ubuf__ Layo
     CountPublishRecvCntSum(ctx, ub, st, cumulative, cumulativeQ);
 }
 
-// 摘要：为本片局部前缀加上跨核偏移，写出 sendCountsOut 与共享前缀，再发布完成标记。
 template <class Layout>
 __aicore__ inline void CountCalRecvAndSetFlag(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
 {
@@ -1994,12 +1861,11 @@ __aicore__ inline void CountCalRecvAndSetFlag(DispatchContext& ctx, __ubuf__ Lay
 
     if (recStatusNumPerCore_ == 0U) return;
     uint32_t newAivId = aivId_ - sendCores_;
-    // 当前 UB 中是片段内前缀；先等待所有片段总数，再累加编号更小接收核的总数。
-    // 这样得到全 rank 接收表中的基址，各核可独立修正自己负责的片段。
-    if (profile_) profile_->Mark<26>();  // w26: cumsum_peer_join_begin
+    // Add lower receiver subtotals to the local prefix.
+    if (profile_) profile_->Mark<profile::word::kCumsumPeerJoinBegin>();
     uint32_t rowsOffset = 0U, quantOffset = 0U;
     CountGetCumSum(ctx, ub, st, newAivId, rowsOffset, quantOffset);
-    if (profile_) profile_->Mark<27>();  // w27: cumsum_peer_join_clear_issue_end
+    if (profile_) profile_->Mark<profile::word::kCumsumPeerJoinClearIssueEnd>();
     if (layout_t::kPackedFrames) CountWaitDispatchClearStatus(ctx, ub, st);
 
     if (recStatusNumPerCore_ != 0U) {
@@ -2010,11 +1876,10 @@ __aicore__ inline void CountCalRecvAndSetFlag(DispatchContext& ctx, __ubuf__ Lay
             for (uint32_t i = 0; i < recStatusNumPerCore_; ++i) denseQ_[i] += quantOffset;
         }
         Sync<PIPE_S, PIPE_MTE3>();
-        // sendCountsOut 写的是累计前缀，而非单条记录的原始发送数量。
+        // sendCountsOut stores cumulative prefixes.
         Store(sendCountsOutGM_ + startStatusIndex_ * sizeof(int32_t), dense_, recStatusNumPerCore_ * sizeof(int32_t));
 
-        // Producers own disjoint fragments of one read-only GM prefix. All
-        // receivers acquire the existing ready row before reading this copy.
+        // Receivers acquire readiness before reading the disjoint GM prefix fragments.
         Store(recvCntWorkspaceGM_ + startStatusIndex_ * sizeof(int32_t), dense_,
               recStatusNumPerCore_ * sizeof(int32_t));
         if constexpr (layout_t::kQuantCountEnabled) {
@@ -2024,9 +1889,7 @@ __aicore__ inline void CountCalRecvAndSetFlag(DispatchContext& ctx, __ubuf__ Lay
         }
     }
 
-    // 发布前缀完成标记前，先等待旧片段总数发送不再读取 sumSlot_，
-    // 再复用它构造标记；前缀写入与完成标记之间保留原 MTE3 顺序约束。
-    // This is the first overwrite of the asynchronous local-sum publication.
+    // Retire the subtotal DMA before reusing sumSlot_; publish the prefix before its flag.
     if constexpr (layout_t::kPrefixScoreboard) {
         Sync<PIPE_MTE3, PIPE_S>();
         *reinterpret_cast<__ubuf__ uint64_t*>(sumSlot_) = ctx.generation;
@@ -2042,7 +1905,6 @@ __aicore__ inline void CountCalRecvAndSetFlag(DispatchContext& ctx, __ubuf__ Lay
     }
 }
 
-// 摘要：将本 rank 的计数记录分给接收核，等待本片计数到齐并计算局部前缀与总数。
 template <class Layout>
 __aicore__ inline void CountRecvCnt(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
 {
@@ -2052,31 +1914,24 @@ __aicore__ inline void CountRecvCnt(DispatchContext& ctx, __ubuf__ Layout* ub, C
     constexpr uint32_t sendCores_ = uint32_t(layout_t::kNumSendCores);
     const uint32_t aivId_ = ctx.core.index;
 
-    // 接收端控制区共有 localExperts×worldSize（等于 experts）条记录，
-    // 按“本地专家 → 来源 rank”排列；每个接收核负责一段连续记录。
-    // Each count owns a 512B GM slot, so contiguous ownership can split at any
-    // record. Keep all nonempty receivers active and their loads within one record.
+    // Partition expert/source-ordered records into contiguous receiver ranges.
+    // Each count has a 512B GM slot, so ranges may split at any record.
     st.active_cum_sum_cores = rscvStatusNum_ < aivUsedCumSum_ ? rscvStatusNum_ : aivUsedCumSum_;
     const uint32_t receiver = aivId_ - sendCores_;
-    // Inactive receivers still join prefix readiness in CompleteCumsum.
+    // Empty receivers still join prefix readiness.
     if (receiver >= st.active_cum_sum_cores) return;
     CountSplitToCore(rscvStatusNum_, aivUsedCumSum_, receiver, st.start_status_index, st.end_status_index,
                      st.status_per_core);
-    // Vector publication/cleanup touches complete groups of eight 32B records.
-    // Padding is UB-only; matrix strides and participation use actual core counts.
-    // 等待本片 ready 到齐后提取 count，并计算局部累计值、发布本片总数。
-    // 本阶段不会等待 token payload；即使分到空片段也要发布总数 0，参与后续跨核汇总。
+    // Pad UB to eight-record Vector groups; empty ranges still publish a zero subtotal.
     CountWaitDispatch(ctx, ub, st);
 }
 
-// 摘要：汇合接收核片段总数，补齐跨核前缀偏移并发布完整前缀表的就绪标记。
 template <class Layout>
 __aicore__ inline void CountCalcCumsum(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
 {
     CountCalRecvAndSetFlag(ctx, ub, st);
 }
 
-// 摘要：等待所有前缀片段就绪，仅首个接收核加载前缀并输出各专家计数。
 template <class Layout>
 __aicore__ inline void CountCompleteCumsum(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
 {
@@ -2090,22 +1945,17 @@ __aicore__ inline void CountCompleteCumsum(DispatchContext& ctx, __ubuf__ Layout
     __gm__ uint8_t* const recvCntWorkspaceGM_ = st.recv_cnt_workspace_gm;
     __gm__ uint8_t* const expertTokenNumsGM_ = ctx.expert_token_nums;
 
-    // Convert the physical AIV index to its receive-group index.
-    // All receivers join readiness; only receiver0 needs a count-stage prefix.
+    // All receivers acquire the prefix; only receiver 0 writes expert counts.
     const uint32_t receiver = aivId_ - sendCores_;
-    // 各核先写前缀再发完成标记；全部标记到齐后，读取才不会混入未更新片段。
-    if (profile_) profile_->Mark<28>();  // w28: prefix_ready_wait_begin
+    if (profile_) profile_->Mark<profile::word::kPrefixReadyWaitBegin>();
     CountWaitCumSumFlag(ctx, ub, st);
-    if (profile_) profile_->Mark<29>();  // w29: prefix_ready_wait_clear_issue_end
-    // 仅接收组的第 0 核写公开专家计数，避免多核重复写同一输出。
-    // 每个专家最后一个来源 rank 的前缀即该专家结束位置，直接输出累计数。
+    if (profile_) profile_->Mark<profile::word::kPrefixReadyWaitClearIssueEnd>();
     if (receiver == 0U) {
         auto prefix = ub->workspace.phases.count.prefix;
         Load(prefix, recvCntWorkspaceGM_, rscvStatusNum_ * sizeof(int32_t));
         Sync<PIPE_MTE2, PIPE_S>();
         auto expertCounts = ub->workspace.phases.count.expert_counts;
-        // 公开输出是逐专家接收条数（AOT 契约），由相邻专家累计前缀之差得到；
-        // 内部前缀与 send_counts 仍保持累计形式。
+        // Public expert counts are prefix differences; internal send_counts stays cumulative.
         int64_t base = 0;
         for (uint32_t expert = 0; expert < moeExpertNumPerRank_; ++expert) {
             const int64_t end = int64_t(prefix[(expert + 1U) * epWorldSize_ - 1U]);
@@ -2115,17 +1965,11 @@ __aicore__ inline void CountCompleteCumsum(DispatchContext& ctx, __ubuf__ Layout
         Sync<PIPE_S, PIPE_MTE3>();
         Store(expertTokenNumsGM_, expertCounts, moeExpertNumPerRank_ * sizeof(int64_t));
     }
-    // No listening table or payload receive/copy is constructed in this increment.
 }
 
-// EP16 BS32: sixteen cores each own one target's count frame. When enough
-// receive cores are available, they publish counts while all senders start
-// payload work immediately. Smaller launches retain sender-owned publication.
-// A frame
-// holds all forty expert counts and a generation in its final 32B block, using
-// the same 512B body-before-flag transfer as the existing DataAsFlag protocol.
-// Receivers independently transpose and scan sixteen acquired frames, so
-// neither subtotal exchange nor a prefix-completion barrier is necessary.
+// EP16 BS32: sixteen cores publish target frames with 40 counts and a trailing generation.
+// Receivers transpose/scan private snapshots, avoiding subtotal and prefix barriers.
+// With enough receiver cores, count publication overlaps sender payload work.
 template <class Layout>
 __aicore__ inline void SmallCountSend(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
 {
@@ -2157,7 +2001,7 @@ __aicore__ inline void SmallCountReceive(DispatchContext& ctx, __ubuf__ Layout* 
     using layout_t = typename Layout::layout_t;
     auto* snapshot = ub->workspace.phases.count.snapshot;
     auto* prefix = ub->workspace.phases.receiver.prefix;
-    if (ctx.profile) ctx.profile->Mark<24>();
+    if (ctx.profile) ctx.profile->Mark<profile::word::kCountReadyPollBegin>();
     while (true) {
         Load(snapshot, st.state_gm, 512U * 16U);
         Sync<PIPE_MTE2, PIPE_S>();
@@ -2167,15 +2011,15 @@ __aicore__ inline void SmallCountReceive(DispatchContext& ctx, __ubuf__ Layout* 
         if (ready == 16U) break;
     }
     if (ctx.profile) {
-        ctx.profile->Mark<25>();
-        ctx.profile->Mark<11>();
-        ctx.profile->Mark<12>();
+        ctx.profile->Mark<profile::word::kCountReadyPollEnd>();
+        ctx.profile->Mark<profile::word::kRecvCountEnd>();
+        ctx.profile->Mark<profile::word::kCumsumBegin>();
     }
     Sync<PIPE_S, PIPE_V>();
     ub::SmallCountPrefix640(snapshot, prefix);
     if (ctx.profile) {
-        ctx.profile->Mark<13>();
-        ctx.profile->Mark<14>();
+        ctx.profile->Mark<profile::word::kCumsumIssueEnd>();
+        ctx.profile->Mark<profile::word::kCompleteCumsumBegin>();
     }
     if (ctx.core.index == uint32_t(layout_t::kNumSendCores)) {
         auto* expertCounts = ub->workspace.phases.count.expert_counts;
@@ -2184,15 +2028,12 @@ __aicore__ inline void SmallCountReceive(DispatchContext& ctx, __ubuf__ Layout* 
         Store(ctx.send_counts, prefix, 640U * sizeof(int32_t));
         Store(ctx.expert_token_nums, expertCounts, 40U * sizeof(int64_t));
     }
-    if (ctx.profile) ctx.profile->Mark<15>();
+    if (ctx.profile) ctx.profile->Mark<profile::word::kCompleteCumsumIssueEnd>();
 }
 
-// EP16 BS1 compact count: the only entry is the shape-gated smooth/dedup path
-// with B=1. Each source publishes one 64B route record (two 32B blocks, four
-// expert ids plus ready) to every target; eight logical receive cores take a
-// private 1024B snapshot, build the same 640-record C prefix and publish their
-// 80-record fragments. Receiver 0 writes the 40 expert counts and reclaims the
-// snapshot after all eight confirmations.
+// EP16 BS1: each source publishes a 64B route record to every target.
+// Eight receivers build 80-record prefix fragments from private 1024B snapshots.
+// Receiver 0 writes the 40 expert counts and reclaims the image after all acknowledgments.
 constexpr uint32_t kLlCompactRecvCores = 8U;
 
 template <class Layout>
@@ -2216,8 +2057,7 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
     __ubuf__ uint32_t* const ids_ = ub->workspace.phases.count.dense;
     __ubuf__ uint32_t* const compacted_ = ids_ + 128U;
     __ubuf__ uint32_t* const counts_ = ub->workspace.phases.count.scalar;
-    // Ack owns this independent 32B source; compaction counts use scalar, so
-    // the ack DMA can overlap the Vector map/squeeze/prefix work.
+    // Independent ack storage allows its DMA to overlap Vector prefix work.
     __ubuf__ uint32_t* const ack_ = ub->workspace.phases.count.sum_slot;
     __ubuf__ int32_t* const prefix_ = ub->workspace.phases.receiver.prefix;
     __ubuf__ int32_t* const qprefix_ = ub->workspace.phases.receiver.qprefix;
@@ -2226,18 +2066,14 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
     Load(routes_, ctx.expert_ids, k_ * sizeof(int32_t));
     Sync<PIPE_MTE2, PIPE_S>();
 
-    // 56 cores publish from physical 8..23, one target each. Small launches
-    // (16..23 AIV) keep the original rule of physical cores starting at 0.
+    // Publish from cores 8..23 for 56-core launches, otherwise from 0..15.
     const uint32_t publishCores = cores_ >= 24U ? world_ : cores_;
     const uint32_t publishBase = cores_ >= 24U ? 8U : 0U;
     if (core_ >= publishBase && core_ < publishBase + publishCores) {
-        // Every publishing core writes the same this-rank record to its target;
-        // the record's source index is the source rank.
         Fill(record_, 0U, uint32_t(ub::kCompactRecordBytes) / sizeof(uint32_t));
         Sync<PIPE_V, PIPE_S>();
         for (uint32_t k = 0; k < 8U; ++k) record_[k < 4U ? k : 8U + (k - 4U)] = routes_[k];
-        // Compact records use the plain INT32 ready value, not the FP32 bit
-        // pattern of the general count protocol.
+        // Compact readiness uses INT32 values, not the general protocol's FP32 bit patterns.
         record_[4U] = 1U;
         record_[12U] = 1U;
         Sync<PIPE_S, PIPE_MTE3>();
@@ -2248,33 +2084,27 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
                   record_, ub::kCompactRecordBytes);
     }
 
-    // Only logical receiver 0..7 take part in the compact count.
     if (core_ < sendCores_ || core_ >= sendCores_ + recvCores_) return;
     const uint32_t receiver = core_ - sendCores_;
 
     while (true) {
         Load(snapshot_, state_ + recordsOffset_, uint32_t(recordsBytes_));
-        // Vector counts the 32 independent ready words; Scalar only reads the
-        // final count, so a partial snapshot never starts a prefix.
+        // Start prefixes only after all 32 ready words are acquired.
         Sync<PIPE_MTE2, PIPE_V>();
         ub::CompactReadyCount(snapshot_, counts_);
         Sync<PIPE_V, PIPE_S>();
         if (counts_[0] == 32U) break;
     }
-    // Confirm the private snapshot from the independent ack source; the ack
-    // DMA then overlaps the Vector work below (no MTE3->Scalar wait).
+    // Acknowledge the private snapshot before Vector prefix work.
     Fill(ack_, 1U, 8U);
     Sync<PIPE_V, PIPE_MTE3>();
     Store(state_ + ackOffset_ + uint64_t(receiver) * 32U, ack_, 32U);
 
-    // Vector decode of all 128 routes, then hardware squeeze of both halves.
     ub::MapCompactRoutes(snapshot_, rank_, localExperts_, ids_);
     ub::CompactValidRecords(ids_, compacted_, counts_);
     Sync<PIPE_V, PIPE_S>();
     const uint32_t countA = counts_[0], countB = counts_[8];
-    // The same-host BS1 planner no longer consumes UB Q, so each core only
-    // zeroes the 80 entries it publishes; the eight GM fragments still form
-    // the complete 640-entry zero Q. Other modes keep the full zero.
+    // Same-host BS1 needs only its 80-entry zero-Q fragment, not a full UB Q prefix.
     const bool localQ = ctx.view.ranks_per_host != 0U && ctx.view.num_ranks <= ctx.view.ranks_per_host;
     if (localQ)
         Fill(reinterpret_cast<__ubuf__ uint32_t*>(qprefix_), 0U, fragment_);
@@ -2286,12 +2116,10 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
         ub::HistogramPrefix640(ids_, prefix_, experts_);
 
     const uint32_t start = receiver * fragment_;
-    // C prefix, Q zero and the histogram/sparse output all leave on Vector.
     Sync<PIPE_V, PIPE_MTE3>();
     Store(ctx.send_counts + start * sizeof(int32_t), prefix_ + start, fragment_ * sizeof(int32_t));
     Store(st.recv_cnt_workspace_gm + start * sizeof(int32_t), prefix_ + start, fragment_ * sizeof(int32_t));
-    // Local Q publish reads the 80-entry scratch from its base; the full-Q
-    // modes keep publishing from this core's fragment start.
+    // Local Q fragments start at scratch base; full-Q modes use the receiver offset.
     __ubuf__ int32_t* qSource = localQ ? qprefix_ : qprefix_ + start;
     Store(st.recv_cnt_workspace_gm + layout_t::kCountLayout.prefixStride + start * sizeof(int32_t), qSource,
           fragment_ * sizeof(int32_t));
@@ -2306,19 +2134,17 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
         if (ready == recvCores_) break;
     }
     auto expertCounts = ub->workspace.phases.count.expert_counts;
-    // Counts are constructed directly on Vector; no Scalar conversion follows.
     ub::ExpertCounts40(prefix_, expertCounts, localExperts_, world_);
     // Reusing snapshotUB for the cleanup zero waits for the acknowledgment load.
     Sync<PIPE_MTE2, PIPE_V>();
     Fill(snapshot_, 0U, uint32_t((recordsBytes_ + recvCores_ * 32U) / sizeof(uint32_t)));
-    // This Vector gate covers both the expert-count construction and the
-    // snapshot zero before either is published.
+    // Gate both expert counts and snapshot zero before publication.
     Sync<PIPE_V, PIPE_MTE3>();
     Store(state_ + recordsOffset_, snapshot_, uint32_t(recordsBytes_ + recvCores_ * 32U));
     Store(ctx.expert_token_nums, expertCounts, localExperts_ * sizeof(int64_t));
 }
 
-// 摘要：等待本核全部流水收尾，并恢复初始化前的 CTRL[60] 设置。
+// Restore CTRL[60] after all pipe work retires.
 template <class Layout>
 __aicore__ inline void CountFinish(DispatchContext&, CountPhaseState& st)
 {
@@ -2326,10 +2152,29 @@ __aicore__ inline void CountFinish(DispatchContext&, CountPhaseState& st)
     asc_set_ctrl((uint64_t(asc_get_ctrl()) & ~(1ULL << 60U)) | st.original_overflow_mode);
 }
 
-// -------------------------------------------------------------------------------
-// Sender phase. Runtime state is only lane bookkeeping; every array is a member
-// of the static UB map.
-// -------------------------------------------------------------------------------
+struct DispatchTokenCache {
+    uint32_t token = UINT32_MAX;
+    bool valid = false;
+
+    __aicore__ inline bool Contains(uint32_t candidate) const
+    {
+        return valid && token == candidate;
+    }
+    __aicore__ inline void Bind(uint32_t candidate)
+    {
+        token = candidate;
+        valid = true;
+    }
+};
+
+struct SenderSmoothState {
+    uint32_t expert = UINT32_MAX, slot = 0U;
+    bool ready = false;
+    // armed[] protects rows still read by Vector before MTE2 reuse.
+    bool armed[2] = {false, false};
+};
+
+// Sender phase.
 struct SenderPhaseState {
     __ubuf__ uint8_t* input[2]{};
     __ubuf__ uint8_t* cached_payload = nullptr;
@@ -2338,20 +2183,11 @@ struct SenderPhaseState {
     LlSenderInputReuse input_reuse;
     comm::DispatchRdmaBatch rdma_batch;
     uint32_t input_sequence = 0U, cached_tail_entries = 0U;
-    // Smooth INT8: the unsmoothed FP32 token is converted once per token and
-    // reused by every same-host expert of that token. The smooth row of the
-    // next INT8 packet may already be prefetched into the other slot.
-    uint32_t fp32_token = UINT32_MAX;
-    uint32_t smooth_ready_expert = UINT32_MAX, smooth_slot = 0U;
-    bool fp32_valid = false, smooth_ready = false;
-    // Shared Smooth: the final INT8 payload/scale of the most recent token on
-    // this sender core. Each new kernel starts invalid; a different token must
-    // re-quantize even when it was seen earlier.
-    uint32_t shared_quant_token = UINT32_MAX;
-    bool shared_quant_valid = false;
-    // A smooth slot may still be read by Vector after the packet that used it;
-    // armed[] records that (V,MTE2) event before the slot is overwritten.
-    bool smooth_armed[2] = {false, false};
+    // Reuse one unsmoothed FP32 token across same-host experts.
+    DispatchTokenCache fp32;
+    SenderSmoothState smooth;
+    // Shared INT8 cache holds only the most recent token and starts invalid each kernel.
+    DispatchTokenCache shared_quant;
     bool has_scratch = false, full_mesh_first_hop = false;
     uint32_t work_count = 0U, start = 0U, count = 0U, packets = 0U, direct_count = 0U;
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
@@ -2381,9 +2217,7 @@ struct SenderInputOperations {
 template <class Layout>
 __aicore__ inline uint32_t SenderCalTokenSendExpertCnt(__ubuf__ Layout* ub, uint32_t expert, uint32_t index)
 {
-    // q is the number of earlier routes (same source, same expert). The first
-    // token must also count earlier top-k slots of the same expert, so the old
-    // "index < TopK -> 0" fast path would let repeated experts overwrite.
+    // q includes earlier top-k slots of the first token, preventing duplicate-expert overwrite.
     ub::RoutePrefixCount(ub->workspace.phases.sender.qdst, ub->workspace.routes, index, int32_t(expert));
     asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
@@ -2440,23 +2274,17 @@ __aicore__ inline void SenderFillTail(DispatchContext& ctx, __ubuf__ Layout* ub,
     constexpr bool enableDedup_ = Layout::kDedupMode;
     const uint32_t start_ = st.start;
 
-    auto* header = reinterpret_cast<__ubuf__ uint32_t*>(payload + headerOffset);
-    auto* index = reinterpret_cast<__ubuf__ uint32_t*>(payload + indexOffset);
-    header[0] = uint32_t(ctx.view.rank);
-    header[1] = token;
-    header[2] = firstK;
-    header[3] = uint32_t(mask ? EpServerDedupTokenType::FirstHop : EpServerDedupTokenType::Direct);
-    // The selected FIRST_HOP owner and its inbox base travel with the packet.
-    // TERMINAL receivers resolve their member ordinal from the unchanged member
-    // table, so nothing is added per relay member or per forwarded packet.
-    // token is still the global token id here, before the core-local rebase.
+    ServerDedupPacketTail tail(payload, headerOffset, indexOffset);
+    auto* index = tail.ReadIndex();
+    tail.SetSource(uint32_t(ctx.view.rank), token, firstK);
+    tail.SetRole(mask ? EpServerDedupTokenType::FirstHop : EpServerDedupTokenType::Direct);
+    // Owner/inbox metadata uses the global token id; terminal ordinals come from the member table.
     if (enableDedup_ && mask) {
-        header[4U] = destination;
-        header[5U] = uint32_t((uint64_t(ctx.view.rank) * ctx.num_tokens + token) * k_);
-        header[6U] = kEpServerDedupPutRouteTag;
+        tail.SetPutRoute(destination, uint32_t((uint64_t(ctx.view.rank) * ctx.num_tokens + token) * k_),
+                         kEpServerDedupPutRouteTag);
     }
     if (!enableDedup_) {
-        index[0] = 0U;
+        tail.SetMemberCount(0U);
         return;
     }
     auto* weights = reinterpret_cast<__ubuf__ float*>(index);
@@ -2487,13 +2315,11 @@ __aicore__ inline void SenderFillTail(DispatchContext& ctx, __ubuf__ Layout* ub,
         }
         st.cached_tail_entries = entries;
     }
-    index[0] = entries;
+    tail.SetMemberCount(entries);
 }
 
-// Shared first-hop policy for one packet mask. The sender and the count/Q
-// histogram must select the same slot: full-mesh hosts pick the four-rank group
-// with the most deliveries and keep the earliest k on ties; otherwise the first
-// route of the mask wins.
+// Sender and Q histogram must agree: choose the busiest four-rank group, earliest k on ties.
+// Non-full-mesh hosts use the first route in the mask.
 template <class Layout>
 __aicore__ inline uint32_t LlSelectFirstHop(const __ubuf__ int32_t* routes, uint32_t base, uint32_t mask, bool fullMesh)
 {
@@ -2526,22 +2352,21 @@ __aicore__ inline event_t SenderSmoothSlotEvent(uint32_t slot)
 
 __aicore__ inline void SenderAcquireSmoothSlot(SenderPhaseState& st, uint32_t slot)
 {
-    if (!st.smooth_armed[slot]) return;
+    if (!st.smooth.armed[slot]) return;
     asc_sync_wait(PIPE_V, PIPE_MTE2, SenderSmoothSlotEvent(slot));
-    st.smooth_armed[slot] = false;
+    st.smooth.armed[slot] = false;
 }
 
 __aicore__ inline void SenderReleaseSmoothSlot(SenderPhaseState& st, uint32_t slot)
 {
     asc_sync_notify(PIPE_V, PIPE_MTE2, SenderSmoothSlotEvent(slot));
-    st.smooth_armed[slot] = true;
+    st.smooth.armed[slot] = true;
 }
 
 template <class Layout>
 __aicore__ inline void SenderLoadSmoothRow(DispatchContext& ctx, __ubuf__ uint8_t* slot, uint32_t expert)
 {
     constexpr uint32_t h_ = Layout::kNumHiddenElems;
-    // Shared mode uses stride 0, so every expert row resolves to row 0.
     const uint64_t smooth_offset = uint64_t(expert) * ctx.smooth_expert_stride;
     asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(slot),
                          reinterpret_cast<__gm__ uint8_t*>(ctx.input_scales + smooth_offset), 1U,
@@ -2565,15 +2390,10 @@ __aicore__ inline void SenderSendPacket(DispatchContext& ctx, __ubuf__ Layout* u
     constexpr EpServerDedupDataLayout data_ = layout_t::kData;
 
     const uint32_t destination = expert / localExperts_;
-    // Smooth INT8: a Direct same-host packet is quantized here and sent as INT8.
-    // Shared Smooth also keeps the INT8 wire for a same-host first hop: one
-    // payload/scale serves every expert of the token, so the owner can forward
-    // the packet unchanged and only flip its role to Terminal. Non-shared
-    // first hops and cross-host destinations keep the BF16 entry so the owner
-    // can quantize each member.
+    // Same-host Direct and shared FirstHop use INT8; other FirstHop packets
+    // carry BF16 so the owner can quantize each expert.
     const bool int8_wire = smooth_ && !ctx.view.remote_write(destination) && (mask == 0U || shared_);
-    // Retire the previous packet's V work before this packet rewrites the
-    // quantization scratch or the shared lane payload.
+    // Retire Vector work before overwriting quantization scratch or lane payload.
     const uint32_t lane = st.packets % lanes_;
     asc_sync_wait(PIPE_MTE3, PIPE_V, event_t(lane));
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
@@ -2592,22 +2412,18 @@ __aicore__ inline void SenderSendPacket(DispatchContext& ctx, __ubuf__ Layout* u
         if (int8_wire) {
             constexpr uint32_t kSlots = Layout::kQuantSlotsMode;
             auto& quant = ub->workspace.phases.sender.quant;
-            // Shared Smooth: the same INT8 payload and scale serve every route of
-            // this token. The packet tail, q and destination are still per route.
-            // The earlier input_reuse.Prepare already established the Vector to
-            // Scalar tail protection (EVENT_ID0) on a hit.
-            const bool shared_hit = shared_ && st.shared_quant_valid && st.shared_quant_token == token;
+            // Shared payload/scale is token-wide; tail, q and destination remain per route.
+            const bool shared_hit = shared_ && st.shared_quant.Contains(token);
             if (!shared_hit) {
                 uint32_t slot = 0U;
                 bool load_current = true;
                 if constexpr (kSlots > 1U) {
-                    if (st.smooth_ready) {
-                        // Consume the previous prefetch even on a mismatch; never
-                        // leave its completion event pending.
+                    if (st.smooth.ready) {
+                        // Consume prefetch completion even on a mismatch.
                         asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                        st.smooth_ready = false;
-                        if (st.smooth_ready_expert == expert) {
-                            slot = st.smooth_slot;
+                        st.smooth.ready = false;
+                        if (st.smooth.expert == expert) {
+                            slot = st.smooth.slot;
                             load_current = false;
                         }
                     }
@@ -2619,34 +2435,31 @@ __aicore__ inline void SenderSendPacket(DispatchContext& ctx, __ubuf__ Layout* u
                     asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
                     asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
                 }
-                // Convert each token once; every same-host expert reuses the FP32 row.
-                if (!st.fp32_valid || st.fp32_token != token) {
-                    llquant::PrepareToken(quant.fp32, st.cached_payload, h_);
-                    st.fp32_token = token;
-                    st.fp32_valid = true;
+                if (!st.fp32.Contains(token)) {
+                    quant::PrepareToken(quant.fp32, st.cached_payload, h_);
+                    st.fp32.Bind(token);
                 }
                 if constexpr (kSlots > 1U) {
-                    // Shared mode has no per-expert row to prefetch.
                     if constexpr (!shared_) {
                         if (next_expert != UINT32_MAX && !ctx.view.remote_write(next_expert / localExperts_)) {
-                            // Prefetch the next same-host row while the current one runs.
                             const uint32_t next_slot = slot ^ 1U;
                             SenderAcquireSmoothSlot(st, next_slot);
                             SenderLoadSmoothRow<Layout>(ctx, quant.smooth[next_slot], next_expert);
                             asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                            st.smooth_ready = true;
-                            st.smooth_ready_expert = next_expert;
-                            st.smooth_slot = next_slot;
+                            st.smooth.ready = true;
+                            st.smooth.expert = next_expert;
+                            st.smooth.slot = next_slot;
                         }
                     }
                 }
-                const float scale = llquant::QuantizeExpert(quant.int8_payload, quant.fp32, quant.smooth[slot],
-                                                            quant.work, quant.half, quant.scalar, h_);
+                const float scale = quant::quantize(reinterpret_cast<__ubuf__ int8_t*>(quant.int8_payload),
+                                                    reinterpret_cast<__ubuf__ float*>(quant.fp32),
+                                                    reinterpret_cast<__ubuf__ float*>(quant.smooth[slot]),
+                                                    reinterpret_cast<__ubuf__ float*>(quant.work), quant.scalar, h_);
                 SenderReleaseSmoothSlot(st, slot);
-                llquant::StoreScale(quant.int8_payload, uint32_t(data_.quantCount), scale);
+                quant::StoreScale(quant.int8_payload, uint32_t(data_.quantCount), scale);
                 if constexpr (shared_) {
-                    st.shared_quant_token = token;
-                    st.shared_quant_valid = true;
+                    st.shared_quant.Bind(token);
                 }
             }
             payload = quant.int8_payload;
@@ -2665,9 +2478,7 @@ __aicore__ inline void SenderSendPacket(DispatchContext& ctx, __ubuf__ Layout* u
     auto* wire = out + wire_offset;
     if constexpr (smooth_) ub::FillPacketFlags(wire, wire_blocks);
     ub::PackPayload(wire, payload, wire_blocks);
-    // Publish the layout marker through V too; avoid a simultaneous Scalar store.
-    // In SmoothInt8 mode the marker distinguishes the two wires explicitly:
-    // Compact = BF16 entry, KeepFlags = INT8.
+    // Vector publishes the format marker: Compact = BF16 entry, KeepFlags = INT8.
     const bool keep_flags = smooth_ ? int8_wire : (mask != 0);
     ub::SetPacketMarker(wire, keep_flags ? PacketReceiveLayout::kKeepFlags : PacketReceiveLayout::kCompact);
     asc_sync_notify(PIPE_V, PIPE_MTE3, event_t(lane));
@@ -2713,15 +2524,10 @@ __aicore__ inline void SenderClassify(DispatchContext& ctx, __ubuf__ Layout* ub,
     uint32_t seen = 0U, grouped = 0U;
     for (uint32_t k = 0; k < k_; ++k) {
         const uint32_t expert = uint32_t(ub->workspace.routes[(start_ + token) * k_ + k]);
-        // Validate the route before deriving any server id, mask bit or array
-        // index: -1 becomes a huge unsigned value and out-of-range experts would
-        // otherwise produce an invalid address.
+        // Validate experts before deriving rank indices or mask bits.
         if (expert >= experts_) continue;
         const uint32_t server = expert / localExperts_ / Group, bit = 1U << k, serverBit = 1U << server;
-        // 4x4 hierarchy, same as feat/roce-support: only routes whose expert
-        // lives in this rank's four-rank group go Direct. Routes to other
-        // groups use the first-hop owner and terminal PUT metadata so Combine
-        // can mirror the same four-group member reduction.
+        // Only this four-rank group is Direct; other groups use FirstHop/Terminal.
         if (server == uint32_t(ctx.view.rank) / Group)
             directMask |= bit;
         else if (!(seen & serverBit)) {
@@ -2767,7 +2573,6 @@ __aicore__ inline void SenderSendWithDedup(DispatchContext& ctx, __ubuf__ Layout
             const uint32_t mask = firstHopMasks_[scheduled];
             const uint32_t firstK = SenderFirstHop<Layout>(st, ub, (start_ + token) * k_, mask);
             const uint32_t index = (start_ + token) * k_ + firstK, expert = uint32_t(ub->workspace.routes[index]);
-            // Predict the next first-hop expert so its smooth row can prefetch.
             uint32_t next_expert = UINT32_MAX;
             if (group + 1U < firstHopCount) {
                 const uint32_t next_scheduled =
@@ -2780,9 +2585,7 @@ __aicore__ inline void SenderSendWithDedup(DispatchContext& ctx, __ubuf__ Layout
                                             SenderCalTokenSendExpertCnt(ub, expert, index), mask, next_expert);
             sourceMask |= 1U << firstK;
             sourceWeights_[token * k_ + firstK] = 1.0f;
-            // Relay members travel inside this packet. Publish their real
-            // weights so the destination's source_weights row has no stale
-            // UB left in mask-active slots.
+            // Publish actual relay weights in every mask-active slot.
             const uint32_t members = LlRelayMemberMask(mask, firstK);
             for (uint32_t k = 0; members && k < k_; ++k)
                 if (members & (1U << k)) sourceWeights_[token * k_ + k] = routeWeights_[token * k_ + k];
@@ -2851,7 +2654,6 @@ __aicore__ inline void SenderSendWithoutDedup(DispatchContext& ctx, __ubuf__ Lay
         const uint32_t firstExpert = server * expertsPerServer;
         for (uint32_t i = begin; i < begin + count; ++i) {
             const uint32_t expert = uint32_t(ub->workspace.routes[i]);
-            // Same invalid-route filter as the dedup classifier.
             if (expert >= experts_) continue;
             if (expert < firstExpert || expert >= firstExpert + expertsPerServer) continue;
             SenderSendPacket<Layout, XType>(ctx, ub, st, i / k_, i % k_, expert,
@@ -2860,10 +2662,8 @@ __aicore__ inline void SenderSendWithoutDedup(DispatchContext& ctx, __ubuf__ Lay
     }
 }
 
-// Per-slot BS1 send: with a per-expert Smooth table on one physical host, each
-// of the first TopK send cores owns one route slot of the single token and
-// sends exactly one Direct INT8 packet. Core 0 remains the only writer of the
-// token's SourceMask/SourceWeights even when its own slot is invalid.
+// Same-host per-expert BS1: one Direct INT8 route per core, up to TopK cores.
+// Core 0 alone publishes SourceMask/SourceWeights, even if its slot is invalid.
 template <class Layout, class XType>
 __aicore__ inline void SenderParallelSingle(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st)
 {
@@ -2887,7 +2687,6 @@ __aicore__ inline void SenderParallelSingle(DispatchContext& ctx, __ubuf__ Layou
     st.out = ub->buffers.sender.wire;
     st.has_scratch = true;
 
-    // Every slot core needs this token's route row and its weights.
     asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub->workspace.routes),
                          reinterpret_cast<__gm__ uint8_t*>(ctx.expert_ids), 1U, k_ * 4U, 0U, 0U, false,
                          asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, k_ * 4U + 0U, math::align(k_ * 4U, 32U) + 0U);
@@ -2897,7 +2696,6 @@ __aicore__ inline void SenderParallelSingle(DispatchContext& ctx, __ubuf__ Layou
     asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
 
-    // One active lane; the packet path fills the wire flags it uses.
     ub::FillPacketFlags(st.out, uint32_t(data_.blockCount));
     asc_sync_notify(PIPE_MTE3, PIPE_V, event_t(0));
     asc_sync_pipe(PIPE_V);
@@ -2913,7 +2711,6 @@ __aicore__ inline void SenderParallelSingle(DispatchContext& ctx, __ubuf__ Layou
     asc_sync_wait(PIPE_MTE3, PIPE_V, event_t(0));
 
     if (slot != 0U) return;
-    // Core 0 alone publishes the token metadata; invalid slots only miss bits.
     __ubuf__ uint32_t* const sourceMasks_ = ub->workspace.phases.sender.source_masks;
     __ubuf__ float* const sourceWeights_ = ub->workspace.phases.sender.source_weights;
     __ubuf__ float* const routeWeights_ = ub->workspace.phases.sender.route_weights;
@@ -2950,15 +2747,13 @@ __aicore__ inline void SendStage(DispatchContext& ctx, __ubuf__ Layout* ub, Send
     const TransportView& view_ = ctx.view;
     profile::DeviceProfile* profile = ctx.profile;
 
-    // 发送工作按运行时 B 分配：静态布局仍按 M，活跃核数恢复为 sendCores。
+    // Split work by runtime B; static buffers remain sized by capacity M.
     const uint32_t tokens = ctx.num_tokens;
     const uint32_t index = ctx.core.index, base = tokens / sendCores_, remainder = tokens % sendCores_;
     st.count = base + (index < remainder ? 1U : 0U);
     st.start = index * base + (index < remainder ? index : remainder);
     st.work_count = st.count;
     st.full_mesh_first_hop = Group == kNumRanksPerHost && view_.is_rdma();
-    // Per-slot BS1 send for a per-expert Smooth table on one physical host.
-    // Shared Smooth keeps its single-payload reuse path.
     constexpr bool smooth_ = Layout::kSmoothInt8Mode;
     constexpr bool shared_ = Layout::kSharedSmoothMode;
     const bool parallel_single = enableDedup_ && smooth_ && !shared_ && ctx.num_tokens == 1U &&
@@ -2975,8 +2770,8 @@ __aicore__ inline void SendStage(DispatchContext& ctx, __ubuf__ Layout* ub, Send
 #endif
     if (profile && profile->Enabled()) {
         const uint32_t routes = ctx.num_tokens * k_;
-        profile->Value<43>(enableDedup_ ? st.count * k_ :  // w43: send_route_count
-                               routes / sendCores_ + (ctx.core.index < routes % sendCores_ ? 1U : 0U));
+        profile->Value<profile::word::kSendRouteCount>(
+            enableDedup_ ? st.count * k_ : routes / sendCores_ + (ctx.core.index < routes % sendCores_ ? 1U : 0U));
     }
     if (!LlSenderHasWork(enableDedup_, st.work_count, ctx.num_tokens * k_, ctx.core.index)) return;
     // The count image at UB0 remains owned by MTE3 until count retirement.
@@ -3011,13 +2806,13 @@ __aicore__ inline void SendStage(DispatchContext& ctx, __ubuf__ Layout* ub, Send
         asc_sync_notify(PIPE_MTE3, PIPE_V, event_t(lane));
     }
     asc_sync_pipe(PIPE_V);
-    if (profile) profile->Mark<38>();  // w38: send_buffers_routes_ready
+    if (profile) profile->Mark<profile::word::kSendBuffersRoutesReady>();
     if (enableDedup_)
         SenderSendWithDedup<Layout, XType>(ctx, ub, st);
     else
         SenderSendWithoutDedup<Layout, XType>(ctx, ub, st);
     st.rdma_batch.SubmitPending();
-    if (profile) profile->Mark<39>();  // w39: send_packets_issue_end
+    if (profile) profile->Mark<profile::word::kSendPacketsIssueEnd>();
     SenderInputOperations<Layout, XType> operations{ctx, ub, st};
     st.input_reuse.Finish(operations);
     st.rdma_batch.Flush();
@@ -3040,26 +2835,28 @@ __aicore__ inline void SendStage(DispatchContext& ctx, __ubuf__ Layout* ub, Send
             math::align(st.work_count * k_ * 4U, 32U) + 0U);
     asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
-    if (profile) profile->Mark<40>();  // w40: send_metadata_end_after_MTE3_S
+    if (profile) profile->Mark<profile::word::kSendMetadataEnd>();
 }
 
-// -------------------------------------------------------------------------------
-// Receiver phase. Task tables and probe buffers come from the UB map.
-// -------------------------------------------------------------------------------
+struct ReceiverSmoothState {
+    bool armed[2] = {false, false};
+    bool pending[2] = {false, false};
+    // The physical task position binds the prefetched row to its consumer.
+    uint32_t position = UINT32_MAX, slot = 0U;
+};
+
+struct ReceiverOutputState {
+    bool live[2] = {false, false};
+};
+
+// Receiver phase.
 struct ReceiverPhaseState {
     ServerDedupReceiveTasks tasks;
     uint32_t receiver = 0U, lanes = 0U;
     bool batch_metadata = false;
-    // SmoothInt8 slot lifetimes. Per-slot flags keep prompt reuse of the smooth
-    // prefetch buffer and the INT8 output ring without a global serialization.
-    bool out_live[2] = {false, false};
-    bool smooth_armed[2] = {false, false};
-    bool smooth_pending[2] = {false, false};
-    // Cross-packet prefetch binding. A non-UINT32_MAX position means the next
-    // BF16 task's first smooth row is already loaded into prefetched_smooth_slot
-    // and is waiting for the next BF16 consume to take it over.
-    uint32_t prefetched_position = UINT32_MAX;
-    uint32_t prefetched_smooth_slot = 0U;
+    // Per-slot flags protect Smooth prefetch and INT8 output reuse.
+    ReceiverOutputState output;
+    ReceiverSmoothState smooth;
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     __ubuf__ uint32_t* trace = nullptr;
     bool trace_enabled = false;
@@ -3093,9 +2890,7 @@ __aicore__ inline ReceiverProbeResult ReceiverProbe(DispatchContext& ctx, __ubuf
     __ubuf__ float* const sums_ = ub->buffers.receiver.probe.sums;
     __ubuf__ uint32_t* const snapshot_ = ub->buffers.receiver.probe.snapshot;
 
-    // In SmoothInt8 mode both wires share the slot tail, so only the common
-    // suffix carries readiness; Compact decodes to the BF16 entry wire and
-    // KeepFlags to the INT8 wire.
+    // Both formats acquire the shared suffix; keepFlags selects INT8.
     const uint32_t blocks = smooth_ ? uint32_t(data_.probeBlocks) : uint32_t(data_.blockCount);
     const uint64_t slot_shift = smooth_ ? uint64_t(data_.probeStartBlock) * 512U : 0U;
     for (uint32_t i = 0; i < count; ++i) {
@@ -3131,8 +2926,7 @@ __aicore__ inline void ReceiverIssueLoad(DispatchContext& ctx, __ubuf__ Layout* 
     asc_sync_wait(PIPE_MTE3, PIPE_MTE2, event_t(lane));
     auto* wire = laneBytes_ + lane * laneStride_;
     if constexpr (smooth_) {
-        // Both wires are compacted: 480B bodies only, no flag blocks. The INT8
-        // wire starts at its shared tail offset; keepFlags selects that format.
+        // Compact out 32B flags; INT8 starts at the shared tail offset.
         const bool int8_wire = keepFlags;
         const uint32_t blocks = int8_wire ? uint32_t(data_.int8BlockCount) : uint32_t(data_.wire16BlockCount);
         const uint64_t shift = int8_wire ? data_.int8TailOffset : 0U;
@@ -3196,11 +2990,8 @@ __aicore__ inline void ReceiverRecordProcessed(DispatchContext& ctx, __ubuf__ La
 }
 #endif
 
-// SmoothInt8 receiver helpers -------------------------------------------------
-// Slots use one event id per slot across three distinct pipe pairs:
-//   (MTE2,V) smooth row ready, (V,MTE2) smooth row free, (MTE3,V) output free.
-// EVENT_ID6 carries the V->MTE3 and S->MTE3 output gates. The smooth receiver
-// admits at most four wire lanes so ids 0..3 stay owned by ReceiverIssueLoad.
+// Smooth slots use (MTE2,V) ready, (V,MTE2) free and (MTE3,V) output-free events.
+// EVENT_ID6 gates output; wire-load events own ids 0..3 (at most four lanes).
 __aicore__ inline event_t QuantSlotEvent(uint32_t slot)
 {
     return slot == 0U ? EVENT_ID4 : EVENT_ID5;
@@ -3208,30 +2999,29 @@ __aicore__ inline event_t QuantSlotEvent(uint32_t slot)
 
 __aicore__ inline void ReceiverAcquireOutSlot(ReceiverPhaseState& st, uint32_t slot)
 {
-    if (!st.out_live[slot]) return;
+    if (!st.output.live[slot]) return;
     asc_sync_wait(PIPE_MTE3, PIPE_V, QuantSlotEvent(slot));
-    st.out_live[slot] = false;
+    st.output.live[slot] = false;
 }
 
 __aicore__ inline void ReceiverReleaseOutSlot(ReceiverPhaseState& st, uint32_t slot)
 {
     asc_sync_notify(PIPE_MTE3, PIPE_V, QuantSlotEvent(slot));
-    st.out_live[slot] = true;
+    st.output.live[slot] = true;
 }
 
-// The previous Vector reader of this smooth row must finish before MTE2
-// overwrites it. Only the immediately preceding generation is tracked.
+// Retire the previous Vector reader before MTE2 overwrites the Smooth row.
 __aicore__ inline void ReceiverAcquireSmoothSlot(ReceiverPhaseState& st, uint32_t slot)
 {
-    if (!st.smooth_armed[slot]) return;
+    if (!st.smooth.armed[slot]) return;
     asc_sync_wait(PIPE_V, PIPE_MTE2, QuantSlotEvent(slot));
-    st.smooth_armed[slot] = false;
+    st.smooth.armed[slot] = false;
 }
 
 __aicore__ inline void ReceiverReleaseSmoothSlot(ReceiverPhaseState& st, uint32_t slot)
 {
     asc_sync_notify(PIPE_V, PIPE_MTE2, QuantSlotEvent(slot));
-    st.smooth_armed[slot] = true;
+    st.smooth.armed[slot] = true;
 }
 
 template <class Layout>
@@ -3240,21 +3030,20 @@ __aicore__ inline void ReceiverLoadSmooth(DispatchContext& ctx, __ubuf__ Layout*
 {
     constexpr uint32_t h_ = Layout::kNumHiddenElems;
     auto* quant = &ub->workspace.phases.receiver.quant;
-    // Shared mode uses stride 0, so every expert row resolves to row 0.
     const uint64_t smooth_offset = uint64_t(expert) * ctx.smooth_expert_stride;
     asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(quant->smooth[slot]),
                          reinterpret_cast<__gm__ uint8_t*>(ctx.input_scales + smooth_offset), 1U,
                          uint32_t(h_ * sizeof(float)), 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
                          uint32_t(h_ * sizeof(float)) + 0U, math::align(uint32_t(h_ * sizeof(float)), 32U) + 0U);
     asc_sync_notify(PIPE_MTE2, PIPE_V, QuantSlotEvent(slot));
-    st.smooth_pending[slot] = true;
+    st.smooth.pending[slot] = true;
 }
 
 __aicore__ inline void ReceiverWaitSmooth(ReceiverPhaseState& st, uint32_t slot)
 {
-    if (!st.smooth_pending[slot]) return;
+    if (!st.smooth.pending[slot]) return;
     asc_sync_wait(PIPE_MTE2, PIPE_V, QuantSlotEvent(slot));
-    st.smooth_pending[slot] = false;
+    st.smooth.pending[slot] = false;
 }
 
 __aicore__ inline void ReceiverGateVectorToMte3()
@@ -3283,11 +3072,8 @@ __aicore__ inline void ReceiverGateVectorToScalar()
     asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
 }
 
-// Entry (BF16) and terminal (INT8) handling for one ready slot. The INT8 wire
-// only needs output assembly. The BF16 wire is converted to FP32 once, then
-// every expert (the local one plus relay members) is quantized from that
-// unsmoothed token, prefetching the next smooth row and writing into a
-// two-slot output ring when the admitted UB allows it.
+// INT8 needs output assembly only; BF16 converts once to FP32 for all member quantizations.
+// Smooth prefetch and the output ring use two slots when UB admission allows.
 template <class Layout>
 __aicore__ inline void ReceiverConsumeSmooth(DispatchContext& ctx, __ubuf__ Layout* ub, ReceiverPhaseState& st,
                                              uint32_t j, uint32_t lane, __ubuf__ uint8_t* wire, uint32_t row,
@@ -3324,13 +3110,12 @@ __aicore__ inline void ReceiverConsumeSmooth(DispatchContext& ctx, __ubuf__ Layo
                                             localExperts_,
                                             uint32_t(ctx.view.rank)) == uint32_t(EpServerDedupTokenType::FirstHop);
     else
-        for (uint32_t i = 0; i < 3U; ++i) destination[i] = tail.Header()[i];
+        for (uint32_t i = 0; i < 3U; ++i) destination[i] = tail.SourceIndex(i);
 
     const uint32_t localExpert = (st.tasks.Position(j) / Layout::kNumMaxTokensPerRank) % localExperts_;
     const uint32_t globalExpert = uint32_t(ctx.view.rank) * localExperts_ + localExpert;
 
-    // The wire is read by V (BF16 quantization) and MTE3 (relay index / INT8
-    // payload); S already observed the MTE2 completion of this lane.
+    // Publish lane readiness to Vector quantization and MTE3 metadata/payload reads.
     asc_sync_wait(PIPE_MTE2, PIPE_MTE3, event_t(lane));
 
     if (int8_wire) {
@@ -3340,9 +3125,7 @@ __aicore__ inline void ReceiverConsumeSmooth(DispatchContext& ctx, __ubuf__ Layo
         bool batch = false;
         if constexpr (layout_t::kBatchMetadata) batch = st.batch_metadata;
         if (batch) {
-            // Task indices remain stable when the pending list is compacted;
-            // every row (including a first-hop row) lands in its original place
-            // in the final DMA.
+            // Pending-list compaction must preserve final output row indices.
             auto& receiver = ub->workspace.phases.receiver;
             if (dedupMode_) receiver.metadata_types[j] = type[0];
             for (uint32_t i = 0; i < 3U; ++i) receiver.metadata_destinations[j * 3U + i] = destination[i];
@@ -3362,34 +3145,27 @@ __aicore__ inline void ReceiverConsumeSmooth(DispatchContext& ctx, __ubuf__ Layo
                                  asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 12U + 0U, math::align(12U, 32U) + 0U);
         }
         if (firstHop) {
-            // Shared Smooth keeps one INT8 payload/scale for every route of the
-            // token, so this owner forwards the received wire unchanged. The
-            // member table and PUT owner/inbox words stay in the tail; only the
-            // role becomes Terminal. The terminal rank resolves its ordinal m
-            // from the same table, so the inbox slot matches Inbox(m).
+            // Shared relay preserves payload and PUT/member metadata; only the role changes.
             asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(relayReadIndex_ + uint64_t(row) * k_ * 2U),
                                  reinterpret_cast<__ubuf__ uint8_t*>(tail.ReadIndex()), 1U, k_ * 8U,
                                  asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, k_ * 8U + 0U,
                                  math::align(k_ * 8U, 32U) + 0U);
-            // Retire the local expandX/scale and metadata MTE3 reads before the
-            // Scalar role flip, then publish it back to the forwarding MTE3.
+            // Retire local MTE3 readers before Scalar flips the role.
             asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
             asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
-            tail.Header()[3U] = uint32_t(EpServerDedupTokenType::Terminal);
-            // The lane holds compact 480B bodies; the terminal rank probes the
-            // 512B wire tail for readiness, so rebuild the wire (flags and the
-            // INT8 marker) before forwarding the shared payload.
+            tail.SetRole(EpServerDedupTokenType::Terminal);
+            // Terminal probes 512B wire flags; repack the 480B-body lane before forwarding.
             ReceiverAcquireOutSlot(st, 0U);
             ReceiverGateScalarToVector();
             ub::FillPacketFlags(quant->out[0].wire, uint32_t(data_.int8BlockCount));
             ub::PackPayload(quant->out[0].wire, wire, uint32_t(data_.int8BlockCount));
             ub::SetPacketMarker(quant->out[0].wire, PacketReceiveLayout::kKeepFlags);
             ReceiverGateVectorToMte3();
-            const uint32_t source = tail.Header()[0U];
+            const uint32_t source = tail.SourceRank();
             const uint32_t ranks = uint32_t(ctx.view.num_ranks);
-            const uint32_t members = tail.ReadIndex()[0U];
+            const uint32_t members = tail.MemberCount();
             for (uint32_t m = 0; m < members; ++m) {
-                const uint32_t entry = tail.Entry(m)[0U];
+                const uint32_t entry = tail.MemberKey(m);
                 const uint32_t expert = entry & 0xffffU, q = entry >> 16U;
                 const uint32_t destinationRank = expert / localExperts_;
                 comm::Packet(ctx.view, destinationRank,
@@ -3403,37 +3179,30 @@ __aicore__ inline void ReceiverConsumeSmooth(DispatchContext& ctx, __ubuf__ Layo
         return;
     }
 
-    // Publish the lane's MTE2 completion to V, then convert the raw BF16 token
-    // once. Every expert below reuses this unsmoothed FP32 token.
     ReceiverGateScalarToVector();
-    llquant::PrepareToken(quant->fp32, wire, h_);
+    quant::PrepareToken(quant->fp32, wire, h_);
 
-    // Cross-packet prefetch binding. The physical slot must match exactly; a
-    // mismatch is an internal scheduling error (do not silently read the wrong
-    // expert row). Only the binding is cleared here: the MTE2->V readiness is
-    // still consumed by the first ReceiverWaitSmooth below.
+    // Prefetch must match the physical task slot; ReceiverWaitSmooth consumes readiness.
     uint32_t smooth_start = 0U;
     bool first_prefetched = false;
     if constexpr (kSlots > 1U) {
-        if (st.prefetched_position != UINT32_MAX) {
-            if (st.prefetched_position != st.tasks.Position(j)) trap();
-            smooth_start = st.prefetched_smooth_slot % kSlots;
+        if (st.smooth.position != UINT32_MAX) {
+            if (st.smooth.position != st.tasks.Position(j)) trap();
+            smooth_start = st.smooth.slot % kSlots;
             first_prefetched = true;
-            st.prefetched_position = UINT32_MAX;
+            st.smooth.position = UINT32_MAX;
         }
     }
 
-    const uint32_t members = firstHop ? tail.ReadIndex()[0U] : 0U;
+    const uint32_t members = firstHop ? tail.MemberCount() : 0U;
     const uint32_t tasks = 1U + members;
-    const uint32_t source = tail.Header()[0U], ranks = uint32_t(ctx.view.num_ranks);
+    const uint32_t source = tail.SourceRank(), ranks = uint32_t(ctx.view.num_ranks);
     for (uint32_t i = 0; i < tasks; ++i) {
         const bool own = (i == 0U);
-        const uint32_t entry = own ? 0U : tail.Entry(i - 1U)[0U];
+        const uint32_t entry = own ? 0U : tail.MemberKey(i - 1U);
         const uint32_t expert = own ? globalExpert : (entry & 0xffffU);
         const uint32_t q = own ? 0U : (entry >> 16U);
-        // Smooth and output slots rotate independently: a cross-packet hit may
-        // start smooth at slot 1 while outputs always start at slot 0. Shared
-        // Smooth fixes the output slot: every member reuses slot 0's payload.
+        // Smooth and output slots rotate independently; shared output stays in slot 0.
         const uint32_t out_slot = Layout::kSharedSmoothMode ? 0U : i % kSlots;
         const uint32_t smooth_slot = (smooth_start + i) % kSlots;
 
@@ -3450,33 +3219,31 @@ __aicore__ inline void ReceiverConsumeSmooth(DispatchContext& ctx, __ubuf__ Layo
         if constexpr (kSlots > 1U) {
             if (i + 1U < tasks) {
                 const uint32_t next_smooth = (smooth_slot + 1U) % kSlots;
-                const uint32_t next_entry = tail.Entry(i)[0U];
+                const uint32_t next_entry = tail.MemberKey(i);
                 ReceiverAcquireSmoothSlot(st, next_smooth);
                 ReceiverLoadSmooth<Layout>(ctx, ub, st, next_entry & 0xffffU, next_smooth);
             } else if (next_bf16_position != UINT32_MAX) {
-                // Last expert of this packet: load the next ready BF16 task's
-                // first row into the slot the current Vector pass does not use.
+                // Prefetch the next BF16 task into the unused Smooth slot.
                 const uint32_t prefetch_slot = smooth_slot ^ 1U;
                 ReceiverAcquireSmoothSlot(st, prefetch_slot);
                 ReceiverLoadSmooth<Layout>(ctx, ub, st, next_bf16_expert, prefetch_slot);
-                st.prefetched_position = next_bf16_position;
-                st.prefetched_smooth_slot = prefetch_slot;
+                st.smooth.position = next_bf16_position;
+                st.smooth.slot = prefetch_slot;
             }
         }
 
         ReceiverAcquireOutSlot(st, out_slot);
         if (Layout::kSharedSmoothMode && i != 0U) {
-            // Every expert shares one Smooth row, so the first member's INT8
-            // payload and scale are reused. Retire the previous MTE3 reader,
-            // then protect the packed tail before Scalar rewrites it.
+            // Shared output reuse must retire MTE3 and Vector readers before tail updates.
             ReceiverGateVectorToScalar();
             ReceiverReleaseSmoothSlot(st, smooth_slot);
         } else {
-            const float scale =
-                llquant::QuantizeExpert(quant->out[out_slot].payload, quant->fp32, quant->smooth[smooth_slot],
-                                        quant->work, quant->half, quant->scalar, h_);
+            const float scale = quant::quantize(reinterpret_cast<__ubuf__ int8_t*>(quant->out[out_slot].payload),
+                                                reinterpret_cast<__ubuf__ float*>(quant->fp32),
+                                                reinterpret_cast<__ubuf__ float*>(quant->smooth[smooth_slot]),
+                                                reinterpret_cast<__ubuf__ float*>(quant->work), quant->scalar, h_);
             ReceiverReleaseSmoothSlot(st, smooth_slot);
-            llquant::StoreScale(quant->out[out_slot].payload, uint32_t(data_.quantCount), scale);
+            quant::StoreScale(quant->out[out_slot].payload, uint32_t(data_.quantCount), scale);
         }
 
         if (own) {
@@ -3494,19 +3261,13 @@ __aicore__ inline void ReceiverConsumeSmooth(DispatchContext& ctx, __ubuf__ Layo
         }
 
         const uint32_t destinationRank = expert / localExperts_;
-        auto* header = reinterpret_cast<__ubuf__ uint32_t*>(quant->out[out_slot].payload + data_.headerPayloadOffset);
-        auto* readIndex =
-            reinterpret_cast<__ubuf__ uint32_t*>(quant->out[out_slot].payload + data_.readIndexPayloadOffset);
-        header[0] = source;
-        header[1] = tail.Header()[1U];
-        header[2] = tail.Header()[2U];
-        header[3] = uint32_t(EpServerDedupTokenType::Terminal);
-        // Keep the PUT owner/inbox tag and the complete member table so the
-        // terminal expert rank resolves its ordinal m and publishes the same
-        // inbox slot that the first-hop owner reduces.
-        header[4] = tail.Header()[4U];
-        header[5] = tail.Header()[5U];
-        header[6] = tail.Header()[6U];
+        ServerDedupPacketTail outputTail(quant->out[out_slot].payload, uint32_t(data_.headerPayloadOffset),
+                                         uint32_t(data_.readIndexPayloadOffset));
+        auto* readIndex = outputTail.ReadIndex();
+        outputTail.SetSource(source, tail.SourceToken(), tail.SourceTopk());
+        outputTail.SetRole(EpServerDedupTokenType::Terminal);
+        // Preserve PUT/member metadata so terminal writes match first-hop inbox slots.
+        outputTail.SetPutRoute(tail.PutOwner(), tail.PutInboxBase(), tail.PutRouteTag());
         for (uint32_t w = 0; w < k_ * 2U; ++w) readIndex[w] = tail.ReadIndex()[w];
         ReceiverGateScalarToVector();
         ub::FillPacketFlags(quant->out[out_slot].wire, uint32_t(data_.int8BlockCount));
@@ -3597,7 +3358,7 @@ __aicore__ inline void ReceiverConsumeLoaded(DispatchContext& ctx, __ubuf__ Layo
                                             uint32_t(layout_t::kNumLocalExperts),
                                             uint32_t(ctx.view.rank)) == uint32_t(EpServerDedupTokenType::FirstHop);
     else
-        for (uint32_t i = 0; i < 3U; ++i) destination[i] = tail.Header()[i];
+        for (uint32_t i = 0; i < 3U; ++i) destination[i] = tail.SourceIndex(i);
     if (firstHop) {
         PrepareServerDedupForward(tail);
         reinterpret_cast<__ubuf__ float*>(wire)[PacketReceiveLayout::kMarkerOffset / 4U] =
@@ -3634,13 +3395,13 @@ __aicore__ inline void ReceiverConsumeLoaded(DispatchContext& ctx, __ubuf__ Layo
                              reinterpret_cast<__ubuf__ uint8_t*>(tail.ReadIndex()), 1U, k_ * 8U,
                              asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, k_ * 8U + 0U,
                              math::align(k_ * 8U, 32U) + 0U);
-        const uint32_t source = tail.Header()[0U], ranks = uint32_t(ctx.view.num_ranks), members = tail.ReadIndex()[0U];
+        const uint32_t source = tail.SourceRank(), ranks = uint32_t(ctx.view.num_ranks), members = tail.MemberCount();
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
         ++st.first_hop_tokens;
         st.relay_members += members;
         uint64_t seen[4]{};
         for (uint32_t i = 0; i < members; ++i) {
-            const uint32_t peer = (tail.Entry(i)[0U] & 0xffffU) / uint32_t(layout_t::kNumLocalExperts),
+            const uint32_t peer = (tail.MemberKey(i) & 0xffffU) / uint32_t(layout_t::kNumLocalExperts),
                            slot = peer >> 6U;
             const uint64_t bit = uint64_t(1) << (peer & 63U);
             if (slot < 4U && !(seen[slot] & bit)) {
@@ -3650,7 +3411,7 @@ __aicore__ inline void ReceiverConsumeLoaded(DispatchContext& ctx, __ubuf__ Layo
         }
 #endif
         for (uint32_t i = 0; i < members; ++i) {
-            const uint32_t index = tail.Entry(i)[0U], expert = index & 0xffffU, q = index >> 16U;
+            const uint32_t index = tail.MemberKey(i), expert = index & 0xffffU, q = index >> 16U;
             const uint32_t destinationRank = expert / uint32_t(layout_t::kNumLocalExperts);
             comm::Packet(ctx.view, destinationRank,
                          DispatchServerDedupDispatchOffset(
@@ -3698,9 +3459,7 @@ __aicore__ inline void ReceiverExportPacketTrace(DispatchContext&, __ubuf__ Layo
     profile->Detail(105U, Layout::kNumMaxTokensPerRank);
     profile->Detail(106U, uint32_t(layout_t::kNumLocalExperts));
     profile->Detail(107U, st.tasks.Count() > st.trace_capacity ? 1U : 0U);
-    // Interleaved partitions used the receiver count as the row stride; the
-    // Smooth contiguous split records the real stride so the parser can map
-    // trace entries back to output rows without assuming a schedule.
+    // Trace output rows use the task stride, including contiguous Smooth partitions.
     profile->Detail(112U, st.tasks.Stride());
     profile->Detail(102U, profile->Clock());
     if (st.trace_capacity) {
@@ -3725,8 +3484,6 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
     constexpr uint32_t recvCoreNum_ = uint32_t(Layout::kNumRecvCores);
     constexpr uint32_t experts_ = Layout::kNumExperts;
     constexpr uint32_t kProbeBatch = uint32_t(layout_t::kNumProbeBatch);
-    // Lane count depends on the admitted UB budget, so it only exists on the
-    // outer buffer layout; the inner scratch layout cannot compute it.
     constexpr uint32_t kReceiverLanes = uint32_t(Layout::kReceiverLanes);
     constexpr EpServerDedupDataLayout data_ = layout_t::kData;
     const TransportView& view_ = ctx.view;
@@ -3734,12 +3491,10 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
     __ubuf__ int32_t* const prefix_ = ub->workspace.phases.receiver.prefix;
     __ubuf__ int32_t* qprefix_ = nullptr;
     __ubuf__ float* const flags_ = ub->buffers.receiver.probe.flags;
-    // BS1 compact counting already left the complete prefix in this core's UB;
-    // only the eight logical receivers it used allocate tasks.
+    // BS1 compact leaves a private prefix for its eight logical receivers.
     const bool compact = layout_t::kCompactCountPath && ctx.num_tokens == 1U;
     const bool small = layout_t::kSmallCountPath && ctx.num_tokens == 32U;
-    // A same-host BS1 packet is already quantized at the source, so the planner
-    // needs no Q pointer and falls back to the plain interleaved row split.
+    // Source-quantized BS1 uses the interleaved split without Q.
     const bool single_local = Layout::kSmoothInt8Mode && ctx.num_tokens == 1U && view_.ranks_per_host != 0U &&
                               view_.num_ranks <= view_.ranks_per_host;
 
@@ -3757,8 +3512,7 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
                              prefixBytes + 0U, math::align(prefixBytes, 32U) + 0U);
     }
     if constexpr (layout_t::kQuantCountEnabled) {
-        // Multi-host Smooth retains Q-weighted planning. Same-host Smooth
-        // supplies no Q and explicitly selects contiguous planning below.
+        // Multi-host Smooth uses Q-weighted planning; same-host uses a contiguous split.
         if (!single_local) {
             qprefix_ = ub->workspace.phases.receiver.qprefix;
             if (!compact) {
@@ -3772,9 +3526,8 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
     }
     asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
-    if (profile) profile->Mark<30>();  // w30: receive_prefix_loaded_after_MTE2_S
-    // Physical source slots are capacity-M partitions. The PUT inbox is B-based,
-    // so TERMINAL metadata must decode each row with this same M stride.
+    if (profile) profile->Mark<profile::word::kReceivePrefixLoaded>();
+    // Decode physical slot metadata with capacity M, not runtime B.
     if (small) {
         st.tasks.BuildSmall(prefix_, uint32_t(view_.rank), st.receiver, taskCores,
                             ub->workspace.phases.receiver.task_pos, ub->workspace.phases.receiver.pending_idx,
@@ -3789,16 +3542,16 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
         st.batch_metadata = st.tasks.Stride() == 1U && st.tasks.Count() <= layout_t::kMetadataRows;
     }
     if (profile) {
-        profile->Mark<31>();                   // w31: receive_tasks_built
-        profile->Value<37>(st.tasks.Count());  // w37: receive_task_count
+        profile->Mark<profile::word::kReceiveTasksBuilt>();
+        profile->Value<profile::word::kReceiveTaskCount>(st.tasks.Count());
     }
     if (!st.tasks.Count()) {
         if (profile) {
-            profile->Value<33>(0U);  // w33: receive_packet_poll_accum_cycles
-            profile->Value<34>(0U);  // w34: receive_load_consume_submit_accum_cycles
-            profile->Value<41>(0U);  // w41: receive_probe_batch_count
-            profile->Value<48>(0U);  // w48: receive_first_hop_tokens
-            profile->Value<49>(0U);  // w49: receive_relay_members
+            profile->Value<profile::word::kReceivePacketPollCycles>(0U);
+            profile->Value<profile::word::kReceiveConsumeSubmitCycles>(0U);
+            profile->Value<profile::word::kReceiveProbeBatchCount>(0U);
+            profile->Value<profile::word::kReceiveFirstHopTokens>(0U);
+            profile->Value<profile::word::kReceiveRelayMembers>(0U);
         }
         return;
     }
@@ -3824,7 +3577,7 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
 #endif
     for (uint32_t lane = 0; lane < st.lanes; ++lane) asc_sync_notify(PIPE_MTE3, PIPE_MTE2, event_t(lane));
     uint32_t scan = 0U, issued = 0U, consumed = 0U;
-    if (profile) profile->Mark<32>();  // w32: receive_buffers_ready
+    if (profile) profile->Mark<profile::word::kReceiveBuffersReady>();
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     uint64_t pollCycles = 0U, consumeCycles = 0U, batches = 0U;
     const bool referenceEnabled = profile && profile->Enabled();
@@ -3845,7 +3598,7 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
         const uint64_t pollEnd = referenceEnabled ? profile->Clock() : 0U;
         if (referenceEnabled) {
-            if (!batches) profile->Value<42>(pollEnd);  // w42: first_packet_ready
+            if (!batches) profile->Value<profile::word::kFirstPacketReady>(pollEnd);
             pollCycles += pollEnd - pollBegin;
             ++batches;
             ReceiverRecordReady(st, probe.readyMask, count, snapshot_);
@@ -3862,10 +3615,7 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
                                   (probe.keepFlagsMask & (1U << nextLoad)) != 0U);
                 ++issued;
             }
-            // The consumption order descends through the ready bits. The next
-            // consumed task is the highest set ready bit below this index; only
-            // a BF16 neighbour can take a cross-packet smooth prefetch, and an
-            // adjacent INT8 task stops the lookahead instead of searching past it.
+            // Descending ready-bit lookahead prefetches only the next task if it is BF16.
             uint32_t next_bf16_position = UINT32_MAX, next_bf16_expert = UINT32_MAX;
             if constexpr (Layout::kSmoothInt8Mode) {
                 if constexpr (Layout::kQuantSlotsMode > 1U) {
@@ -3893,7 +3643,7 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
         }
         if constexpr (Layout::kSmoothInt8Mode) {
             if constexpr (Layout::kQuantSlotsMode > 1U) {
-                if (st.prefetched_position != UINT32_MAX) trap();
+                if (st.smooth.position != UINT32_MAX) trap();
             }
         }
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
@@ -3916,27 +3666,21 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
         }
     }
     ReceiverClearFlags(ctx, ub, st);
-    if (profile) profile->Mark<35>();  // w35: receive_lane_wait_clear_issue_end
+    if (profile) profile->Mark<profile::word::kReceiveLaneWaitClearIssueEnd>();
     asc_sync_pipe(PIPE_ALL);
-    if (profile) profile->Mark<36>();  // w36: receive_final_PIPE_ALL_end
+    if (profile) profile->Mark<profile::word::kReceiveFinalDrainEnd>();
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     if (referenceEnabled) {
-        profile->Value<33>(pollCycles);               // w33: receive_packet_poll_accum_cycles
-        profile->Value<34>(consumeCycles);            // w34: receive_load_consume_submit_accum_cycles
-        profile->Value<41>(batches);                  // w41: receive_probe_batch_count
-        profile->Value<48>(st.first_hop_tokens);      // w48: receive_first_hop_tokens
-        profile->Value<49>(st.relay_members);         // w49: receive_relay_members
-        profile->Value<62>(st.relay_distinct_ranks);  // w62: receive_relay_distinct_ranks
+        profile->Value<profile::word::kReceivePacketPollCycles>(pollCycles);
+        profile->Value<profile::word::kReceiveConsumeSubmitCycles>(consumeCycles);
+        profile->Value<profile::word::kReceiveProbeBatchCount>(batches);
+        profile->Value<profile::word::kReceiveFirstHopTokens>(st.first_hop_tokens);
+        profile->Value<profile::word::kReceiveRelayMembers>(st.relay_members);
+        profile->Value<profile::word::kReceiveRelayDistinctRanks>(st.relay_distinct_ranks);
     }
 #endif
 }
-}  // namespace deep_ep
-
-namespace deep_ep {
-
-// Runtime argument block of the SuperKernel sub-entry. One field per explicit
-// kernel parameter and in the same order, so the bind record and the ordinary
-// launch share one ABI.
+// SuperKernel argument order matches the ordinary launch ABI.
 struct DispatchArgs {
     __gm__ uint8_t* x;
     __gm__ uint8_t* expert_ids;
@@ -3970,12 +3714,7 @@ EP_STATIC_ASSERT(offsetof(DispatchArgs, physical_ranks_per_host) == 144U, "ranks
 EP_STATIC_ASSERT(offsetof(DispatchArgs, peer_mem_bytes) == 160U, "peer memory slot offset");
 EP_STATIC_ASSERT(offsetof(DispatchArgs, ffts_val) == 168U, "ffts slot offset");
 
-// The static UB maps (DispatchUBLayout / DispatchUBLayoutWithBuffer) are
-// defined next to the phase classes above; dispatch_body only instantiates them.
-
-// Pick 1 or 2 smooth quantization slots from the admitted UB budget. Two slots
-// enable the receiver smooth prefetch and the INT8 output ring; large hidden
-// keeps a single-slot correct path instead of failing UB admission.
+// Use two quantization slots when UB permits; large hidden falls back to one.
 template <uint32_t kNumRanks, uint32_t kNumMaxTokensPerRank, uint32_t kNumHiddenBytes, uint32_t kNumTopk,
           uint32_t kNumExperts, uint32_t kNumVecCores, uint32_t kNumUbBytes, uint32_t kNumRanksPerGroup,
           bool kPrequantized, bool kSmoothInt8, bool kDedup, bool kRdma, bool kSharedSmooth = false>
@@ -3988,16 +3727,8 @@ constexpr __aicore__ __forceinline__ uint32_t DispatchQuantSlots()
         using layout2 =
             DispatchUBLayout<kNumRanks, kNumMaxTokensPerRank, hiddenElems, kNumTopk, kNumExperts, kNumVecCores,
                              kNumRanksPerGroup, kDedup, kRdma, kPrequantized, kSmoothInt8, 2U, kSharedSmooth>;
-        constexpr int stageBytes = 2 * int(layout2::kData.packedPayloadBytes);
-        constexpr int rdmaSlots = kRdma ? int(rdma::kCoreBytes) / int(layout2::kData.tokenStride) : 0;
-        constexpr int rdmaBytes = kRdma ? (rdmaSlots + 1) * int(comm::DispatchRdmaBatch::kWorkspaceBytes) : 0;
-        constexpr int senderFixed = layout2::kCountTxBytes + int(sizeof(layout2)) + stageBytes + rdmaBytes;
-        constexpr int receiverFixed = layout2::kCountTxBytes + int(sizeof(layout2)) + layout2::kProbeBytes;
-        constexpr int laneStride = int(layout2::kData.tokenStride) + 64;
-        return (senderFixed + int(layout2::kData.tokenStride) <= int(kNumUbBytes) &&
-                receiverFixed + laneStride <= int(kNumUbBytes))
-                   ? 2U
-                   : 1U;
+        using budget2 = DispatchUBBudget<layout2, kNumUbBytes, kRdma, kSmoothInt8>;
+        return budget2::kOneLaneFits ? 2U : 1U;
     }
 }
 
@@ -4028,19 +3759,14 @@ __aicore__ inline void dispatch_body(
 
     EP_DEVICE_ASSERT(view.num_ranks == kNumRanks && view.rank < kNumRanks);
     EP_DEVICE_ASSERT(core.count == kNumVecCores && core.index < kNumVecCores);
-    // Empty input must be routed outside LL: its capacity-sized layout is valid
-    // but no row exists to price or move.
     EP_DEVICE_ASSERT(num_tokens > 0 && uint32_t(num_tokens) <= kNumMaxTokensPerRank);
     EP_DEVICE_ASSERT(view.is_rdma() == kRdma);
 
     util_set_ffts_config(uint64_t(ffts_val));
 
-    // The admitted input element is BF16; prequantized rows are opaque FP8
-    // packs, so this type only sizes the plain path. Smooth INT8 also enters as
-    // BF16 and the template still carries byte counts.
+    // BF16 sizes plain/Smooth input; prequantized FP8 payloads are opaque.
     using XType = bfloat16_t;
-    // Hidden counts are element counts in the device layout; the template
-    // carries the byte count, matching DeepEP-Ascend's kNumHiddenBytes.
+    // Device hidden counts are elements; template counts are bytes.
     constexpr uint32_t kNumHiddenElems = kPrequantized ? kNumHiddenBytes : kNumHiddenBytes / sizeof(XType);
     constexpr uint32_t kQuantSlots =
         DispatchQuantSlots<kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts, kNumVecCores,
@@ -4052,24 +3778,22 @@ __aicore__ inline void dispatch_body(
                                    kNumVecCores, kNumUbBytes, kNumRanksPerGroup, kPrequantized, kSmoothInt8,
                                    kQuantSlots, kDedup, kRdma, kSharedSmooth>;
     EP_STATIC_ASSERT(sizeof(ub_layout_t) <= kNumUbBytes, "Dispatch UB capacity");
-    // Lane count is a compile-time fact; the map asserts at least one lane.
-    // UB address space starts at zero; the map's member order is the layout.
+    // UB starts at address zero; map member order fixes its layout.
     auto* ub = reinterpret_cast<__ubuf__ ub_layout_t*>(uint64_t(0U));
 
     profile::DeviceProfile profile_state;
     if constexpr (true) {
         profile_state.Init(profile_out);
-        profile_state.Value<0>(profile::DeviceProfile::EntryClock(profile_out));
-        profile_state.Mark<1>();
+        profile_state.Value<profile::word::kKernelEntry>(profile::DeviceProfile::EntryClock(profile_out));
+        profile_state.Mark<profile::word::kConfigReady>();
     }
 
     uint64_t generation = 0U;
     const uint32_t magic = RotateDispatchServerDedupMagic(
         view, core.index, ub_layout_t::layout_t::kPrefixScoreboard ? &generation : nullptr);
-    profile_state.Mark<2>();
-    profile_state.Mark<3>();
+    profile_state.Mark<profile::word::kMagicBegin>();
+    profile_state.Mark<profile::word::kMagicEnd>();
 
-    // P6: unpack every runtime pointer/scalar once, then run the three phases.
     DispatchContext context{};
     context.view = view;
     context.x = x;
@@ -4090,25 +3814,22 @@ __aicore__ inline void dispatch_body(
     context.num_tokens = uint32_t(num_tokens);
     context.generation = generation;
     context.window_offset = DispatchServerDedupWindowOffset(int64_t(magic));
-    // Shared Smooth keeps every expert on row 0; per-expert tables advance by H
-    // FP32 elements per expert. Bytes are wide enough for either mode.
     context.smooth_expert_stride = kSharedSmooth ? 0U : uint32_t(kNumHiddenElems * sizeof(float));
     context.core = core;
 
     CountPhaseState count_state;
     CountStageBegin<ub_layout_t>(context, count_state);
-    profile_state.Mark<4>();
+    profile_state.Mark<profile::word::kCountsInitEnd>();
 
     SenderPhaseState sender_state;
     ReceiverPhaseState receiver_state;
     const uint32_t send_cores = LlDispatchSendCores(core.count);
-    // Shape-gated BS1 and BS32 count paths keep a complete private UB prefix.
     constexpr bool kCompactPath = ub_layout_t::layout_t::kCompactCountPath;
     const bool compact_count = kCompactPath && context.num_tokens == 1U;
     const bool small_count = ub_layout_t::layout_t::kSmallCountPath && context.num_tokens == 32U;
-    profile_state.Mark<5>();
+    profile_state.Mark<profile::word::kRoleInitEnd>();
 
-    profile_state.Mark<6>();
+    profile_state.Mark<profile::word::kSendCountBegin>();
     if constexpr (kCompactPath) {
         if (small_count)
             SmallCountSend<ub_layout_t>(context, ub, count_state);
@@ -4119,48 +3840,47 @@ __aicore__ inline void dispatch_body(
     } else {
         CountSendCnt<ub_layout_t>(context, ub, count_state);
     }
-    profile_state.Mark<7>();
+    profile_state.Mark<profile::word::kSendCountIssueEnd>();
 
     if (core.index < send_cores) {
-        profile_state.Mark<8>();
+        profile_state.Mark<profile::word::kSenderBegin>();
         SendStage<ub_layout_t, XType>(context, ub, sender_state);
-        profile_state.Mark<9>();
+        profile_state.Mark<profile::word::kSenderEnd>();
     } else if (small_count) {
-        profile_state.Mark<10>();
+        profile_state.Mark<profile::word::kRecvCountBegin>();
         SmallCountReceive<ub_layout_t>(context, ub, count_state);
-        profile_state.Mark<16>();
+        profile_state.Mark<profile::word::kCountDrainBegin>();
         asc_sync_pipe(PIPE_ALL);
-        profile_state.Mark<17>();
-        profile_state.Mark<18>();
+        profile_state.Mark<profile::word::kCountDrainEnd>();
+        profile_state.Mark<profile::word::kReceiverBegin>();
         RecvStage<ub_layout_t>(context, ub, receiver_state);
-        profile_state.Mark<19>();
+        profile_state.Mark<profile::word::kReceiverEnd>();
     } else if (compact_count) {
-        // The compact path already published the prefix and expert counts.
-        profile_state.Mark<10>();
-        profile_state.Mark<14>();
+        profile_state.Mark<profile::word::kRecvCountBegin>();
+        profile_state.Mark<profile::word::kCompleteCumsumBegin>();
         asc_sync_pipe(PIPE_ALL);
-        profile_state.Mark<18>();
+        profile_state.Mark<profile::word::kReceiverBegin>();
         RecvStage<ub_layout_t>(context, ub, receiver_state);
-        profile_state.Mark<19>();
+        profile_state.Mark<profile::word::kReceiverEnd>();
     } else {
-        profile_state.Mark<10>();
+        profile_state.Mark<profile::word::kRecvCountBegin>();
         CountRecvCnt<ub_layout_t>(context, ub, count_state);
-        profile_state.Mark<11>();
-        profile_state.Mark<12>();
+        profile_state.Mark<profile::word::kRecvCountEnd>();
+        profile_state.Mark<profile::word::kCumsumBegin>();
         CountCalcCumsum<ub_layout_t>(context, ub, count_state);
-        profile_state.Mark<13>();
-        profile_state.Mark<14>();
+        profile_state.Mark<profile::word::kCumsumIssueEnd>();
+        profile_state.Mark<profile::word::kCompleteCumsumBegin>();
         CountCompleteCumsum<ub_layout_t>(context, ub, count_state);
-        profile_state.Mark<15>();
-        profile_state.Mark<16>();
+        profile_state.Mark<profile::word::kCompleteCumsumIssueEnd>();
+        profile_state.Mark<profile::word::kCountDrainBegin>();
         asc_sync_pipe(PIPE_ALL);
-        profile_state.Mark<17>();
-        profile_state.Mark<18>();
+        profile_state.Mark<profile::word::kCountDrainEnd>();
+        profile_state.Mark<profile::word::kReceiverBegin>();
         RecvStage<ub_layout_t>(context, ub, receiver_state);
-        profile_state.Mark<19>();
+        profile_state.Mark<profile::word::kReceiverEnd>();
     }
 
-    profile_state.Mark<20>();
+    profile_state.Mark<profile::word::kFinalDrainBegin>();
     CountFinish<ub_layout_t>(context, count_state);
     if (context.retirement.Pending()) {
         if (core.index >= send_cores)
@@ -4170,7 +3890,7 @@ __aicore__ inline void dispatch_body(
         else
             context.retirement.Finish(reinterpret_cast<__ubuf__ uint8_t*>(ub->workspace.phases.count.histogram));
     }
-    profile_state.Mark<21>();
+    profile_state.Mark<profile::word::kFinalDrainEnd>();
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     if (core.index >= send_cores) ReceiverExportPacketTrace<ub_layout_t>(context, ub, receiver_state, &profile_state);
 #endif
@@ -4199,8 +3919,7 @@ __global__ __aicore__ void dispatch_impl(
         backend, stage_block_num, peer_mem_bytes, ffts_val, OrdinaryCoreContext());
 }
 
-// One SuperKernel sub-entry template. `kSkSlot` only distinguishes the four
-// symbols the bind table requires; the logic is identical.
+// kSkSlot selects the four ABI symbols; all use the same body.
 template <uint32_t kNumRanks, uint32_t kNumMaxTokensPerRank, uint32_t kNumHiddenBytes, uint32_t kNumTopk,
           uint32_t kNumExperts, uint32_t kNumVecCores, uint32_t kNumUbBytes, uint32_t kNumRanksPerGroup,
           bool kPrequantized, bool kSmoothInt8, bool kDedup, bool kRdma, bool kSharedSmooth, uint32_t kSkSlot>
