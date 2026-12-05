@@ -205,6 +205,24 @@ __aicore__ inline uint32_t PrepareEp16Relay(const u::LocalSenderLaunchArgs& args
     return relayCount;
 }
 
+// Complete route preparation after the first source packet is submitted.
+// A stale probe never enters the remote wait; the original use site is the fallback.
+template<class Trace>
+struct Ep16RelayPrepareAhead {
+    Ep16RelayReadAhead read;
+    const u::LocalSenderLaunchArgs& args;
+    Trace& trace;
+    bool planned=false;
+    uint32_t count=0U;
+    __aicore__ inline void Run() {
+        if(read.attempted) return;
+        read.Run();
+        if(!read.Complete()) return;
+        count=PrepareEp16Relay(args,read.routes,read.segment,read.w,read.epoch,trace,true);
+        planned=true;
+    }
+};
+
 template<class Trace>
 __aicore__ inline void SendEp16Mem(const u::LocalSenderLaunchArgs& args,const Ep16RouteArgs& routes,
     const u::BankLayout& mem,const Ep16SendPlan& plan,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,Trace& trace) {
@@ -217,13 +235,13 @@ __aicore__ inline void SendEp16Mem(const u::LocalSenderLaunchArgs& args,const Ep
 
     io.BeginTokens();
     uint32_t nextSlot=0U;
-    Ep16RelayReadAhead routeRead{routes,plan.segment,w,epoch};
+    Ep16RelayPrepareAhead<Trace> relayPrepare{{routes,plan.segment,w,epoch},args,trace};
     trace.Mark(u::profile::LocalIssueBegin);
     IssueEp16MemTasks<Ep16MemPhase::SourceFused>(args,routes,args.rank,plan.segment.first,
-        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,nullptr,&routeRead);
+        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,nullptr,&relayPrepare);
     trace.Mark(u::profile::LocalIssueEnd);
-    const bool routesReady=routeRead.Complete();
-    const uint32_t relayCount=PrepareEp16Relay(args,routes,plan.segment,w,epoch,trace,routesReady);
+    const uint32_t relayCount=relayPrepare.planned?relayPrepare.count:
+        PrepareEp16Relay(args,routes,plan.segment,w,epoch,trace);
     IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,paired,plan.segment.first,
         relayCount,relayExperts,relayTasks,w,epoch,io,nextSlot,trace,nullptr);
     trace.Mark(u::profile::LocalSenderDrainBegin);
