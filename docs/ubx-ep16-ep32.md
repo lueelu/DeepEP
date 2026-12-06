@@ -10,7 +10,12 @@ existing API selection; the kernel selects its implementation by EP size:
 
 Both paths admit 56 AIV, FP8, H3584, TopK8, E384, and uniform BS32/64/128.
 Hidden, scale and weight tensors remain separate; output tensors and per-expert
-counts retain the DeepEP LL API. Combine is not supported by this native path.
+counts retain the DeepEP LL API. EP16 adds an opt-in MTE Combine path (BF16
+expert output, FP32 accumulation, 24 Endpoint + 32 Transit AIVs, device-side
+`send_counts[383]` row count for ACL Graph / `do_cpu_sync=0` compatibility,
+with `DEEPEP_UBX_EP16_COMBINE_META=0` preserving the D0 Dispatch-only baseline
+and `DEEPEP_UBX_EP16_COMBINE_MODE=v0|v1|v2` selecting raw relay vs. paired
+reduction); EP32 remains Dispatch-only and still rejects native RDMA Combine.
 Other shapes remain rejected. EP16 requires all 16 ranks to have local MTE
 peer access; splitting EP16 across hosts is not supported.
 

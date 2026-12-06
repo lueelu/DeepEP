@@ -1,9 +1,31 @@
 # Copyright (c) 2026, Lu Lu
 """Tensor/handle adapter for the isolated UBX route-plan kernel."""
 
+import os
+
 from ..._native import npu_api, require_native
 from ..._runtime import runtime_of
 from ...utils.event import EventHandle, EventOverlap
+
+
+def _parse_ep16_combine_mode() -> int:
+    raw = os.environ.get("DEEPEP_UBX_EP16_COMBINE_MODE", "v1").strip().lower()
+    mapping = {
+        "0": 0,
+        "v0": 0,
+        "raw": 0,
+        "1": 1,
+        "v1": 1,
+        "fp32": 1,
+        "pair_fp32": 1,
+        "2": 2,
+        "v2": 2,
+        "bf16": 2,
+        "pair_bf16": 2,
+    }
+    if raw not in mapping:
+        raise ValueError(f"Unsupported DEEPEP_UBX_EP16_COMBINE_MODE={raw!r}; expected v0/v1/v2 or 0/1/2")
+    return mapping[raw]
 
 
 def combine(
@@ -68,6 +90,60 @@ def combine(
     if type(num_qps) is not int or num_qps not in (0, cores):
         raise ValueError("UBX Combine uses one QP per active physical AIV")
     dtype = str(x.dtype).removeprefix("torch.")
+    use_ep16_mte = (
+        runtime.world_size == 16
+        and getattr(handle, "ubx_combine_meta_version", 0) == 1
+    )
+    if use_ep16_mte:
+        if x.dtype != torch.bfloat16:
+            raise ValueError("UBX EP16 Combine supports bfloat16 expert output only")
+        combine_mode = _parse_ep16_combine_mode()
+        capacity_rows = getattr(handle, "ubx_capacity_rows", None)
+        if not isinstance(capacity_rows, int) or capacity_rows <= 0:
+            raise ValueError("UBX EP16 Combine handle is missing valid ubx_capacity_rows")
+        with runtime.notify_lock:
+            if runtime.notify_failed:
+                raise RuntimeError("A previous communication launch failed; restart the distributed job")
+            producer = previous_event if previous_event is not None else EventHandle()
+            output = None if allocate_on_comm_stream else torch.empty((b, h), dtype=x.dtype, device=x.device)
+            try:
+                with npu.stream(runtime.stream):
+                    producer.current_stream_wait()
+                    if previous_event_before_epilogue is not None:
+                        previous_event_before_epilogue.current_stream_wait()
+                    if output is None:
+                        output = torch.empty((b, h), dtype=x.dtype, device=x.device)
+                    tensors = {
+                        "input": x,
+                        "output": output,
+                        "send_counts": handle.send_counts,
+                        "ubx_row_meta": handle.ubx_row_meta,
+                        "ubx_source_plan": handle.ubx_source_plan,
+                        "ubx_pair_plan": handle.ubx_pair_plan,
+                        "comm_args": runtime.low_latency_comm_args,
+                    }
+                    retained = (*tensors.values(), *biases, handle)
+                    runtime.notify_inflight = retained
+                    for value in (*tensors.values(), *biases):
+                        if not isinstance(value, torch.Tensor):
+                            raise ValueError("UBX EP16 Combine handle is missing a required metadata tensor")
+                        value.record_stream(runtime.stream)
+                    native.combine_ep16_ubx(
+                        runtime.native, tensors, b, h, k, e,
+                        handle.num_max_tokens_per_rank, capacity_rows, dtype, combine_mode,
+                        runtime.stream.npu_stream
+                    )
+                    for value in biases:
+                        output.add_(value)
+                    event = EventOverlap._from_resources(EventHandle(), retained)
+                if not async_with_compute_stream:
+                    event.current_stream_wait(release_handle=True)
+                runtime.notify_inflight = None
+                return output, None, event
+            except Exception:
+                runtime.notify_failed = True
+                raise
+
     key = (runtime.world_size, b, h, k, e, dtype, handle.num_max_tokens_per_rank, cores)
     with runtime.notify_lock:
         if runtime.notify_failed:

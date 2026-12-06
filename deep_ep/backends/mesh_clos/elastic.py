@@ -530,6 +530,20 @@ class ElasticBuffer:
                         "source_weights": torch.empty((capacity, k), dtype=torch.float32, device=hidden.device),
                         "comm_args": runtime.low_latency_comm_args,
                     }
+                    emit_ubx_ep16_meta = (
+                        runtime.ll_backend == "rdma"
+                        and runtime.world_size == 16
+                        and b in (32, 64, 128)
+                        and h == 3584
+                        and k == 8
+                        and num_experts == 384
+                        and dtype == "float8_e4m3fn"
+                        and os.environ.get("DEEPEP_UBX_EP16_COMBINE_META", "1") != "0"
+                    )
+                    if emit_ubx_ep16_meta:
+                        tensors["ubx_row_meta"] = torch.empty((c, 8), dtype=torch.int32, device=hidden.device)
+                        tensors["ubx_source_plan"] = torch.empty((b,), dtype=torch.int32, device=hidden.device)
+                        tensors["ubx_pair_plan"] = torch.empty((b,), dtype=torch.uint8, device=hidden.device)
                     retained += tuple(value for value in tensors.values() if value is not None)
                     runtime.notify_inflight = retained
                     for value in retained:
@@ -563,7 +577,14 @@ class ElasticBuffer:
                     result.source_mask = tensors["source_mask"]
                     result.source_weights = tensors["source_weights"]
                     result.send_counts = tensors["send_counts"]
-                    # Expert counts remain kernel scratch; handle count tensors stay None.
+                    if emit_ubx_ep16_meta:
+                        result.ubx_combine_meta_version = 1
+                        result.ubx_capacity_rows = c
+                        result.ubx_row_meta = tensors["ubx_row_meta"]
+                        result.ubx_source_plan = tensors["ubx_source_plan"]
+                        result.ubx_pair_plan = tensors["ubx_pair_plan"]
+                        result.expert_recv_counts = tensors["expert_recv_counts"]
+                    # Expert counts remain kernel scratch on non-UBX-combine handles.
                     result.metadata_only = False
                     result._buffer_token = self._handle_token
                     result.rank, result.world_size = runtime.rank, runtime.world_size
