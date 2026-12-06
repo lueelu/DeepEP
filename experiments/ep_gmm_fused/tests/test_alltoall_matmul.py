@@ -34,7 +34,7 @@ def test_meta_shape_and_out(native, quantized):
     args = inputs(quantized)
     result = native.alltoall_matmul(*args)
     assert result.shape == (529, 512) and result.dtype == torch.bfloat16
-    assert native.alltoall_matmul_out(*args, result) is None
+    assert native.alltoall_matmul_out(*args, result) is result
     with pytest.raises(RuntimeError, match="out"):
         native.alltoall_matmul_out(*args, result[:, :-1])
 
@@ -65,8 +65,12 @@ def test_window_layout_constraints(native):
     small = native._alltoall_matmul_workspace([529, 512, 2048, 8, 512, 4, 0])
     large = native._alltoall_matmul_workspace([300000, 512, 2048, 8, 512, 4, 0])
     assert small == large  # The communication ring capacity is independent of total M.
-    for config in ([529, 512, 2048, 8, 17, 4, 0], [529, 512, 2048, 8, 512, 1, 0],
-                   [529, 512, 2049, 8, 512, 4, 0], [529, 513, 2048, 8, 512, 4, 0]):
+    for config in (
+        [529, 512, 2048, 8, 17, 4, 0],
+        [529, 512, 2048, 8, 512, 1, 0],
+        [529, 512, 2049, 8, 512, 4, 0],
+        [529, 513, 2048, 8, 512, 4, 0],
+    ):
         with pytest.raises(RuntimeError):
             native._alltoall_matmul_workspace(config)
 
@@ -74,5 +78,12 @@ def test_window_layout_constraints(native):
 def test_public_function_is_not_shadowed_by_module():
     package = importlib.import_module("deep_ep_experimental.ep_gmm_fused")
     # Importing initialization first must not replace the function with a module.
-    assert callable(package.init_alltoall_matmul)
+    assert callable(package.init_shmem_group)
     assert callable(package.alltoall_matmul)
+
+
+def test_meta_window_arguments(native):
+    args = inputs()
+    assert native.alltoall_matmul(*args, 256, 2).shape == (529, 512)
+    with pytest.raises(RuntimeError, match="shape|window|slots"):
+        native.alltoall_matmul(*args, 17, 4)

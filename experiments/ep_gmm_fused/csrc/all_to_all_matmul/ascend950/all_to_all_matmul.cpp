@@ -8,11 +8,11 @@
 #include "torch_npu/csrc/core/npu/NPUFormat.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
-#include "ascend950_alltoall_matmul_fused_device.h"
+#include "all_to_all_matmul_device.hpp"
+#include "../../runtime/shmem_group.hpp"
 #include "platform/platform_ascendc.h"
 
 #include <limits>
-#include <mutex>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -74,71 +74,63 @@ std::vector<int64_t> Workspace(at::IntArrayRef values)
     return {static_cast<int64_t>(g.bytes), static_cast<int64_t>(g.layout.heapBytes), kGroupSize};
 }
 
-struct Runtime {
-    std::mutex mutex;
-    bool attached = false;
-    bool failed = false;
-    Geometry geometry{};
-    uint8_t* workspace = nullptr;
-    uint32_t rank = 0, cores = 0, baseTicket = 0, epoch = 0;
-    std::optional<c10::Device> device;
-    std::optional<c10_npu::NPUStream> lastStream;
-};
-Runtime runtime;
-
-void CheckAnchor(const at::Tensor& anchor)
-{
-    TORCH_CHECK(anchor.device().type() == c10::DeviceType::PrivateUse1 && anchor.scalar_type() == at::kByte,
-                "device_anchor must be a byte NPU Tensor");
-}
-
 void Synchronize(const c10_npu::NPUStream& stream)
 {
     // Drain torch_npu's host task queue before waiting on the ACL stream.
     TORCH_CHECK(aclrtSynchronizeStream(stream.stream()) == ACL_SUCCESS, "AllToAll MatMul stream wait failed");
 }
 
-void Attach(const at::Tensor& anchor, int64_t rank, int64_t address, int64_t bytes, at::IntArrayRef config)
-{
-    CheckAnchor(anchor);
-    const c10::OptionalDeviceGuard guard(anchor.device());
-    const auto g = GeometryFor(config);
-    std::lock_guard<std::mutex> lock(runtime.mutex);
-    TORCH_CHECK(!runtime.attached, "AllToAll MatMul workspace is already attached");
-    TORCH_CHECK(rank >= 0 && rank < g.world && address > 0 && address % Ring::ALIGNMENT == 0 &&
-                    bytes >= static_cast<int64_t>(g.bytes),
-                "invalid rank or symmetric workspace");
-    TORCH_CHECK(shmem_my_pe() == rank && shmem_n_pes() == g.world, "SHMEM domain does not match the operator");
-    auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
-    TORCH_CHECK(platform != nullptr, "Ascend platform is unavailable");
-    const auto cores = static_cast<uint32_t>(platform->GetCoreNumAic());
-    TORCH_CHECK(cores > 0 && cores <= Ring::MAX_AIC_COUNT && 2 * cores >= g.world + 1 &&
-                    platform->GetCoreNumAiv() >= static_cast<int>(g.world + 1),
-                "insufficient AIC/AIV resources");
-    runtime.geometry = g;
-    runtime.rank = static_cast<uint32_t>(rank);
-    runtime.cores = cores;
-    runtime.workspace = reinterpret_cast<uint8_t*>(address);
-    runtime.baseTicket = runtime.epoch = 0;
-    runtime.device = anchor.device();
-    runtime.lastStream.reset();
-    runtime.failed = false;
-    runtime.attached = true;
-}
+struct AllToAllWorkspace {
+    Geometry geometry{};
+    uint8_t* memory = nullptr;
+    uint32_t cores = 0, baseTicket = 0, epoch = 0;
+    std::optional<c10_npu::NPUStream> lastStream;
 
-void Detach(const at::Tensor& anchor)
-{
-    CheckAnchor(anchor);
-    std::lock_guard<std::mutex> lock(runtime.mutex);
-    if (!runtime.attached) return;
-    TORCH_CHECK(anchor.device() == *runtime.device, "AllToAll MatMul device changed");
-    const c10::OptionalDeviceGuard guard(*runtime.device);
-    if (runtime.lastStream) Synchronize(*runtime.lastStream);
-    runtime.attached = false;
-    runtime.workspace = nullptr;
-    runtime.device.reset();
-    runtime.lastStream.reset();
-}
+    static AllToAllWorkspace& Instance()
+    {
+        static AllToAllWorkspace workspace;
+        return workspace;
+    }
+
+    void Ensure(ShmemGroup& group, const ShmemGroupConfig& config, const Geometry& requested)
+    {
+        if (memory != nullptr) {
+            TORCH_CHECK(requested.m == geometry.m && requested.n == geometry.n && requested.k == geometry.k &&
+                            requested.quantized == geometry.quantized && requested.window == geometry.window &&
+                            requested.slots == geometry.slots,
+                        "AllToAll MatMul geometry changed; recreate the SHMEM group collectively");
+            return;
+        }
+        TORCH_CHECK(requested.bytes <= config.heapBytes, "AllToAll MatMul workspace exceeds heap_size");
+        auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
+        TORCH_CHECK(platform != nullptr, "Ascend platform is unavailable");
+        cores = static_cast<uint32_t>(platform->GetCoreNumAic());
+        TORCH_CHECK(cores > 0 && cores <= Ring::MAX_AIC_COUNT && 2 * cores >= requested.world + 1 &&
+                        platform->GetCoreNumAiv() >= static_cast<int>(requested.world + 1),
+                    "insufficient AIC/AIV resources");
+        group.RegisterCleanup([] { Instance().Release(); });
+        try {
+            memory = static_cast<uint8_t*>(aclshmem_align(Ring::ALIGNMENT, requested.bytes));
+            TORCH_CHECK(memory != nullptr, "AllToAll MatMul symmetric allocation failed");
+            TORCH_CHECK(aclrtMemset(memory, requested.bytes, 0, requested.bytes) == ACL_SUCCESS,
+                        "AllToAll MatMul workspace initialization failed");
+            // Clear every rank before any peer can publish a window or barrier signal.
+            TORCH_CHECK(aclshmem_barrier(ACLSHMEM_TEAM_WORLD) == ACLSHMEM_SUCCESS,
+                        "AllToAll MatMul initialization barrier failed");
+            geometry = requested;
+        } catch (...) {
+            group.MarkFailed();
+            throw;
+        }
+    }
+
+    void Release()
+    {
+        if (lastStream) Synchronize(*lastStream);
+        aclshmem_free(memory);
+        *this = AllToAllWorkspace{};
+    }
+};
 
 struct InputShape {
     int64_t m, n, k, world;
@@ -231,7 +223,8 @@ void SubmitMx(const Geometry& g, Args&&... args)
 }
 
 void RunChecked(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>& aScale,
-                const c10::optional<at::Tensor>& bScale, const at::Tensor& output, const InputShape& shape)
+                const c10::optional<at::Tensor>& bScale, const at::Tensor& output, const InputShape& shape,
+                int64_t windowRows, int64_t ringSlots)
 {
     const c10::OptionalDeviceGuard guard(a.device());
     TORCH_CHECK(output.device() == a.device() && output.scalar_type() == at::kBFloat16 && output.is_contiguous() &&
@@ -246,13 +239,16 @@ void RunChecked(const at::Tensor& a, const at::Tensor& b, const c10::optional<at
     for (const auto& input : inputs) {
         TORCH_CHECK(at::get_overlap_status(output, input) == at::MemOverlapStatus::No, "out must not alias an input");
     }
-    std::lock_guard<std::mutex> lock(runtime.mutex);
-    TORCH_CHECK(runtime.attached && !runtime.failed, "initialize an AllToAll MatMul group before calling the operator");
-    TORCH_CHECK(a.device() == *runtime.device, "input NPU differs from the initialized device");
+    const auto requested = GeometryFor(
+        {shape.m, shape.n, shape.k, shape.world, windowRows, ringSlots, static_cast<int64_t>(shape.quantized)});
+    auto& group = ShmemGroup::Instance();
+    auto lock = group.Lock();
+    const auto& config = group.GetConfig(a.device().index());
+    TORCH_CHECK(config.worldSize == shape.world, "input world size differs from the SHMEM group");
+    TORCH_CHECK(config.ranksPerNode == kGroupSize, "group_size differs from the AllToAll MatMul compiled group size");
+    auto& runtime = AllToAllWorkspace::Instance();
+    runtime.Ensure(group, config, requested);
     const auto& g = runtime.geometry;
-    TORCH_CHECK(
-        shape.m == g.m && shape.n == g.n && shape.k == g.k && shape.world == g.world && shape.quantized == g.quantized,
-        "input geometry differs from the initialized group");
     TORCH_CHECK(uint64_t(runtime.baseTicket) + g.layout.windowCount <= UINT32_MAX && runtime.epoch < UINT32_MAX,
                 "window ticket exhausted; recreate the group collectively");
     const auto npuStream = c10_npu::getCurrentNPUStream();
@@ -267,71 +263,72 @@ void RunChecked(const at::Tensor& a, const at::Tensor& b, const c10::optional<at
     try {
         const auto stream = npuStream.stream(false);
         if (!g.quantized) {
-            Submit<Bf16>(g, runtime.rank, runtime.workspace, ticket, epoch, cores, stream, a, b, aScale, bScale,
-                         output);
+            Submit<Bf16>(g, config.rank, runtime.memory, ticket, epoch, cores, stream, a, b, aScale, bScale, output);
         } else if (Ring::SelectTileK(g.k / g.world) == 256) {
-            SubmitMx<256>(g, runtime.rank, runtime.workspace, ticket, epoch, cores, stream, a, b, aScale, bScale,
-                          output);
+            SubmitMx<256>(g, config.rank, runtime.memory, ticket, epoch, cores, stream, a, b, aScale, bScale, output);
         } else if (Ring::SelectTileK(g.k / g.world) == 128) {
-            SubmitMx<128>(g, runtime.rank, runtime.workspace, ticket, epoch, cores, stream, a, b, aScale, bScale,
-                          output);
+            SubmitMx<128>(g, config.rank, runtime.memory, ticket, epoch, cores, stream, a, b, aScale, bScale, output);
         } else {
-            SubmitMx<64>(g, runtime.rank, runtime.workspace, ticket, epoch, cores, stream, a, b, aScale, bScale,
-                         output);
+            SubmitMx<64>(g, config.rank, runtime.memory, ticket, epoch, cores, stream, a, b, aScale, bScale, output);
         }
     } catch (...) {
-        runtime.failed = true;
+        group.MarkFailed();
         throw;
     }
 }
 
-void RunOut(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>& aScale,
-            const c10::optional<at::Tensor>& bScale, const at::Tensor& output)
+at::Tensor RunOut(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>& aScale,
+                  const c10::optional<at::Tensor>& bScale, const at::Tensor& output, int64_t windowRows,
+                  int64_t ringSlots)
 {
-    RunChecked(a, b, aScale, bScale, output, CheckInputs(a, b, aScale, bScale, true));
+    RunChecked(a, b, aScale, bScale, output, CheckInputs(a, b, aScale, bScale, true), windowRows, ringSlots);
+    return output;
 }
 
 at::Tensor Run(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>& aScale,
-               const c10::optional<at::Tensor>& bScale)
+               const c10::optional<at::Tensor>& bScale, int64_t windowRows, int64_t ringSlots)
 {
     const auto shape = CheckInputs(a, b, aScale, bScale, true);
     const c10::OptionalDeviceGuard guard(a.device());
     auto output =
         at_npu::native::empty_with_format({shape.m, shape.n}, a.options().dtype(at::kBFloat16), ACL_FORMAT_ND);
-    RunChecked(a, b, aScale, bScale, output, shape);
+    RunChecked(a, b, aScale, bScale, output, shape, windowRows, ringSlots);
     return output;
 }
 
 at::Tensor Meta(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>& aScale,
-                const c10::optional<at::Tensor>& bScale)
+                const c10::optional<at::Tensor>& bScale, int64_t windowRows, int64_t ringSlots)
 {
     const auto shape = CheckInputs(a, b, aScale, bScale, false);
+    GeometryFor({shape.m, shape.n, shape.k, shape.world, windowRows, ringSlots, static_cast<int64_t>(shape.quantized)});
     return at::empty({shape.m, shape.n}, a.options().dtype(at::kBFloat16));
 }
 
-void MetaOut(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>& aScale,
-             const c10::optional<at::Tensor>& bScale, const at::Tensor& output)
+at::Tensor MetaOut(const at::Tensor& a, const at::Tensor& b, const c10::optional<at::Tensor>& aScale,
+                   const c10::optional<at::Tensor>& bScale, const at::Tensor& output, int64_t windowRows,
+                   int64_t ringSlots)
 {
     const auto shape = CheckInputs(a, b, aScale, bScale, false);
+    GeometryFor({shape.m, shape.n, shape.k, shape.world, windowRows, ringSlots, static_cast<int64_t>(shape.quantized)});
     TORCH_CHECK(output.device() == a.device() && output.scalar_type() == at::kBFloat16 && output.is_contiguous() &&
                     output.sizes() == at::IntArrayRef({shape.m, shape.n}),
                 "invalid out shape, dtype or device");
+    return output;
 }
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 {
-    m.def("_alltoall_matmul_workspace(int[] config) -> int[]");
-    m.impl("_alltoall_matmul_workspace", &Workspace);
-    m.def("_attach_alltoall_matmul(Tensor device_anchor, int rank, int address, int bytes, int[] config) -> ()");
-    m.def("_detach_alltoall_matmul(Tensor device_anchor) -> ()");
-    m.def("alltoall_matmul(Tensor a, Tensor b, Tensor? a_scale=None, Tensor? b_scale=None) -> Tensor");
-    m.def("alltoall_matmul_out(Tensor a, Tensor b, Tensor? a_scale, Tensor? b_scale, Tensor(a!) out) -> ()");
+    m.def("_alltoall_matmul_workspace(int[] config) -> int[]", &Workspace);
+    m.def(
+        "alltoall_matmul(Tensor a, Tensor b, Tensor? a_scale=None, Tensor? b_scale=None, "
+        "int window_rows=512, int ring_slots=4) -> Tensor");
+    m.def(
+        "alltoall_matmul_out(Tensor a, Tensor b, Tensor? a_scale, Tensor? b_scale, Tensor(a!) out, "
+        "int window_rows=512, int ring_slots=4) -> Tensor(a!)");
 }
 TORCH_LIBRARY_IMPL(EXTENSION_MODULE_NAME, PrivateUse1, m)
 {
-    m.impl("_attach_alltoall_matmul", &Attach);
-    m.impl("_detach_alltoall_matmul", &Detach);
     m.impl("alltoall_matmul", &Run);
     m.impl("alltoall_matmul_out", &RunOut);
 }

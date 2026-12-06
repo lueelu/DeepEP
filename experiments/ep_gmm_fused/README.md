@@ -25,8 +25,9 @@ ep_gmm_fused/
 └── CMakeLists.txt           # 根 CMake 的可选子单元
 ```
 
-SHMEM 的初始化、内部对称工作区和销毁复用根 `csrc/runtime/session.hpp/.cpp` 的可选 UDMA 入口。
-本模块借用固定 `400 MiB + 4 KiB` 工作区，负责算子布局和实际执行流同步。产品包不依赖测试目录。
+两个 GMM 算子复用根 `csrc/runtime/session.hpp/.cpp` 的可选 UDMA 入口及固定 `400 MiB + 4 KiB` 工作区。
+AllToAll MatMul 使用本实验模块的 `csrc/runtime/shmem_group.*` 管理通信域，算子自行分配环形工作区并登记清理。
+Python 算子入口位于 `ops.py`，通信域初始化与销毁位于 `runtime.py`。产品包不依赖测试目录。
 
 ## 构建
 

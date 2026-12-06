@@ -187,7 +187,7 @@ def main(argv=None):
     if not 0 <= args.node_rank < args.nnodes:
         parser.error("node-rank outside nnodes")
     cases = load_cases(args.cases) if args.cases else generate(args.suite, args.seed)
-    from .framework.catalog import category, counts
+    from .framework.catalog import category
 
     cases = [
         c
@@ -210,6 +210,12 @@ def main(argv=None):
         parser.error("sequences and rejection contracts are accuracy-only")
     if args.mode == "profile" and any(c.operator == "composition" for c in cases):
         parser.error("profile one fused operator at a time with --operator")
+    return run_cases(args, parser, cases, baseline=args.baseline)
+
+
+def run_cases(args, parser, cases, *, baseline=None, worker_args=None):
+    from .framework.catalog import category, counts
+
     run_id = args.run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     if Path(run_id).name != run_id or run_id in (".", ".."):
         parser.error("run-id must be a simple directory name")
@@ -257,29 +263,34 @@ def main(argv=None):
             f"--master_port={args.master_port}",
             "--max_restarts=0",
             "-m",
-            "experiments.ep_gmm_fused.tests.framework.worker",
-            "--case",
-            str(case_file),
-            "--output",
-            str(directory),
-            "--mode",
-            "capture" if args.mode == "profile" else args.mode,
-            "--bootstrap",
-            args.bootstrap,
-            "--timeout",
-            str(args.timeout),
-            "--warmup",
-            str(args.warmup),
-            "--iterations",
-            str(args.iterations),
-            "--batches",
-            str(args.batches),
         ]
-        command += ["--golden-backend", args.golden_backend, "--golden-block-rows", str(args.golden_block_rows)]
-        if args.reference_cache:
-            command += ["--reference-cache", str(Path(args.reference_cache).resolve())]
-        if profiler_config:
-            command += ["--profiler-config", str(profiler_config)]
+        if worker_args is not None:
+            command += worker_args(args, case_file, directory)
+        else:
+            command += [
+                "experiments.ep_gmm_fused.tests.framework.worker",
+                "--case",
+                str(case_file),
+                "--output",
+                str(directory),
+                "--mode",
+                "capture" if args.mode == "profile" else args.mode,
+                "--bootstrap",
+                args.bootstrap,
+                "--timeout",
+                str(args.timeout),
+                "--warmup",
+                str(args.warmup),
+                "--iterations",
+                str(args.iterations),
+                "--batches",
+                str(args.batches),
+            ]
+            command += ["--golden-backend", args.golden_backend, "--golden-block-rows", str(args.golden_block_rows)]
+            if args.reference_cache:
+                command += ["--reference-cache", str(Path(args.reference_cache).resolve())]
+            if profiler_config:
+                command += ["--profiler-config", str(profiler_config)]
         selections.append(
             {"case_id": case.case_id, "world_size": world, "category": category(case), "scenario": case.scenario}
         )
@@ -311,7 +322,7 @@ def main(argv=None):
             )
     finally:
         if args.node_rank == 0:
-            result = report_run(root, args.baseline)
+            result = report_run(root, baseline)
     return 0 if args.node_rank != 0 or result["passed"] else 1
 
 

@@ -370,27 +370,7 @@ std::vector<uint8_t> Session::udma_unique_id()
 std::unique_ptr<Session> Session::create_udma(int rank, int size, uint64_t heap_bytes, uint64_t workspace_bytes,
                                               const std::string& endpoint, const std::vector<uint8_t>& uid_bytes)
 {
-    if (size < 1 || size > 8) throw std::invalid_argument("UDMA world size must be in [1, 8]");
-    return create_collective(rank, size, heap_bytes, workspace_bytes, endpoint, uid_bytes, 0);
-}
-
-std::unique_ptr<Session> Session::create_alltoall_matmul(
-    int rank, int size, int group_size, uint64_t heap_bytes, uint64_t workspace_bytes,
-    const std::string& endpoint)
-{
-    if (size < 2 || size > 32 || group_size < 1 || group_size > 16 ||
-        (group_size & (group_size - 1)) != 0 ||
-        (size > group_size && size != 2 * group_size)) {
-        throw std::invalid_argument("Invalid AllToAll MatMul world/group size");
-    }
-    return create_collective(rank, size, heap_bytes, workspace_bytes, endpoint, {}, group_size);
-}
-
-std::unique_ptr<Session> Session::create_collective(
-    int rank, int size, uint64_t heap_bytes, uint64_t workspace_bytes,
-    const std::string& endpoint, const std::vector<uint8_t>& uid_bytes, int group_size)
-{
-    if (size < 1 || size > 32 || rank < 0 || rank >= size ||
+    if (size < 1 || size > 8 || rank < 0 || rank >= size ||
         heap_bytes > uint64_t(std::numeric_limits<int64_t>::max()) || workspace_bytes == 0 ||
         workspace_bytes > heap_bytes || (!uid_bytes.empty() && uid_bytes.size() != sizeof(aclshmemx_uniqueid_t)) ||
         (uid_bytes.empty() && (endpoint.empty() || endpoint.size() >= ACLSHMEM_MAX_IP_PORT_LEN ||
@@ -430,26 +410,14 @@ std::unique_ptr<Session> Session::create_collective(
     }
     // Preserve the locked SDK's optional-attribute version and timeout defaults.
     attr.option_attr.data_op_engine_type = ACLSHMEM_DATA_OP_UDMA;
-    if (group_size != 0) {
-        // Communication domains are determined by rank / group_size, not host placement.
-        const bool cross_group = size > group_size;
-        attr.option_attr.data_op_engine_type = static_cast<data_op_engine_type_t>(
-            ACLSHMEM_DATA_OP_UDMA | (cross_group ? ACLSHMEM_DATA_OP_ROCE : 0));
-        attr.runtime_config.udma_shared_jetty = ACLSHMEM_CONFIG_DISABLED;
-        check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 1U), "AllToAll UDMA QPs");
-        if (cross_group) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, 1U), "AllToAll RDMA QPs");
-    }
     occupied = true;
     check(aclshmemx_init_attr(mode, &attr), "aclshmemx_init_attr");
     try {
-        session->workspace_ = group_size != 0 ? aclshmem_align(512U, workspace_bytes) : aclshmem_malloc(workspace_bytes);
+        session->workspace_ = aclshmem_malloc(workspace_bytes);
         if (session->workspace_ == nullptr) {
             throw std::runtime_error("aclshmem_malloc failed");
         }
         check(aclrtMemset(session->workspace_, workspace_bytes, 0, workspace_bytes), "aclrtMemset");
-        // No rank may publish a window/barrier signal before every peer has
-        // finished clearing its new symmetric allocation.
-        if (group_size != 0) check(aclshmem_barrier(ACLSHMEM_TEAM_WORLD), "AllToAll initialization barrier");
         session->bytes_ = workspace_bytes;
         session->allocation_bytes_ = workspace_bytes;
         session->rank_ = rank;

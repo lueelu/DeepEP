@@ -71,9 +71,6 @@ public:
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED
     static std::unique_ptr<Session> create_udma(int rank, int size, uint64_t heap_bytes, uint64_t workspace_bytes,
                                                 const std::string& endpoint, const std::vector<uint8_t>& uid_bytes);
-    static std::unique_ptr<Session> create_alltoall_matmul(
-        int rank, int size, int group_size, uint64_t heap_bytes, uint64_t workspace_bytes,
-        const std::string& endpoint);
     static size_t udma_unique_id_size();
     static std::vector<uint8_t> udma_unique_id();
     uintptr_t udma_workspace_address() const;
@@ -136,9 +133,6 @@ public:
 private:
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED
     Session() = default;
-    static std::unique_ptr<Session> create_collective(
-        int rank, int size, uint64_t heap_bytes, uint64_t workspace_bytes,
-        const std::string& endpoint, const std::vector<uint8_t>& uid_bytes, int group_size);
 #endif
     void check_context() const;
     void allocate_huge_workspace(uint64_t bytes);

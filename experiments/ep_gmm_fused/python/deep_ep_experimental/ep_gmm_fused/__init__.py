@@ -12,17 +12,18 @@ from ._build_versions import (
 from ._version import __version__ as __version__
 
 _EXPORTS = {
-    "_alltoall_matmul": [
-        "AllToAllMatmulConfig", "alltoall_matmul", "init_alltoall_matmul",
-        "destroy_alltoall_matmul", "alltoall_matmul_group",
-    ],
     "ops": [
+        "alltoall_matmul",
         "alltoallv_gmm",
         "gmm_alltoallv",
         "all_to_allv_grouped_matmul",
         "grouped_matmul_all_to_allv",
     ],
     "runtime": [
+        "ShmemGroupConfig",
+        "init_shmem_group",
+        "destroy_shmem_group",
+        "get_shmem_config",
         "UdmaConfig",
         "destroy_udma_group",
         "get_udma_config",

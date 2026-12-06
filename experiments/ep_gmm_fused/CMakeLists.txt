@@ -81,6 +81,7 @@ add_subdirectory(csrc)
 
 add_library(ep_gmm_fused_C SHARED
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/extension.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/runtime/shmem_group.cpp
     ${OBJECTS_LIST}
 )
 set_target_properties(ep_gmm_fused_C PROPERTIES

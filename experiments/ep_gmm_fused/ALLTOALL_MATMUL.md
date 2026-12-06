@@ -4,7 +4,7 @@
 
 提供 Ascend950 上的 AllToAll → MatMul 融合算子，支持 BF16 和 MXFP8，FP32 累加、BF16 输出。
 调用者直接传入 NPU Tensor；无需专家路由或调用 DeepEP dispatch/combine。
-资源由本仓统一 Session 管理，一个进程同时只拥有一个 SHMEM 域。
+通信域由实验模块的 `ShmemGroup` 管理，算子自行管理环形工作区和 ticket；一个进程同时只拥有一个 SHMEM 域。
 
 ## 构建
 
@@ -25,7 +25,7 @@ python -m pip install -v --no-build-isolation --no-deps .
 ```
 
 `EP_GMM_FUSED_ALLTOALL_GROUP_SIZE` 默认 16，可选 1、2、4、8、16，属于 kernel 的编译参数。
-Python 的 `group_size` 省略时使用编译值，显式提供时必须相等。改变它需要重建 wheel。
+`init_shmem_group(group_size=...)` 必须使用相同值，Python 默认值为 16。改变编译值需要重建 wheel。
 总 rank 数须为 2～32，且符合 kernel 的一个或两个连续 rank 分组约束。
 
 **传输由 `group_size` 决定，与物理主机数不等价：**
@@ -43,33 +43,40 @@ SDK 的拓扑初始化另有部署要求：没有 `/etc/hccl_rootinfo.json` 时�
 
 ## 调用
 
-每个 rank 一个进程。先创建固定形状的域，随后可反复调用函数；更换形状、dtype 或窗口布局时，
+每个 rank 一个进程。先创建通信域，首次算子调用固定形状、dtype 和窗口布局，随后可反复调用；更换这些参数时，
 各 rank 完成销毁后，由调用方同步，再重新创建域，避免过早复用 bootstrap endpoint。
-初始化根据形状计算 SHMEM 环形工作区大小，默认每窗 512 行、4 槽，
-占用不随总 M 增长。堆大小默认按布局计算，也可通过 `heap_size` 提供更大的容量。
+首次算子调用根据形状分配环形工作区，默认每窗 512 行、4 槽，占用不随总 M 增长。
+通信域的 `heap_size` 默认 1 GiB，须覆盖本域所有算子的对称工作区总需求。
 
 ```python
+import os
 import torch
+import torch.distributed as dist
 import torch_npu
 from deep_ep_experimental.ep_gmm_fused import (
-    alltoall_matmul, alltoall_matmul_group,
+    alltoall_matmul, init_shmem_group, destroy_shmem_group,
 )
 
-# torchrun 提供 RANK/WORLD_SIZE/LOCAL_RANK；也可显式传 rank/world_size/device_id。
-with alltoall_matmul_group(
-    m=M, n=N, k=K, dtype="bf16", group_size=8,
-    window_rows=512, ring_slots=4,
-    init_method="tcp://bootstrap-host:29601",
-):
+local_rank = int(os.environ["LOCAL_RANK"])
+torch_npu.npu.set_device(local_rank)
+dist.init_process_group("hccl")
+init_shmem_group(group=dist.group.WORLD, local_rank=local_rank, group_size=8)
+try:
     # a: BF16 [world_size*M, K/world_size]；b: BF16 [N,K]，均连续、ND 格式。
-    c = alltoall_matmul(a, b)
+    c = alltoall_matmul(a, b, window_rows=512, ring_slots=4)
     # 同一 stream 上的后续 Torch 算子可直接消费结果。
     result = c + 1
     alltoall_matmul(a, b, out=c)
+finally:
+    destroy_shmem_group()
+    dist.barrier()
+    dist.destroy_process_group()
 ```
 
-也可使用显式生命周期 `init_alltoall_matmul(...)` / `destroy_alltoall_matmul()`。
-初始化完成后，底层入口为 `torch.ops.deep_ep_ep_gmm_fused.alltoall_matmul(a, b, a_scale, b_scale)`。
+也可不传 ProcessGroup，显式传 `rank`、`world_size`、`local_rank` 和 `init_method="IPv4:port"`。
+ProcessGroup 模式用 HCCL 或 Gloo 广播 SHMEM unique ID。已有 GMM 的 `init_udma_group()` 接口不变；
+切换通信域时须先销毁并同步，再初始化另一套域。
+底层入口为 `torch.ops.deep_ep_ep_gmm_fused.alltoall_matmul(a, b, a_scale, b_scale, window_rows, ring_slots)`。
 
 | 参数 | 形状 | 类型与布局 |
 | --- | --- | --- |
@@ -78,13 +85,16 @@ with alltoall_matmul_group(
 | `a_scale` | `[world_size*M, localK/64, 2]` | MXFP8 必需，E8M0；BF16 不传 |
 | `b_scale` | `[N,K/64,2]` | MXFP8 必需，E8M0；BF16 不传 |
 | `out` / 返回值 | `[M,N]` | 连续 ND BF16；不得与输入重叠 |
+| `window_rows` | 默认 `512` | 正数，256 的倍数 |
+| `ring_slots` | 默认 `4` | 至少 2；工作区须能容纳配置的槽数 |
 
 `localK=K/world_size` 必须为正整数；N 为 16 的倍数，MXFP8 localK 为 64 的倍数。
-算子不会隐式转换 dtype、打包权重或转置复制。MXFP8 域使用 `dtype="mxfp8"`，
+算子从输入推导 dtype，不会隐式转换 dtype、打包权重或转置复制。MXFP8
 调用时传 `alltoall_matmul(a, b, a_scale=sa, b_scale=sb)`。
 
 调用在当前 NPU stream 上异步执行，Tensor 生命周期由框架跟踪；同一工作区切换 stream 时
-先完成上一条 stream 的工作。每次调用按序提交跨 rank 屏障和融合 kernel，票号持续递增。
+先完成上一条 stream 的工作。跨 stream 的 Tensor 依赖由调用方建立。
+每次调用按序提交跨 rank 屏障和融合 kernel，票号持续递增。
 所有 rank 的调用顺序必须一致；初始化、调用与销毁由同一 host 线程组织。
 初始化或异步设备执行失败时，应终止并重新启动整个分布式作业。
 当前为 eager 前向接口，`requires_grad=True` 会报错；Meta 支持形状检查，
@@ -115,8 +125,20 @@ Tensor/Meta 契约测试：
 python -m pytest experiments/ep_gmm_fused/tests/test_alltoall_matmul.py
 ```
 
-多机使用标准 torchrun rendezvous；`--init-method` 单独指定所有 rank 共用的 SHMEM endpoint。
-省略时使用 `MASTER_ADDR` 与 `MASTER_PORT+1`，也可用 `ALLTOALL_MASTER_ADDR/ALLTOALL_MASTER_PORT` 指定。
+设备测试复用本模块的计划、启动和报告框架，覆盖 BF16/MXFP8、尾窗、不同 K 分块、窗口环复用、
+跨 stream、连续异步提交，以及通信域销毁后重新创建：
+
+```bash
+python -m experiments.ep_gmm_fused.tests.alltoall_matmul_run accuracy \
+  --ep-size 8 --group-size 8 --output benchmark-runs/alltoall_matmul --run-id check
+# 加 --dry-run 只生成计划；--bootstrap default 使用 endpoint，默认使用 ProcessGroup unique ID。
+# 用 --cases benchmark-runs/alltoall_matmul/check/cases.json 回放相同用例。
+python -m experiments.ep_gmm_fused.tests.alltoall_matmul_run report \
+  --output benchmark-runs/alltoall_matmul/check
+```
+
+多机使用标准 torchrun rendezvous；独立示例的 `--init-method` 可指定所有 rank 共用的 SHMEM endpoint。
+省略时通过 HCCL ProcessGroup 交换 unique ID。
 
 两机各 8 卡、编译 `group_size=8` 时，在两台机器分别运行：
 

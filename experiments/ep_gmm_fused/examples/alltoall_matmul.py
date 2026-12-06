@@ -3,13 +3,16 @@
 
 import argparse
 import json
+import importlib
 import os
 import time
 
 import torch
+import torch.distributed as dist
 import torch_npu
 
-from deep_ep_experimental.ep_gmm_fused import alltoall_matmul, alltoall_matmul_group
+from deep_ep._native import require_native
+from deep_ep_experimental.ep_gmm_fused import alltoall_matmul, init_shmem_group, destroy_shmem_group
 
 
 def tensor_and_scale(rows, columns, seed, quantized):
@@ -41,17 +44,28 @@ def run(args):
     expected = torch.zeros((args.m, args.n), dtype=torch.float32)
     for source in range(world):
         _, _, decoded_a = tensor_and_scale(world * args.m, k // world, 100 + source, quantized)
-        chunk = decoded_a[rank * args.m:(rank + 1) * args.m]
-        expected.add_(chunk @ decoded_b[:, source * (k // world):(source + 1) * (k // world)].T)
+        chunk = decoded_a[rank * args.m : (rank + 1) * args.m]
+        expected.add_(chunk @ decoded_b[:, source * (k // world) : (source + 1) * (k // world)].T)
     expected = expected.to(torch.bfloat16)
-    torch.npu.set_device(device_id)
+    torch_npu.npu.set_device(device_id)
     device = f"npu:{device_id}"
     a, b = a.to(device), b.to(device)
     scales = {} if not quantized else dict(a_scale=a_scale.to(device), b_scale=b_scale.to(device))
-    with alltoall_matmul_group(
-        m=args.m, n=args.n, k=k, dtype=args.dtype, group_size=args.group_size,
-        window_rows=args.window_rows, ring_slots=args.ring_slots, init_method=args.init_method,
-    ) as config:
+    dist.init_process_group("hccl")
+    require_native("AllToAll MatMul workspace query")
+    importlib.import_module("deep_ep_experimental.ep_gmm_fused._C")
+    workspace_bytes, heap_size, compiled_group = torch.ops.deep_ep_ep_gmm_fused._alltoall_matmul_workspace(
+        [args.m, args.n, k, world, args.window_rows, args.ring_slots, int(quantized)]
+    )
+    group_size = compiled_group if args.group_size is None else args.group_size
+    init = dict(local_rank=device_id, heap_size=heap_size, group_size=group_size)
+    if args.init_method:
+        init.update(rank=rank, world_size=world, init_method=args.init_method.removeprefix("tcp://"))
+    else:
+        init["group"] = dist.group.WORLD
+    config = init_shmem_group(**init)
+    scales.update(window_rows=args.window_rows, ring_slots=args.ring_slots)
+    try:
         # Input producer and output consumer are ordinary Torch operations on
         # the current stream; the operator itself does not synchronize the host.
         y = alltoall_matmul(a.clone(), b, **scales)
@@ -80,14 +94,23 @@ def run(args):
                 samples.append(elapsed_us)
         torch.testing.assert_close(out.cpu(), expected, rtol=0.015625, atol=0.03125)
         report = dict(
-            rank=rank, world_size=world, group_size=config.group_size,
-            dtype=args.dtype, shape=[args.m, args.n, k], correct=True,
-            workspace_bytes=config.workspace_bytes, samples_us=samples,
+            rank=rank,
+            world_size=world,
+            group_size=config.group_size,
+            dtype=args.dtype,
+            shape=[args.m, args.n, k],
+            correct=True,
+            workspace_bytes=workspace_bytes,
+            samples_us=samples,
             mean_us=sum(samples) / len(samples),
             timing="host submit-to-sync, including per-call device barrier and Torch dispatch",
         )
         # Keep the JSON and newline in one write when ranks share stdout.
         os.write(1, (json.dumps(report) + "\n").encode())
+    finally:
+        destroy_shmem_group()
+        dist.barrier()
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
@@ -101,5 +124,5 @@ if __name__ == "__main__":
     parser.add_argument("--ring-slots", type=int, default=4)
     parser.add_argument("--iterations", type=int, default=25)
     parser.add_argument("--warmup", type=int, default=5)
-    parser.add_argument("--init-method", help="shared SHMEM tcp:// endpoint; defaults to MASTER_PORT+1")
+    parser.add_argument("--init-method", help="optional SHMEM ip:port endpoint; defaults to ProcessGroup unique ID")
     run(parser.parse_args())

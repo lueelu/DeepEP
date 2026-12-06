@@ -8,7 +8,7 @@ from typing import Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 
-from .runtime import get_udma_config
+from .runtime import get_shmem_config, get_udma_config
 from ._tiling import TILING_FIELDS, validate_tiling
 
 
@@ -367,3 +367,21 @@ def gmm_alltoallv(
 # Descriptive aliases share the callable, signature and return contract.
 all_to_allv_grouped_matmul = alltoallv_gmm
 grouped_matmul_all_to_allv = gmm_alltoallv
+
+
+def alltoall_matmul(a, b, *, a_scale=None, b_scale=None, out=None, window_rows=512, ring_slots=4):
+    """Compute AllToAll(A) @ B.T on the current NPU stream, producing BF16 [M,N].
+
+    A is contiguous [world*M,K/world], B is [N,K]. MXFP8 takes E8M0 scales
+    [world*M,(K/world)/64,2] and [N,K/64,2]. All tensors use NPU ND storage.
+    Initialize with init_shmem_group(); its group_size must match the wheel's
+    EP_GMM_FUSED_ALLTOALL_GROUP_SIZE. The first call fixes the shape, dtype,
+    window_rows and ring_slots until destroy_shmem_group(). Calls reuse the
+    symmetric ring without a host wait. Cross-stream tensor dependencies are
+    the caller's responsibility. Eager forward execution only.
+    """
+    get_shmem_config()
+    native = torch.ops.deep_ep_ep_gmm_fused
+    if out is None:
+        return native.alltoall_matmul(a, b, a_scale, b_scale, window_rows, ring_slots)
+    return native.alltoall_matmul_out(a, b, a_scale, b_scale, out, window_rows, ring_slots)

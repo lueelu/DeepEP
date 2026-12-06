@@ -442,7 +442,9 @@ def build_configuration(environment=None):
         source = Path(env.get("SHMEM_SOURCE_PATH", ROOT / "third-party/shmem"))
         result["ep_gmm_fused_paths"] = {
             "CATCCOS_SOURCE_PATH": str(Path(env.get("CATCCOS_SOURCE_PATH", ROOT / "third-party/catccos")).resolve()),
-            "ALLTOALL_MATMUL_SOURCE_PATH": str(Path(env.get("ALLTOALL_MATMUL_SOURCE_PATH", ROOT / "third-party/alltoall_matmul")).resolve()),
+            "ALLTOALL_MATMUL_SOURCE_PATH": str(
+                Path(env.get("ALLTOALL_MATMUL_SOURCE_PATH", ROOT / "third-party/alltoall_matmul")).resolve()
+            ),
             "SHMEM_SOURCE_PATH": str(source.resolve()),
             "Torch_DIR": str(Path(torch.__file__).parent / "share/cmake/Torch"),
             "TORCH_NPU_PATH": str(Path(torch_npu.__file__).parent),

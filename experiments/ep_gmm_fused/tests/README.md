@@ -24,6 +24,11 @@ python -m experiments.ep_gmm_fused.tests.run accuracy --suite generalization --e
 指定请求失败、rank 缺失、空选择、采集缺失都报告失败，不以 skip 充当通过。
 `--dry-run` 只生成用例和计划，无需 NPU；设备 smoke/nightly/64 卡/性能/采集需在相应设备执行。
 
+AllToAll MatMul 使用同一计划与报告框架的独立入口
+`python -m experiments.ep_gmm_fused.tests.alltoall_matmul_run accuracy --ep-size 8 --group-size 8`。
+用例包含 BF16/MXFP8、尾窗、ring 复用和通信域重建；支持 `--dry-run`、`--cases` 回放及双机启动。
+构建和运行参数见 [AllToAll MatMul](../ALLTOALL_MATMUL.md)。
+
 ## 精度
 
 本次检视问题的 CPU 回归（不初始化 NPU）：
