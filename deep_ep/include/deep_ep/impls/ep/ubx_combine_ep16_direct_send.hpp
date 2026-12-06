@@ -15,7 +15,8 @@ public:
             AscendC::Duplicate(w_[SendLayout::input+s*kInputStride+kRawDataBytes].ReinterpretCast<uint32_t>(),uint32_t(0),8U);
             AscendC::Duplicate<float>(w_[SendLayout::wire+s*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
         }
-        sync::Sync<AscendC::HardEvent::V_MTE3>();
+        // Per-slot freeInput orders padding before MTE2; packed orders both
+        // initial epoch flags and Copy before each MTE3. No global drain here.
         for(uint32_t s=0;s<kLanes;++s){
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
@@ -70,14 +71,23 @@ __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::Loca
     const WorkRange range=SplitRange(rows,ctx.core,ctx.send_cores);
     if(!range.count)return;
     EP_DEVICE_ASSERT(ctx.expert_out!=nullptr && range.count<=kMaxRowsPerSender);
+    // Initialize disjoint input/wire buffers before the metadata DMA.
+    // Vector initialization can overlap MTE2 and Scalar bucket construction.
+    SendPipeline pipe(w);pipe.Init();
     Read(uint64_t(ctx.row_meta)+uint64_t(range.begin)*32U,w[SendLayout::metadata],range.count*32U);
     const auto meta=w[SendLayout::metadata].ReinterpretCast<uint32_t>();
     uint32_t head[16],tail[16];
     for(uint32_t s=0;s<16;++s)head[s]=tail[s]=kNoToken;
     for(uint32_t i=0;i<range.count;++i){
-        const uint32_t b=i*8U,s=meta.GetValue(b),t=meta.GetValue(b+1U),k=meta.GetValue(b+2U),e=meta.GetValue(b+4U);
-        EP_DEVICE_ASSERT(s<16U && t<ctx.bs && k<8U && e>=ctx.rank*24U && e<(ctx.rank+1U)*24U);
+        const uint32_t b=i*8U,s=meta.GetValue(b),t=meta.GetValue(b+1U),k=meta.GetValue(b+2U);
+        // Retain address bounds in production; ownership/reserved-word checks
+        // diagnose metadata generation and are optional in the hot path.
+        EP_DEVICE_ASSERT(s<16U && t<ctx.bs && k<8U);
+#if defined(DEEPEP_UBX_EP16_DIRECT_VALIDATE_METADATA)
+        const uint32_t e=meta.GetValue(b+4U);
+        EP_DEVICE_ASSERT(e>=ctx.rank*24U && e<(ctx.rank+1U)*24U);
         EP_DEVICE_ASSERT(meta.GetValue(b+5U)==0U && meta.GetValue(b+6U)==0U && meta.GetValue(b+7U)==0U);
+#endif
         meta.SetValue(b+5U,kNoToken);
         if(head[s]==kNoToken)head[s]=i;
         else meta.SetValue(tail[s]*8U+5U,i);
@@ -86,7 +96,6 @@ __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::Loca
     uint32_t targets=0U;
     for(uint32_t source=0U;source<16U;++source)if(head[source]!=kNoToken)targets|=1U<<source;
     AcquireBankCredits(ctx,bank,targets,w);
-    SendPipeline pipe(w);pipe.Init();
     for(uint32_t step=0U;step<16U;++step){
         const uint32_t source=Target(ctx.rank,ctx.core,step);
         for(uint32_t i=head[source];i!=kNoToken;i=meta.GetValue(i*8U+5U)){

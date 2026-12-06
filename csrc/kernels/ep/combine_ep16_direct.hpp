@@ -25,6 +25,9 @@ static void __instantiate_kernel() {{ auto p=reinterpret_cast<void*>(&combine_ep
 )",send_cores,ub_bytes);
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags=combine_ep16_flags(0U);
+    const char* validate=std::getenv("DEEPEP_UBX_EP16_DIRECT_VALIDATE_METADATA");
+    if(validate && std::string(validate)=="1")
+        options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_VALIDATE_METADATA=1");
     const auto kernel=jit->compile("combine_ep16_direct",source,options);
     deep_jit::ascend::LaunchOptions launch;
     launch.stream=static_cast<aclrtStream>(stream);launch.num_blocks=cores;launch.num_ubuf_bytes=ub_bytes;
