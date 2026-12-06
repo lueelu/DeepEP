@@ -124,7 +124,7 @@ __aicore__ inline void RunEndpoint(
         EP_DEVICE_ASSERT((pairMask & ~validMask) == 0U);
 
         if (validMask == 0U) {
-            AscendC::Duplicate(w[L::outBf16].ReinterpretCast<uint16_t>(), uint16_t(0U), kHidden);
+            AscendC::Duplicate(w[L::outBf16].ReinterpretCast<uint32_t>(), uint32_t(0U), kHidden / 2U);
             AscendC::PipeBarrier<PIPE_V>();
             u16::Sync<AscendC::HardEvent::V_MTE3>();
             CopyOutGm(uint64_t(ctx.y_out) + uint64_t(t) * kRawDataBytes, w[L::outBf16], kRawDataBytes);

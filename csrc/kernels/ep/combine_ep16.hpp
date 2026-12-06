@@ -15,11 +15,19 @@
 namespace deep_ep {
 
 static std::vector<std::string> combine_ep16_flags() {
+#ifndef DEEPEP_JIT_PI_ON_CHIP
+#error "DEEPEP_JIT_PI_ON_CHIP must be forwarded from the SHMEM SDK identity"
+#endif
+    static_assert(DEEPEP_JIT_PI_ON_CHIP == 0 || DEEPEP_JIT_PI_ON_CHIP == 1,
+                  "DEEPEP_JIT_PI_ON_CHIP must be the SDK's recorded 0/1 doorbell mode");
     return {
         "-std=c++17",
         "-DCATLASS_ARCH=3510",
         "-DUSE_SIMT",
         "-DL2_CACHE_HINT",
+        "-DDEEPEP_LL_RDMA=1",
+        "-DACLSHMEMI_RDMA_K_BACKEND_HNS_1825=1",
+        std::format("-DACLSHMEMI_HNS_1825_PI_ON_CHIP={}", DEEPEP_JIT_PI_ON_CHIP),
         "--cce-auto-infer-kernel-type=false",
     };
 }

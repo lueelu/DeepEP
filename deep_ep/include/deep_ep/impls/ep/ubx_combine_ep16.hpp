@@ -3,9 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <kernel_operator.h>
-#include <deep_ep/common/assert.hpp>
-#include <deep_ep/common/core_context.hpp>
-#include <deep_ep/common/utils.hpp>
+#include <shmem.h>
+#include <deep_ep/common/exception.hpp>
+#include <kernels/common/core_context.h>
 #include <deep_ep/impls/ep/ubx_combine_ep16_endpoint.hpp>
 #include <deep_ep/impls/ep/ubx_combine_ep16_transit.hpp>
 

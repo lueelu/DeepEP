@@ -583,8 +583,7 @@ class ElasticBuffer:
                         result.ubx_row_meta = tensors["ubx_row_meta"]
                         result.ubx_source_plan = tensors["ubx_source_plan"]
                         result.ubx_pair_plan = tensors["ubx_pair_plan"]
-                        result.expert_recv_counts = tensors["expert_recv_counts"]
-                    # Expert counts remain kernel scratch on non-UBX-combine handles.
+                    # Expert counts remain kernel scratch; handle count tensors stay None.
                     result.metadata_only = False
                     result._buffer_token = self._handle_token
                     result.rank, result.world_size = runtime.rank, runtime.world_size

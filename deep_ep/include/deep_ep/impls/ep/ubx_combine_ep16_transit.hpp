@@ -79,18 +79,17 @@ __aicore__ inline void RunTransit(
                 const auto bf16Tmp = w[L::convFp32].ReinterpretCast<bfloat16_t>();
                 AscendC::Cast(bf16Tmp, accFp32, AscendC::RoundMode::CAST_RINT, kHidden);
                 AscendC::PipeBarrier<PIPE_V>();
-                // Pack 7168 B BF16 into 15-frag partialWire slot (14 x 480 B + 448 B).
-                const auto dst16 = w[L::partialWire].ReinterpretCast<uint16_t>();
-                const auto src16 = w[L::convFp32].ReinterpretCast<uint16_t>();
-                constexpr uint32_t kFragU16 = kFragmentPayloadBytes / 2U;  // 240
-                constexpr uint32_t kStrideU16 = kFragmentBytes / 2U;       // 256
-                constexpr uint32_t kTailU16 = kRawTailDataBytes / 2U;      // 224
+                // Pack 7168 B BF16 into 15-frag partialWire slot (14 x 480 B + 448 B) as int32 words.
+                const auto dst32 = w[L::partialWire].ReinterpretCast<int32_t>();
+                const auto src32 = w[L::convFp32].ReinterpretCast<int32_t>();
+                constexpr uint32_t kFragI32 = kFragmentPayloadBytes / 4U;  // 120
+                constexpr uint32_t kStrideI32 = kFragmentBytes / 4U;       // 128
+                constexpr uint32_t kTailI32 = kRawTailDataBytes / 4U;      // 112
                 for (uint32_t f = 0U; f < kRawFullFragments; ++f) {
-                    AscendC::Adds(dst16[f * kStrideU16].ReinterpretCast<int16_t>(),
-                                  src16[f * kFragU16].ReinterpretCast<int16_t>(), int16_t(0), kFragU16);
+                    AscendC::Adds(dst32[f * kStrideI32], src32[f * kFragI32], int32_t(0), kFragI32);
                 }
-                AscendC::Adds(dst16[kRawFullFragments * kStrideU16].ReinterpretCast<int16_t>(),
-                              src16[kRawFullFragments * kFragU16].ReinterpretCast<int16_t>(), int16_t(0), kTailU16);
+                AscendC::Adds(dst32[kRawFullFragments * kStrideI32],
+                              src32[kRawFullFragments * kFragI32], int32_t(0), kTailI32);
                 AscendC::PipeBarrier<PIPE_V>();
                 const WireHeader ph{kWireVersion, s, t, expected, kKindPartialBf16, 0U, 0U, 0U};
                 WriteWireHeader(w[L::partialWire + kRawHeaderPhysical], ph);
