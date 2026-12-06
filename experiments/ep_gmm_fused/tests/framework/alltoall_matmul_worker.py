@@ -27,7 +27,15 @@ def run(args):
         raise ValueError("one AllToAll MatMul group must span all launched ranks")
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
-    report = {"case": case.record(), "global_rank": rank, "world_size": world, "mode": "accuracy", "passed": False}
+    report = {
+        "case": case.record(),
+        "global_rank": rank,
+        "world_size": world,
+        "mode": "accuracy",
+        "passed": False,
+        "lifecycle_cycles_completed": 0,
+        "phase": "setup",
+    }
     try:
         torch_npu.npu.set_device(local_rank)
         report["environment"] = environment(torch, torch_npu, package)
@@ -56,10 +64,13 @@ def run(args):
             )
         # Input/reference preparation can finish at different times across hosts.
         dist.barrier()
-        for _ in range(2):
+        for cycle in range(2):
+            report.update(lifecycle_cycle=cycle + 1, phase="initialize")
             package.init_shmem_group(**init)
+            report["phase"] = "first_call"
             result = package.alltoall_matmul(a.clone(), b, **kwargs)
             torch.testing.assert_close(result.cpu(), expected, rtol=0.015625, atol=0.03125)
+            report["phase"] = "workspace_reuse"
             out = torch.empty_like(result)
             assert package.alltoall_matmul(a, b, out=out, **kwargs) is out
             torch.testing.assert_close(out.cpu(), expected, rtol=0.015625, atol=0.03125)
@@ -72,9 +83,11 @@ def run(args):
             queued = [package.alltoall_matmul(a.clone(), b, **kwargs) for _ in range(3)]
             for result in queued:
                 torch.testing.assert_close(result.cpu(), expected, rtol=0.015625, atol=0.03125)
+            report["phase"] = "destroy"
             package.destroy_shmem_group()
             # Finalize may return at different times; do not reuse its endpoint until all ranks finish.
             dist.barrier()
+            report["lifecycle_cycles_completed"] = cycle + 1
         report.update(
             passed=True,
             accuracy_checked=True,
@@ -82,6 +95,7 @@ def run(args):
             heap_bytes=heap,
             bootstrap=args.bootstrap,
             lifecycle_cycles=2,
+            phase="complete",
         )
         dist.destroy_process_group()
     except Exception as error:
