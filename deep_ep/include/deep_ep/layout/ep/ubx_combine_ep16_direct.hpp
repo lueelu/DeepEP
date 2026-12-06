@@ -9,8 +9,13 @@
 #ifndef DEEPEP_UBX_EP16_DIRECT_SEND_WIRES
 #define DEEPEP_UBX_EP16_DIRECT_SEND_WIRES 0
 #endif
+#ifndef DEEPEP_UBX_EP16_DIRECT_FLAT_SEND
+#define DEEPEP_UBX_EP16_DIRECT_FLAT_SEND 0
+#endif
 namespace deep_ep::ubx_combine_ep16::direct {
 constexpr uint32_t kLanes=6U;
+static_assert(DEEPEP_UBX_EP16_DIRECT_FLAT_SEND<=1);
+constexpr bool kFlatSend=DEEPEP_UBX_EP16_DIRECT_FLAT_SEND!=0;
 constexpr uint32_t kSendWireOption=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES;
 static_assert(kSendWireOption==0U || kSendWireOption==6U || kSendWireOption==8U);
 constexpr uint32_t kSendInputs=kSendWireOption?2U:kLanes;

@@ -6,7 +6,8 @@ import pytest
 ROOT=Path(__file__).resolve().parents[2]
 
 @pytest.mark.parametrize("wire_option",[0,6,8])
-def test_direct_sender_wire_order_and_lifetimes(tmp_path,wire_option):
+@pytest.mark.parametrize("flat_send",[0,1])
+def test_direct_sender_wire_order_and_lifetimes(tmp_path,wire_option,flat_send):
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     stub=tmp_path/'deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp'
@@ -60,6 +61,10 @@ namespace deep_ep::ubx_combine_ep16::direct {
 #ifndef DEEPEP_UBX_EP16_DIRECT_SEND_WIRES
 #define DEEPEP_UBX_EP16_DIRECT_SEND_WIRES 0
 #endif
+#ifndef DEEPEP_UBX_EP16_DIRECT_FLAT_SEND
+#define DEEPEP_UBX_EP16_DIRECT_FLAT_SEND 0
+#endif
+constexpr bool kFlatSend=DEEPEP_UBX_EP16_DIRECT_FLAT_SEND!=0;
 constexpr unsigned kSendInputs=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES?2:6;
 constexpr unsigned kSendWires=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES?DEEPEP_UBX_EP16_DIRECT_SEND_WIRES:6;
 constexpr unsigned kLanes=6,kRawDataBytes=7168,kInputStride=7424,kPacketBytes=7680,kMaxRowsPerSender=683,kMaxLocalRows=16384,kNoToken=UINT32_MAX;
@@ -100,7 +105,7 @@ int main(){
    for(unsigned j=0;j<7168;++j)expert[row*7168+j]=uint8_t(row*7+j);
   }
   auto original=meta;
-  Context c{bases.data(),expert.data(),reinterpret_cast<uint8_t*>(prefix.data()),reinterpret_cast<uint8_t*>(meta.data()),nullptr,nullptr,nullptr,3,128,count,0,1,55,gen};
+  Context c{bases.data(),expert.data(),reinterpret_cast<uint8_t*>(prefix.data()),reinterpret_cast<uint8_t*>(meta.data()),nullptr,nullptr,nullptr,3,32,count,0,1,55,gen};
   // One synthetic sender owns this bounded range; production host admits24/28.
   auto beforeLoads=inputLoads;storeLoadCounts.clear();
   RunSend(c,Bank{}, {ub.data()+32});
@@ -123,5 +128,5 @@ int main(){
 }
 '''
     src=tmp_path/'send.cpp';src.write_text(code);exe=tmp_path/'send'
-    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES='+str(wire_option),'-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES='+str(wire_option),'-DDEEPEP_UBX_EP16_DIRECT_FLAT_SEND='+str(flat_send),'-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

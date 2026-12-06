@@ -67,6 +67,19 @@ private:
     uint64_t destinations_[kSendInputs];uint32_t queued_=0U,sent_=0U;
 };
 
+__aicore__ inline uint32_t ValidateSendRow(const Context& ctx,AscendC::LocalTensor<uint32_t> meta,uint32_t i){
+    const uint32_t b=i*8U,s=meta.GetValue(b),t=meta.GetValue(b+1U),k=meta.GetValue(b+2U);
+        // Retain address bounds in production; ownership/reserved-word checks
+        // diagnose metadata generation and are optional in the hot path.
+        EP_DEVICE_ASSERT(s<16U && t<ctx.bs && k<8U);
+#if defined(DEEPEP_UBX_EP16_DIRECT_VALIDATE_METADATA)
+        const uint32_t e=meta.GetValue(b+4U);
+        EP_DEVICE_ASSERT(e>=ctx.rank*24U && e<(ctx.rank+1U)*24U);
+        EP_DEVICE_ASSERT(meta.GetValue(b+5U)==0U && meta.GetValue(b+6U)==0U && meta.GetValue(b+7U)==0U);
+#endif
+    return s;
+}
+
 __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t>w){
     Read(uint64_t(ctx.send_counts)+383U*4U,w[SendLayout::scratch],4U);
     const uint32_t rows=w[SendLayout::scratch].ReinterpretCast<uint32_t>().GetValue(0U);
@@ -79,18 +92,26 @@ __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::Loca
     SendPipeline pipe(w);pipe.Init();
     Read(uint64_t(ctx.row_meta)+uint64_t(range.begin)*32U,w[SendLayout::metadata],range.count*32U);
     const auto meta=w[SendLayout::metadata].ReinterpretCast<uint32_t>();
+    if constexpr(kFlatSend){
+        EP_DEVICE_ASSERT(ctx.bs==32U);
+        uint32_t targets=0U;
+        for(uint32_t i=0U;i<range.count;++i)targets|=1U<<ValidateSendRow(ctx,meta,i);
+        AcquireBankCredits(ctx,bank,targets,w);
+        // No UB linked list: a rank/core rotation spreads the first row, while
+        // every immutable local row is still sent exactly once.
+        const uint32_t first=(ctx.rank+ctx.core)%range.count;
+        for(uint32_t step=0U;step<range.count;++step){
+            uint32_t i=first+step;if(i>=range.count)i-=range.count;
+            const uint32_t source=meta.GetValue(i*8U),token=meta.GetValue(i*8U+1U),k=meta.GetValue(i*8U+2U);
+            pipe.Queue(uint64_t(ctx.expert_out)+uint64_t(range.begin+i)*kRawDataBytes,
+                       ctx.peer_bases[source]+bank.Raw(token,k));
+        }
+        pipe.Finish();return;
+    }
     uint32_t head[16],tail[16];
     for(uint32_t s=0;s<16;++s)head[s]=tail[s]=kNoToken;
     for(uint32_t i=0;i<range.count;++i){
-        const uint32_t b=i*8U,s=meta.GetValue(b),t=meta.GetValue(b+1U),k=meta.GetValue(b+2U);
-        // Retain address bounds in production; ownership/reserved-word checks
-        // diagnose metadata generation and are optional in the hot path.
-        EP_DEVICE_ASSERT(s<16U && t<ctx.bs && k<8U);
-#if defined(DEEPEP_UBX_EP16_DIRECT_VALIDATE_METADATA)
-        const uint32_t e=meta.GetValue(b+4U);
-        EP_DEVICE_ASSERT(e>=ctx.rank*24U && e<(ctx.rank+1U)*24U);
-        EP_DEVICE_ASSERT(meta.GetValue(b+5U)==0U && meta.GetValue(b+6U)==0U && meta.GetValue(b+7U)==0U);
-#endif
+        const uint32_t b=i*8U,s=ValidateSendRow(ctx,meta,i);
         meta.SetValue(b+5U,kNoToken);
         if(head[s]==kNoToken)head[s]=i;
         else meta.SetValue(tail[s]*8U+5U,i);

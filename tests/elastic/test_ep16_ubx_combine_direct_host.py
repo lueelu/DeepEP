@@ -23,6 +23,12 @@ def test_direct_host_options_pin(tmp_path):
 struct Session{uint32_t combine_ep16_path_=UINT32_MAX;void check_context(){}
 '''+method+'''};
 int main(){
+ unsetenv("DEEPEP_UBX_EP16_DIRECT_FLAT_SEND");assert(!combine_ep16_direct_flat_send());
+ for(const char* v:{"0","1"}){setenv("DEEPEP_UBX_EP16_DIRECT_FLAT_SEND",v,1);assert(combine_ep16_direct_flat_send()==(std::string(v)=="1"));}
+ for(const char* v:{"","2"," 1","1x","-1"}){
+  setenv("DEEPEP_UBX_EP16_DIRECT_FLAT_SEND",v,1);bool bad=false;
+  try{combine_ep16_direct_flat_send();}catch(const std::invalid_argument&){bad=true;}assert(bad);
+ }
  unsetenv("DEEPEP_UBX_EP16_DIRECT_SEND_WIRES");assert(combine_ep16_direct_send_wires()==0);
  for(const char* v:{"0","6","8"}){
   setenv("DEEPEP_UBX_EP16_DIRECT_SEND_WIRES",v,1);assert(combine_ep16_direct_send_wires()==std::stoul(v));
