@@ -434,23 +434,19 @@ def test_alltoall_group_size_isolates_compiled_kernel_cache(build, sdk_environme
             build.build_configuration({**env, "EP_GMM_FUSED_ALLTOALL_GROUP_SIZE": value})
 
 
-def test_alltoall_source_is_independent_and_preserved_for_sdist(build, sdk_environment, tmp_path):
-    legacy = tmp_path / "legacy"
-    alltoall = tmp_path / "alltoall"
+def test_shared_catccos_source_is_preserved_for_sdist(build, sdk_environment, tmp_path):
+    catccos = tmp_path / "catccos"
     env = {
         **sdk_environment,
         "DEEPEP_BUILD_EP_GMM_FUSED": "ON",
-        "CATCCOS_SOURCE_PATH": str(legacy),
-        "ALLTOALL_MATMUL_SOURCE_PATH": str(alltoall),
+        "CATCCOS_SOURCE_PATH": str(catccos),
     }
     validator = load(ROOT / "scripts/validate_package.py")
     validator.resolve_component_paths(env, ROOT)
     paths = build.build_configuration(env)["ep_gmm_fused_paths"]
-    assert paths["CATCCOS_SOURCE_PATH"] == str(legacy.resolve())
-    assert paths["ALLTOALL_MATMUL_SOURCE_PATH"] == str(alltoall.resolve())
+    assert paths["CATCCOS_SOURCE_PATH"] == str(catccos.resolve())
     validator.resolve_component_paths(env, tmp_path / "unpacked-sdist")
     assert env["CATCCOS_SOURCE_PATH"] == paths["CATCCOS_SOURCE_PATH"]
-    assert env["ALLTOALL_MATMUL_SOURCE_PATH"] == paths["ALLTOALL_MATMUL_SOURCE_PATH"]
 
 
 @pytest.mark.parametrize("component", ["ep_gmm_fused", "other", "nested"])

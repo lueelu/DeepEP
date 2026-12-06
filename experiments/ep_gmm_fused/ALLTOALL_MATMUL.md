@@ -12,8 +12,8 @@
 固定版本的 HNS_1825 SHMEM SDK，PI-on-chip 模式从 SDK 身份读取；本接口不增加另一套 SDK。
 先按[构建指南](../../docs/build.md)准备 CANN、Torch/torch_npu 和构建依赖，
 再运行依赖准备脚本，并将脚本输出的 `export` 命令复制到当前终端。
-新算子的源码由 `ALLTOALL_MATMUL_SOURCE_PATH` 指定，默认位于 `third-party/alltoall_matmul`；
-其编译依赖与已有 GMM 算子分开管理。
+本算子与已有 GMM 算子共用 `CATCCOS_SOURCE_PATH`，默认位于 `third-party/catccos`，
+固定到包含窗口流水和尾窗调度优化的提交 `6331f052b5dcce22080cafc7b82e207fadd23440`。
 
 ```bash
 export DEEPEP_NPU_ARCH=Ascend950

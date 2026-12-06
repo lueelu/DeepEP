@@ -8,10 +8,8 @@ PROJECT_DIR=$(cd -- "${SCRIPT_DIR}/.." && pwd)
 REPO_ROOT=${PROJECT_DIR}
 PYTHON=${PYTHON:-python3}
 CATCCOS_REPOSITORY=https://gitcode.com/cann/catccos.git
-CATCCOS_COMMIT=878c2e0a504be8c49c03b5e1157a7c714a628e29
+CATCCOS_COMMIT=6331f052b5dcce22080cafc7b82e207fadd23440
 CATCCOS_DIR=${CATCCOS_SOURCE_PATH:-"${REPO_ROOT}/third-party/catccos"}
-ALLTOALL_COMMIT=6331f052b5dcce22080cafc7b82e207fadd23440
-ALLTOALL_DIR=${ALLTOALL_MATMUL_SOURCE_PATH:-"${REPO_ROOT}/third-party/alltoall_matmul"}
 SHMEM_REPOSITORY=https://gitcode.com/cann/shmem.git
 SHMEM_COMMIT=$("${PYTHON}" -c 'import json, sys; print(json.load(open(sys.argv[1]))["shmem"]["revision"])' "${REPO_ROOT}/dependencies.lock.json")
 SHMEM_DIR=${SHMEM_SOURCE_PATH:-"${REPO_ROOT}/third-party/shmem"}
@@ -32,18 +30,8 @@ else
     fi
 fi
 
-# Keep the existing operators on their original dependency tree.
-git -C "${CATCCOS_DIR}" submodule update --init --recursive 3rdparty/catlass
-
-# AllToAll MatMul uses its own checkout and include paths.
-if [[ ! -e "${ALLTOALL_DIR}" ]]; then
-    git clone "${CATCCOS_REPOSITORY}" "${ALLTOALL_DIR}"
-    git -C "${ALLTOALL_DIR}" checkout --detach "${ALLTOALL_COMMIT}"
-elif [[ "$(git -C "${ALLTOALL_DIR}" rev-parse HEAD)" != "${ALLTOALL_COMMIT}" ]]; then
-    echo "error: ALLTOALL_MATMUL_SOURCE_PATH must be at ${ALLTOALL_COMMIT}" >&2
-    exit 1
-fi
-git -C "${ALLTOALL_DIR}" submodule update --init 3rdparty/catlass
+# All EP_GMM_FUSED operators share this pinned CatCCOS/CATLASS tree.
+git -C "${CATCCOS_DIR}" submodule update --init 3rdparty/catlass
 
 if [[ ! -e "${SHMEM_DIR}/.git" ]]; then
     if [[ -e "${SHMEM_DIR}" ]]; then
@@ -71,7 +59,6 @@ fi
 
 # Resolve paths before changing directories and before printing shell commands.
 CATCCOS_DIR=$(cd -- "${CATCCOS_DIR}" && pwd)
-ALLTOALL_DIR=$(cd -- "${ALLTOALL_DIR}" && pwd)
 SHMEM_DIR=$(cd -- "${SHMEM_DIR}" && pwd)
 DEFAULT_SDK_DIR="${SHMEM_DIR}/install/shmem"
 SDK_DIR=$(realpath -m -- "${SHMEM_ROOT:-${DEFAULT_SDK_DIR}}")
@@ -119,7 +106,6 @@ echo "CatCCOS: ${CATCCOS_DIR}"
 echo "SHMEM source: ${SHMEM_DIR} (${SHMEM_COMMIT})"
 echo "Run these commands in the calling shell before building or testing DeepEP:"
 printf 'export CATCCOS_SOURCE_PATH=%q\n' "${CATCCOS_DIR}"
-printf 'export ALLTOALL_MATMUL_SOURCE_PATH=%q\n' "${ALLTOALL_DIR}"
 printf 'export SHMEM_SOURCE_PATH=%q\n' "${SHMEM_DIR}"
 printf 'export SHMEM_ROOT=%q\n' "${SDK_DIR}"
 printf 'export LD_LIBRARY_PATH=%q:${LD_LIBRARY_PATH:-}\n' "${SDK_DIR}/lib"

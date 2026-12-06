@@ -58,7 +58,6 @@ Thumbs.db
 /.venv-comm-gmm/
 /.venv-ep-gmm-fused/
 /third-party/catccos/
-/third-party/alltoall_matmul/
 /third-party/shmem/
 /third-party/catlass/
 
