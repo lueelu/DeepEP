@@ -92,6 +92,7 @@ static void launch_dispatch(
     void* source_weights_out, void* input_scales,
     void* peer_ptrs, void* rdma_remote_base, void* rdma_stage_base,
     void* profile_out,
+    void* ubx_row_meta_out, void* ubx_source_plan_out, void* ubx_pair_plan_out,
     const int& rank_idx, const int& num_tokens,
     const int& physical_ranks_per_host, const int& backend,
     const int& stage_block_num, const int64_t& peer_mem_bytes,
@@ -100,7 +101,7 @@ static void launch_dispatch(
     const int& num_hidden_bytes, const int& num_topk,
     const int& num_experts, const int& num_vec_cores, const int& num_ub_bytes,
     const int& num_ranks_per_group, const bool& prequantized,
-    const bool& dedup, const bool& rdma,
+    const bool& dedup, const bool& rdma, const bool& emit_combine_meta,
     void* stream) {
     EP_HOST_ASSERT(num_vec_cores > 0 && num_max_tokens_per_rank > 0);
     EP_HOST_ASSERT(num_hidden_bytes > 0 && num_experts > 0 && num_topk > 0);
@@ -108,14 +109,15 @@ static void launch_dispatch(
     EP_HOST_ASSERT(x != nullptr && peer_ptrs != nullptr);
 
     // Compile. The template list mirrors the device dispatch_impl axes.
-    const std::string shape = std::format("{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}",
+    const std::string shape = std::format("{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}",
         num_ranks, num_max_tokens_per_rank, num_hidden_bytes, num_topk,
         num_experts, num_vec_cores, num_ub_bytes, num_ranks_per_group,
-        prequantized, dedup, rdma);
+        prequantized, dedup, rdma, emit_combine_meta);
     const std::string call_args =
         "x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out, expert_token_nums_out, "
         "send_counts_out, token_type_out, destination_index_out, relay_read_index_out, source_mask_out, "
         "source_weights_out, input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out, "
+        "ubx_row_meta_out, ubx_source_plan_out, ubx_pair_plan_out, "
         "rank_idx, num_tokens, physical_ranks_per_host, backend, stage_block_num, "
         "peer_mem_bytes, ffts_val, OrdinaryCoreContext()";
     std::string source = std::format(R"(
@@ -132,6 +134,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void dispatch_jit
     __gm__ uint8_t* source_weights_out, __gm__ uint8_t* input_scales,
     __gm__ uint8_t* peer_ptrs, __gm__ uint8_t* rdma_remote_base, __gm__ uint8_t* rdma_stage_base,
     __gm__ uint8_t* profile_out,
+    __gm__ uint8_t* ubx_row_meta_out, __gm__ uint8_t* ubx_source_plan_out, __gm__ uint8_t* ubx_pair_plan_out,
     int32_t rank_idx, int32_t num_tokens, int32_t physical_ranks_per_host, int32_t backend,
     int32_t stage_block_num, int64_t peer_mem_bytes, int64_t ffts_val)
 {{
@@ -167,6 +170,7 @@ static void __instantiate_kernel() {{
                 source_weights_out, input_scales,
                 peer_ptrs, rdma_remote_base, rdma_stage_base,
                 profile_out,
+                ubx_row_meta_out, ubx_source_plan_out, ubx_pair_plan_out,
                 rank_idx, num_tokens,
                 physical_ranks_per_host, backend,
                 stage_block_num, peer_mem_bytes,

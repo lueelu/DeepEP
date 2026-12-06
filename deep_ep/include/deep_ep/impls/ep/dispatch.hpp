@@ -695,6 +695,9 @@ struct DispatchContext {
     __gm__ uint8_t* source_mask = nullptr;
     __gm__ uint8_t* source_weights = nullptr;
     __gm__ uint8_t* input_scales = nullptr;
+    __gm__ uint8_t* ubx_row_meta = nullptr;
+    __gm__ uint8_t* ubx_source_plan = nullptr;
+    __gm__ uint8_t* ubx_pair_plan = nullptr;
     profile::DeviceProfile* profile = nullptr;
     comm::CountRetirement retirement;
     uint32_t rank_idx = 0U, num_tokens = 0U;
@@ -2265,6 +2268,9 @@ struct DispatchArgs {
     __gm__ uint8_t* rdma_remote_base;
     __gm__ uint8_t* rdma_stage_base;
     __gm__ uint8_t* profile_out;
+    __gm__ uint8_t* ubx_row_meta_out;
+    __gm__ uint8_t* ubx_source_plan_out;
+    __gm__ uint8_t* ubx_pair_plan_out;
     int32_t rank_idx;
     int32_t num_tokens;
     int32_t physical_ranks_per_host;
@@ -2273,12 +2279,12 @@ struct DispatchArgs {
     int64_t peer_mem_bytes;
     int64_t ffts_val;
 };
-EP_STATIC_ASSERT(sizeof(DispatchArgs) == 176U, "SuperKernel argument view must match the global ABI");
-EP_STATIC_ASSERT(offsetof(DispatchArgs, rank_idx) == 136U, "rank slot offset");
-EP_STATIC_ASSERT(offsetof(DispatchArgs, num_tokens) == 140U, "token count slot offset");
-EP_STATIC_ASSERT(offsetof(DispatchArgs, physical_ranks_per_host) == 144U, "ranks-per-host slot offset");
-EP_STATIC_ASSERT(offsetof(DispatchArgs, peer_mem_bytes) == 160U, "peer memory slot offset");
-EP_STATIC_ASSERT(offsetof(DispatchArgs, ffts_val) == 168U, "ffts slot offset");
+EP_STATIC_ASSERT(sizeof(DispatchArgs) == 200U, "SuperKernel argument view must match the global ABI");
+EP_STATIC_ASSERT(offsetof(DispatchArgs, rank_idx) == 160U, "rank slot offset");
+EP_STATIC_ASSERT(offsetof(DispatchArgs, num_tokens) == 164U, "token count slot offset");
+EP_STATIC_ASSERT(offsetof(DispatchArgs, physical_ranks_per_host) == 168U, "ranks-per-host slot offset");
+EP_STATIC_ASSERT(offsetof(DispatchArgs, peer_mem_bytes) == 184U, "peer memory slot offset");
+EP_STATIC_ASSERT(offsetof(DispatchArgs, ffts_val) == 192U, "ffts slot offset");
 
 // The static UB maps (DispatchUBLayout / DispatchUBLayoutWithBuffer) are
 // defined next to the phase classes above; dispatch_body only instantiates them.
@@ -2286,7 +2292,7 @@ EP_STATIC_ASSERT(offsetof(DispatchArgs, ffts_val) == 168U, "ffts slot offset");
 template <uint32_t kNumRanks, uint32_t kNumMaxTokensPerRank, uint32_t kNumHiddenBytes, uint32_t kNumTopk,
           uint32_t kNumExperts, uint32_t kNumVecCores, uint32_t kNumUbBytes,
           uint32_t kNumRanksPerGroup,
-          bool kPrequantized, bool kDedup, bool kRdma>
+          bool kPrequantized, bool kDedup, bool kRdma, bool kEmitCombineMeta = false>
 __aicore__ inline void dispatch_body(
     __gm__ uint8_t* x, __gm__ uint8_t* expert_ids, __gm__ uint8_t* expert_scales,
     __gm__ uint8_t* expand_x_out, __gm__ uint8_t* dynamic_scales_out, __gm__ uint8_t* expert_token_nums_out,
@@ -2294,6 +2300,7 @@ __aicore__ inline void dispatch_body(
     __gm__ uint8_t* relay_read_index_out, __gm__ uint8_t* source_mask_out, __gm__ uint8_t* source_weights_out,
     __gm__ uint8_t* input_scales, __gm__ uint8_t* peer_ptrs, __gm__ uint8_t* rdma_remote_base, __gm__ uint8_t* rdma_stage_base,
     __gm__ uint8_t* profile_out,
+    __gm__ uint8_t* ubx_row_meta_out, __gm__ uint8_t* ubx_source_plan_out, __gm__ uint8_t* ubx_pair_plan_out,
     const int32_t rank_idx, const int32_t num_tokens, const int32_t physical_ranks_per_host,
     const int32_t backend, const int32_t stage_block_num, const int64_t peer_mem_bytes,
     const int64_t ffts_val, CoreContext core)
@@ -2361,6 +2368,9 @@ __aicore__ inline void dispatch_body(
     context.source_mask = source_mask_out;
     context.source_weights = source_weights_out;
     context.input_scales = input_scales;
+    context.ubx_row_meta = ubx_row_meta_out;
+    context.ubx_source_plan = ubx_source_plan_out;
+    context.ubx_pair_plan = ubx_pair_plan_out;
     context.profile = &profile_state;
     context.rank_idx = uint32_t(rank_idx);
     context.num_tokens = uint32_t(num_tokens);
@@ -2369,7 +2379,7 @@ __aicore__ inline void dispatch_body(
 
     if constexpr (kRdma) {
         if constexpr (kNumRanks == 16U)
-            ubx_dispatch_ep16::Run<ub_layout_t>(context, ub);
+            ubx_dispatch_ep16::Run<ub_layout_t, kEmitCombineMeta>(context, ub);
         else
             ubx_dispatch::Run<ub_layout_t>(context, ub);
         profile_state.Finish(uint32_t(rank_idx), kNumRanks, uint32_t(num_tokens));
@@ -2430,7 +2440,7 @@ __aicore__ inline void dispatch_body(
 template <uint32_t kNumRanks, uint32_t kNumMaxTokensPerRank, uint32_t kNumHiddenBytes, uint32_t kNumTopk,
           uint32_t kNumExperts, uint32_t kNumVecCores, uint32_t kNumUbBytes,
           uint32_t kNumRanksPerGroup,
-          bool kPrequantized, bool kDedup, bool kRdma>
+          bool kPrequantized, bool kDedup, bool kRdma, bool kEmitCombineMeta = false>
 __global__ __aicore__ void dispatch_impl(
     __gm__ uint8_t* x, __gm__ uint8_t* expert_ids, __gm__ uint8_t* expert_scales,
     __gm__ uint8_t* expand_x_out, __gm__ uint8_t* dynamic_scales_out, __gm__ uint8_t* expert_token_nums_out,
@@ -2438,16 +2448,18 @@ __global__ __aicore__ void dispatch_impl(
     __gm__ uint8_t* relay_read_index_out, __gm__ uint8_t* source_mask_out, __gm__ uint8_t* source_weights_out,
     __gm__ uint8_t* input_scales, __gm__ uint8_t* peer_ptrs, __gm__ uint8_t* rdma_remote_base, __gm__ uint8_t* rdma_stage_base,
     __gm__ uint8_t* profile_out,
+    __gm__ uint8_t* ubx_row_meta_out, __gm__ uint8_t* ubx_source_plan_out, __gm__ uint8_t* ubx_pair_plan_out,
     const int32_t rank_idx, const int32_t num_tokens, const int32_t physical_ranks_per_host,
     const int32_t backend, const int32_t stage_block_num, const int64_t peer_mem_bytes,
     const int64_t ffts_val)
 {
     EP_STATIC_ASSERT(kNumVecCores > 0 && kNumMaxTokensPerRank > 0 && kNumHiddenBytes > 0);
     dispatch_body<kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts, kNumVecCores,
-                  kNumUbBytes, kNumRanksPerGroup, kPrequantized, kDedup, kRdma>(
+                  kNumUbBytes, kNumRanksPerGroup, kPrequantized, kDedup, kRdma, kEmitCombineMeta>(
         x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out, expert_token_nums_out, send_counts_out,
         token_type_out, destination_index_out, relay_read_index_out, source_mask_out, source_weights_out,
-        input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out, rank_idx,
+        input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out,
+        ubx_row_meta_out, ubx_source_plan_out, ubx_pair_plan_out, rank_idx,
         num_tokens, physical_ranks_per_host, backend, stage_block_num, peer_mem_bytes, ffts_val,
         OrdinaryCoreContext());
 }
@@ -2457,17 +2469,18 @@ __global__ __aicore__ void dispatch_impl(
 template <uint32_t kNumRanks, uint32_t kNumMaxTokensPerRank, uint32_t kNumHiddenBytes, uint32_t kNumTopk,
           uint32_t kNumExperts, uint32_t kNumVecCores, uint32_t kNumUbBytes,
           uint32_t kNumRanksPerGroup,
-          bool kPrequantized, bool kDedup, bool kRdma, uint32_t kSkSlot>
+          bool kPrequantized, bool kDedup, bool kRdma, bool kEmitCombineMeta, uint32_t kSkSlot>
 __aicore__ inline void dispatch_impl_sk(const DispatchArgs* args, sk::SkSystemArgs* system_args)
 {
     system_args->SkInit();
     const CoreContext core{uint32_t(system_args->SkGetBlockIdx()), uint32_t(system_args->SkGetNumBlocks())};
     dispatch_body<kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts, kNumVecCores,
-                  kNumUbBytes, kNumRanksPerGroup, kPrequantized, kDedup, kRdma>(
+                  kNumUbBytes, kNumRanksPerGroup, kPrequantized, kDedup, kRdma, kEmitCombineMeta>(
         args->x, args->expert_ids, args->expert_scales, args->expand_x_out, args->dynamic_scales_out,
         args->expert_token_nums_out, args->send_counts_out, args->token_type_out, args->destination_index_out,
         args->relay_read_index_out, args->source_mask_out, args->source_weights_out, args->input_scales,
         args->peer_ptrs, args->rdma_remote_base, args->rdma_stage_base, args->profile_out,
+        args->ubx_row_meta_out, args->ubx_source_plan_out, args->ubx_pair_plan_out,
         args->rank_idx, args->num_tokens, args->physical_ranks_per_host, args->backend, args->stage_block_num,
         args->peer_mem_bytes, args->ffts_val, core);
 }

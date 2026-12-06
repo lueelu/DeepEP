@@ -4,12 +4,15 @@
 #include <deep_ep/impls/ep/ubx_ep16/zero_receiver_plan.h>
 namespace deep_ep::ubx_dispatch_ep16 {
 constexpr uint32_t kZeroReceiverUbBytes=u::ZeroReceiverUbLayout::bytes;
+template<bool kEmitCombineMeta=false>
 struct ZeroReceiverPayloadIo {
     ReceiverDeviceIo& io;
     AscendC::LocalTensor<uint8_t> w;
     u::VectorEpoch& epoch;
     uint64_t recv;
+    uint32_t localRank=0U,bs=0U,beginRow=0U;
     uint32_t pendingOffset=u::ZeroReceiverUbLayout::pending,nextOffset=u::ZeroReceiverUbLayout::nextPending;
+    uint32_t slotTask[u::kReceiverSlots]={};
     using L=u::ZeroReceiverUbLayout;
     __aicore__ inline void InitPending(uint32_t tasks) {
         const auto p=w[pendingOffset].ReinterpretCast<uint32_t>();
@@ -35,12 +38,38 @@ struct ZeroReceiverPayloadIo {
         io.VectorToScalar();return w[L::flagMask].ReinterpretCast<uint64_t>().GetValue(0U);
     }
     __aicore__ inline void Acquire(uint32_t slot) {io.Acquire(slot);}
-    __aicore__ inline void LoadTask(uint32_t taskSlot,uint32_t slot) {io.Load(Address(taskSlot),slot*4096U,slot);}
+    __aicore__ inline void LoadTask(uint32_t taskSlot,uint32_t slot) {
+        slotTask[slot]=taskSlot;
+        io.Load(Address(taskSlot),slot*4096U,slot);
+    }
     __aicore__ inline void WaitLoad(uint32_t slot) {io.WaitLoad(slot);}
-    __aicore__ inline void OutputRow(uint32_t slot,uint32_t row) {io.OutputDense(0U,slot*4096U,1U,&row);}
+    __aicore__ inline void OutputRow(uint32_t slot,uint32_t row) {
+        if constexpr (kEmitCombineMeta) {
+            // Establish MTE2->Scalar visibility on the stripped 3840 B UB payload before reading trailer/weights.
+            u::Sync<AscendC::HardEvent::MTE2_S>();
+            u::zero::IdentityTrailer trailer{};
+            uint32_t weights[u::zero::kTopKEp16];
+            auto* trailerDst=reinterpret_cast<uint32_t*>(&trailer);
+            const auto trailerSrc=w[slot*4096U+u::zero::kIdentityTrailerUbOffset].ReinterpretCast<uint32_t>();
+            const auto weightSrc=w[slot*4096U+u::zero::kWeightsUbOffset].ReinterpretCast<uint32_t>();
+            for(uint32_t i=0U;i<8U;++i) {
+                trailerDst[i]=trailerSrc.GetValue(i);
+                weights[i]=weightSrc.GetValue(i);
+            }
+            u::zero::RowMeta meta{};
+            const bool ok=u::zero::DecodeRowMeta(localRank,bs,slotTask[slot],trailer,weights,meta);
+            EP_DEVICE_ASSERT(ok);
+            // Store into a unique per-task UB slot (no slot reuse, no MTE3_S race); flushed once at end.
+            const uint32_t localIdx=row-beginRow;
+            const auto metaDst=w[L::rowMeta+localIdx*32U].ReinterpretCast<uint32_t>();
+            const auto* metaSrc=reinterpret_cast<const uint32_t*>(&meta);
+            for(uint32_t i=0U;i<8U;++i) metaDst.SetValue(i,metaSrc[i]);
+        }
+        io.OutputDense(0U,slot*4096U,1U,&row);
+    }
     __aicore__ inline void Record(uint32_t slot) {io.Record(slot);}
 };
-template<class Trace>
+template<bool kEmitCombineMeta=false,class Trace>
 __aicore__ inline void RunZeroReceiver(DispatchContext& ctx,uint32_t core,const u::ZeroBankLayout& mem,
     const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,Trace trace) {
     using L=u::ZeroReceiverUbLayout;
@@ -60,6 +89,11 @@ __aicore__ inline void RunZeroReceiver(DispatchContext& ctx,uint32_t core,const 
         }
         WriteGm(uint64_t(ctx.send_counts),w[L::prefix],1536U);
         WriteGm(uint64_t(ctx.expert_token_nums),w[L::totals],192U);
+        if constexpr (kEmitCombineMeta) {
+            const uint32_t paired=ctx.view.rank^u::kRelayPairedRankBit;
+            WriteGm(uint64_t(ctx.ubx_pair_plan),
+                w[paired*512U+u::zero::kCountFramePairMaskOffset],mem.bs);
+        }
     }
     const u::ZeroReceiverRange range(total,core-24U);
     EP_DEVICE_ASSERT(range.tasks<=L::maxTasks);
@@ -67,9 +101,17 @@ __aicore__ inline void RunZeroReceiver(DispatchContext& ctx,uint32_t core,const 
     u::Sync<AscendC::HardEvent::V_S>();
     epoch.ReleaseInput();
     ReceiverDeviceIo io{w,GetTPipePtr(),&ctx,&mem};io.Init();io.BeginTokens();
-    ZeroReceiverPayloadIo payload{io,w,epoch,uint64_t(ctx.view.local_ptr())+mem.recv};
+    ZeroReceiverPayloadIo<kEmitCombineMeta> payload{
+        io,w,epoch,uint64_t(ctx.view.local_ptr())+mem.recv,ctx.view.rank,mem.bs,range.begin};
     trace.Mark(u::profile::PlanEnd,range.tasks,range.tasks);
     u::CopyZeroReceiverPayloads(payload,range.begin,range.tasks);
+    if constexpr (kEmitCombineMeta) {
+        if(range.tasks>0U) {
+            u::Sync<AscendC::HardEvent::S_MTE3>();
+            CopyOutGm(uint64_t(ctx.ubx_row_meta)+uint64_t(range.begin)*32U,
+                w[L::rowMeta],range.tasks*32U);
+        }
+    }
     io.Finish();
 }
 }

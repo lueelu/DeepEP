@@ -3,6 +3,7 @@
 #include <deep_ep/layout/ep/ubx_dispatch.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/receiver_plan.h>
 #include <deep_ep/impls/ep/ubx_ep16/route_sync.h>
+#include <deep_ep/impls/ep/ubx_ep16/zero_combine_meta.h>
 namespace deep_ep::ubx_ep16 {
 constexpr uint32_t kSenderBegin=0U, kSenderCount=24U, kSenderEnd=24U;
 constexpr uint32_t kUpperReceiverBegin=40U, kCores=56U;
@@ -72,6 +73,15 @@ __aicore__ constexpr uint32_t Descriptor(uint32_t bs,uint32_t target,uint32_t ex
 struct RelayHeader {uint32_t count,targets[8];};
 static_assert(sizeof(RelayHeader)==36U,"zero relay header wire bytes");
 constexpr uint32_t kHeaderPhysical=3968U;
+static_assert(kHeaderPhysical+sizeof(RelayHeader)<=kIdentityTrailerPhysical,"relay header and identity trailer disjoint");
+static_assert(kIdentityTrailerPhysical%32U==0U && kIdentityTrailerPhysical+kIdentityTrailerBytes==kFlagOffset,
+    "identity trailer sits cleanly before fragment 7 epoch flag");
+static_assert((kWeightOffset/kLocalFragmentPayloadBytes)*kLocalFragmentBytes+
+    (kWeightOffset%kLocalFragmentPayloadBytes)==3936U && kWeightsUbOffset==kWeightOffset,"router weights UB offset");
+static_assert((kIdentityTrailerPhysical/kLocalFragmentBytes)*kLocalFragmentPayloadBytes+
+    (kIdentityTrailerPhysical%kLocalFragmentBytes)==kIdentityTrailerUbOffset,"identity trailer stripped UB offset");
+static_assert(kCountFramePairMaskOffset>=112U && kCountFramePairMaskOffset+kCountFramePairMaskBytes<=480U,
+    "count frame pair mask bounds");
 }
 static_assert(ZeroBankLayout(128U,1U).end<2U*ubx::kWindowBytes,"S2b zero bank bounds");
 

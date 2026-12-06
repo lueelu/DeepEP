@@ -90,7 +90,7 @@ __aicore__ inline bool ValidZeroRelayTarget(uint32_t descriptor,uint32_t bs,uint
     return slot<24U*16U*bs && (slot/bs)%16U==source && u::zero::TwoHop(source,dest);
 }
 template<class Header>
-__aicore__ inline bool ValidateZeroRelayHeader(const Header& h,uint32_t bs,uint32_t source) {
+__aicore__ inline bool ValidateZeroRelayHeader(const Header& h,uint32_t bs,uint32_t source,bool hasIdentityTrailer=false) {
     const uint32_t count=h.GetValue(0);
     if(!count || count>8U) return false;
     for(uint32_t k=0U;k<count;++k) {
@@ -99,11 +99,12 @@ __aicore__ inline bool ValidateZeroRelayHeader(const Header& h,uint32_t bs,uint3
         for(uint32_t earlier=0U;earlier<k;++earlier)
             if(h.GetValue(1U+earlier)==descriptor) return false;
     }
-    for(uint32_t i=1U+count;i<24U;++i) if(h.GetValue(i)) return false;
+    const uint32_t zeroEnd=hasIdentityTrailer?u::zero::kRelayHeaderZeroEndWords:24U;
+    for(uint32_t i=1U+count;i<zeroEnd;++i) if(h.GetValue(i)) return false;
     return true;
 }
 
-template<class Trace>
+template<bool kEmitCombineMeta=false,class Trace>
 __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32_t core,
     const u::ZeroBankLayout& mem,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,Trace& trace) {
     EP_DEVICE_ASSERT((args.bs==32U || args.bs==64U || args.bs==128U) && core<24U);
@@ -143,10 +144,22 @@ __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32
             const auto tail=w[offset+u::zero::kHeaderPhysical].ReinterpretCast<uint32_t>();
             for(uint32_t word=0U;word<9U;++word) tail.SetValue(word,header[word]);
         }
+        if constexpr (kEmitCombineMeta) {
+            u::zero::IdentityTrailer trailer{};
+            u::zero::PackIdentityTrailer(routes,args.rank,token,trailer);
+            const auto trailerWords=w[offset+u::zero::kIdentityTrailerPhysical].ReinterpretCast<uint32_t>();
+            const auto* srcWords=reinterpret_cast<const uint32_t*>(&trailer);
+            for(uint32_t word=0U;word<8U;++word) trailerWords.SetValue(word,srcWords[word]);
+        }
         io.TokenInitReady(slot);
         u::ReadLocalToken(io,args,token,offset);
         io.TokenLoaded(slot);io.WaitLoad(slot);
-        if(header[0]) u::Sync<AscendC::HardEvent::S_MTE3>();
+        if constexpr (kEmitCombineMeta) {
+            // IdentityTrailer is written by Scalar for every emitted token, including direct-only tokens.
+            u::Sync<AscendC::HardEvent::S_MTE3>();
+        } else if(header[0]) {
+            u::Sync<AscendC::HardEvent::S_MTE3>();
+        }
         for(uint32_t k=0U;k<directCount;++k) {
             const uint32_t descriptor=direct[k];
             CopyOutGm(bases[descriptor&15U]+mem.recv+uint64_t(descriptor>>4U)*u::kLocalSlotBytes,
@@ -187,7 +200,7 @@ __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32
         u::Sync<AscendC::HardEvent::MTE2_S>();
         const auto header=w[offset+u::zero::kHeaderPhysical].ReinterpretCast<uint32_t>();
 #if defined(DEEPEP_EP16_ZERO_DEBUG_VALIDATE) && DEEPEP_EP16_ZERO_DEBUG_VALIDATE
-        EP_DEVICE_ASSERT(ValidateZeroRelayHeader(header,args.bs,paired));
+        EP_DEVICE_ASSERT(ValidateZeroRelayHeader(header,args.bs,paired,kEmitCombineMeta));
 #endif
         const uint32_t relay=header.GetValue(0);
         EP_DEVICE_ASSERT(relay>0U && relay<=8U);

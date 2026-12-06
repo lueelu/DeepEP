@@ -76,6 +76,41 @@ __aicore__ inline void ProduceZeroCounts(DispatchContext& ctx,uint32_t core,
     CopyOutGm(address,frame,512U);
     u::Sync<AscendC::HardEvent::MTE3_S>();
 }
+__aicore__ inline void ProduceZeroCountsWithCombineMeta(DispatchContext& ctx,uint32_t core,
+    const u::ZeroBankLayout& mem,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch) {
+    const uint32_t rank=ctx.view.rank,target=core-24U,paired=rank^2U;
+    constexpr uint32_t frameOffset=4096U;
+    constexpr uint32_t sourcePlanOffset=4608U;
+    const auto frame=w[frameOffset];
+    ReadGm(uint64_t(ctx.expert_ids),w,mem.bs*32U);
+    u::Sync<AscendC::HardEvent::S_V>();
+    AscendC::Duplicate(frame.ReinterpretCast<uint32_t>(),uint32_t(0),128U);
+    AscendC::PipeBarrier<PIPE_V>();
+    CountZeroDestination(w,mem.bs,target,frame);
+    if(target==paired) u::BuildZeroBitmap(w,mem.bs,rank,frame[96U]);
+    epoch.Copy(frame[480U].ReinterpretCast<uint32_t>(),8U);
+    if(target==paired) {
+        // Drain Vector zero-fill on frame[128..256) before Scalar writes pair_mask.
+        u::Sync<AscendC::HardEvent::V_S>();
+        const auto routes=w.ReinterpretCast<uint32_t>();
+        auto sourcePlan=w[sourcePlanOffset].ReinterpretCast<uint32_t>();
+        auto pairMask=frame[u::zero::kCountFramePairMaskOffset];
+        u::zero::BuildCombinePlans(routes,mem.bs,rank,sourcePlan,pairMask);
+    }
+    // Publish Vector histogram, bitmap, pair_mask, source_plan, and epoch flags before MTE3 writes.
+    u::Sync<AscendC::HardEvent::S_MTE3>();
+    u::Sync<AscendC::HardEvent::V_MTE3>();
+    const bool cross=u::zero::TwoHop(rank,target);
+    const uint64_t address=cross?uint64_t(ctx.view.peer_ptr(paired))+mem.countRelay+
+        u::zero::RelayIndex(rank,target)*512U:
+        uint64_t(ctx.view.peer_ptr(target))+mem.countRecv+rank*512U;
+    // Issue remote count frame first to keep the peer critical path unaffected by local plan write.
+    CopyOutGm(address,frame,512U);
+    if(target==paired) {
+        CopyOutGm(uint64_t(ctx.ubx_source_plan),w[sourcePlanOffset],mem.bs*4U);
+    }
+    u::Sync<AscendC::HardEvent::MTE3_S>();
+}
 __aicore__ inline void RelayZeroCounts(DispatchContext& ctx,uint32_t core,
     const u::ZeroBankLayout& mem,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch) {
     const uint32_t index=core-40U,paired=ctx.view.rank^2U;

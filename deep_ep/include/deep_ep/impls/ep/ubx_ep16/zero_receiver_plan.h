@@ -4,14 +4,16 @@ namespace deep_ep::ubx_ep16 {
 struct ZeroReceiverUbLayout {
     static constexpr uint32_t prefix=32768U,taskSlots=34304U,pending=36352U,nextPending=38400U;
     static constexpr uint32_t flags=40448U,mask=42496U,flagWords=42560U,flagMask=42816U;
-    static constexpr uint32_t control=43520U,totals=44544U,bytes=65536U,maxTasks=512U;
+    static constexpr uint32_t control=43520U,totals=44544U,rowMeta=45056U,bytes=65536U,maxTasks=512U;
 };
 static_assert(ZeroReceiverUbLayout::prefix+384U*4U==ZeroReceiverUbLayout::taskSlots);
 static_assert(ZeroReceiverUbLayout::taskSlots+512U*4U==ZeroReceiverUbLayout::pending);
 static_assert(ZeroReceiverUbLayout::pending+512U*4U==ZeroReceiverUbLayout::nextPending);
 static_assert(ZeroReceiverUbLayout::nextPending+512U*4U==ZeroReceiverUbLayout::flags);
 static_assert(ZeroReceiverUbLayout::flags+8U*256U==ZeroReceiverUbLayout::mask);
-static_assert(ZeroReceiverUbLayout::totals+24U*8U<=ZeroReceiverUbLayout::bytes);
+static_assert(ZeroReceiverUbLayout::totals+24U*8U<=ZeroReceiverUbLayout::rowMeta);
+static_assert(ZeroReceiverUbLayout::rowMeta%32U==0U);
+static_assert(ZeroReceiverUbLayout::rowMeta+ZeroReceiverUbLayout::maxTasks*32U<=ZeroReceiverUbLayout::bytes);
 namespace zero_receiver {
 template<uint16_t Step> struct InclusiveScan64 {
 __simd_callee__ inline static void Run(AscendC::MicroAPI::RegTensor<uint32_t>& value,

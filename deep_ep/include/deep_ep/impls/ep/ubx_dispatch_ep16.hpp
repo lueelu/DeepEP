@@ -4,11 +4,14 @@
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_zero_send.hpp>
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_zero_recv.hpp>
 namespace deep_ep::ubx_dispatch_ep16 {
-template<class Layout>
+template<class Layout,bool kEmitCombineMeta=false>
 __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
     EP_DEVICE_ASSERT(ctx.view.num_ranks==16U && ctx.view.ranks_per_host==16U);
     EP_DEVICE_ASSERT(ubx::Supported(ctx.view.num_ranks,ctx.core.count,ctx.num_tokens,
         Layout::kNumHiddenElems,Layout::kNumTopk,Layout::kNumExperts,Layout::kPrequantizedMode));
+    if constexpr (kEmitCombineMeta) {
+        EP_DEVICE_ASSERT(ctx.ubx_row_meta!=nullptr && ctx.ubx_source_plan!=nullptr && ctx.ubx_pair_plan!=nullptr);
+    }
     static_assert(kZeroReceiverUbBytes+u::kVectorEpochBytes<=Layout::kNumUbBytes,
         "S2b receiver UB capacity");
     static_assert(kZeroSenderUbBytes+u::kVectorEpochBytes<=Layout::kNumUbBytes,
@@ -32,11 +35,13 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
     if(u::IsSender(core)) {
         const u::LocalSenderLaunchArgs args{uint64_t(ctx.expert_ids),uint64_t(ctx.x),
             uint64_t(ctx.input_scales),uint64_t(ctx.expert_scales),uint64_t(ctx.view.peer_words),rank,mem.bs};
-        RunZeroSender(args,core,mem,w,epoch,trace);
+        RunZeroSender<kEmitCombineMeta>(args,core,mem,w,epoch,trace);
     } else {
-        if(core<40U) ProduceZeroCounts(ctx,core,mem,w,epoch);
-        else if(core<46U) RelayZeroCounts(ctx,core,mem,w,epoch);
-        RunZeroReceiver(ctx,core,mem,w,epoch,trace);
+        if(core<40U) {
+            if constexpr (kEmitCombineMeta) ProduceZeroCountsWithCombineMeta(ctx,core,mem,w,epoch);
+            else ProduceZeroCounts(ctx,core,mem,w,epoch);
+        } else if(core<46U) RelayZeroCounts(ctx,core,mem,w,epoch);
+        RunZeroReceiver<kEmitCombineMeta>(ctx,core,mem,w,epoch,trace);
     }
     // DeepEP launches are stream ordered; all local IO is drained before epoch reuse.
     // Per-core epochs preserve the existing EP32 launch contract (no RDMA barrier).
