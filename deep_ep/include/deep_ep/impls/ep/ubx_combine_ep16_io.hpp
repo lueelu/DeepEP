@@ -137,7 +137,7 @@ __aicore__ inline bool ProbePartialFp32PacketReady(
 }
 
 // All pending raw slots plus the optional partial share one acquire sweep.
-// Each raw owns 128 sample words; the partial owns the final 256 words.
+// Compact only pending slots: 128 words per raw/BF16 partial, 256 per FP32 partial.
 __aicore__ inline uint32_t ProbeTokenPacketsReady(
     uint64_t rawBase, uint32_t rawMask, uint64_t partialAddress, uint32_t partialFragments,
     const AscendC::LocalTensor<uint8_t>& sample,
@@ -152,32 +152,38 @@ __aicore__ inline uint32_t ProbeTokenPacketsReady(
                 : ProbePartialFp32PacketReady(partialAddress, sample, masks, epoch))) ready |= 1U << kTopK;
         return ready;
     }
-    AscendC::Duplicate(sample.ReinterpretCast<uint32_t>(), uint32_t(0), kBatchFlagWords);
+    uint32_t ordinal[kTopK], rawCount = 0U;
+    for (uint32_t k = 0U; k < kTopK; ++k)
+        if (rawMask & (1U << k)) ordinal[k] = rawCount++;
+    const uint32_t partialWords = partialAddress ? (partialFragments == kRawFragments ? kRawFlagPaddedWords : kPartialFp32FlagPaddedWords) : 0U;
+    const uint32_t probeWords = rawCount * kRawFlagPaddedWords + partialWords;
+    if (probeWords == 0U) return 0U;
+    AscendC::Duplicate(sample.ReinterpretCast<uint32_t>(), uint32_t(0), probeWords);
     u16::Sync<AscendC::HardEvent::V_MTE2>();
     for (uint32_t k = 0U; k < kTopK; ++k) {
         if (!(rawMask & (1U << k))) continue;
         AscendC::GlobalTensor<uint8_t> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(rawBase + uint64_t(k) * kRawWireBytes + kFragmentPayloadBytes), kRawWireBytes - kFragmentPayloadBytes);
-        AscendC::DataCopyPad(sample[k * kRawFlagPaddedWords * 4U], gm,
+        AscendC::DataCopyPad(sample[ordinal[k] * kRawFlagPaddedWords * 4U], gm,
             AscendC::DataCopyExtParams{uint16_t(kRawFragments), kFlagBytes, kFragmentPayloadBytes, 0U, 0U},
             AscendC::DataCopyPadExtParams<uint8_t>{false, 0U, 0U, 0U});
     }
     if (partialAddress) {
         AscendC::GlobalTensor<uint8_t> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(partialAddress + kFragmentPayloadBytes), partialFragments * kFragmentBytes - kFragmentPayloadBytes);
-        AscendC::DataCopyPad(sample[kTopK * kRawFlagPaddedWords * 4U], gm,
+        AscendC::DataCopyPad(sample[rawCount * kRawFlagPaddedWords * 4U], gm,
             AscendC::DataCopyExtParams{uint16_t(partialFragments), kFlagBytes, kFragmentPayloadBytes, 0U, 0U},
             AscendC::DataCopyPadExtParams<uint8_t>{false, 0U, 0U, 0U});
     }
     u16::Sync<AscendC::HardEvent::MTE2_V>();
-    epoch.Match(masks, sample.ReinterpretCast<uint32_t>(), kBatchFlagWords);
+    epoch.Match(masks, sample.ReinterpretCast<uint32_t>(), probeWords);
     AscendC::PipeBarrier<PIPE_V>();
     u16::Sync<AscendC::HardEvent::V_S>();
     const auto words = masks.ReinterpretCast<uint64_t>();
     uint32_t ready = 0U;
     for (uint32_t k = 0U; k < kTopK; ++k)
-        if ((rawMask & (1U << k)) && RawFlagMaskAllReady(words.GetValue(k * 2U), words.GetValue(k * 2U + 1U))) ready |= 1U << k;
-    constexpr uint32_t p = kTopK * 2U;
+        if ((rawMask & (1U << k)) && RawFlagMaskAllReady(words.GetValue(ordinal[k] * 2U), words.GetValue(ordinal[k] * 2U + 1U))) ready |= 1U << k;
+    const uint32_t p = rawCount * 2U;
     if (partialAddress && (partialFragments == kRawFragments
             ? RawFlagMaskAllReady(words.GetValue(p), words.GetValue(p + 1U))
             : PartialFp32FlagMaskAllReady(words.GetValue(p), words.GetValue(p + 1U), words.GetValue(p + 2U), words.GetValue(p + 3U)))) ready |= 1U << kTopK;
