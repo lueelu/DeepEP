@@ -2,6 +2,7 @@
 #pragma once
 #include <kernel_operator.h>
 #include <deep_ep/layout/ep/ubx_combine_ep16.hpp>
+#include <deep_ep/impls/ep/ubx_combine_ep16_pack.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/sync.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/vector_epoch.h>
 
@@ -61,16 +62,16 @@ __aicore__ inline float BitsToFloat(uint32_t bits) {
 
 __aicore__ inline void WriteWireHeader(const AscendC::LocalTensor<uint8_t>& dst, const WireHeader& h) {
     const auto words = dst.ReinterpretCast<uint32_t>();
-    const auto* src = reinterpret_cast<const uint32_t*>(&h);
-    for (uint32_t i = 0U; i < 8U; ++i) words.SetValue(i, src[i]);
+    words.SetValue(0U, h.version); words.SetValue(1U, h.source);
+    words.SetValue(2U, h.token); words.SetValue(3U, h.covered_mask);
+    words.SetValue(4U, h.kind); words.SetValue(5U, h.weight_bits);
+    words.SetValue(6U, h.reserved0); words.SetValue(7U, h.reserved1);
 }
 
 __aicore__ inline WireHeader ReadWireHeader(const AscendC::LocalTensor<uint8_t>& src) {
-    WireHeader h{};
     const auto words = src.ReinterpretCast<uint32_t>();
-    auto* dst = reinterpret_cast<uint32_t*>(&h);
-    for (uint32_t i = 0U; i < 8U; ++i) dst[i] = words.GetValue(i);
-    return h;
+    return {words.GetValue(0U), words.GetValue(1U), words.GetValue(2U), words.GetValue(3U),
+            words.GetValue(4U), words.GetValue(5U), words.GetValue(6U), words.GetValue(7U)};
 }
 
 // Pre-fill all 15 fragment epoch flags in a 7680 B raw wire staging slot.
@@ -135,6 +136,54 @@ __aicore__ inline bool ProbePartialFp32PacketReady(
         maskWords.GetValue(0U), maskWords.GetValue(1U), maskWords.GetValue(2U), maskWords.GetValue(3U));
 }
 
+// All pending raw slots plus the optional partial share one acquire sweep.
+// Each raw owns 128 sample words; the partial owns the final 256 words.
+__aicore__ inline uint32_t ProbeTokenPacketsReady(
+    uint64_t rawBase, uint32_t rawMask, uint64_t partialAddress, uint32_t partialFragments,
+    const AscendC::LocalTensor<uint8_t>& sample,
+    const AscendC::LocalTensor<uint8_t>& masks, u16::VectorEpoch& epoch) {
+    if constexpr (!kBatchProbe) {
+        uint32_t ready = 0U;
+        for (uint32_t k = 0U; k < kTopK; ++k)
+            if ((rawMask & (1U << k)) && ProbeRawPacketReady(rawBase + uint64_t(k) * kRawWireBytes, sample, masks, epoch))
+                ready |= 1U << k;
+        if (partialAddress && (partialFragments == kRawFragments
+                ? ProbeRawPacketReady(partialAddress, sample, masks, epoch)
+                : ProbePartialFp32PacketReady(partialAddress, sample, masks, epoch))) ready |= 1U << kTopK;
+        return ready;
+    }
+    AscendC::Duplicate(sample.ReinterpretCast<uint32_t>(), uint32_t(0), kBatchFlagWords);
+    u16::Sync<AscendC::HardEvent::V_MTE2>();
+    for (uint32_t k = 0U; k < kTopK; ++k) {
+        if (!(rawMask & (1U << k))) continue;
+        AscendC::GlobalTensor<uint8_t> gm;
+        gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(rawBase + uint64_t(k) * kRawWireBytes + kFragmentPayloadBytes), kRawWireBytes - kFragmentPayloadBytes);
+        AscendC::DataCopyPad(sample[k * kRawFlagPaddedWords * 4U], gm,
+            AscendC::DataCopyExtParams{uint16_t(kRawFragments), kFlagBytes, kFragmentPayloadBytes, 0U, 0U},
+            AscendC::DataCopyPadExtParams<uint8_t>{false, 0U, 0U, 0U});
+    }
+    if (partialAddress) {
+        AscendC::GlobalTensor<uint8_t> gm;
+        gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(partialAddress + kFragmentPayloadBytes), partialFragments * kFragmentBytes - kFragmentPayloadBytes);
+        AscendC::DataCopyPad(sample[kTopK * kRawFlagPaddedWords * 4U], gm,
+            AscendC::DataCopyExtParams{uint16_t(partialFragments), kFlagBytes, kFragmentPayloadBytes, 0U, 0U},
+            AscendC::DataCopyPadExtParams<uint8_t>{false, 0U, 0U, 0U});
+    }
+    u16::Sync<AscendC::HardEvent::MTE2_V>();
+    epoch.Match(masks, sample.ReinterpretCast<uint32_t>(), kBatchFlagWords);
+    AscendC::PipeBarrier<PIPE_V>();
+    u16::Sync<AscendC::HardEvent::V_S>();
+    const auto words = masks.ReinterpretCast<uint64_t>();
+    uint32_t ready = 0U;
+    for (uint32_t k = 0U; k < kTopK; ++k)
+        if ((rawMask & (1U << k)) && RawFlagMaskAllReady(words.GetValue(k * 2U), words.GetValue(k * 2U + 1U))) ready |= 1U << k;
+    constexpr uint32_t p = kTopK * 2U;
+    if (partialAddress && (partialFragments == kRawFragments
+            ? RawFlagMaskAllReady(words.GetValue(p), words.GetValue(p + 1U))
+            : PartialFp32FlagMaskAllReady(words.GetValue(p), words.GetValue(p + 1U), words.GetValue(p + 2U), words.GetValue(p + 3U)))) ready |= 1U << kTopK;
+    return ready;
+}
+
 // Load 7200 B stripped raw payload into UB: [0, 7168) BF16 data, [7168, 7200) WireHeader.
 __aicore__ inline void LoadStrippedRawPayload(uint64_t wireAddr, const AscendC::LocalTensor<uint8_t>& dst) {
     AscendC::GlobalTensor<uint8_t> gm;
@@ -174,6 +223,10 @@ __aicore__ inline void LoadExpertRowIntoRawWireSlot(
 __aicore__ inline void PackAccFp32IntoPartialWireSlot(
     const AscendC::LocalTensor<float>& accFp32,
     const AscendC::LocalTensor<uint8_t>& wireSlot) {
+    if constexpr (kScatterPack) {
+        PackPartialData(accFp32.ReinterpretCast<uint8_t>(), wireSlot, kPartialFp32DataBytes);
+        return;
+    }
     const auto dst = wireSlot.ReinterpretCast<float>();
     constexpr uint32_t kFragFloats = kFragmentPayloadBytes / 4U;  // 120 floats
     constexpr uint32_t kStrideFloats = kFragmentBytes / 4U;       // 128 floats
@@ -218,8 +271,34 @@ __aicore__ inline void AccumulatePartialFp32(
     AscendC::PipeBarrier<PIPE_V>();
 }
 
-// Per-launch 16-rank completion barrier executed after ALL 56 cores finish local work and SyncAll.
-// Core 0 stamps epoch to every peer's bank.doneFlags[rank] and waits for all 16 ranks' completion.
+// Credit is monotonic and bank-specific. A peer may already have stamped a
+// newer generation, so equality would deadlock a slow rank with empty work.
+__aicore__ inline void AcquireBankCredit(
+    const CombineContext& ctx, const CombineBankLayout& mem, uint32_t generation,
+    const AscendC::LocalTensor<uint8_t>& sample,
+    const AscendC::LocalTensor<uint8_t>& masks) {
+    if (generation >= 3U && ctx.core == 0U) {
+        for (;;) {
+            u16::Sync<AscendC::HardEvent::V_MTE2>();
+            AscendC::GlobalTensor<uint8_t> gm;
+            gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(ctx.peer_bases[ctx.rank] + mem.doneFlags), kRanks * 512U);
+            AscendC::DataCopyPad(sample, gm,
+                AscendC::DataCopyExtParams{uint16_t(kRanks), kFlagBytes, 512U - kFlagBytes, 0U, 0U},
+                AscendC::DataCopyPadExtParams<uint8_t>{false, 0U, 0U, 0U});
+            u16::Sync<AscendC::HardEvent::MTE2_V>();
+            AscendC::Compares(masks, sample.ReinterpretCast<uint32_t>(), generation - 2U, AscendC::CMPMODE::GE, kRanks * kFlagWordsPerFragment);
+            AscendC::PipeBarrier<PIPE_V>();
+            u16::Sync<AscendC::HardEvent::V_S>();
+            const auto words = masks.ReinterpretCast<uint64_t>();
+            if (words.GetValue(0U) == UINT64_MAX && words.GetValue(1U) == UINT64_MAX) break;
+        }
+    }
+    // Even the first two generations follow the same all-core entry protocol.
+    AscendC::SyncAll<true>();
+}
+
+// All-core exit join, then either C1 parallel publication or the stage-one
+// Core0 publication/acquire barrier. Entry credit supplies C1 bank reuse safety.
 __aicore__ inline void RankCompletionBarrier(
     const CombineContext& ctx,
     const CombineBankLayout& mem,
@@ -228,6 +307,15 @@ __aicore__ inline void RankCompletionBarrier(
     u16::VectorEpoch& epoch) {
     // All 56 AIVs must reach SyncAll<true>() with all MTE2/MTE3/Vector operations drained.
     AscendC::SyncAll<true>();
+    if constexpr (kDeferredCredit) {
+        if (ctx.core < kRanks) {
+            u16::Sync<AscendC::HardEvent::V_MTE3>();
+            CopyOutGm(ctx.peer_bases[ctx.core] + mem.DoneFlagOffset(ctx.rank),
+                      epoch.Values().ReinterpretCast<uint8_t>(), kFlagBytes);
+            u16::Sync<AscendC::HardEvent::MTE3_S>();
+        }
+        return;
+    }
     if (ctx.core != 0U) return;
 
     const auto stamp = epoch.Values().ReinterpretCast<uint8_t>();

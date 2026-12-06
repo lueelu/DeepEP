@@ -490,12 +490,13 @@ void bind_low_latency(py::module_& module)
         void* ubx_pair_plan = get("ubx_pair_plan", {b}, "uint8");
         void* y_out = get("output", {b, h}, dtype.c_str());
         session.workspace();
+        const uint32_t optimization_mask = session.pin_combine_ep16_options(deep_ep::combine_ep16_optimization_mask());
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
         deep_ep::launch_combine_ep16(
             expert_out, send_counts, ubx_row_meta, ubx_source_plan, ubx_pair_plan, y_out, peer_ptrs,
             session.rank(), b, capacity_rows, int64_t(session.capacity()), shmemx_get_ffts_config(),
-            int(cores), int(deep_ep::jit_num_ubuf_bytes_per_vec_core()), combine_mode,
+            int(cores), int(deep_ep::jit_num_ubuf_bytes_per_vec_core()), combine_mode, optimization_mask,
             reinterpret_cast<void*>(stream_address));
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,

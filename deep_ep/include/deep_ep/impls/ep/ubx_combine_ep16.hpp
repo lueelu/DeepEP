@@ -97,18 +97,24 @@ __aicore__ inline void combine_ep16_body(
     const uint32_t nextGen = prevGen + 1U;
     const CombineBankLayout mem(nextGen & 1U);
 
+    if constexpr (kDeferredCredit) {
+        AcquireBankCredit(ctx, mem, nextGen,
+            w[isEndpoint ? EndpointUbLayout::flagSample : TransitUbLayout::flagSample],
+            w[isEndpoint ? EndpointUbLayout::flagMask : TransitUbLayout::flagMask]);
+    }
     if (isEndpoint) {
         RunEndpoint<kMode>(ctx, mem, w, epoch);
     } else {
         RunTransit<kMode>(ctx, mem, w, epoch);
     }
+    if constexpr (kDeferredCredit) epoch.Join();
     RankCompletionBarrier(
         ctx, mem,
         w[isEndpoint ? EndpointUbLayout::flagSample : TransitUbLayout::flagSample],
         w[isEndpoint ? EndpointUbLayout::flagMask : TransitUbLayout::flagMask],
         epoch);
 
-    epoch.Join();
+    if constexpr (!kDeferredCredit) epoch.Join();
     CopyOutGm(stateAddr, epoch.Values().ReinterpretCast<uint8_t>(), 32U);
     u16::Sync<AscendC::HardEvent::MTE3_S>();
     epoch.Release();

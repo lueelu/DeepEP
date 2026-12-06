@@ -64,6 +64,14 @@ public:
         low_latency_cores_ = cores;
         return cores;
     }
+    uint32_t pin_combine_ep16_options(uint32_t mask) {
+        check_context();
+        if (mask > 15U) throw std::invalid_argument("Combine optimization mask must be 0..15");
+        if (combine_ep16_options_ != 16U && combine_ep16_options_ != mask)
+            throw std::runtime_error("EP16 Combine optimization mask changed within a Session; recreate it for ablation");
+        combine_ep16_options_ = mask;
+        return mask;
+    }
     static bool busy();
     // 仅借给可选 MegaMoE 扩展；内存仍由本 Session 独占并显式销毁。
     uintptr_t workspace_address() const;
@@ -137,6 +145,7 @@ private:
     void allocate_huge_workspace(uint64_t bytes);
     void release_huge_workspace();
     uint32_t low_latency_cores_ = 0;
+    uint32_t combine_ep16_options_ = 16U;
     bool ll_rdma_ = false;
     uint32_t ll_rdma_qps_ = 0;
     void* ll_rdma_stage_ = nullptr;

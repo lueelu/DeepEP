@@ -11,6 +11,17 @@
 
 namespace deep_ep::ubx_combine_ep16 {
 
+// Independent C1/C2/C3/C4 ablations; mask 0 is the stage-one implementation.
+#ifndef DEEPEP_UBX_EP16_COMBINE_OPT_MASK
+#define DEEPEP_UBX_EP16_COMBINE_OPT_MASK 15
+#endif
+constexpr uint32_t kOptMask = DEEPEP_UBX_EP16_COMBINE_OPT_MASK;
+static_assert(kOptMask <= 15U, "Invalid Combine optimization mask");
+constexpr bool kDeferredCredit = (kOptMask & 1U) != 0U;
+constexpr bool kBatchProbe = (kOptMask & 2U) != 0U;
+constexpr bool kPipelined = (kOptMask & 4U) != 0U;
+constexpr bool kScatterPack = (kOptMask & 8U) != 0U;
+
 enum CombineMode : uint32_t {
     kModeRaw = 0U,        // V0: 24+32 raw BF16 relay without pair reduction
     kModePairFp32 = 1U,   // V1: pair FP32 incremental reduction when popcount(pair) >= 3
@@ -222,6 +233,10 @@ DEEPEP_UBX_COMBINE_EP16_INLINE constexpr bool PartialFp32FlagMaskAllReady(
 
 // UB layouts for Endpoint (cores 0..23) and Transit (cores 24..55).
 // All regions are 32 B aligned and stay far below the ~192 KiB usable UB budget.
+constexpr uint32_t kBatchFlagWords = kTopK * kRawFlagPaddedWords + kPartialFp32FlagPaddedWords;
+constexpr uint32_t kBatchSampleBytes = kBatchFlagWords * sizeof(uint32_t);
+constexpr uint32_t kBatchMaskBytes = kBatchFlagWords / 8U;
+
 struct EndpointUbLayout {
     static constexpr uint32_t sendSlot0 = 0U;
     static constexpr uint32_t sendSlot1 = sendSlot0 + kRawWireBytes;                  // 7680
@@ -236,7 +251,15 @@ struct EndpointUbLayout {
     static constexpr uint32_t flagMask = flagSample + 1024U;                          // 76288 (64 B)
     static constexpr uint32_t planBuf = flagMask + 64U;                               // 76352 (512 B: 128 x int32)
     static constexpr uint32_t scalarScratch = planBuf + 512U;                         // 76864 (512 B)
-    static constexpr uint32_t bytes = scalarScratch + 512U;                           // 77376 B (~75.6 KiB)
+    static constexpr uint32_t sendExtra = scalarScratch + 512U;
+    static constexpr uint32_t recvRaw1 = sendExtra + 2U * kRawWireBytes;
+    static constexpr uint32_t outBf161 = recvRaw1 + kRawWireBytes;
+    static constexpr uint32_t batchFlagSample = outBf161 + kRawDataBytes;
+    static constexpr uint32_t batchFlagMask = batchFlagSample + kBatchSampleBytes;
+    static constexpr uint32_t bytes = (kPipelined || kBatchProbe) ? batchFlagMask + kBatchMaskBytes : scalarScratch + 512U;
+    __aicore__ static constexpr uint32_t SendSlot(uint32_t slot) {
+        return slot < 2U ? slot * kRawWireBytes : sendExtra + (slot - 2U) * kRawWireBytes;
+    }
 };
 
 struct TransitUbLayout {
@@ -248,7 +271,11 @@ struct TransitUbLayout {
     static constexpr uint32_t flagMask = flagSample + 1024U;                          // 52736 (64 B)
     static constexpr uint32_t planBuf = flagMask + 64U;                               // 52800 (128 B: 128 x uint8)
     static constexpr uint32_t scalarScratch = planBuf + 128U;                         // 52928 (512 B)
-    static constexpr uint32_t bytes = scalarScratch + 512U;                           // 53440 B (~52.2 KiB)
+    static constexpr uint32_t recvRaw1 = scalarScratch + 512U;
+    static constexpr uint32_t partialWire1 = recvRaw1 + kRawWireBytes;
+    static constexpr uint32_t batchFlagSample = partialWire1 + kPartialFp32WireBytes;
+    static constexpr uint32_t batchFlagMask = batchFlagSample + kBatchSampleBytes;
+    static constexpr uint32_t bytes = (kPipelined || kBatchProbe) ? batchFlagMask + kBatchMaskBytes : scalarScratch + 512U;
 };
 
 constexpr uint32_t kCombineVectorEpochBytes = 32U + 256U;

@@ -1,6 +1,8 @@
 // EP16 MTE Combine Endpoint cores (0..23): Phase 1 pipelined raw send + Phase 2 final incremental reduce.
 #pragma once
 #include <deep_ep/impls/ep/ubx_combine_ep16_io.hpp>
+#include <deep_ep/impls/ep/ubx_combine_ep16_send.hpp>
+#include <deep_ep/impls/ep/ubx_combine_ep16_pipeline.hpp>
 
 namespace deep_ep::ubx_combine_ep16 {
 
@@ -14,13 +16,15 @@ __aicore__ inline void RunEndpoint(
     const uint64_t local = ctx.peer_bases[ctx.rank];
 
     // --- Phase 1: Send owned expert output rows (read actual local_rows from device send_counts[383]) ---
-    ReadGmSync(uint64_t(ctx.send_counts) + uint64_t(kExperts - 1U) * sizeof(uint32_t), w[L::scalarScratch], 32U);
+    ReadGmSync(uint64_t(ctx.send_counts) + uint64_t(kExperts - 1U) * sizeof(uint32_t), w[L::scalarScratch], sizeof(uint32_t));
     const uint32_t localRows = w[L::scalarScratch].ReinterpretCast<uint32_t>().GetValue(0U);
     EP_DEVICE_ASSERT(localRows <= ctx.capacity_rows);
     EP_DEVICE_ASSERT(localRows == 0U || ctx.expert_out != nullptr);
 
     const WorkRange rowRange = SplitRange(localRows, ctx.core, kEndpointCores);
-    if (rowRange.count > 0U) {
+    if constexpr (kPipelined) {
+        SendEndpointRows4(ctx, mem, w, rowRange, epoch);
+    } else if (rowRange.count > 0U) {
         InitRawWireSlotFlags(w[L::sendSlot0], epoch);
         InitRawWireSlotFlags(w[L::sendSlot1], epoch);
         AscendC::PipeBarrier<PIPE_V>();
@@ -112,11 +116,14 @@ __aicore__ inline void RunEndpoint(
     const auto plans = w[L::planBuf].ReinterpretCast<uint32_t>();
     const auto accFp32 = w[L::accFp32].ReinterpretCast<float>();
     const auto convFp32 = w[L::convFp32].ReinterpretCast<float>();
-    const auto outBf16 = w[L::outBf16].ReinterpretCast<bfloat16_t>();
-    const auto recvRawBf16 = w[L::recvRaw].ReinterpretCast<bfloat16_t>();
     const auto recvPartialFp32 = w[L::recvPartial].ReinterpretCast<float>();
 
+    RawReducePipeline rawPipe(w, L::recvRaw, L::recvRaw1);
+    VectorSendPipeline<false> outputPipe(w, L::outBf16, L::outBf161);
+    if constexpr (kPipelined) { rawPipe.Init(); outputPipe.Init(); }
     for (uint32_t i = 0U; i < tokenRange.count; ++i) {
+        const auto output = kPipelined ? outputPipe.Acquire(i) : w[L::outBf16];
+        const auto outBf16 = output.ReinterpretCast<bfloat16_t>();
         const uint32_t t = tokenRange.begin + i;
         const uint32_t planWord = plans.GetValue(t);
         const uint32_t validMask = planWord & 0xFFU;
@@ -124,11 +131,14 @@ __aicore__ inline void RunEndpoint(
         EP_DEVICE_ASSERT((pairMask & ~validMask) == 0U);
 
         if (validMask == 0U) {
-            AscendC::Duplicate(w[L::outBf16].ReinterpretCast<uint32_t>(), uint32_t(0U), kHidden / 2U);
+            AscendC::Duplicate(output.ReinterpretCast<uint32_t>(), uint32_t(0U), kHidden / 2U);
             AscendC::PipeBarrier<PIPE_V>();
-            u16::Sync<AscendC::HardEvent::V_MTE3>();
-            CopyOutGm(uint64_t(ctx.y_out) + uint64_t(t) * kRawDataBytes, w[L::outBf16], kRawDataBytes);
-            u16::Sync<AscendC::HardEvent::MTE3_V>();
+            if constexpr (kPipelined) outputPipe.Send(i, uint64_t(ctx.y_out) + uint64_t(t) * kRawDataBytes, kRawDataBytes);
+            else {
+                u16::Sync<AscendC::HardEvent::V_MTE3>();
+                CopyOutGm(uint64_t(ctx.y_out) + uint64_t(t) * kRawDataBytes, output, kRawDataBytes);
+                u16::Sync<AscendC::HardEvent::MTE3_V>();
+            }
             continue;
         }
 
@@ -141,21 +151,32 @@ __aicore__ inline void RunEndpoint(
 
         while (seenRaw != rawExpected || (hasPartial && !seenPartial)) {
             const uint32_t remainingRaw = rawExpected & ~seenRaw;
-            for (uint32_t k = 0U; k < kTopK; ++k) {
+            const uint32_t ready = (kBatchProbe || kPipelined) ? ProbeTokenPacketsReady(local + mem.FinalRawOffset(t, 0U), remainingRaw,
+                hasPartial && !seenPartial ? local + mem.FinalPartialOffset(t) : 0U,
+                kMode == kModePairFp32 ? kPartialFp32Fragments : kRawFragments,
+                w[L::batchFlagSample], w[L::batchFlagMask], epoch) : 0U;
+            if constexpr (kPipelined) rawPipe.Begin(local + mem.FinalRawOffset(t, 0U), ready & remainingRaw);
+            for (uint32_t ri = 0U; ri < (kPipelined ? rawPipe.Count() : kTopK); ++ri) {
+                const uint32_t k = kPipelined ? rawPipe.Key(ri) : ri;
                 if (((remainingRaw >> k) & 1U) == 0U) continue;
                 const uint64_t addr = local + mem.FinalRawOffset(t, k);
-                if (!ProbeRawPacketReady(addr, w[L::flagSample], w[L::flagMask], epoch)) continue;
+                if constexpr (kBatchProbe || kPipelined) {
+                    if (!(ready & (1U << k))) continue;
+                } else if (!ProbeRawPacketReady(addr, w[L::flagSample], w[L::flagMask], epoch)) continue;
 
-                u16::Sync<AscendC::HardEvent::V_MTE2>();
-                LoadStrippedRawPayload(addr, w[L::recvRaw]);
-                u16::Sync<AscendC::HardEvent::MTE2_S>();
-                u16::Sync<AscendC::HardEvent::MTE2_V>();
-
-                const WireHeader h = ReadWireHeader(w[L::recvRaw + kRawHeaderUbOffset]);
+                const auto payload = kPipelined ? rawPipe.Wait(ri) : w[L::recvRaw];
+                if constexpr (!kPipelined) {
+                    u16::Sync<AscendC::HardEvent::V_MTE2>();
+                    LoadStrippedRawPayload(addr, payload);
+                    u16::Sync<AscendC::HardEvent::MTE2_S>();
+                    u16::Sync<AscendC::HardEvent::MTE2_V>();
+                }
+                const WireHeader h = ReadWireHeader(payload[kRawHeaderUbOffset]);
                 EP_DEVICE_ASSERT(ValidWireHeader(h, ctx.rank, t, (1U << k), kKindRawBf16));
                 EP_DEVICE_ASSERT((consumedMask & (1U << k)) == 0U);
 
-                AccumulateWeightedBf16(accFp32, convFp32, recvRawBf16, BitsToFloat(h.weight_bits), !anyContrib);
+                AccumulateWeightedBf16(accFp32, convFp32, payload.ReinterpretCast<bfloat16_t>(), BitsToFloat(h.weight_bits), !anyContrib);
+                if constexpr (kPipelined) rawPipe.Retire(ri);
                 seenRaw |= (1U << k);
                 consumedMask |= (1U << k);
                 anyContrib = true;
@@ -164,7 +185,7 @@ __aicore__ inline void RunEndpoint(
             if (hasPartial && !seenPartial) {
                 const uint64_t pAddr = local + mem.FinalPartialOffset(t);
                 if constexpr (kMode == kModePairFp32) {
-                    if (ProbePartialFp32PacketReady(pAddr, w[L::flagSample], w[L::flagMask], epoch)) {
+                    if ((kBatchProbe || kPipelined) ? (ready & (1U << kTopK)) : ProbePartialFp32PacketReady(pAddr, w[L::flagSample], w[L::flagMask], epoch)) {
                         u16::Sync<AscendC::HardEvent::V_MTE2>();
                         LoadStrippedPartialFp32Payload(pAddr, w[L::recvPartial]);
                         u16::Sync<AscendC::HardEvent::MTE2_S>();
@@ -180,17 +201,17 @@ __aicore__ inline void RunEndpoint(
                         anyContrib = true;
                     }
                 } else if constexpr (kMode == kModePairBf16) {
-                    if (ProbeRawPacketReady(pAddr, w[L::flagSample], w[L::flagMask], epoch)) {
+                    if ((kBatchProbe || kPipelined) ? (ready & (1U << kTopK)) : ProbeRawPacketReady(pAddr, w[L::flagSample], w[L::flagMask], epoch)) {
                         u16::Sync<AscendC::HardEvent::V_MTE2>();
-                        LoadStrippedRawPayload(pAddr, w[L::recvRaw]);
+                        LoadStrippedRawPayload(pAddr, w[L::recvPartial]);
                         u16::Sync<AscendC::HardEvent::MTE2_S>();
                         u16::Sync<AscendC::HardEvent::MTE2_V>();
 
-                        const WireHeader h = ReadWireHeader(w[L::recvRaw + kRawHeaderUbOffset]);
+                        const WireHeader h = ReadWireHeader(w[L::recvPartial + kRawHeaderUbOffset]);
                         EP_DEVICE_ASSERT(ValidWireHeader(h, ctx.rank, t, pairMask, kKindPartialBf16));
                         EP_DEVICE_ASSERT((consumedMask & pairMask) == 0U);
 
-                        AccumulateWeightedBf16(accFp32, convFp32, recvRawBf16, 1.0f, !anyContrib);
+                        AccumulateWeightedBf16(accFp32, convFp32, w[L::recvPartial].ReinterpretCast<bfloat16_t>(), 1.0f, !anyContrib);
                         seenPartial = true;
                         consumedMask |= pairMask;
                         anyContrib = true;
@@ -202,11 +223,15 @@ __aicore__ inline void RunEndpoint(
         EP_DEVICE_ASSERT(consumedMask == validMask);
         AscendC::Cast(outBf16, accFp32, AscendC::RoundMode::CAST_RINT, kHidden);
         AscendC::PipeBarrier<PIPE_V>();
-        u16::Sync<AscendC::HardEvent::V_MTE3>();
-        CopyOutGm(uint64_t(ctx.y_out) + uint64_t(t) * kRawDataBytes, w[L::outBf16], kRawDataBytes);
-        u16::Sync<AscendC::HardEvent::MTE3_V>();
+        if constexpr (kPipelined) outputPipe.Send(i, uint64_t(ctx.y_out) + uint64_t(t) * kRawDataBytes, kRawDataBytes);
+        else {
+            u16::Sync<AscendC::HardEvent::V_MTE3>();
+            CopyOutGm(uint64_t(ctx.y_out) + uint64_t(t) * kRawDataBytes, output, kRawDataBytes);
+            u16::Sync<AscendC::HardEvent::MTE3_V>();
+        }
     }
 
+    if constexpr (kPipelined) { rawPipe.Finish(); outputPipe.Finish(); }
     u16::Sync<AscendC::HardEvent::MTE3_S>();
 }
 

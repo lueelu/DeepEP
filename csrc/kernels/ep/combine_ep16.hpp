@@ -2,6 +2,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
+#include <stdexcept>
 #include <format>
 #include <string>
 #include <vector>
@@ -14,7 +16,20 @@
 
 namespace deep_ep {
 
-static std::vector<std::string> combine_ep16_flags() {
+static uint32_t combine_ep16_optimization_mask() {
+    uint32_t mask = 15U;
+    if (const char* raw = std::getenv("DEEPEP_UBX_EP16_COMBINE_OPT_MASK")) {
+        const std::string value(raw);
+        if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+            throw std::invalid_argument("Combine optimization mask must be 0..15");
+        const unsigned long parsed = std::stoul(value);
+        if (parsed > 15UL) throw std::invalid_argument("Combine optimization mask must be 0..15");
+        mask = uint32_t(parsed);
+    }
+    return mask;
+}
+
+static std::vector<std::string> combine_ep16_flags(uint32_t mask) {
 #ifndef DEEPEP_JIT_PI_ON_CHIP
 #error "DEEPEP_JIT_PI_ON_CHIP must be forwarded from the SHMEM SDK identity"
 #endif
@@ -22,6 +37,7 @@ static std::vector<std::string> combine_ep16_flags() {
                   "DEEPEP_JIT_PI_ON_CHIP must be the SDK's recorded 0/1 doorbell mode");
     return {
         "-std=c++17",
+        std::format("-DDEEPEP_UBX_EP16_COMBINE_OPT_MASK={}", mask),
         "-DCATLASS_ARCH=3510",
         "-DUSE_SIMT",
         "-DL2_CACHE_HINT",
@@ -48,6 +64,7 @@ static void launch_combine_ep16(
     const int& num_vec_cores,
     const int& num_ub_bytes,
     const int& combine_mode,
+    uint32_t optimization_mask,
     void* stream) {
     EP_HOST_ASSERT(num_vec_cores == int(ubx_combine_ep16::kCores) && num_ub_bytes > 0);
     EP_HOST_ASSERT(combine_mode >= 0 && combine_mode <= int(ubx_combine_ep16::kModePairBf16));
@@ -88,7 +105,7 @@ static void __instantiate_kernel() {{
 )", shape);
 
     deep_jit::ascend::CompilerOptions options;
-    options.extra_bisheng_flags = combine_ep16_flags();
+    options.extra_bisheng_flags = combine_ep16_flags(optimization_mask);
     const auto kernel = jit->compile("combine_ep16", source, options);
 
     deep_jit::ascend::LaunchOptions launch_options;
