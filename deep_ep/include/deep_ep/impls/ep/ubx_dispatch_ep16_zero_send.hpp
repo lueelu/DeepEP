@@ -134,22 +134,18 @@ __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32
     trace.Mark(u::profile::LocalIssueBegin);
     for(uint32_t token=segment.first;token<segment.first+segment.count;++token) {
         uint32_t header[9],direct[8],directCount=0U;
-        u::zero::IdentityTrailer trailer{};
+        uint32_t trailerExperts[8];
         bool fits=false;
         if constexpr (kEmitCombineMeta) {
             for(uint32_t i=0U;i<9U;++i) header[i]=0U;
-            trailer.token_id=token;
-            trailer.source_rank=args.rank;
-            trailer.version=u::zero::kCombineMetaVersion;
-            trailer.reserved=0U;
             fits=true;
             for(uint32_t k=0U;k<8U;++k) {
                 const uint32_t expert=routes.GetValue(token*8U+k);
                 if(expert>=384U) {
-                    trailer.expert_id[k]=u::zero::kInvalidExpertId;
+                    trailerExperts[k]=u::zero::kInvalidExpertId;
                     continue;
                 }
-                trailer.expert_id[k]=static_cast<uint16_t>(expert);
+                trailerExperts[k]=expert;
                 const uint32_t q=seen.GetValue(expert),dest=expert/24U;
                 if(q>=args.bs) {fits=false;break;}
                 seen.SetValue(expert,q+1U);
@@ -170,9 +166,16 @@ __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32
             for(uint32_t word=0U;word<9U;++word) tail.SetValue(word,header[word]);
         }
         if constexpr (kEmitCombineMeta) {
+            // Write all 8 IdentityTrailer u32 words directly without struct pointer type-punning (TBAA-safe).
             const auto trailerWords=w[offset+u::zero::kIdentityTrailerPhysical].ReinterpretCast<uint32_t>();
-            const auto* srcWords=reinterpret_cast<const uint32_t*>(&trailer);
-            for(uint32_t word=0U;word<8U;++word) trailerWords.SetValue(word,srcWords[word]);
+            trailerWords.SetValue(0U,token);
+            trailerWords.SetValue(1U,trailerExperts[0]|(trailerExperts[1]<<16U));
+            trailerWords.SetValue(2U,trailerExperts[2]|(trailerExperts[3]<<16U));
+            trailerWords.SetValue(3U,trailerExperts[4]|(trailerExperts[5]<<16U));
+            trailerWords.SetValue(4U,trailerExperts[6]|(trailerExperts[7]<<16U));
+            trailerWords.SetValue(5U,args.rank);
+            trailerWords.SetValue(6U,u::zero::kCombineMetaVersion);
+            trailerWords.SetValue(7U,0U);
         }
         io.TokenInitReady(slot);
         u::ReadLocalToken(io,args,token,offset);
