@@ -102,8 +102,8 @@ __aicore__ inline void BuildCombinePlansVector(
         R::And(pIdx0,laneU32,one,all);R::ShiftLefts(pIdx0,pIdx0,int16_t(2),all);
         R::Adds(pIdx1,pIdx0,1U,all);R::Adds(pIdx2,pIdx0,2U,all);R::Adds(pIdx3,pIdx0,3U,all);
 
-        for(uint32_t batch=0U;batch<bs;batch+=8U) {
-            R::DataCopy(expert,input+batch*8U);
+        for(uint16_t batch=0U;batch<bs;batch+=8U) {
+            R::DataCopy(expert,input+uint32_t(batch)*8U);
             R::Compares<uint32_t,AscendC::CMPMODE::LT>(valid,expert,384U,all);
             RelayExpertRank(rank,expert,all);
             R::And(bit2,rank,two,all);
@@ -118,7 +118,7 @@ __aicore__ inline void BuildCombinePlansVector(
             R::Gather(tmp,combined,idxPlus2);R::Or(combined,combined,tmp,all);
             R::Gather(tmp,combined,idxPlus1);R::Or(combined,combined,tmp,all);
             R::Gather(plan8,combined,baseIdx);
-            R::Adds(dstIdx,laneU32,batch,tokenMask);
+            R::Adds(dstIdx,laneU32,uint32_t(batch),tokenMask);
             R::DataCopyScatter(sourcePlanPtr,plan8,dstIdx,tokenMask);
             // Pack 8 pair_mask bytes (lanes 0..7) into 2 uint32 words (lanes 0..1).
             R::ShiftRights(pair8,plan8,int16_t(8),all);
@@ -126,7 +126,7 @@ __aicore__ inline void BuildCombinePlansVector(
             R::Gather(b1,pair8,pIdx1);R::ShiftLefts(b1,b1,int16_t(8),all);R::Or(b0,b0,b1,all);
             R::Gather(b2,pair8,pIdx2);R::ShiftLefts(b2,b2,int16_t(16),all);R::Or(b0,b0,b2,all);
             R::Gather(b3,pair8,pIdx3);R::ShiftLefts(b3,b3,int16_t(24),all);R::Or(b0,b0,b3,all);
-            R::Adds(wordDst,laneU32,batch>>2U,twoWords);
+            R::Adds(wordDst,laneU32,uint32_t(batch)>>2U,twoWords);
             R::DataCopyScatter(pairMaskWords,b0,wordDst,twoWords);
         }
     }
