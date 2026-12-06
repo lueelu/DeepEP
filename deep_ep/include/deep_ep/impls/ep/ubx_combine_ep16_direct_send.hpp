@@ -1,4 +1,4 @@
-// Six-lane Direct sender; target rotation and credits never block a fixed peer.
+// Independent input and wire rings; target rotation and credits never block a fixed peer.
 #pragma once
 #include <deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp>
 namespace deep_ep::ubx_combine_ep16::direct {
@@ -7,38 +7,40 @@ public:
     __aicore__ inline explicit SendPipeline(AscendC::LocalTensor<uint8_t> w):w_(w){}
     __aicore__ inline void Init(){
         uint64_t mask[2]={0xffU,0U};
-        for(uint32_t s=0;s<kLanes;++s){
+        for(uint32_t s=0;s<kSendInputs;++s){
             freeInput_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>();
             loaded_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE2_V>();
+            AscendC::Duplicate(w_[SendLayout::input+s*kInputStride+kRawDataBytes].ReinterpretCast<uint32_t>(),uint32_t(0),8U);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
+        }
+        for(uint32_t s=0;s<kSendWires;++s){
             freeWire_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
             packed_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE3>();
-            AscendC::Duplicate(w_[SendLayout::input+s*kInputStride+kRawDataBytes].ReinterpretCast<uint32_t>(),uint32_t(0),8U);
             AscendC::Duplicate<float>(w_[SendLayout::wire+s*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
-        }
-        // Per-slot freeInput orders padding before MTE2; packed orders both
-        // initial epoch flags and Copy before each MTE3. No global drain here.
-        for(uint32_t s=0;s<kLanes;++s){
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
         }
+        // Per-input release orders padding before MTE2; per-wire packed orders
+        // flag initialization and Copy before MTE3. No global initialization drain.
     }
     __aicore__ inline void Queue(uint64_t input,uint64_t destination){
-        const uint32_t lane=queued_++%kLanes;
+        const uint32_t lane=queued_++%kSendInputs;
         destinations_[lane]=destination;
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(freeInput_[lane]);
         Load(input,w_[SendLayout::input+lane*kInputStride],kRawDataBytes);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(loaded_[lane]);
-        // Two prefetched inputs; six independent wire slots can remain in flight.
+        // Two prefetched inputs; wire slots retire independently of input reuse.
         if(queued_-sent_>=2U)SendOldest();
     }
     __aicore__ inline void Flush(){while(sent_!=queued_)SendOldest();}
     __aicore__ inline void Finish(){
         Flush();
-        for(uint32_t s=0;s<kLanes;++s){
+        for(uint32_t s=0;s<kSendInputs;++s){
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE2_V>(loaded_[s]);
+        }
+        for(uint32_t s=0;s<kSendWires;++s){
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE3>(packed_[s]);
         }
@@ -46,22 +48,23 @@ public:
     }
 private:
     __aicore__ inline void SendOldest(){
-        const uint32_t lane=sent_++%kLanes;
+        const uint32_t member=sent_++;
+        const uint32_t lane=member%kSendInputs,wireLane=member%kSendWires;
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(loaded_[lane]);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[lane]);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[wireLane]);
         const auto src=w_[SendLayout::input+lane*kInputStride].ReinterpretCast<int32_t>();
-        const auto dst=w_[SendLayout::wire+lane*kPacketBytes].ReinterpretCast<int32_t>();
+        const auto dst=w_[SendLayout::wire+wireLane*kPacketBytes].ReinterpretCast<int32_t>();
         AscendC::Copy(dst,src,uint64_t(64U),uint8_t(15U),{1U,1U,16U,15U});
         AscendC::Copy(dst[64U],src[64U],uint64_t(56U),uint8_t(15U),{1U,1U,16U,15U});
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(freeInput_[lane]);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(packed_[lane]);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(packed_[lane]);
-        Store(destinations_[lane],w_[SendLayout::wire+lane*kPacketBytes],kPacketBytes);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[lane]);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(packed_[wireLane]);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(packed_[wireLane]);
+        Store(destinations_[lane],w_[SendLayout::wire+wireLane*kPacketBytes],kPacketBytes);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[wireLane]);
     }
     AscendC::LocalTensor<uint8_t>w_;
-    int32_t freeInput_[kLanes],loaded_[kLanes],freeWire_[kLanes],packed_[kLanes];
-    uint64_t destinations_[kLanes];uint32_t queued_=0U,sent_=0U;
+    int32_t freeInput_[kSendInputs],loaded_[kSendInputs],freeWire_[kSendWires],packed_[kSendWires];
+    uint64_t destinations_[kSendInputs];uint32_t queued_=0U,sent_=0U;
 };
 
 __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t>w){

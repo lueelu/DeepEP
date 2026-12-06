@@ -8,6 +8,13 @@ static uint32_t combine_ep16_direct_send_cores() {
     if(value!="24" && value!="28")throw std::invalid_argument("Direct send cores must be 24 or 28");
     return value=="24"?24U:28U;
 }
+static uint32_t combine_ep16_direct_send_wires(){
+    const char* raw=std::getenv("DEEPEP_UBX_EP16_DIRECT_SEND_WIRES");
+    const std::string value=raw?raw:"0";
+    if(value!="0" && value!="6" && value!="8")
+        throw std::invalid_argument("Direct send wire experiment must be 0,6,8");
+    return value=="0"?0U:(value=="6"?6U:8U);
+}
 static void launch_combine_ep16_direct(void* expert_out,void* send_counts,void* row_meta,
     void* source_plan,void* source_weights,void* y_out,void* peer_ptrs,
     int rank,int bs,int capacity_rows,int64_t peer_bytes,int cores,int ub_bytes,uint32_t send_cores,void* stream) {
@@ -25,6 +32,7 @@ static void __instantiate_kernel() {{ auto p=reinterpret_cast<void*>(&combine_ep
 )",send_cores,ub_bytes);
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags=combine_ep16_flags(0U);
+    options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES="+std::to_string(combine_ep16_direct_send_wires()));
     const char* validate=std::getenv("DEEPEP_UBX_EP16_DIRECT_VALIDATE_METADATA");
     if(validate && std::string(validate)=="1")
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_VALIDATE_METADATA=1");

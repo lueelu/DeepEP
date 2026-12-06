@@ -8,7 +8,8 @@ import pytest
 ROOT=Path(__file__).resolve().parents[2]
 
 
-def test_direct_production_layout_and_target_permutation(tmp_path):
+@pytest.mark.parametrize("wire_option",[0,6,8])
+def test_direct_production_layout_and_target_permutation(tmp_path,wire_option):
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     src=tmp_path/'layout.cpp';exe=tmp_path/'layout'
@@ -42,11 +43,13 @@ int main(){
  }
  assert(d::SendLayout::input>=d::kMaxRowsPerSender*32);
  assert(d::kInputStride>=d::kPayloadBytes);
+ assert(d::SendLayout::input+d::kSendInputs*d::kInputStride<=d::SendLayout::wire);
+ assert(d::SendLayout::wire+d::kSendWires*d::kPacketBytes<=d::SendLayout::creditFrame);
  assert(d::RecvLayout::flags+d::kFlagWords*4<=d::RecvLayout::sum);
  assert(d::kUbBytes<192*1024);
 }
 ''')
-    subprocess.run([compiler,'-std=c++17','-O2','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES='+str(wire_option),'-O2','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 
 

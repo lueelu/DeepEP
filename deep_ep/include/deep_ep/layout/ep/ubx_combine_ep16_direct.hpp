@@ -6,8 +6,15 @@
 #else
 #define UBX_DIRECT_INLINE inline
 #endif
+#ifndef DEEPEP_UBX_EP16_DIRECT_SEND_WIRES
+#define DEEPEP_UBX_EP16_DIRECT_SEND_WIRES 0
+#endif
 namespace deep_ep::ubx_combine_ep16::direct {
 constexpr uint32_t kLanes=6U;
+constexpr uint32_t kSendWireOption=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES;
+static_assert(kSendWireOption==0U || kSendWireOption==6U || kSendWireOption==8U);
+constexpr uint32_t kSendInputs=kSendWireOption?2U:kLanes;
+constexpr uint32_t kSendWires=kSendWireOption?kSendWireOption:kLanes;
 constexpr uint32_t kPacketBytes=15U*512U, kPayloadBytes=7200U, kInputStride=7424U;
 constexpr uint32_t kFlagBlocks=8U*15U, kFlagWords=kFlagBlocks*8U;
 constexpr uint32_t kMaxLocalRows=16U*128U*8U;
@@ -27,8 +34,8 @@ struct Bank {
 struct SendLayout {
     static constexpr uint32_t metadata=0U;
     static constexpr uint32_t input=22016U;
-    static constexpr uint32_t wire=input+kLanes*kInputStride;
-    static constexpr uint32_t creditFrame=wire+kLanes*kPacketBytes;
+    static constexpr uint32_t wire=input+kSendInputs*kInputStride;
+    static constexpr uint32_t creditFrame=wire+kSendWires*kPacketBytes;
     static constexpr uint32_t creditMask=creditFrame+4096U;
     static constexpr uint32_t scratch=creditMask+128U;
     static constexpr uint32_t bytes=scratch+512U;
