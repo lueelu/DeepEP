@@ -14,10 +14,13 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
         }
         for(uint32_t s=0;s<kSendWires;++s){
-            freeWire_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
-            packed_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE3>();
+            if(s%kWireRetireWidth==0U){
+                const uint32_t group=s/kWireRetireWidth;
+                freeWire_[group]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
+            }
+            if(s<kPackedEvents)packed_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE3>();
             AscendC::Duplicate<float>(w_[SendLayout::wire+s*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
         }
         // Per-input release orders padding before MTE2; per-wire packed orders
         // flag initialization and Copy before MTE3. No global initialization drain.
@@ -34,16 +37,20 @@ public:
     __aicore__ inline void Flush(){while(sent_!=queued_)SendOldest();}
     __aicore__ inline void Finish(){
         Flush();
+        // A short tail may have filled only the first wire of a retirement pair.
+        if(sent_%kWireRetireWidth)
+            PostPair(((sent_-1U)%kSendWires)/kWireRetireWidth,0U,false);
         for(uint32_t s=0;s<kSendInputs;++s){
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE2_V>(loaded_[s]);
         }
-        for(uint32_t s=0;s<kSendWires;++s){
+        for(uint32_t s=0;s<kWireRetireGroups;++s){
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
-            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE3>(packed_[s]);
         }
+        for(uint32_t s=0;s<kPackedEvents;++s)
+            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE3>(packed_[s]);
         sync::Sync<AscendC::HardEvent::MTE3_S>();
     }
 private:
@@ -51,20 +58,37 @@ private:
         const uint32_t member=sent_++;
         const uint32_t lane=member%kSendInputs,wireLane=member%kSendWires;
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(loaded_[lane]);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[wireLane]);
+        const uint32_t group=wireLane/kWireRetireWidth;
+        if(wireLane%kWireRetireWidth==0U)
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
         const auto src=w_[SendLayout::input+lane*kInputStride].ReinterpretCast<int32_t>();
         const auto dst=w_[SendLayout::wire+wireLane*kPacketBytes].ReinterpretCast<int32_t>();
         AscendC::Copy(dst,src,uint64_t(64U),uint8_t(15U),{1U,1U,16U,15U});
         AscendC::Copy(dst[64U],src[64U],uint64_t(56U),uint8_t(15U),{1U,1U,16U,15U});
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(freeInput_[lane]);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(packed_[wireLane]);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(packed_[wireLane]);
-        Store(destinations_[lane],w_[SendLayout::wire+wireLane*kPacketBytes],kPacketBytes);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[wireLane]);
+        if constexpr(kWireRetireWidth==2U){
+            if(wireLane%2U==0U)pairDestination_=destinations_[lane];
+            else PostPair(group,destinations_[lane],true);
+        }else{
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(packed_[group]);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(packed_[group]);
+            Store(destinations_[lane],w_[SendLayout::wire+wireLane*kPacketBytes],kPacketBytes);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
+        }
+    }
+    __aicore__ inline void PostPair(uint32_t group,uint64_t second,bool hasSecond){
+        // One packed event covers both consecutive Vector writes. Reusing it
+        // is protected by the same pair's MTE3_V retirement, never by a second
+        // unacknowledged Set on the same event ID.
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(packed_[group]);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(packed_[group]);
+        Store(pairDestination_,w_[SendLayout::wire+group*2U*kPacketBytes],kPacketBytes);
+        if(hasSecond)Store(second,w_[SendLayout::wire+(group*2U+1U)*kPacketBytes],kPacketBytes);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
     }
     AscendC::LocalTensor<uint8_t>w_;
-    int32_t freeInput_[kSendInputs],loaded_[kSendInputs],freeWire_[kSendWires],packed_[kSendWires];
-    uint64_t destinations_[kSendInputs];uint32_t queued_=0U,sent_=0U;
+    int32_t freeInput_[kSendInputs],loaded_[kSendInputs],freeWire_[kWireRetireGroups],packed_[kPackedEvents];
+    uint64_t destinations_[kSendInputs],pairDestination_=0U;uint32_t queued_=0U,sent_=0U;
 };
 
 __aicore__ inline uint32_t ValidateSendRow(const Context& ctx,AscendC::LocalTensor<uint32_t> meta,uint32_t i){

@@ -5,7 +5,7 @@ import subprocess
 import pytest
 ROOT=Path(__file__).resolve().parents[2]
 
-@pytest.mark.parametrize("wire_option",[0,6,8])
+@pytest.mark.parametrize("wire_option",[0,6,8,12,16])
 @pytest.mark.parametrize("flat_send",[0,1])
 def test_direct_sender_wire_order_and_lifetimes(tmp_path,wire_option,flat_send):
     compiler=shutil.which('c++')
@@ -67,6 +67,7 @@ namespace deep_ep::ubx_combine_ep16::direct {
 constexpr bool kFlatSend=DEEPEP_UBX_EP16_DIRECT_FLAT_SEND!=0;
 constexpr unsigned kSendInputs=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES?2:6;
 constexpr unsigned kSendWires=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES?DEEPEP_UBX_EP16_DIRECT_SEND_WIRES:6;
+constexpr unsigned kWireRetireWidth=kSendWires>8?2:1,kWireRetireGroups=kSendWires/kWireRetireWidth,kPackedEvents=kWireRetireGroups;
 constexpr unsigned kLanes=6,kRawDataBytes=7168,kInputStride=7424,kPacketBytes=7680,kMaxRowsPerSender=683,kMaxLocalRows=16384,kNoToken=UINT32_MAX;
 struct SendLayout{static constexpr unsigned metadata=0,input=22016,wire=input+kSendInputs*7424,creditFrame=wire+kSendWires*7680,creditMask=creditFrame+4096,scratch=creditMask+128,bytes=scratch+512;};
 struct Context{const uint64_t*peer_bases;uint8_t*expert_out,*send_counts,*row_meta,*source_plan,*source_weights,*y_out;unsigned rank,bs,capacity_rows,core,send_cores,recv_cores,generation;};
@@ -109,7 +110,7 @@ int main(){
   // One synthetic sender owns this bounded range; production host admits24/28.
   auto beforeLoads=inputLoads;storeLoadCounts.clear();
   RunSend(c,Bank{}, {ub.data()+32});
-  if(count)assert(!storeLoadCounts.empty() && storeLoadCounts.front()-beforeLoads==(count<2?1:2));
+  if(count)assert(!storeLoadCounts.empty() && storeLoadCounts.front()-beforeLoads==(count<kWireRetireWidth+1?count:kWireRetireWidth+1));
   else assert(storeLoadCounts.empty());
   assert(countReads==1&&packets.size()==count&&meta==original);
   if(gen==3&&count>=16)assert((destinations.front()>>32)!=1);

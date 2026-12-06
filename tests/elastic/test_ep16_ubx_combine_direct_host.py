@@ -30,7 +30,7 @@ int main(){
   try{combine_ep16_direct_flat_send();}catch(const std::invalid_argument&){bad=true;}assert(bad);
  }
  unsetenv("DEEPEP_UBX_EP16_DIRECT_SEND_WIRES");assert(combine_ep16_direct_send_wires()==0);
- for(const char* v:{"0","6","8"}){
+ for(const char* v:{"0","6","8","12","16"}){
   setenv("DEEPEP_UBX_EP16_DIRECT_SEND_WIRES",v,1);assert(combine_ep16_direct_send_wires()==std::stoul(v));
  }
  for(const char* v:{"","2","7"," 8","8x","-1"}){

@@ -17,9 +17,14 @@ constexpr uint32_t kLanes=6U;
 static_assert(DEEPEP_UBX_EP16_DIRECT_FLAT_SEND<=1);
 constexpr bool kFlatSend=DEEPEP_UBX_EP16_DIRECT_FLAT_SEND!=0;
 constexpr uint32_t kSendWireOption=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES;
-static_assert(kSendWireOption==0U || kSendWireOption==6U || kSendWireOption==8U);
+static_assert(kSendWireOption==0U || kSendWireOption==6U || kSendWireOption==8U || kSendWireOption==12U || kSendWireOption==16U);
 constexpr uint32_t kSendInputs=kSendWireOption?2U:kLanes;
 constexpr uint32_t kSendWires=kSendWireOption?kSendWireOption:kLanes;
+// Deep rings retire two consecutive packets with one MTE3 completion event.
+constexpr uint32_t kWireRetireWidth=kSendWires>8U?2U:1U;
+constexpr uint32_t kWireRetireGroups=kSendWires/kWireRetireWidth;
+constexpr uint32_t kPackedEvents=kWireRetireGroups;
+static_assert(kWireRetireGroups<=8U && kSendWires%kWireRetireWidth==0U);
 constexpr uint32_t kPacketBytes=15U*512U, kPayloadBytes=7200U, kInputStride=7424U;
 constexpr uint32_t kFlagBlocks=8U*15U, kFlagWords=kFlagBlocks*8U;
 constexpr uint32_t kMaxLocalRows=16U*128U*8U;

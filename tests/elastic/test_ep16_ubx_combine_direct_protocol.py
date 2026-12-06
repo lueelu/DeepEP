@@ -8,7 +8,7 @@ import pytest
 ROOT=Path(__file__).resolve().parents[2]
 
 
-@pytest.mark.parametrize("wire_option",[0,6,8])
+@pytest.mark.parametrize("wire_option",[0,6,8,12,16])
 def test_direct_production_layout_and_target_permutation(tmp_path,wire_option):
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')

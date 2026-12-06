@@ -11,9 +11,9 @@ static uint32_t combine_ep16_direct_send_cores() {
 static uint32_t combine_ep16_direct_send_wires(){
     const char* raw=std::getenv("DEEPEP_UBX_EP16_DIRECT_SEND_WIRES");
     const std::string value=raw?raw:"0";
-    if(value!="0" && value!="6" && value!="8")
-        throw std::invalid_argument("Direct send wire experiment must be 0,6,8");
-    return value=="0"?0U:(value=="6"?6U:8U);
+    if(value!="0" && value!="6" && value!="8" && value!="12" && value!="16")
+        throw std::invalid_argument("Direct send wire experiment must be 0,6,8,12,16");
+    return uint32_t(std::stoul(value));
 }
 static bool combine_ep16_direct_flat_send(){
     const char* raw=std::getenv("DEEPEP_UBX_EP16_DIRECT_FLAT_SEND");
