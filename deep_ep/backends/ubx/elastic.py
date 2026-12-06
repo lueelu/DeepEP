@@ -137,7 +137,7 @@ def combine(
                         output.add_(value)
                     event = EventOverlap._from_resources(EventHandle(), retained)
                 if not async_with_compute_stream:
-                    event.current_stream_wait(release_handle=True)
+                    event.current_stream_wait()
                 runtime.notify_inflight = None
                 return output, None, event
             except Exception:
