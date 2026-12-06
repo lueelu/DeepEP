@@ -142,11 +142,12 @@ __aicore__ inline void RunReceive(const Context& ctx,const Bank& bank,AscendC::L
     auto pending=w[RecvLayout::pending].ReinterpretCast<uint32_t>();
     for(uint32_t i=0U;i<range.count;++i)pending.SetValue(i,range.begin+i);
     uint32_t left=range.count,scan=0U,polls=0U;
+    const bool allow_help=ctx.bs>ctx.recv_cores;
     bool responded=false;
     while(left){
         // A ready token can still be delegated before it is started. Removing
         // it from the owner's list before publication guarantees unique owner.
-        if(!responded && ordinal<ctx.send_cores && ((polls++&7U)==0U) && recv.Requested(ordinal)){
+        if(allow_help && left>1U && !responded && ordinal<ctx.send_cores && ((polls++&7U)==0U) && recv.Requested(ordinal)){
             const uint32_t token=pending.GetValue(left-1U);--left;
             recv.Respond(ordinal,token);responded=true;
             if(!left)break;
@@ -161,11 +162,12 @@ __aicore__ inline void RunReceive(const Context& ctx,const Bank& bank,AscendC::L
     }
     // Publish DONE even without a request: a late helper must never wait for
     // an owner that already exited. A real assignment is never overwritten.
-    if(ordinal<ctx.send_cores && !responded)recv.Respond(ordinal,kNoToken);
+    if(allow_help && ordinal<ctx.send_cores && !responded)recv.Respond(ordinal,kNoToken);
     recv.Finish();
 }
 
 __aicore__ inline void RunHelp(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t> w){
+    if(ctx.bs<=ctx.recv_cores)return;
     const uint64_t local=ctx.peer_bases[ctx.rank];
     auto scratch=w[SendLayout::scratch];
     Read(local+Response(ctx.core),scratch,32U);

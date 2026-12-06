@@ -95,9 +95,9 @@ namespace sync{template<AscendC::HardEvent E>void Sync(){AscendC::SetFlag<E>(7);
 #include <deep_ep/impls/ep/ubx_combine_ep16_direct_recv.hpp>
 using namespace deep_ep::ubx_combine_ep16::direct;
 int main(){
- std::vector<uint8_t>gm(16*gmStride,0),ub(132000+64,0xA5),out(32*7168,0xA5);
+ std::vector<uint8_t>gm(16*gmStride,0),ub(132000+64,0xA5),out(64*7168,0xA5);
  base=gm.data();std::array<uint64_t,16>bases{};for(unsigned p=0;p<16;++p)bases[p]=uint64_t(base)+p*gmStride;
- std::array<uint32_t,32>plans{};plans[0]=255;plans[1]=(1<<1)|(1<<6);std::array<float,32*8>weights{};
+ std::array<uint32_t,64>plans{};plans[0]=255;plans[1]=(1<<1)|(1<<6);std::array<float,64*8>weights{};
  for(unsigned t=0;t<32;++t)for(unsigned k=0;k<8;++k)weights[t*8+k]=float((int(k)%3)-1)*(t+1)/8;
  auto fill=[&](unsigned t,unsigned k){
   for(unsigned j=0;j<3584;++j){auto v=bf(float(k+1));std::memcpy(base+Bank{}.Raw(t,k)+(j*2/480)*512+j*2%480,&v,2);}
@@ -121,20 +121,33 @@ int main(){
  ctx.core=0;uint32_t done=UINT32_MAX;std::memcpy(base+Assignment(0),&done,4);
  unsigned before=AscendC::payloadLoads;RunHelp(ctx,bank,{ub.data()+32});assert(AscendC::payloadLoads==before);
 
+ // Small-BS helper returns without handshake, even if a stale assignment exists.
+ for(unsigned j=0;j<8;++j){uint32_t old=1;std::memcpy(base+Response(0)+j*4,&old,4);}
+ before=publications.size();RunHelp(ctx,bank,{ub.data()+32});assert(publications.size()==before);
+ // Large BS can delegate only when owner has more than one pending token.
+ ctx.bs=64;
  // Requested helper gets exactly one token; owner removes it before starting.
  for(unsigned j=0;j<8;++j){uint32_t g=3;std::memcpy(base+Request(3)+j*4,&g,4);}
  ctx.core=27;RunReceive(ctx,bank,{ub.data()+32},3);
- uint32_t assigned;std::memcpy(&assigned,base+Assignment(3),4);assert(assigned==3);
+ uint32_t assigned;std::memcpy(&assigned,base+Assignment(3),4);assert(assigned==7);
  assert(std::count(publications.begin(),publications.end(),uint64_t(base)+Assignment(3))==1);
- for(unsigned j=0;j<7168;++j)assert(out[3*7168+j]==0xA5);
+ for(unsigned j=0;j<7168;++j)assert(out[7*7168+j]==0xA5);
  ctx.core=3;before=AscendC::payloadLoads;RunHelp(ctx,bank,{ub.data()+32});
- assert(AscendC::payloadLoads==before);for(unsigned j=0;j<7168;++j)assert(out[3*7168+j]==0);
- // No request: late helper sees terminal DONE instead of waiting forever.
- ctx.core=28;RunReceive(ctx,bank,{ub.data()+32},4);
- std::memcpy(&assigned,base+Assignment(4),4);assert(assigned==kNoToken);
+ assert(AscendC::payloadLoads==before);for(unsigned j=0;j<7168;++j)assert(out[7*7168+j]==0);
+ // One token/core: both owner and helper skip the handshake.
+ ctx.recv_cores=64;ctx.core=28;RunReceive(ctx,bank,{ub.data()+32},4);
+ // One token/core disables the handshake and must not touch the old response.
+ for(unsigned j=0;j<7168;++j)assert(out[4*7168+j]==0);
  ctx.core=4;RunHelp(ctx,bank,{ub.data()+32});
+ ctx.recv_cores=32;
+ // A requested owner with exactly one pending token keeps it and replies DONE.
+ ctx.recv_cores=63;ctx.core=24;plans[0]=0;
+ for(unsigned j=0;j<8;++j){uint32_t g=3;std::memcpy(base+Request(0)+j*4,&g,4);}
+ RunReceive(ctx,bank,{ub.data()+32},0);
+ std::memcpy(&assigned,base+Assignment(0),4);assert(assigned==kNoToken);
+ ctx.recv_cores=32;
  // Real pending loop visits ready token5 before token4's last flags appear.
- plans[4]=1;plans[5]=0;ctx.recv_cores=16;ctx.core=26;
+ plans[4]=1;plans[5]=0;ctx.bs=32;ctx.recv_cores=16;ctx.core=26;
  const auto publicationStart=publications.size();
  unsigned flagReads=0;
  AscendC::afterFlagRead=[&](uint8_t* source){if(source==base+bank.Raw(4,0)+480 && ++flagReads==1)fill(4,0);};

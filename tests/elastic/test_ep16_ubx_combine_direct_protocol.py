@@ -156,7 +156,7 @@ def test_helper_exhaustive_early_owner_late_helper_and_single_assignment():
                 t=pending[0];assert t not in done
                 successors.append((pending[1:],done|{t},request,response,published,helper_done,False))
             if not owner_done and response==-2:
-                if request and pending:
+                if request and len(pending)>1:
                     # Transfer ownership before publishing a reply; owner cannot later consume it.
                     successors.append((pending[:-1],done,request,pending[-1],False,helper_done,False))
                 if not pending:
