@@ -31,12 +31,13 @@ template<class T> struct LocalTensor {
  void SetValue(unsigned i,T v)const{std::memcpy(p+i*sizeof(T),&v,sizeof(T));}
 };
 inline bool flags[5][8]{},allocated[5][8]{};
-inline std::vector<std::function<void()>> loads,stores;
+inline std::vector<std::function<void()>> loads,stores,vectors;
 inline unsigned maxLoads=0;
 inline void drain(std::vector<std::function<void()>>& q){for(auto& f:q)f();q.clear();}
 template<HardEvent E>void SetFlag(int i){assert(!flags[int(E)][i]);flags[int(E)][i]=true;}
 template<HardEvent E>void WaitFlag(int i){assert(flags[int(E)][i]);flags[int(E)][i]=false;
  if constexpr(E==HardEvent::MTE2_V)drain(loads);
+ if constexpr(E==HardEvent::V_MTE3||E==HardEvent::V_MTE2)drain(vectors);
  if constexpr(E==HardEvent::MTE3_V||E==HardEvent::MTE3_S)drain(stores);
 }
 template<class T>void Duplicate(LocalTensor<T>u,T v,unsigned n){for(unsigned i=0;i<n;++i)u.SetValue(i,v);}
@@ -46,7 +47,7 @@ template<class T>inline void Duplicate(LocalTensor<T>u,T v,uint64_t*mask,uint8_t
 struct CopyParams{unsigned a,b,d,s;};
 inline void Copy(LocalTensor<int32_t>d,LocalTensor<int32_t>s,uint64_t mask,uint8_t repeat,CopyParams p){
  assert(p.a==1&&p.b==1&&p.d==16&&p.s==15);
- for(unsigned r=0;r<repeat;++r)for(unsigned i=0;i<mask;++i)d.SetValue(r*p.d*8+i,s.GetValue(r*p.s*8+i));
+ vectors.push_back([=]{for(unsigned r=0;r<repeat;++r)for(unsigned i=0;i<mask;++i)d.SetValue(r*p.d*8+i,s.GetValue(r*p.s*8+i));});
 }
 }
 struct Pipe{
@@ -64,11 +65,12 @@ struct Bank{uint64_t Raw(unsigned t,unsigned k)const{return (t*8+k)*7680;}};
 inline unsigned Target(unsigned r,unsigned c,unsigned s){return (r+c+s)&15;}
 inline std::vector<uint64_t> destinations;
 inline std::map<uint64_t,std::vector<uint8_t>> packets;
-inline unsigned countReads=0,creditReads=0;
+inline unsigned countReads=0,creditReads=0,inputLoads=0;
+inline std::vector<unsigned> storeLoadCounts;
 inline void Read(uint64_t a,AscendC::LocalTensor<uint8_t>u,unsigned n){if(n==4)++countReads;std::memcpy(u.p,reinterpret_cast<void*>(a),n);}
-inline void Load(uint64_t a,AscendC::LocalTensor<uint8_t>u,unsigned n){assert(n==7168);AscendC::loads.push_back([=]{std::memcpy(u.p,reinterpret_cast<void*>(a),n);});if(AscendC::loads.size()>AscendC::maxLoads)AscendC::maxLoads=AscendC::loads.size();}
+inline void Load(uint64_t a,AscendC::LocalTensor<uint8_t>u,unsigned n){assert(n==7168);++inputLoads;AscendC::loads.push_back([=]{std::memcpy(u.p,reinterpret_cast<void*>(a),n);});if(AscendC::loads.size()>AscendC::maxLoads)AscendC::maxLoads=AscendC::loads.size();}
 inline void Store(uint64_t a,AscendC::LocalTensor<uint8_t>u,unsigned n){
- assert(n==7680);std::vector<uint8_t>before(u.p,u.p+n);destinations.push_back(a);
+ assert(n==7680);storeLoadCounts.push_back(inputLoads);std::vector<uint8_t>before(u.p,u.p+n);destinations.push_back(a);
  AscendC::stores.push_back([=]{assert(std::memcmp(before.data(),u.p,n)==0);assert(!packets.count(a));packets[a]=std::vector<uint8_t>(u.p,u.p+n);});
 }
 inline void AcquireBankCredits(const Context&c,const Bank&,unsigned targets,AscendC::LocalTensor<uint8_t>){
@@ -94,7 +96,10 @@ int main(){
   auto original=meta;
   Context c{bases.data(),expert.data(),reinterpret_cast<uint8_t*>(prefix.data()),reinterpret_cast<uint8_t*>(meta.data()),nullptr,nullptr,nullptr,3,128,count,0,1,55,gen};
   // One synthetic sender owns this bounded range; production host admits24/28.
+  auto beforeLoads=inputLoads;storeLoadCounts.clear();
   RunSend(c,Bank{}, {ub.data()+32});
+  if(count)assert(!storeLoadCounts.empty() && storeLoadCounts.front()-beforeLoads==(count<2?1:2));
+  else assert(storeLoadCounts.empty());
   assert(countReads==1&&packets.size()==count&&meta==original);
   if(gen==3&&count>=16)assert((destinations.front()>>32)!=1);
   for(unsigned row=0;row<count;++row){
@@ -108,7 +113,7 @@ int main(){
   for(unsigned j=0;j<32;++j)assert(ub[j]==0xA5&&ub[ub.size()-1-j]==0xA5);
   for(unsigned e=0;e<5;++e)for(unsigned i=0;i<8;++i)assert(!AscendC::flags[e][i]&&!AscendC::allocated[e][i]);
  }
- assert(AscendC::maxLoads>=6&&AscendC::loads.empty()&&AscendC::stores.empty());
+ assert(AscendC::maxLoads==2&&AscendC::loads.empty()&&AscendC::stores.empty()&&AscendC::vectors.empty());
 }
 '''
     src=tmp_path/'send.cpp';src.write_text(code);exe=tmp_path/'send'
