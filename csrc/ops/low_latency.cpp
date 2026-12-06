@@ -24,6 +24,7 @@
 #include "../kernels/combine/low_latency/ep_memory_server_dedup_combine_tiling.h"
 #include "kernels/ep/dispatch.hpp"
 #include "kernels/ep/combine_ep16.hpp"
+#include "kernels/ep/combine_ep16_direct.hpp"
 #include "deep_ep/comm/comm_args.hpp"
 #include "../kernels/combine/low_latency/launch.hpp"
 #include "../kernels/runtime/clock_alignment.h"
@@ -489,6 +490,7 @@ void bind_low_latency(py::module_& module)
         void* ubx_source_plan = get("ubx_source_plan", {b}, "int32");
         void* ubx_pair_plan = get("ubx_pair_plan", {b}, "uint8");
         void* y_out = get("output", {b, h}, dtype.c_str());
+        session.pin_combine_ep16_path(0U,0U);
         session.workspace();
         const uint32_t optimization_mask = session.pin_combine_ep16_options(deep_ep::combine_ep16_optimization_mask());
         py::gil_scoped_release release;
@@ -497,6 +499,60 @@ void bind_low_latency(py::module_& module)
             expert_out, send_counts, ubx_row_meta, ubx_source_plan, ubx_pair_plan, y_out, peer_ptrs,
             session.rank(), b, capacity_rows, int64_t(session.capacity()), shmemx_get_ffts_config(),
             int(cores), int(deep_ep::jit_num_ubuf_bytes_per_vec_core()), combine_mode, optimization_mask,
+            reinterpret_cast<void*>(stream_address));
+    });
+    module.def("combine_ep16_direct_ubx", [](Session& session, py::dict tensors, int b, int h, int k, int e,
+                                      int capacity, int capacity_rows, const std::string& dtype,
+                                      int combine_mode, uintptr_t stream_address) {
+        if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
+        if (!session.ll_rdma() || session.world() != 16 || deep_ep::kNumRanksPerHost < 16) {
+            throw std::invalid_argument("UBX EP16 Combine requires a single-server EP16 Native UBX Session");
+        }
+        const uint32_t cores = pin_session_cores(session);
+        if (!deep_ep::ubx_combine_ep16::Supported(
+                uint32_t(session.world()), cores, uint32_t(b), uint32_t(h), uint32_t(k), uint32_t(e))) {
+            throw std::invalid_argument(
+                "UBX EP16 Combine requires EP16, 56 AIV, BS32/64/128, hidden=3584, topk=8, experts=384");
+        }
+        if (dtype != "bfloat16") {
+            throw std::invalid_argument("UBX EP16 Combine supports bfloat16 expert output only");
+        }
+        if(combine_mode!=1)throw std::invalid_argument("Direct Combine requires FP32 mode v1");
+        if (!stream_address || session.capacity() != deep_ep::kEpServerDedupPeerBytes ||
+            b <= 0 || capacity < b || capacity_rows <= 0) {
+            throw std::invalid_argument("Invalid UBX EP16 Combine capacity, workspace or stream");
+        }
+        int32_t device = -1;
+        if (aclrtGetDevice(&device) != 0) throw std::runtime_error("UBX EP16 Combine requires a current NPU");
+        auto get = [&](const char* name, Shape shape, const char* type) {
+            auto value = py::reinterpret_borrow<py::object>(tensors[name]);
+            auto* pointer = tensor(value, shape, type);
+            if (value.attr("device").attr("type").cast<std::string>() != "npu" ||
+                value.attr("device").attr("index").cast<int>() != device) {
+                throw std::invalid_argument("UBX EP16 Combine tensors must be on the current NPU");
+            }
+            return pointer;
+        };
+        const auto input_shape = tensors["input"].attr("shape").cast<Shape>();
+        if (input_shape.size() != 2 || input_shape[0] < 0 || input_shape[0] > capacity_rows || input_shape[1] != h) {
+            throw std::invalid_argument("UBX EP16 Combine input must have shape [rows, H] with rows <= capacity_rows");
+        }
+        void* comm_args = get("comm_args", {sizeof(deep_ep::comm::CommArgs)}, "uint8");
+        void* peer_ptrs = static_cast<uint8_t*>(comm_args) + offsetof(deep_ep::comm::CommArgs, peerMems);
+        void* expert_out = get("input", input_shape, dtype.c_str());
+        void* send_counts = get("send_counts", {e}, "int32");
+        void* ubx_row_meta = get("ubx_row_meta", {capacity_rows, 8}, "int32");
+        void* ubx_source_plan = get("ubx_source_plan", {b}, "int32");
+        void* source_weights = get("source_weights", {b, k}, "float32");
+        void* y_out = get("output", {b, h}, dtype.c_str());
+        const uint32_t send_cores=deep_ep::combine_ep16_direct_send_cores();
+        session.pin_combine_ep16_path(1U,send_cores);
+        session.workspace();
+        py::gil_scoped_release release;
+        session.invalidate_dispatch_controls();
+        deep_ep::launch_combine_ep16_direct(expert_out,send_counts,ubx_row_meta,ubx_source_plan,
+            source_weights,y_out,peer_ptrs,session.rank(),b,int(input_shape[0]),int64_t(session.capacity()),
+            int(cores),int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),send_cores,
             reinterpret_cast<void*>(stream_address));
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,

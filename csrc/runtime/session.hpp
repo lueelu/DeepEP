@@ -64,6 +64,16 @@ public:
         low_latency_cores_ = cores;
         return cores;
     }
+    void pin_combine_ep16_path(uint32_t path, uint32_t send_cores) {
+        check_context();
+        if(path>1U || (path==0U && send_cores!=0U) ||
+           (path==1U && send_cores!=24U && send_cores!=28U))
+            throw std::invalid_argument("Invalid EP16 Combine path/core configuration");
+        const uint32_t config=path==0U?0U:send_cores;
+        if(combine_ep16_path_!=UINT32_MAX && combine_ep16_path_!=config)
+            throw std::runtime_error("EP16 Combine path or core split changed; recreate Session");
+        combine_ep16_path_=config;
+    }
     uint32_t pin_combine_ep16_options(uint32_t mask) {
         check_context();
         if (mask > 15U) throw std::invalid_argument("Combine optimization mask must be 0..15");
@@ -145,6 +155,7 @@ private:
     void allocate_huge_workspace(uint64_t bytes);
     void release_huge_workspace();
     uint32_t low_latency_cores_ = 0;
+    uint32_t combine_ep16_path_ = UINT32_MAX;
     uint32_t combine_ep16_options_ = 16U;
     bool ll_rdma_ = false;
     uint32_t ll_rdma_qps_ = 0;

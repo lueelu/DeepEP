@@ -1,0 +1,232 @@
+"""Direct protocol model and production layout checks; not hardware DMA proof."""
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import pytest
+
+ROOT=Path(__file__).resolve().parents[2]
+
+
+def test_direct_production_layout_and_target_permutation(tmp_path):
+    compiler=shutil.which('c++')
+    if not compiler:pytest.skip('requires C++17')
+    src=tmp_path/'layout.cpp';exe=tmp_path/'layout'
+    src.write_text(r'''
+#define __aicore__
+#include <deep_ep/layout/ep/ubx_combine_ep16_direct.hpp>
+#include <cassert>
+#include <set>
+namespace c=deep_ep::ubx_combine_ep16;
+namespace d=c::direct;
+int main(){
+ for(unsigned g=1;g<20;++g){
+  d::Bank b(g);
+  assert(b.raw>=uint64_t(g&1)*deep_ep::ubx::kWindowBytes+d::kDataBase);
+  assert(b.Raw(127,7)+d::kPacketBytes<=b.credit);
+  assert(b.Credit(127)+32<=uint64_t((g&1)+1)*deep_ep::ubx::kWindowBytes);
+  assert(d::Bank(g+2).raw==b.raw && d::Bank(g+1).raw!=b.raw);
+  assert(c::CombineBankLayout(g&1).end<=b.raw);
+ }
+ assert(d::State(55)+512<=d::Request(0));
+ for(unsigned h=0;h<28;++h){
+  assert(d::Request(h)+32==d::Response(h));
+  assert(d::Response(h)+32==d::Assignment(h));
+  assert(d::Assignment(h)+32<=d::Request(h)+512);
+ }
+ assert(d::Assignment(27)+32<d::kControlBase+65536);
+ for(unsigned rank=0;rank<16;++rank)for(unsigned core=0;core<28;++core){
+  std::set<unsigned> targets;
+  for(unsigned step=0;step<16;++step)targets.insert(d::Target(rank,core,step));
+  assert(targets.size()==16);
+ }
+ assert(d::SendLayout::input>=d::kMaxRowsPerSender*32);
+ assert(d::kInputStride>=d::kPayloadBytes);
+ assert(d::RecvLayout::flags+d::kFlagWords*4<=d::RecvLayout::sum);
+ assert(d::kUbBytes<192*1024);
+}
+''')
+    subprocess.run([compiler,'-std=c++17','-O2','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+
+
+@pytest.mark.parametrize('seed',[7,23,91])
+def test_two_bank_changed_writers_bs_changes_and_arbitrary_rank_progress(seed):
+    """Random fair interleaving of send DMA, payload-read retirement and credit publish."""
+    rng=random.Random(seed)
+    batches=[32,128,64,32,128,64,128,32,64,128,32,128]
+    count=len(batches)
+    credits={};slots={};generations=[1]*16;states=[None]*16
+    inflight=[set() for _ in range(16)]
+    markers=(0,1,31,32,63,64,127)
+    def valid(g,s,t):
+        if t>=batches[g-1] or t not in markers or g%5==0:return []
+        return [0] if g%4==0 else list(range(8))
+    def writer(g,s,t,k):
+        return 15 if g%3==0 else (s*3+t+5*k+g)%16
+    def start(r,g):
+        sends=[(s,t,k) for s in range(16) for t in markers for k in valid(g,s,t) if writer(g,s,t,k)==r]
+        rng.shuffle(sends)
+        return {'sends':sends,'received':set(),'loads':{},'clear':set()}
+    for r in range(16):states[r]=start(r,1)
+    completed=0
+    for step in range(2000000):
+        if completed==16:break
+        r=rng.randrange(16);g=generations[r]
+        if g>count:continue
+        st=states[r];bank=g&1;action=rng.randrange(4)
+        if action==0 and st['sends']:
+            # Try any sender task rather than blocking all peers behind one credit.
+            i=rng.randrange(len(st['sends']));s,t,k=st['sends'][i]
+            if g>=3 and credits.get((bank,s,t),0)!=g-2:continue
+            key=(bank,s,t,k)
+            assert key not in slots, ('overwrite before consumption',g,key,slots.get(key))
+            slots[key]=(g,False);inflight[r].add(key)
+            st['sends'][i]=st['sends'][-1];st['sends'].pop()
+        elif action==1:
+            # Last flag word arrives separately; incomplete packets are not ready.
+            if inflight[r]:
+                key=rng.choice(tuple(inflight[r]));slots[key]=(g,True);inflight[r].remove(key)
+        elif action==2:
+            t=rng.randrange(128)
+            if t in st['received'] or t in st['loads'] or t in st['clear']:continue
+            ks=valid(g,r,t)
+            if all(slots.get((bank,r,t,k))==(g,True) for k in ks):
+                st['loads'][t]=ks  # GM reads not yet retired: credit must remain old.
+        else:
+            if st['loads']:
+                t=rng.choice(list(st['loads']));ks=st['loads'].pop(t)
+                for k in ks:
+                    assert slots.pop((bank,r,t,k))==(g,True)
+                st['clear'].add(t)  # clear completion precedes publication.
+            elif st['clear']:
+                t=st['clear'].pop();credits[bank,r,t]=g;st['received'].add(t)
+        outstanding=bool(inflight[r])
+        if not st['sends'] and not outstanding and len(st['received'])==128:
+            generations[r]+=1
+            if g==count:completed+=1
+            else:states[r]=start(r,g+1)
+    assert completed==16, ('progress failure',seed,generations)
+    assert not slots
+
+
+def test_old_unsent_packet_blocks_future_writer_and_torn_flags_credit():
+    # A zero slot does not permit gen3 before its gen1 producer has even sent.
+    credit=[0]*8
+    assert not all(x==1 for x in credit)
+    credit=[1]*7+[0]
+    assert not all(x==1 for x in credit)
+    flags=[1.0]*960
+    expected=960
+    for i in range(960):
+        flags[i]=0.0
+        assert sum(flags)!=expected
+        flags[i]=1.0
+    # Mask-inactive slots must stay zero. Sum is not a general corrupt-data validator.
+    for mask in range(256):
+        flags=[float(bool(mask&(1<<k))) for k in range(8) for _ in range(120)]
+        assert sum(flags)==mask.bit_count()*120
+
+
+def test_helper_exhaustive_early_owner_late_helper_and_single_assignment():
+    """Explore every protocol transition for 0..3 unstarted tokens and one helper."""
+    for n in range(4):
+        # pending, done, request, response(-2 absent/-1 DONE/token), published,
+        # helper_done, owner_done. Response payload is immutable once selected.
+        initial=(tuple(range(n)),frozenset(),False,-2,False,False,False)
+        seen=set();stack=[initial];terminal=0
+        while stack:
+            state=stack.pop()
+            if state in seen:continue
+            seen.add(state)
+            pending,done,request,response,published,helper_done,owner_done=state
+            if helper_done and owner_done:
+                assert done==frozenset(range(n));terminal+=1;continue
+            successors=[]
+            if not helper_done and not request and not published:
+                successors.append((pending,done,True,response,published,False,owner_done))
+            if not owner_done and pending:
+                t=pending[0];assert t not in done
+                successors.append((pending[1:],done|{t},request,response,published,helper_done,False))
+            if not owner_done and response==-2:
+                if request and pending:
+                    # Transfer ownership before publishing a reply; owner cannot later consume it.
+                    successors.append((pending[:-1],done,request,pending[-1],False,helper_done,False))
+                if not pending:
+                    successors.append((pending,done,request,-1,False,helper_done,False))
+            if response!=-2 and not published:
+                successors.append((pending,done,request,response,True,helper_done,owner_done))
+            if published and not helper_done:
+                if response>=0:
+                    assert response not in done and response not in pending
+                    successors.append((pending,done|{response},request,response,True,True,owner_done))
+                else:successors.append((pending,done,request,response,True,True,owner_done))
+            if not owner_done and not pending and published:
+                successors.append((pending,done,request,response,published,helper_done,True))
+            assert successors, ('protocol deadlock',state)
+            stack.extend(successors)
+        assert terminal
+
+
+def test_production_credit_frame_requires_all_eight_words(tmp_path):
+    compiler=shutil.which('c++')
+    if not compiler:pytest.skip('requires C++17')
+    source=(ROOT/'deep_ep/include/deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp').read_text()
+    begin=source.index('__aicore__ inline void LoadCreditFrame(')
+    end=source.index('\n} // namespace',begin)
+    function=source[begin:end]
+    src=tmp_path/'credit.cpp';exe=tmp_path/'credit'
+    src.write_text(r'''
+#define __aicore__
+#include <deep_ep/layout/ep/ubx_combine_ep16_direct.hpp>
+#include <array>
+#include <vector>
+#include <cassert>
+#include <cstring>
+namespace AscendC {
+enum class HardEvent{V_MTE2,MTE2_V,V_S};
+enum class CMPMODE{EQ};
+template<class T>struct LocalTensor{
+ uint8_t* p;
+ LocalTensor operator[](unsigned offset)const{return {p+offset*sizeof(T)};}
+ template<class U>LocalTensor<U> ReinterpretCast()const{return {p};}
+};
+void Compares(LocalTensor<uint8_t> out,LocalTensor<uint32_t> in,uint32_t value,CMPMODE,unsigned count){
+ std::memset(out.p,0,count/8);
+ for(unsigned i=0;i<count;++i)if(reinterpret_cast<uint32_t*>(in.p)[i]==value)out.p[i/8]|=1U<<(i%8);
+}
+}
+namespace deep_ep::ubx_combine_ep16::direct {
+namespace sync {template<AscendC::HardEvent E>void Sync(){}}
+struct Context{const uint64_t* peer_bases;unsigned bs,generation;};
+std::array<uint32_t,1024> remote;
+unsigned loads=0;
+uint64_t expectedAddress;
+void Load(uint64_t address,AscendC::LocalTensor<uint8_t> out,unsigned count){
+ assert(address==expectedAddress);++loads;std::memcpy(out.p,remote.data(),count);
+}
+''' + function + r'''
+}
+int main(){
+ namespace d=deep_ep::ubx_combine_ep16::direct;
+ std::vector<uint8_t> ub(d::SendLayout::bytes,0);
+ std::array<uint64_t,16> bases{};
+ for(unsigned i=0;i<16;++i)bases[i]=uint64_t(i+1)<<36;
+ for(unsigned bs:{32U,64U,128U})for(unsigned target=0;target<16;++target){
+  d::Context c{bases.data(),bs,1};d::Bank b(1);
+  auto before=d::loads;
+  d::LoadCreditFrame(c,b,target,{ub.data()});assert(before==d::loads);
+  c.generation=3;d::remote.fill(1);d::expectedAddress=bases[target]+b.credit;
+  d::LoadCreditFrame(c,b,target,{ub.data()});
+  for(unsigned t=0;t<bs;++t)assert(ub[d::SendLayout::creditMask+t]==255);
+  for(unsigned word=0;word<bs*8;++word){
+   d::remote[word]=0;
+   d::LoadCreditFrame(c,b,target,{ub.data()});
+   assert(ub[d::SendLayout::creditMask+word/8]==uint8_t(255U&~(1U<<(word%8))));
+   d::remote[word]=1;
+  }
+ }
+}
+''')
+    subprocess.run([compiler,'-std=c++17','-O2','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)

@@ -8,6 +8,13 @@ from ..._runtime import runtime_of
 from ...utils.event import EventHandle, EventOverlap
 
 
+def _parse_ep16_combine_path():
+    value = os.environ.get("DEEPEP_UBX_EP16_COMBINE_PATH", "pair").strip().lower()
+    if value not in ("pair", "direct"):
+        raise ValueError("DEEPEP_UBX_EP16_COMBINE_PATH must be pair or direct")
+    return value
+
+
 def _parse_ep16_combine_mode() -> int:
     raw = os.environ.get("DEEPEP_UBX_EP16_COMBINE_MODE", "v1").strip().lower()
     mapping = {
@@ -98,6 +105,11 @@ def combine(
         if x.dtype != torch.bfloat16:
             raise ValueError("UBX EP16 Combine supports bfloat16 expert output only")
         combine_mode = _parse_ep16_combine_mode()
+        direct = _parse_ep16_combine_path() == "direct"
+        if direct and combine_mode != 1:
+            raise ValueError("Direct Combine requires FP32 mode v1")
+        if direct and getattr(handle, "ubx_direct_weights", None) is None:
+            raise ValueError("Direct Combine requires a Dispatch handle with an owned weight snapshot")
         capacity_rows = getattr(handle, "ubx_capacity_rows", None)
         if not isinstance(capacity_rows, int) or capacity_rows <= 0:
             raise ValueError("UBX EP16 Combine handle is missing valid ubx_capacity_rows")
@@ -122,13 +134,17 @@ def combine(
                         "ubx_pair_plan": handle.ubx_pair_plan,
                         "comm_args": runtime.low_latency_comm_args,
                     }
+                    if direct:
+                        tensors.pop("ubx_pair_plan")
+                        tensors["source_weights"] = handle.ubx_direct_weights
                     retained = (*tensors.values(), *biases, handle)
                     runtime.notify_inflight = retained
                     for value in (*tensors.values(), *biases):
                         if not isinstance(value, torch.Tensor):
                             raise ValueError("UBX EP16 Combine handle is missing a required metadata tensor")
                         value.record_stream(runtime.stream)
-                    native.combine_ep16_ubx(
+                    launch = native.combine_ep16_direct_ubx if direct else native.combine_ep16_ubx
+                    launch(
                         runtime.native, tensors, b, h, k, e,
                         handle.num_max_tokens_per_rank, capacity_rows, dtype, combine_mode,
                         runtime.stream.npu_stream

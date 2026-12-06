@@ -544,6 +544,9 @@ class ElasticBuffer:
                         tensors["ubx_row_meta"] = torch.empty((c, 8), dtype=torch.int32, device=hidden.device)
                         tensors["ubx_source_plan"] = torch.empty((b,), dtype=torch.int32, device=hidden.device)
                         tensors["ubx_pair_plan"] = torch.empty((b,), dtype=torch.uint8, device=hidden.device)
+                        from ..ubx.elastic import _parse_ep16_combine_path
+                        if _parse_ep16_combine_path() == "direct":
+                            tensors["ubx_direct_weights"] = topk_weights.clone()
                     retained += tuple(value for value in tensors.values() if value is not None)
                     runtime.notify_inflight = retained
                     for value in retained:
@@ -583,6 +586,8 @@ class ElasticBuffer:
                         result.ubx_row_meta = tensors["ubx_row_meta"]
                         result.ubx_source_plan = tensors["ubx_source_plan"]
                         result.ubx_pair_plan = tensors["ubx_pair_plan"]
+                        if "ubx_direct_weights" in tensors:
+                            result.ubx_direct_weights = tensors["ubx_direct_weights"]
                     # Expert counts remain kernel scratch; handle count tensors stay None.
                     result.metadata_only = False
                     result._buffer_token = self._handle_token
