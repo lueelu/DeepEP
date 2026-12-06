@@ -87,18 +87,12 @@ __aicore__ inline void ProduceZeroCountsWithCombineMeta(DispatchContext& ctx,uin
     AscendC::Duplicate(frame.ReinterpretCast<uint32_t>(),uint32_t(0),128U);
     AscendC::PipeBarrier<PIPE_V>();
     CountZeroDestination(w,mem.bs,target,frame);
-    if(target==paired) u::BuildZeroBitmap(w,mem.bs,rank,frame[96U]);
-    epoch.Copy(frame[480U].ReinterpretCast<uint32_t>(),8U);
     if(target==paired) {
-        // Drain Vector zero-fill on frame[128..256) before Scalar writes pair_mask.
-        u::Sync<AscendC::HardEvent::V_S>();
-        const auto routes=w.ReinterpretCast<uint32_t>();
-        auto sourcePlan=w[sourcePlanOffset].ReinterpretCast<uint32_t>();
-        auto pairMask=frame[u::zero::kCountFramePairMaskOffset];
-        u::zero::BuildCombinePlans(routes,mem.bs,rank,sourcePlan,pairMask);
+        u::BuildZeroBitmap(w,mem.bs,rank,frame[96U]);
+        u::BuildCombinePlansVector(w,mem.bs,rank,w[sourcePlanOffset],frame[u::zero::kCountFramePairMaskOffset]);
     }
-    // Publish Vector histogram, bitmap, pair_mask, source_plan, and epoch flags before MTE3 writes.
-    u::Sync<AscendC::HardEvent::S_MTE3>();
+    epoch.Copy(frame[480U].ReinterpretCast<uint32_t>(),8U);
+    // All frame/plan contents (histogram, bitmap, pair_mask, source_plan, epoch) are produced in Vector.
     u::Sync<AscendC::HardEvent::V_MTE3>();
     const bool cross=u::zero::TwoHop(rank,target);
     const uint64_t address=cross?uint64_t(ctx.view.peer_ptr(paired))+mem.countRelay+

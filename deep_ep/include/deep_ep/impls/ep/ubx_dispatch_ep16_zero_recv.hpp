@@ -44,31 +44,76 @@ struct ZeroReceiverPayloadIo {
     }
     __aicore__ inline void WaitLoad(uint32_t slot) {io.WaitLoad(slot);}
     __aicore__ inline void OutputRow(uint32_t slot,uint32_t row) {
-        if constexpr (kEmitCombineMeta) {
-            // Establish MTE2->Scalar visibility on the stripped 3840 B UB payload before reading trailer/weights.
-            u::Sync<AscendC::HardEvent::MTE2_S>();
-            u::zero::IdentityTrailer trailer{};
-            uint32_t weights[u::zero::kTopKEp16];
-            auto* trailerDst=reinterpret_cast<uint32_t*>(&trailer);
+        io.OutputDense(0U,slot*4096U,1U,&row);
+    }
+    __aicore__ inline void DecodeRowMetaBatch(
+        const uint32_t* readySlots,const uint32_t* readyRows,const uint32_t* readyTasks,uint32_t readyCount) {
+        // One wave MTE2_S wait for up to 8 disjoint UB slots, overlapped while MTE3 drains OutputDense to GM.
+        u::Sync<AscendC::HardEvent::MTE2_S>();
+        for(uint32_t j=0U;j<readyCount;++j) {
+            const uint32_t slot=readySlots[j],row=readyRows[j],taskSlot=readyTasks[j];
+            const uint32_t bucket=taskSlot/bs;
+            const uint32_t localExpert=bucket/16U;
+            const uint32_t source=bucket%16U;
+            const uint32_t expert=localRank*u::zero::kExpertsPerRankEp16+localExpert;
             const auto trailerSrc=w[slot*4096U+u::zero::kIdentityTrailerUbOffset].ReinterpretCast<uint32_t>();
             const auto weightSrc=w[slot*4096U+u::zero::kWeightsUbOffset].ReinterpretCast<uint32_t>();
-            for(uint32_t i=0U;i<8U;++i) {
-                trailerDst[i]=trailerSrc.GetValue(i);
-                weights[i]=weightSrc.GetValue(i);
+            const uint32_t tokenId=trailerSrc.GetValue(0U);
+            const uint32_t srcRank=trailerSrc.GetValue(5U);
+            const uint32_t version=trailerSrc.GetValue(6U);
+            const uint32_t reserved=trailerSrc.GetValue(7U);
+            EP_DEVICE_ASSERT(version==u::zero::kCombineMetaVersion && srcRank==source &&
+                             tokenId<bs && reserved==0U && localExpert<u::zero::kExpertsPerRankEp16);
+            uint32_t matchedK=u::zero::kTopKEp16,matchCount=0U;
+            for(uint32_t p=0U;p<4U;++p) {
+                const uint32_t pair=trailerSrc.GetValue(1U+p);
+                if((pair&0xFFFFU)==expert) {matchedK=2U*p;++matchCount;}
+                if((pair>>16U)==expert) {matchedK=2U*p+1U;++matchCount;}
             }
-            u::zero::RowMeta meta{};
-            const bool ok=u::zero::DecodeRowMeta(localRank,bs,slotTask[slot],trailer,weights,meta);
-            EP_DEVICE_ASSERT(ok);
-            // Store into a unique per-task UB slot (no slot reuse, no MTE3_S race); flushed once at end.
+            EP_DEVICE_ASSERT(matchCount==1U && matchedK<u::zero::kTopKEp16);
+            // Read only the matched top-k weight word instead of all 8 weights.
+            const uint32_t weightBits=weightSrc.GetValue(matchedK);
             const uint32_t localIdx=row-beginRow;
             const auto metaDst=w[L::rowMeta+localIdx*32U].ReinterpretCast<uint32_t>();
-            const auto* metaSrc=reinterpret_cast<const uint32_t*>(&meta);
-            for(uint32_t i=0U;i<8U;++i) metaDst.SetValue(i,metaSrc[i]);
+            metaDst.SetValue(0U,source);
+            metaDst.SetValue(1U,tokenId);
+            metaDst.SetValue(2U,matchedK);
+            metaDst.SetValue(3U,weightBits);
+            metaDst.SetValue(4U,expert);
+            metaDst.SetValue(5U,0U);
+            metaDst.SetValue(6U,0U);
+            metaDst.SetValue(7U,0U);
         }
-        io.OutputDense(0U,slot*4096U,1U,&row);
+        // Release UB read ownership before the next batch's MTE2 loads can reuse any of these slots.
+        u::Sync<AscendC::HardEvent::S_MTE2>();
     }
     __aicore__ inline void Record(uint32_t slot) {io.Record(slot);}
 };
+template<class IO>
+__aicore__ inline void CopyZeroReceiverPayloadsWithCombineMeta(IO& io,uint32_t begin,uint32_t tasks) {
+    io.InitPending(tasks);uint32_t remaining=tasks,issued=0U;
+    while(remaining) {
+        uint32_t waiting=0U;
+        for(uint32_t batch=0U;batch<remaining;batch+=8U) {
+            const uint32_t count=remaining-batch<8U?remaining-batch:8U;
+            uint32_t ids[8],slots[8];
+            for(uint32_t i=0U;i<count;++i) {ids[i]=io.Pending(batch+i);slots[i]=io.TaskSlot(ids[i]);}
+            const uint64_t flags=io.Check(slots,count);
+            uint32_t readySlots[8],readyRows[8],readyTasks[8],readyCount=0U;
+            for(uint32_t i=0U;i<count;++i) {
+                if(((flags>>(8U*i))&255U)!=255U) {io.Retain(waiting++,ids[i]);continue;}
+                const uint32_t slot=issued%8U;
+                const uint32_t row=begin+ids[i];
+                io.Acquire(slot);io.LoadTask(slots[i],slot);io.WaitLoad(slot);
+                io.OutputRow(slot,row);io.Record(slot);
+                readySlots[readyCount]=slot;readyRows[readyCount]=row;readyTasks[readyCount]=slots[i];
+                ++readyCount;++issued;
+            }
+            if(readyCount) io.DecodeRowMetaBatch(readySlots,readyRows,readyTasks,readyCount);
+        }
+        io.SwapPending();remaining=waiting;
+    }
+}
 template<bool kEmitCombineMeta=false,class Trace>
 __aicore__ inline void RunZeroReceiver(DispatchContext& ctx,uint32_t core,const u::ZeroBankLayout& mem,
     const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,Trace trace) {
@@ -104,7 +149,8 @@ __aicore__ inline void RunZeroReceiver(DispatchContext& ctx,uint32_t core,const 
     ZeroReceiverPayloadIo<kEmitCombineMeta> payload{
         io,w,epoch,uint64_t(ctx.view.local_ptr())+mem.recv,ctx.view.rank,mem.bs,range.begin};
     trace.Mark(u::profile::PlanEnd,range.tasks,range.tasks);
-    u::CopyZeroReceiverPayloads(payload,range.begin,range.tasks);
+    if constexpr (kEmitCombineMeta) CopyZeroReceiverPayloadsWithCombineMeta(payload,range.begin,range.tasks);
+    else u::CopyZeroReceiverPayloads(payload,range.begin,range.tasks);
     if constexpr (kEmitCombineMeta) {
         if(range.tasks>0U) {
             u::Sync<AscendC::HardEvent::S_MTE3>();

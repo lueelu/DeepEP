@@ -134,7 +134,32 @@ __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32
     trace.Mark(u::profile::LocalIssueBegin);
     for(uint32_t token=segment.first;token<segment.first+segment.count;++token) {
         uint32_t header[9],direct[8],directCount=0U;
-        const bool fits=BuildZeroTokenHeader(routes,seen,args.bs,args.rank,token,header,direct,directCount);
+        u::zero::IdentityTrailer trailer{};
+        bool fits=false;
+        if constexpr (kEmitCombineMeta) {
+            for(uint32_t i=0U;i<9U;++i) header[i]=0U;
+            trailer.token_id=token;
+            trailer.source_rank=args.rank;
+            trailer.version=u::zero::kCombineMetaVersion;
+            trailer.reserved=0U;
+            fits=true;
+            for(uint32_t k=0U;k<8U;++k) {
+                const uint32_t expert=routes.GetValue(token*8U+k);
+                if(expert>=384U) {
+                    trailer.expert_id[k]=u::zero::kInvalidExpertId;
+                    continue;
+                }
+                trailer.expert_id[k]=static_cast<uint16_t>(expert);
+                const uint32_t q=seen.GetValue(expert),dest=expert/24U;
+                if(q>=args.bs) {fits=false;break;}
+                seen.SetValue(expert,q+1U);
+                const uint32_t descriptor=u::zero::Descriptor(args.bs,dest,expert%24U,args.rank,q);
+                if(u::zero::TwoHop(args.rank,dest)) header[1U+header[0]++]=descriptor;
+                else direct[directCount++]=descriptor;
+            }
+        } else {
+            fits=BuildZeroTokenHeader(routes,seen,args.bs,args.rank,token,header,direct,directCount);
+        }
         EP_DEVICE_ASSERT(fits);
         if(!header[0] && !directCount) continue;
         const uint32_t slot=nextSlot++,offset=u::kLocalTokenOffset+slot*u::kLocalSlotBytes;
@@ -145,8 +170,6 @@ __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32
             for(uint32_t word=0U;word<9U;++word) tail.SetValue(word,header[word]);
         }
         if constexpr (kEmitCombineMeta) {
-            u::zero::IdentityTrailer trailer{};
-            u::zero::PackIdentityTrailer(routes,args.rank,token,trailer);
             const auto trailerWords=w[offset+u::zero::kIdentityTrailerPhysical].ReinterpretCast<uint32_t>();
             const auto* srcWords=reinterpret_cast<const uint32_t*>(&trailer);
             for(uint32_t word=0U;word<8U;++word) trailerWords.SetValue(word,srcWords[word]);
