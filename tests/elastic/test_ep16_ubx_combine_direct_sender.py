@@ -40,7 +40,7 @@ template<HardEvent E>void WaitFlag(int i){assert(flags[int(E)][i]);flags[int(E)]
  if constexpr(E==HardEvent::MTE3_V||E==HardEvent::MTE3_S)drain(stores);
 }
 template<class T>void Duplicate(LocalTensor<T>u,T v,unsigned n){for(unsigned i=0;i<n;++i)u.SetValue(i,v);}
-inline void Duplicate(LocalTensor<float>u,float v,const uint64_t*mask,uint8_t repeat,unsigned,unsigned stride){
+template<class T>inline void Duplicate(LocalTensor<T>u,T v,uint64_t*mask,uint8_t repeat,unsigned,unsigned stride){
  assert(mask[0]==255&&mask[1]==0);for(unsigned r=0;r<repeat;++r)for(unsigned i=0;i<8;++i)u.SetValue(r*stride*8+i,v);
 }
 struct CopyParams{unsigned a,b,d,s;};

@@ -6,13 +6,13 @@ class SendPipeline {
 public:
     __aicore__ inline explicit SendPipeline(AscendC::LocalTensor<uint8_t> w):w_(w){}
     __aicore__ inline void Init(){
-        const uint64_t mask[2]={0xffU,0U};
+        uint64_t mask[2]={0xffU,0U};
         for(uint32_t s=0;s<kLanes;++s){
             freeInput_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>();
             loaded_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE2_V>();
             freeWire_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
             AscendC::Duplicate(w_[SendLayout::input+s*kInputStride+kRawDataBytes].ReinterpretCast<uint32_t>(),uint32_t(0),8U);
-            AscendC::Duplicate(w_[SendLayout::wire+s*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
+            AscendC::Duplicate<float>(w_[SendLayout::wire+s*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
         }
         sync::Sync<AscendC::HardEvent::V_MTE3>();
         for(uint32_t s=0;s<kLanes;++s){
