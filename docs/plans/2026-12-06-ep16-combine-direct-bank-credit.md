@@ -1,0 +1,13 @@
+# Direct next-entry whole-bank releases
+
+Based on55dd8ac (token credit push); this changes only release granularity and clear scheduling. The prior candidate passed21 one-seed hardware cases. Its experimental Mean was40.63 / 60.19 / 103.07 us; benchmark post-admission observed4 occupied devices, so it is not an isolated final performance acceptance.
+
+At local entryg>=2, cores0..15 each issue one32B release for generationg-1 into one producer's local512B inbox for bank(g-1). The release asserts the PREVIOUS local kernel has retired on ALL cores, including helpers and async ClearFlags, by ordinary local stream kernel ordering. It does not assert anything about current local work. A dedicated32B UB stamp stays immutable through the core's final MTE3 drain; zero-row send cores publish too.
+
+Each sender builds the set of actual destination ranks and acquires their stamps from its local512B inbox. All eight words of every needed source must be >=g-2. Generations do not wrap. A fast empty source can replace an old bank release with a newer one; GE preserves liveness. Unneeded ranks do not block this sender. First use of both banks requires no old release. Common case is one probe, but delayed posted writes require an acquire loop, not unconditional sending after one sample.
+
+Flags are cleared asynchronously after output store submission. The immutable zero UB source remains live; receiver Finish drains ALL MTE3 clears before local kernel completion. Only previously active token ranges need clears: inactive flags were either initially zero or cleared by their last active use. There is no per-token/inactive acknowledgment. GM bank credit storage is512B; no data address or packet format changes. All ranks must use a fresh Session with this same protocol.
+
+Safety: generationg cannot overwrite a target's bank until that target has entered at leastg-1, hence completedg-2 including all reads and clears. Only the target rank writes its32B inbox row. Torn newer stamps pass only when every word already proves at leastg-2 completed. Acquisition depends on older entries, so no same-generation wait cycle is introduced; acquiring all needed targets may still cause HOL waiting.
+
+CPU:12 Direct tests passed, covering actual publication addresses and immutable dedicated stamp, first-use banks, all128 readiness words, newer stamps, late/torn release, ignored unneeded peers, delayed stores, helper ownership, variableBS, and changed writers. Independent protocol review found no concrete defect and reran9 sender/receiver/protocol tests. Hardware must still verify remote publication visibility and graph/skew lifecycle; no speedup is claimed yet.

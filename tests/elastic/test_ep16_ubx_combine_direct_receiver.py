@@ -82,11 +82,8 @@ inline uint8_t* base=nullptr;inline std::vector<uint64_t> publications;
 inline void Read(uint64_t a,AscendC::LocalTensor<uint8_t>d,unsigned n){m2.add([=]{std::memcpy(d.p,reinterpret_cast<void*>(a),n);});m2.drain(m2.issued);}
 inline void Store(uint64_t a,AscendC::LocalTensor<uint8_t>s,unsigned n){
  uint64_t off=(a-uint64_t(base))%gmStride;
- if(off>=Bank{}.Credit(0)&&off<Bank{}.Credit(128)){
-  unsigned t=(off-Bank{}.Credit(0))/32;
-  // Active credits may only be issued once the real flags are already zero.
-  if(t<32)for(unsigned k=0;k<8;++k)for(unsigned f=0;f<15;++f)for(unsigned j=0;j<32;++j)assert(base[Bank{}.Raw(t,k)+f*512+480+j]==0);
- }
+ // Bank readiness is published only at the next kernel entry, never here.
+ assert(off<128ULL*8*7680 || off>=128ULL*8*7680+4096);
  std::vector<uint8_t>before(s.p,s.p+n);
  m3.add([=]{assert(std::memcmp(before.data(),s.p,n)==0);std::memcpy(reinterpret_cast<void*>(a),s.p,n);publications.push_back(a);});
 }
@@ -114,14 +111,11 @@ int main(){
  for(unsigned j=0;j<960;++j){unsigned k=j/120,f=(j%120)/8,w=j%8;float z=0,one=1;auto a=base+bank.Raw(0,k)+f*512+480+w*4;std::memcpy(a,&z,4);assert(!r.Ready(0));std::memcpy(a,&one,4);}
  assert(r.Ready(0));r.Reduce(0);assert(r.Ready(1));r.Reduce(1);
  unsigned loaded=AscendC::payloadLoads;assert(r.Ready(2));r.Reduce(2);assert(AscendC::payloadLoads==loaded);
- r.PublishInactive(31);r.Respond(0,7);r.Finish();
- for(unsigned t=0;t<3;++t){float sum=0;for(unsigned k=0;k<8;++k)if(plans[t]&(1U<<k))sum+=float(k+1)*weights[t*8+k];for(unsigned j=0;j<3584;++j){bfloat16_t got;std::memcpy(&got,out.data()+t*7168+j*2,2);assert(got.bits==bf(sum).bits);}for(unsigned j=0;j<8;++j){uint32_t credit;std::memcpy(&credit,base+bank.Credit(t)+j*4,4);assert(credit==3);}}
+ r.Respond(0,7);r.Finish();
+ for(unsigned t=0;t<3;++t){float sum=0;for(unsigned k=0;k<8;++k)if(plans[t]&(1U<<k))sum+=float(k+1)*weights[t*8+k];for(unsigned j=0;j<3584;++j){bfloat16_t got;std::memcpy(&got,out.data()+t*7168+j*2,2);assert(got.bits==bf(sum).bits);}}
+ for(unsigned t=0;t<3;++t)for(unsigned k=0;k<8;++k)for(unsigned f=0;f<15;++f)for(unsigned j=0;j<32;++j)
+  assert(base[bank.Raw(t,k)+f*512+480+j]==0);
  assert(AscendC::maxPendingLoads>=6);
- for(unsigned producer=0;producer<16;++producer){
-  for(unsigned t:{0U,1U,2U,124U,125U,126U,127U})for(unsigned word=0;word<8;++word){
-   uint32_t credit;std::memcpy(&credit,reinterpret_cast<void*>(bases[producer]+bank.Credit(t,0)+word*4),4);assert(credit==3);
-  }
- }
  auto body=std::find(publications.begin(),publications.end(),uint64_t(base)+Assignment(0));auto ready=std::find(publications.begin(),publications.end(),uint64_t(base)+Response(0));assert(body<ready);
  // Early owner completion publishes DONE; a late helper must return without payload reads.
  ctx.core=0;uint32_t done=UINT32_MAX;std::memcpy(base+Assignment(0),&done,4);

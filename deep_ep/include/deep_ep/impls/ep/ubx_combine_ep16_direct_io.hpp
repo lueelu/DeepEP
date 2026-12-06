@@ -33,15 +33,32 @@ __aicore__ inline void Read(uint64_t address,AscendC::LocalTensor<uint8_t> ub,ui
 __aicore__ inline void Write(uint64_t address,AscendC::LocalTensor<uint8_t> ub,uint32_t bytes){
     sync::Sync<AscendC::HardEvent::S_MTE3>();Store(address,ub,bytes);sync::Sync<AscendC::HardEvent::MTE3_S>();
 }
-// Populates SendLayout::creditMask[t]==0xff iff all eight credit words match N-2.
-__aicore__ inline void LoadCreditFrame(const Context& ctx,const Bank& bank,uint32_t target,AscendC::LocalTensor<uint8_t> w){
-    if(ctx.generation<3U)return;
-    sync::Sync<AscendC::HardEvent::V_MTE2>();
-    // The consumer pushes N-2 acknowledgments into this producer's local
-    // inbox. No MTE2 credit read traverses a peer link.
-    Load(ctx.peer_bases[ctx.rank]+bank.Credit(0U,target),w[SendLayout::creditFrame],ctx.bs*32U);
-    sync::Sync<AscendC::HardEvent::MTE2_V>();
-    AscendC::Compares(w[SendLayout::creditMask],w[SendLayout::creditFrame].ReinterpretCast<uint32_t>(),ctx.generation-2U,AscendC::CMPMODE::EQ,ctx.bs*8U);
-    sync::Sync<AscendC::HardEvent::V_S>();
+// Entry g is reached only after every local core of g-1 has retired all
+// payload reads and ClearFlags stores. Core0..15 each notify one producer.
+// The dedicated stamp stays immutable until this core's final MTE3 drain.
+__aicore__ inline void PublishPreviousBank(const Context& ctx,AscendC::LocalTensor<uint8_t> w){
+    if(ctx.generation<2U || ctx.core>=16U)return;
+    const auto stamp=w[kBankStamp].ReinterpretCast<uint32_t>();
+    for(uint32_t word=0U;word<8U;++word)stamp.SetValue(word,ctx.generation-1U);
+    sync::Sync<AscendC::HardEvent::S_MTE3>();
+    const Bank previous(ctx.generation-1U);
+    Store(ctx.peer_bases[ctx.core]+previous.BankReady(ctx.rank),w[kBankStamp],32U);
+}
+// A posted release may not have arrived at entry. Common case: one local512B
+// probe. GE accepts a faster empty peer's newer completion without epoch wrap.
+__aicore__ inline void AcquireBankCredits(const Context& ctx,const Bank& bank,uint32_t targets,AscendC::LocalTensor<uint8_t> w){
+    if(ctx.generation<3U || !targets)return;
+    for(;;){
+        sync::Sync<AscendC::HardEvent::V_MTE2>();
+        Load(ctx.peer_bases[ctx.rank]+bank.BankReady(0U),w[SendLayout::creditFrame],512U);
+        sync::Sync<AscendC::HardEvent::MTE2_V>();
+        AscendC::Compares(w[SendLayout::creditMask],w[SendLayout::creditFrame].ReinterpretCast<uint32_t>(),
+            ctx.generation-2U,AscendC::CMPMODE::GE,128U);
+        sync::Sync<AscendC::HardEvent::V_S>();
+        uint32_t ready=0U;
+        for(uint32_t source=0U;source<16U;++source)
+            if(w[SendLayout::creditMask].GetValue(source)==0xffU)ready|=1U<<source;
+        if((ready&targets)==targets)return;
+    }
 }
 } // namespace deep_ep::ubx_combine_ep16::direct

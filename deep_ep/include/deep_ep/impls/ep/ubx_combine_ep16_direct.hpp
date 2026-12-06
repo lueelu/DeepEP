@@ -28,10 +28,12 @@ __aicore__ inline void RunDirect(
     EP_DEVICE_ASSERT(previous!=UINT32_MAX);
     ctx.generation=previous+1U;
     const Bank bank(ctx.generation);
+    PublishPreviousBank(ctx,w);
     if(core.index<kSendCores){RunSend(ctx,bank,w);RunHelp(ctx,bank,w);}
     else RunReceive(ctx,bank,w,core.index-kSendCores);
-    // No core/rank join: all sends, local output writes and credit publications
-    // owned by this core are already drained. Next local launch is stream-ordered.
+    // No core/rank join. Business sends, outputs and clears are drained.
+    // Final Write also drains this core's posted entry release before exit.
+    // The next local launch is ordered after every core of this kernel exits.
     const auto stamp=w.ReinterpretCast<uint32_t>();
     for(uint32_t i=0U;i<8U;++i)stamp.SetValue(i,ctx.generation);
     Write(state,w,32U);

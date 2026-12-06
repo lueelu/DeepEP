@@ -33,15 +33,6 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[lane]);
         }
     }
-    // Inactive t>=BS must also advance credit, otherwise BS32 -> BS128 can
-    // permanently wait for a generation that never acknowledged those tokens.
-    __aicore__ inline void PublishInactive(uint32_t ordinal){
-        const WorkRange r=SplitRange(kMaxBs,ordinal,ctx_.recv_cores);
-        const uint32_t begin=r.begin<ctx_.bs?ctx_.bs:r.begin;
-        if(begin<r.begin+r.count)for(uint32_t producer=0U;producer<16U;++producer)
-            Store(ctx_.peer_bases[producer]+bank_.Credit(begin,ctx_.rank),
-                w_[RecvLayout::readyFrame+begin*32U],(r.begin+r.count-begin)*32U);
-    }
     __aicore__ inline uint32_t Valid(uint32_t token)const{
         return w_[RecvLayout::plans].ReinterpretCast<uint32_t>().GetValue(token)&255U;
     }
@@ -89,9 +80,6 @@ public:
             AscendC::PipeBarrier<PIPE_V>();
         }
         inputSequence_+=count;
-        // Every GM input read has retired. Clear -> drain -> credit may run
-        // before output Vector work completes because that work is UB-only.
-        Complete(token);
         const uint32_t out=completed_++&1U;
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[out]);
         const auto output=w_[L::output+out*kRawDataBytes];
@@ -100,6 +88,7 @@ public:
         sync::Sync<AscendC::HardEvent::V_MTE3>();
         Store(uint64_t(ctx_.y_out)+uint64_t(token)*kRawDataBytes,output,kRawDataBytes);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[out]);
+        Clear(token);
     }
     __aicore__ inline void Respond(uint32_t helper,uint32_t token){
         using L=RecvLayout;
@@ -136,15 +125,11 @@ private:
             Input(ctx_.peer_bases[ctx_.rank]+bank_.Raw(token,k)),AscendC::DataCopyParams{15U,15U,1U,0U});
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady_[lane]);
     }
-    __aicore__ inline void Complete(uint32_t token){
+    __aicore__ inline void Clear(uint32_t token){
+        // Async after output submission. Zero source is immutable; Finish drains
+        // all clears before a later local entry can release this entire bank.
         AscendC::DataCopy(Output(ctx_.peer_bases[ctx_.rank]+bank_.Raw(token,0U)+480U),w_[RecvLayout::zero],
             AscendC::DataCopyParams{uint16_t(kFlagBlocks),1U,0U,15U});
-        sync::Sync<AscendC::HardEvent::MTE3_S>();
-        // Route writers may change between Dispatch handles, so acknowledge all
-        // possible producers. The token owner is the sole writer of this row.
-        for(uint32_t producer=0U;producer<16U;++producer)
-            Store(ctx_.peer_bases[producer]+bank_.Credit(token,ctx_.rank),
-                w_[RecvLayout::readyFrame+token*32U],32U);
     }
     const Context& ctx_;const Bank& bank_;AscendC::LocalTensor<uint8_t> w_;
     uint32_t inputSequence_=0U,completed_=0U;
@@ -152,7 +137,7 @@ private:
 };
 
 __aicore__ inline void RunReceive(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t> w,uint32_t ordinal){
-    Receiver recv(ctx,bank,w);recv.Init();recv.PublishInactive(ordinal);
+    Receiver recv(ctx,bank,w);recv.Init();
     const WorkRange range=SplitRange(ctx.bs,ordinal,ctx.recv_cores);
     auto pending=w[RecvLayout::pending].ReinterpretCast<uint32_t>();
     for(uint32_t i=0U;i<range.count;++i)pending.SetValue(i,range.begin+i);

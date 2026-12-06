@@ -80,29 +80,17 @@ __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::Loca
         else meta.SetValue(tail[s]*8U+5U,i);
         tail[s]=i;
     }
+    uint32_t targets=0U;
+    for(uint32_t source=0U;source<16U;++source)if(head[source]!=kNoToken)targets|=1U<<source;
+    AcquireBankCredits(ctx,bank,targets,w);
     SendPipeline pipe(w);pipe.Init();
-    uint32_t remaining=range.count;
-    while(remaining){
-        for(uint32_t step=0;step<16U;++step){
-            const uint32_t s=Target(ctx.rank,ctx.core,step);
-            if(head[s]==kNoToken)continue;
-            LoadCreditFrame(ctx,bank,s,w);
-            uint32_t previous=kNoToken,i=head[s];
-            while(i!=kNoToken){
-                const uint32_t b=i*8U,next=meta.GetValue(b+5U),t=meta.GetValue(b+1U),k=meta.GetValue(b+2U);
-                const bool ready=ctx.generation<3U || w[SendLayout::creditMask].GetValue(t)==0xffU;
-                if(ready){
-                    if(previous==kNoToken)head[s]=next;
-                    else meta.SetValue(previous*8U+5U,next);
-                    pipe.Queue(uint64_t(ctx.expert_out)+uint64_t(range.begin+i)*kRawDataBytes,
-                               ctx.peer_bases[s]+bank.Raw(t,k));
-                    --remaining;
-                }else previous=i;
-                i=next;
-            }
+    for(uint32_t step=0U;step<16U;++step){
+        const uint32_t source=Target(ctx.rank,ctx.core,step);
+        for(uint32_t i=head[source];i!=kNoToken;i=meta.GetValue(i*8U+5U)){
+            const uint32_t token=meta.GetValue(i*8U+1U),k=meta.GetValue(i*8U+2U);
+            pipe.Queue(uint64_t(ctx.expert_out)+uint64_t(range.begin+i)*kRawDataBytes,
+                       ctx.peer_bases[source]+bank.Raw(token,k));
         }
-        // Publish a short wave before revisiting peers whose credits were late.
-        pipe.Flush();
     }
     pipe.Finish();
 }

@@ -21,7 +21,7 @@ struct Bank {
         :raw(uint64_t(generation&1U)*ubx::kWindowBytes+kDataBase),
          credit(raw+uint64_t(kMaxBs)*kTopK*kPacketBytes){}
     UBX_DIRECT_INLINE constexpr uint64_t Raw(uint32_t t,uint32_t k)const{return raw+(uint64_t(t)*8U+k)*kPacketBytes;}
-    UBX_DIRECT_INLINE constexpr uint64_t Credit(uint32_t t,uint32_t source=0U)const{return credit+(uint64_t(source)*kMaxBs+t)*32U;}
+    UBX_DIRECT_INLINE constexpr uint64_t BankReady(uint32_t source)const{return credit+uint64_t(source)*32U;}
 };
 // Layout header needs its own annotation because the parent undefines its macro.
 struct SendLayout {
@@ -42,14 +42,15 @@ struct RecvLayout {
     static constexpr uint32_t scratch=readyFrame+4096U;
     static constexpr uint32_t bytes=scratch+512U;
 };
-constexpr uint32_t kUbBytes=RecvLayout::bytes>SendLayout::bytes?RecvLayout::bytes:SendLayout::bytes;
+constexpr uint32_t kBankStamp=RecvLayout::bytes>SendLayout::bytes?RecvLayout::bytes:SendLayout::bytes;
+constexpr uint32_t kUbBytes=kBankStamp+32U;
 static_assert(kUbBytes<=192U*1024U,"Direct six-lane buffers fit the conservative reported UB budget");
 static_assert(kMaxRowsPerSender*32U<=SendLayout::input,"Local RowMeta allocation bound");
 static_assert(ubx_ep16::ZeroBankLayout(kMaxBs,0U).end<=kControlBase,"Dispatch disjoint");
 static_assert(ubx::BankLayout(kMaxBs,0U).end<=kControlBase,"EP32 disjoint");
 static_assert(kControlBase+65536U<=kCombineStateBase,"Direct/Pair state disjoint");
 static_assert(CombineBankLayout(0U).end<=kDataBase,"Direct/Pair banks disjoint");
-static_assert(Bank(0U).credit+16U*kMaxBs*32U<ubx::kWindowBytes,"Direct bank fits");
+static_assert(Bank(0U).credit+16U*32U<ubx::kWindowBytes,"Direct bank fits");
 UBX_DIRECT_INLINE constexpr uint64_t State(uint32_t core){return kControlBase+uint64_t(core)*512U;}
 UBX_DIRECT_INLINE constexpr uint64_t Request(uint32_t helper){return kControlBase+32768U+uint64_t(helper)*512U;}
 UBX_DIRECT_INLINE constexpr uint64_t Response(uint32_t helper){return Request(helper)+32U;}

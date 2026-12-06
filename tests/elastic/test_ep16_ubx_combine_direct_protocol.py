@@ -24,7 +24,7 @@ int main(){
   d::Bank b(g);
   assert(b.raw>=uint64_t(g&1)*deep_ep::ubx::kWindowBytes+d::kDataBase);
   assert(b.Raw(127,7)+d::kPacketBytes<=b.credit);
-  assert(b.Credit(127,15)+32<=uint64_t((g&1)+1)*deep_ep::ubx::kWindowBytes);
+  assert(b.BankReady(15)+32<=uint64_t((g&1)+1)*deep_ep::ubx::kWindowBytes);
   assert(d::Bank(g+2).raw==b.raw && d::Bank(g+1).raw!=b.raw);
   assert(c::CombineBankLayout(g&1).end<=b.raw);
  }
@@ -68,12 +68,12 @@ def test_two_bank_changed_writers_bs_changes_and_arbitrary_rank_progress(seed):
     def start(r,g):
         sends=[(s,t,k) for s in range(16) for t in markers for k in valid(g,s,t) if writer(g,s,t,k)==r]
         rng.shuffle(sends)
+        if g>1:ack_inflight[r].extend(((g-1)&1,producer,r,g-1) for producer in range(16))
         return {'sends':sends,'received':set(),'loads':{},'clear':set()}
     for r in range(16):states[r]=start(r,1)
     completed=0
-    # Push credits add16 independently delayed acknowledgments per token.
-    # Bound the scheduler by the modeled work rather than the old local-credit count.
-    event_budget=16*count*128*32*8
+    # Every entry posts16 releases for the fully retired previous local kernel.
+    event_budget=2000000
     for step in range(event_budget):
         if completed==16:break
         r=rng.randrange(16);g=generations[r]
@@ -82,7 +82,7 @@ def test_two_bank_changed_writers_bs_changes_and_arbitrary_rank_progress(seed):
         if action==0 and st['sends']:
             # Try any sender task rather than blocking all peers behind one credit.
             i=rng.randrange(len(st['sends']));s,t,k=st['sends'][i]
-            if g>=3 and credits.get((bank,r,s,t),0)!=g-2:continue
+            if g>=3 and credits.get((bank,r,s),0)<g-2:continue
             key=(bank,s,t,k)
             assert key not in slots, ('overwrite before consumption',g,key,slots.get(key))
             slots[key]=(g,False);inflight[r].add(key)
@@ -104,10 +104,10 @@ def test_two_bank_changed_writers_bs_changes_and_arbitrary_rank_progress(seed):
                     assert slots.pop((bank,r,t,k))==(g,True)
                 st['clear'].add(t)  # clear completion precedes publication.
             elif st['clear']:
-                t=st['clear'].pop();ack_inflight[r].extend((bank,producer,r,t,g) for producer in range(16));st['received'].add(t)
+                t=st['clear'].pop();st['received'].add(t)
         elif action==4 and ack_inflight[r]:
-            i=rng.randrange(len(ack_inflight[r]));b,producer,source,t,gen=ack_inflight[r].pop(i)
-            credits[b,producer,source,t]=gen
+            i=rng.randrange(len(ack_inflight[r]));b,producer,source,gen=ack_inflight[r].pop(i)
+            credits[b,producer,source]=gen
         outstanding=bool(inflight[r]) or bool(ack_inflight[r])
         if not st['sends'] and not outstanding and len(st['received'])==128:
             generations[r]+=1
@@ -175,64 +175,87 @@ def test_helper_exhaustive_early_owner_late_helper_and_single_assignment():
         assert terminal
 
 
-def test_production_credit_frame_requires_all_eight_words(tmp_path):
+def test_production_bank_release_and_ge_acquire(tmp_path):
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     source=(ROOT/'deep_ep/include/deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp').read_text()
-    begin=source.index('__aicore__ inline void LoadCreditFrame(')
-    end=source.index('\n} // namespace',begin)
-    function=source[begin:end]
+    begin=source.index('__aicore__ inline void PublishPreviousBank(')
+    function=source[begin:source.index('\n} // namespace',begin)]
     src=tmp_path/'credit.cpp';exe=tmp_path/'credit'
     src.write_text(r'''
 #define __aicore__
 #include <deep_ep/layout/ep/ubx_combine_ep16_direct.hpp>
 #include <array>
 #include <vector>
+#include <functional>
 #include <cassert>
 #include <cstring>
 namespace AscendC {
-enum class HardEvent{V_MTE2,MTE2_V,V_S};
-enum class CMPMODE{EQ};
+enum class HardEvent{V_MTE2,MTE2_V,V_S,S_MTE3};
+enum class CMPMODE{GE};
 template<class T>struct LocalTensor{
  uint8_t* p;
  LocalTensor operator[](unsigned offset)const{return {p+offset*sizeof(T)};}
  template<class U>LocalTensor<U> ReinterpretCast()const{return {p};}
+ T GetValue(unsigned i)const{T v;std::memcpy(&v,p+i*sizeof(T),sizeof(v));return v;}
+ void SetValue(unsigned i,T v)const{std::memcpy(p+i*sizeof(T),&v,sizeof(v));}
 };
+inline unsigned comparisons=0;
 void Compares(LocalTensor<uint8_t> out,LocalTensor<uint32_t> in,uint32_t value,CMPMODE,unsigned count){
- std::memset(out.p,0,count/8);
- for(unsigned i=0;i<count;++i)if(reinterpret_cast<uint32_t*>(in.p)[i]==value)out.p[i/8]|=1U<<(i%8);
+ assert(count==128);++comparisons;std::memset(out.p,0,count/8);
+ for(unsigned i=0;i<count;++i)if(in.GetValue(i)>=value)out.p[i/8]|=1U<<(i%8);
 }
 }
 namespace deep_ep::ubx_combine_ep16::direct {
-namespace sync {template<AscendC::HardEvent E>void Sync(){}}
-struct Context{const uint64_t* peer_bases;unsigned bs,generation,rank;};
-std::array<uint32_t,1024> remote;
-unsigned loads=0;
-uint64_t expectedAddress;
+inline std::vector<std::function<void()>> loads,stores;
+namespace sync {template<AscendC::HardEvent E>void Sync(){
+ if constexpr(E==AscendC::HardEvent::MTE2_V){for(auto& f:loads)f();loads.clear();}
+}}
+struct Context{const uint64_t* peer_bases;unsigned bs,generation,rank,core;};
+std::array<uint32_t,128> remote;
+unsigned reads=0,joins=0,badWord=0;
+bool staleFirst=false;
+uint64_t expectedAddress,storeAddress;
+std::array<uint32_t,8> stored;
 void Load(uint64_t address,AscendC::LocalTensor<uint8_t> out,unsigned count){
- assert(address==expectedAddress);++loads;std::memcpy(out.p,remote.data(),count);
+ assert(address==expectedAddress && count==512);++reads;
+ auto snapshot=remote;if(staleFirst && reads==1)snapshot[badWord]=0;
+ loads.push_back([=]{std::memcpy(out.p,snapshot.data(),512);});
+}
+void Store(uint64_t address,AscendC::LocalTensor<uint8_t> in,unsigned count){
+ assert(count==32);std::array<uint32_t,8> snapshot;std::memcpy(snapshot.data(),in.p,32);
+ stores.push_back([=]{assert(std::memcmp(snapshot.data(),in.p,32)==0);stored=snapshot;storeAddress=address;});
 }
 ''' + function + r'''
 }
 int main(){
  namespace d=deep_ep::ubx_combine_ep16::direct;
- std::vector<uint8_t> ub(d::SendLayout::bytes,0);
- std::array<uint64_t,16> bases{};
- for(unsigned i=0;i<16;++i)bases[i]=uint64_t(i+1)<<36;
- for(unsigned bs:{32U,64U,128U})for(unsigned target=0;target<16;++target){
-  d::Context c{bases.data(),bs,1,(target+3)%16};d::Bank b(1);
-  auto before=d::loads;
-  d::LoadCreditFrame(c,b,target,{ub.data()});assert(before==d::loads);
-  c.generation=3;d::remote.fill(1);d::expectedAddress=bases[c.rank]+b.Credit(0,target);
-  d::LoadCreditFrame(c,b,target,{ub.data()});
-  for(unsigned t=0;t<bs;++t)assert(ub[d::SendLayout::creditMask+t]==255);
-  for(unsigned word=0;word<bs*8;++word){
-   d::remote[word]=0;
-   d::LoadCreditFrame(c,b,target,{ub.data()});
-   assert(ub[d::SendLayout::creditMask+word/8]==uint8_t(255U&~(1U<<(word%8))));
-   d::remote[word]=1;
-  }
+ std::vector<uint8_t> ub(d::kUbBytes,0);
+ std::array<uint64_t,16>bases{};for(unsigned i=0;i<16;++i)bases[i]=uint64_t(i+1)<<36;
+ for(unsigned g=1;g<10;++g)for(unsigned core=0;core<56;++core){
+  d::Context c{bases.data(),32,g,7,core};d::PublishPreviousBank(c,{ub.data()});
+  if(g<2 || core>=16){assert(d::stores.empty());continue;}
+  assert(d::stores.size()==1);std::memset(ub.data(),0x7e,32);
+  for(auto& f:d::stores)f();d::stores.clear();
+  assert(d::storeAddress==bases[core]+d::Bank(g-1).BankReady(7));
+  for(auto word:d::stored)assert(word==g-1);
  }
+ for(unsigned g:{1U,2U,3U,9U})for(unsigned rank=0;rank<16;++rank){
+  d::Context c{bases.data(),128,g,rank,0};d::Bank b(g);d::expectedAddress=bases[rank]+b.BankReady(0);
+  d::remote.fill(g);d::reads=0;d::staleFirst=false;
+  d::AcquireBankCredits(c,b,0xffff,{ub.data()});assert(d::reads==(g<3?0:1));
+  d::reads=0;d::AcquireBankCredits(c,b,0,{ub.data()});assert(!d::reads);
+  if(g<3)continue;
+  for(unsigned word=0;word<128;++word){
+   d::reads=0;d::staleFirst=true;d::badWord=word;
+   // Mixed newer generations are safe; one stale word in a required stamp waits.
+   d::remote.fill(g+2);d::AcquireBankCredits(c,b,1U<<(word/8),{ub.data()});assert(d::reads==2);
+  }
+  d::staleFirst=false;d::reads=0;d::remote.fill(0);d::remote[0]=g;
+  for(unsigned i=8;i<16;++i)d::remote[i]=g-2;
+  d::AcquireBankCredits(c,b,2,{ub.data()});assert(d::reads==1); // unneeded source0 may lag.
+ }
+ assert(d::loads.empty()&&d::stores.empty());
 }
 ''')
     subprocess.run([compiler,'-std=c++17','-O2','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)

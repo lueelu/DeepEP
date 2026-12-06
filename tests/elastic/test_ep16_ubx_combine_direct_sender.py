@@ -71,10 +71,8 @@ inline void Store(uint64_t a,AscendC::LocalTensor<uint8_t>u,unsigned n){
  assert(n==7680);std::vector<uint8_t>before(u.p,u.p+n);destinations.push_back(a);
  AscendC::stores.push_back([=]{assert(std::memcmp(before.data(),u.p,n)==0);assert(!packets.count(a));packets[a]=std::vector<uint8_t>(u.p,u.p+n);});
 }
-inline void LoadCreditFrame(const Context&c,const Bank&,unsigned target,AscendC::LocalTensor<uint8_t>u){
- ++creditReads;std::memset(u.p+SendLayout::creditMask,255,c.bs);
- // Target0 is deliberately unavailable on the first sweep; other targets progress.
- if(c.generation>=3&&target==0&&creditReads<=16)std::memset(u.p+SendLayout::creditMask,0,c.bs);
+inline void AcquireBankCredits(const Context&c,const Bank&,unsigned targets,AscendC::LocalTensor<uint8_t>){
+ if(c.generation>=3){assert(targets);++creditReads;}
 }
 namespace sync{template<AscendC::HardEvent E>void Sync(){AscendC::SetFlag<E>(7);AscendC::WaitFlag<E>(7);}}
 }
