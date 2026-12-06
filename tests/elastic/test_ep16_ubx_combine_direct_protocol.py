@@ -24,7 +24,7 @@ int main(){
   d::Bank b(g);
   assert(b.raw>=uint64_t(g&1)*deep_ep::ubx::kWindowBytes+d::kDataBase);
   assert(b.Raw(127,7)+d::kPacketBytes<=b.credit);
-  assert(b.Credit(127)+32<=uint64_t((g&1)+1)*deep_ep::ubx::kWindowBytes);
+  assert(b.Credit(127,15)+32<=uint64_t((g&1)+1)*deep_ep::ubx::kWindowBytes);
   assert(d::Bank(g+2).raw==b.raw && d::Bank(g+1).raw!=b.raw);
   assert(c::CombineBankLayout(g&1).end<=b.raw);
  }
@@ -58,6 +58,7 @@ def test_two_bank_changed_writers_bs_changes_and_arbitrary_rank_progress(seed):
     count=len(batches)
     credits={};slots={};generations=[1]*16;states=[None]*16
     inflight=[set() for _ in range(16)]
+    ack_inflight=[[] for _ in range(16)]
     markers=(0,1,31,32,63,64,127)
     def valid(g,s,t):
         if t>=batches[g-1] or t not in markers or g%5==0:return []
@@ -70,15 +71,18 @@ def test_two_bank_changed_writers_bs_changes_and_arbitrary_rank_progress(seed):
         return {'sends':sends,'received':set(),'loads':{},'clear':set()}
     for r in range(16):states[r]=start(r,1)
     completed=0
-    for step in range(2000000):
+    # Push credits add16 independently delayed acknowledgments per token.
+    # Bound the scheduler by the modeled work rather than the old local-credit count.
+    event_budget=16*count*128*32*8
+    for step in range(event_budget):
         if completed==16:break
         r=rng.randrange(16);g=generations[r]
         if g>count:continue
-        st=states[r];bank=g&1;action=rng.randrange(4)
+        st=states[r];bank=g&1;action=rng.randrange(5)
         if action==0 and st['sends']:
             # Try any sender task rather than blocking all peers behind one credit.
             i=rng.randrange(len(st['sends']));s,t,k=st['sends'][i]
-            if g>=3 and credits.get((bank,s,t),0)!=g-2:continue
+            if g>=3 and credits.get((bank,r,s,t),0)!=g-2:continue
             key=(bank,s,t,k)
             assert key not in slots, ('overwrite before consumption',g,key,slots.get(key))
             slots[key]=(g,False);inflight[r].add(key)
@@ -93,15 +97,18 @@ def test_two_bank_changed_writers_bs_changes_and_arbitrary_rank_progress(seed):
             ks=valid(g,r,t)
             if all(slots.get((bank,r,t,k))==(g,True) for k in ks):
                 st['loads'][t]=ks  # GM reads not yet retired: credit must remain old.
-        else:
+        elif action==3:
             if st['loads']:
                 t=rng.choice(list(st['loads']));ks=st['loads'].pop(t)
                 for k in ks:
                     assert slots.pop((bank,r,t,k))==(g,True)
                 st['clear'].add(t)  # clear completion precedes publication.
             elif st['clear']:
-                t=st['clear'].pop();credits[bank,r,t]=g;st['received'].add(t)
-        outstanding=bool(inflight[r])
+                t=st['clear'].pop();ack_inflight[r].extend((bank,producer,r,t,g) for producer in range(16));st['received'].add(t)
+        elif action==4 and ack_inflight[r]:
+            i=rng.randrange(len(ack_inflight[r]));b,producer,source,t,gen=ack_inflight[r].pop(i)
+            credits[b,producer,source,t]=gen
+        outstanding=bool(inflight[r]) or bool(ack_inflight[r])
         if not st['sends'] and not outstanding and len(st['received'])==128:
             generations[r]+=1
             if g==count:completed+=1
@@ -198,7 +205,7 @@ void Compares(LocalTensor<uint8_t> out,LocalTensor<uint32_t> in,uint32_t value,C
 }
 namespace deep_ep::ubx_combine_ep16::direct {
 namespace sync {template<AscendC::HardEvent E>void Sync(){}}
-struct Context{const uint64_t* peer_bases;unsigned bs,generation;};
+struct Context{const uint64_t* peer_bases;unsigned bs,generation,rank;};
 std::array<uint32_t,1024> remote;
 unsigned loads=0;
 uint64_t expectedAddress;
@@ -213,10 +220,10 @@ int main(){
  std::array<uint64_t,16> bases{};
  for(unsigned i=0;i<16;++i)bases[i]=uint64_t(i+1)<<36;
  for(unsigned bs:{32U,64U,128U})for(unsigned target=0;target<16;++target){
-  d::Context c{bases.data(),bs,1};d::Bank b(1);
+  d::Context c{bases.data(),bs,1,(target+3)%16};d::Bank b(1);
   auto before=d::loads;
   d::LoadCreditFrame(c,b,target,{ub.data()});assert(before==d::loads);
-  c.generation=3;d::remote.fill(1);d::expectedAddress=bases[target]+b.credit;
+  c.generation=3;d::remote.fill(1);d::expectedAddress=bases[c.rank]+b.Credit(0,target);
   d::LoadCreditFrame(c,b,target,{ub.data()});
   for(unsigned t=0;t<bs;++t)assert(ub[d::SendLayout::creditMask+t]==255);
   for(unsigned word=0;word<bs*8;++word){

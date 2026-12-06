@@ -71,16 +71,17 @@ struct Context{const uint64_t*peer_bases;uint8_t*expert_out,*send_counts,*row_me
 struct WorkRange{unsigned begin,count;};
 inline WorkRange SplitRange(unsigned n,unsigned c,unsigned p){return {n*c/p,n*(c+1)/p-n*c/p};}
 inline unsigned Popcount8(unsigned v){return __builtin_popcount(v&255);}
-struct Bank{uint64_t Raw(unsigned t,unsigned k)const{return (uint64_t(t)*8+k)*7680;}uint64_t Credit(unsigned t)const{return 128ULL*8*7680+t*32;}};
+struct Bank{uint64_t Raw(unsigned t,unsigned k)const{return (uint64_t(t)*8+k)*7680;}uint64_t Credit(unsigned t,unsigned source=0)const{return 128ULL*8*7680+(source*128+t)*32;}};
 inline uint64_t Request(unsigned i){return 128ULL*8*7680+4096+i*512;}
 inline uint64_t Response(unsigned i){return Request(i)+32;}
 inline uint64_t Assignment(unsigned i){return Request(i)+64;}
 inline AscendC::GlobalTensor Input(uint64_t a){return {reinterpret_cast<uint8_t*>(a)};}
 inline AscendC::GlobalTensor Output(uint64_t a){return Input(a);}
+inline constexpr uint64_t gmStride=128ULL*8*7680+131072;
 inline uint8_t* base=nullptr;inline std::vector<uint64_t> publications;
 inline void Read(uint64_t a,AscendC::LocalTensor<uint8_t>d,unsigned n){m2.add([=]{std::memcpy(d.p,reinterpret_cast<void*>(a),n);});m2.drain(m2.issued);}
 inline void Store(uint64_t a,AscendC::LocalTensor<uint8_t>s,unsigned n){
- uint64_t off=a-uint64_t(base);
+ uint64_t off=(a-uint64_t(base))%gmStride;
  if(off>=Bank{}.Credit(0)&&off<Bank{}.Credit(128)){
   unsigned t=(off-Bank{}.Credit(0))/32;
   // Active credits may only be issued once the real flags are already zero.
@@ -97,8 +98,8 @@ namespace sync{template<AscendC::HardEvent E>void Sync(){AscendC::SetFlag<E>(7);
 #include <deep_ep/impls/ep/ubx_combine_ep16_direct_recv.hpp>
 using namespace deep_ep::ubx_combine_ep16::direct;
 int main(){
- std::vector<uint8_t>gm(128*8*7680+65536,0),ub(132000+64,0xA5),out(32*7168,0xA5);
- base=gm.data();std::array<uint64_t,16>bases{};bases.fill(uint64_t(base));
+ std::vector<uint8_t>gm(16*gmStride,0),ub(132000+64,0xA5),out(32*7168,0xA5);
+ base=gm.data();std::array<uint64_t,16>bases{};for(unsigned p=0;p<16;++p)bases[p]=uint64_t(base)+p*gmStride;
  std::array<uint32_t,32>plans{};plans[0]=255;plans[1]=(1<<1)|(1<<6);std::array<float,32*8>weights{};
  for(unsigned t=0;t<32;++t)for(unsigned k=0;k<8;++k)weights[t*8+k]=float((int(k)%3)-1)*(t+1)/8;
  auto fill=[&](unsigned t,unsigned k){
@@ -116,7 +117,11 @@ int main(){
  r.PublishInactive(31);r.Respond(0,7);r.Finish();
  for(unsigned t=0;t<3;++t){float sum=0;for(unsigned k=0;k<8;++k)if(plans[t]&(1U<<k))sum+=float(k+1)*weights[t*8+k];for(unsigned j=0;j<3584;++j){bfloat16_t got;std::memcpy(&got,out.data()+t*7168+j*2,2);assert(got.bits==bf(sum).bits);}for(unsigned j=0;j<8;++j){uint32_t credit;std::memcpy(&credit,base+bank.Credit(t)+j*4,4);assert(credit==3);}}
  assert(AscendC::maxPendingLoads>=6);
- for(unsigned t=124;t<128;++t){uint32_t credit;std::memcpy(&credit,base+bank.Credit(t),4);assert(credit==3);}
+ for(unsigned producer=0;producer<16;++producer){
+  for(unsigned t:{0U,1U,2U,124U,125U,126U,127U})for(unsigned word=0;word<8;++word){
+   uint32_t credit;std::memcpy(&credit,reinterpret_cast<void*>(bases[producer]+bank.Credit(t,0)+word*4),4);assert(credit==3);
+  }
+ }
  auto body=std::find(publications.begin(),publications.end(),uint64_t(base)+Assignment(0));auto ready=std::find(publications.begin(),publications.end(),uint64_t(base)+Response(0));assert(body<ready);
  // Early owner completion publishes DONE; a late helper must return without payload reads.
  ctx.core=0;uint32_t done=UINT32_MAX;std::memcpy(base+Assignment(0),&done,4);

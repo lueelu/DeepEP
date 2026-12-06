@@ -37,7 +37,9 @@ __aicore__ inline void Write(uint64_t address,AscendC::LocalTensor<uint8_t> ub,u
 __aicore__ inline void LoadCreditFrame(const Context& ctx,const Bank& bank,uint32_t target,AscendC::LocalTensor<uint8_t> w){
     if(ctx.generation<3U)return;
     sync::Sync<AscendC::HardEvent::V_MTE2>();
-    Load(ctx.peer_bases[target]+bank.credit,w[SendLayout::creditFrame],ctx.bs*32U);
+    // The consumer pushes N-2 acknowledgments into this producer's local
+    // inbox. No MTE2 credit read traverses a peer link.
+    Load(ctx.peer_bases[ctx.rank]+bank.Credit(0U,target),w[SendLayout::creditFrame],ctx.bs*32U);
     sync::Sync<AscendC::HardEvent::MTE2_V>();
     AscendC::Compares(w[SendLayout::creditMask],w[SendLayout::creditFrame].ReinterpretCast<uint32_t>(),ctx.generation-2U,AscendC::CMPMODE::EQ,ctx.bs*8U);
     sync::Sync<AscendC::HardEvent::V_S>();

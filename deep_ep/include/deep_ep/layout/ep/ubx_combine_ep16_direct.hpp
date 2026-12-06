@@ -21,7 +21,7 @@ struct Bank {
         :raw(uint64_t(generation&1U)*ubx::kWindowBytes+kDataBase),
          credit(raw+uint64_t(kMaxBs)*kTopK*kPacketBytes){}
     UBX_DIRECT_INLINE constexpr uint64_t Raw(uint32_t t,uint32_t k)const{return raw+(uint64_t(t)*8U+k)*kPacketBytes;}
-    UBX_DIRECT_INLINE constexpr uint64_t Credit(uint32_t t)const{return credit+uint64_t(t)*32U;}
+    UBX_DIRECT_INLINE constexpr uint64_t Credit(uint32_t t,uint32_t source=0U)const{return credit+(uint64_t(source)*kMaxBs+t)*32U;}
 };
 // Layout header needs its own annotation because the parent undefines its macro.
 struct SendLayout {
@@ -49,7 +49,7 @@ static_assert(ubx_ep16::ZeroBankLayout(kMaxBs,0U).end<=kControlBase,"Dispatch di
 static_assert(ubx::BankLayout(kMaxBs,0U).end<=kControlBase,"EP32 disjoint");
 static_assert(kControlBase+65536U<=kCombineStateBase,"Direct/Pair state disjoint");
 static_assert(CombineBankLayout(0U).end<=kDataBase,"Direct/Pair banks disjoint");
-static_assert(Bank(0U).credit+kMaxBs*32U<ubx::kWindowBytes,"Direct bank fits");
+static_assert(Bank(0U).credit+16U*kMaxBs*32U<ubx::kWindowBytes,"Direct bank fits");
 UBX_DIRECT_INLINE constexpr uint64_t State(uint32_t core){return kControlBase+uint64_t(core)*512U;}
 UBX_DIRECT_INLINE constexpr uint64_t Request(uint32_t helper){return kControlBase+32768U+uint64_t(helper)*512U;}
 UBX_DIRECT_INLINE constexpr uint64_t Response(uint32_t helper){return Request(helper)+32U;}
