@@ -7,9 +7,13 @@ ROOT=Path(__file__).resolve().parents[2]
 
 @pytest.mark.parametrize("wire_option",[0,6,8,12,16])
 @pytest.mark.parametrize("flat_send",[0,1])
-def test_direct_sender_wire_order_and_lifetimes(tmp_path,wire_option,flat_send):
+@pytest.mark.parametrize("early_credit",[0,1])
+@pytest.mark.parametrize("remote_first",[0,1])
+def test_direct_sender_wire_order_and_lifetimes(tmp_path,wire_option,flat_send,early_credit,remote_first):
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
+    layout=(ROOT/'deep_ep/include/deep_ep/layout/ep/ubx_combine_ep16_direct.hpp').read_text()
+    target=layout[layout.index('UBX_DIRECT_INLINE constexpr uint32_t Target('):layout.index('} // namespace deep_ep::ubx_combine_ep16::direct')].replace('UBX_DIRECT_INLINE','inline')
     stub=tmp_path/'deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp'
     stub.parent.mkdir(parents=True)
     stub.write_text(r'''
@@ -64,6 +68,7 @@ namespace deep_ep::ubx_combine_ep16::direct {
 #ifndef DEEPEP_UBX_EP16_DIRECT_FLAT_SEND
 #define DEEPEP_UBX_EP16_DIRECT_FLAT_SEND 0
 #endif
+constexpr bool kRemoteFirst=DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST!=0;
 constexpr bool kFlatSend=DEEPEP_UBX_EP16_DIRECT_FLAT_SEND!=0;
 constexpr unsigned kSendInputs=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES?2:6;
 constexpr unsigned kSendWires=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES?DEEPEP_UBX_EP16_DIRECT_SEND_WIRES:6;
@@ -74,7 +79,7 @@ struct Context{const uint64_t*peer_bases;uint8_t*expert_out,*send_counts,*row_me
 struct WorkRange{unsigned begin,count;};
 inline WorkRange SplitRange(unsigned n,unsigned c,unsigned p){return {n*c/p,n*(c+1)/p-n*c/p};}
 struct Bank{uint64_t Raw(unsigned t,unsigned k)const{return (t*8+k)*7680;}};
-inline unsigned Target(unsigned r,unsigned c,unsigned s){return (r+c+s)&15;}
+TARGET_IMPLEMENTATION
 inline std::vector<uint64_t> destinations;
 inline std::map<uint64_t,std::vector<uint8_t>> packets;
 inline unsigned countReads=0,creditReads=0,inputLoads=0;
@@ -85,12 +90,14 @@ inline void Store(uint64_t a,AscendC::LocalTensor<uint8_t>u,unsigned n){
  assert(n==7680);storeLoadCounts.push_back(inputLoads);std::vector<uint8_t>before(u.p,u.p+n);destinations.push_back(a);
  AscendC::stores.push_back([=]{assert(std::memcmp(before.data(),u.p,n)==0);assert(!packets.count(a));packets[a]=std::vector<uint8_t>(u.p,u.p+n);});
 }
-inline void AcquireBankCredits(const Context&c,const Bank&,unsigned targets,AscendC::LocalTensor<uint8_t>){
+inline bool PrefetchBankCredits(const Context&c,const Bank&,AscendC::LocalTensor<uint8_t>){return DEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT && c.generation>=3;}
+inline void AcquireBankCredits(const Context&c,const Bank&,unsigned targets,AscendC::LocalTensor<uint8_t>,bool prefetched=false){
+ assert(prefetched==bool(DEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT && c.generation>=3));
  if(c.generation>=3){assert(targets);++creditReads;}
 }
 namespace sync{template<AscendC::HardEvent E>void Sync(){AscendC::SetFlag<E>(7);AscendC::WaitFlag<E>(7);}}
 }
-''')
+'''.replace('TARGET_IMPLEMENTATION',target))
     code=r'''
 #include <deep_ep/impls/ep/ubx_combine_ep16_direct_send.hpp>
 using namespace deep_ep::ubx_combine_ep16::direct;
@@ -113,7 +120,7 @@ int main(){
   if(count)assert(!storeLoadCounts.empty() && storeLoadCounts.front()-beforeLoads==(count<kWireRetireWidth+1?count:kWireRetireWidth+1));
   else assert(storeLoadCounts.empty());
   assert(countReads==1&&packets.size()==count&&meta==original);
-  if(gen==3&&count>=16)assert((destinations.front()>>32)!=1);
+  if(gen==3&&count>=16&&!kRemoteFirst)assert((destinations.front()>>32)!=1);
   for(unsigned row=0;row<count;++row){
    const unsigned s=row%16,t=row/128,k=(row/16)%8;
    auto& wire=packets.at(bases[s]+Bank{}.Raw(t,k));
@@ -129,5 +136,5 @@ int main(){
 }
 '''
     src=tmp_path/'send.cpp';src.write_text(code);exe=tmp_path/'send'
-    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES='+str(wire_option),'-DDEEPEP_UBX_EP16_DIRECT_FLAT_SEND='+str(flat_send),'-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES='+str(wire_option),'-DDEEPEP_UBX_EP16_DIRECT_FLAT_SEND='+str(flat_send),'-DDEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT='+str(early_credit),'-DDEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST='+str(remote_first),'-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

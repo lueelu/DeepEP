@@ -9,7 +9,8 @@ ROOT=Path(__file__).resolve().parents[2]
 
 
 @pytest.mark.parametrize("wire_option",[0,6,8,12,16])
-def test_direct_production_layout_and_target_permutation(tmp_path,wire_option):
+@pytest.mark.parametrize("remote_first",[0,1])
+def test_direct_production_layout_and_target_permutation(tmp_path,wire_option,remote_first):
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     src=tmp_path/'layout.cpp';exe=tmp_path/'layout'
@@ -40,6 +41,11 @@ int main(){
   std::set<unsigned> targets;
   for(unsigned step=0;step<16;++step)targets.insert(d::Target(rank,core,step));
   assert(targets.size()==16);
+  if(d::kRemoteFirst){
+   for(unsigned step=0;step<12;++step)assert(d::Target(rank,core,step)/4!=rank/4);
+   for(unsigned step=12;step<15;++step)assert(d::Target(rank,core,step)/4==rank/4 && d::Target(rank,core,step)!=rank);
+   assert(d::Target(rank,core,15)==rank);
+  }
  }
  assert(d::SendLayout::input>=d::kMaxRowsPerSender*32);
  assert(d::kInputStride>=d::kPayloadBytes);
@@ -49,7 +55,7 @@ int main(){
  assert(d::kUbBytes<192*1024);
 }
 ''')
-    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES='+str(wire_option),'-O2','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES='+str(wire_option),'-DDEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST='+str(remote_first),'-O2','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 
 
@@ -178,7 +184,8 @@ def test_helper_exhaustive_early_owner_late_helper_and_single_assignment():
         assert terminal
 
 
-def test_production_bank_release_and_ge_acquire(tmp_path):
+@pytest.mark.parametrize("early_credit",[0,1])
+def test_production_bank_release_and_ge_acquire(tmp_path,early_credit):
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     source=(ROOT/'deep_ep/include/deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp').read_text()
@@ -246,20 +253,20 @@ int main(){
  for(unsigned g:{1U,2U,3U,9U})for(unsigned rank=0;rank<16;++rank){
   d::Context c{bases.data(),128,g,rank,0};d::Bank b(g);d::expectedAddress=bases[rank]+b.BankReady(0);
   d::remote.fill(g);d::reads=0;d::staleFirst=false;
-  d::AcquireBankCredits(c,b,0xffff,{ub.data()});assert(d::reads==(g<3?0:1));
+  d::AcquireBankCredits(c,b,0xffff,{ub.data()},d::PrefetchBankCredits(c,b,{ub.data()}));assert(d::reads==(g<3?0:1));
   d::reads=0;d::AcquireBankCredits(c,b,0,{ub.data()});assert(!d::reads);
   if(g<3)continue;
   for(unsigned word=0;word<128;++word){
    d::reads=0;d::staleFirst=true;d::badWord=word;
    // Mixed newer generations are safe; one stale word in a required stamp waits.
-   d::remote.fill(g+2);d::AcquireBankCredits(c,b,1U<<(word/8),{ub.data()});assert(d::reads==2);
+   d::remote.fill(g+2);d::AcquireBankCredits(c,b,1U<<(word/8),{ub.data()},d::PrefetchBankCredits(c,b,{ub.data()}));assert(d::reads==2);
   }
   d::staleFirst=false;d::reads=0;d::remote.fill(0);d::remote[0]=g;
   for(unsigned i=8;i<16;++i)d::remote[i]=g-2;
-  d::AcquireBankCredits(c,b,2,{ub.data()});assert(d::reads==1); // unneeded source0 may lag.
+  d::AcquireBankCredits(c,b,2,{ub.data()},d::PrefetchBankCredits(c,b,{ub.data()}));assert(d::reads==1); // unneeded source0 may lag.
  }
  assert(d::loads.empty()&&d::stores.empty());
 }
 ''')
-    subprocess.run([compiler,'-std=c++17','-O2','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT='+str(early_credit),'-O2','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

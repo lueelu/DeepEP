@@ -44,13 +44,27 @@ __aicore__ inline void PublishPreviousBank(const Context& ctx,AscendC::LocalTens
     const Bank previous(ctx.generation-1U);
     Store(ctx.peer_bases[ctx.core]+previous.BankReady(ctx.rank),w[kBankStamp],32U);
 }
+// First use has no previous Vector reader of this disjoint credit buffer.
+// Metadata's subsequent Read shares MTE2; Acquire supplies MTE2_V before Compare.
+__aicore__ inline bool PrefetchBankCredits(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t> w){
+    if constexpr(kEarlyCredit){
+        if(ctx.generation>=3U){
+            Load(ctx.peer_bases[ctx.rank]+bank.BankReady(0U),w[SendLayout::creditFrame],512U);
+            return true;
+        }
+    }
+    return false;
+}
 // A posted release may not have arrived at entry. Common case: one local512B
 // probe. GE accepts a faster empty peer's newer completion without epoch wrap.
-__aicore__ inline void AcquireBankCredits(const Context& ctx,const Bank& bank,uint32_t targets,AscendC::LocalTensor<uint8_t> w){
+__aicore__ inline void AcquireBankCredits(const Context& ctx,const Bank& bank,uint32_t targets,AscendC::LocalTensor<uint8_t> w,bool prefetched=false){
     if(ctx.generation<3U || !targets)return;
     for(;;){
-        sync::Sync<AscendC::HardEvent::V_MTE2>();
-        Load(ctx.peer_bases[ctx.rank]+bank.BankReady(0U),w[SendLayout::creditFrame],512U);
+        if(!prefetched){
+            sync::Sync<AscendC::HardEvent::V_MTE2>();
+            Load(ctx.peer_bases[ctx.rank]+bank.BankReady(0U),w[SendLayout::creditFrame],512U);
+        }
+        prefetched=false; // Retries must wait for the preceding Compare's UB read.
         sync::Sync<AscendC::HardEvent::MTE2_V>();
         AscendC::Compares(w[SendLayout::creditMask],w[SendLayout::creditFrame].ReinterpretCast<uint32_t>(),
             ctx.generation-2U,AscendC::CMPMODE::GE,128U);

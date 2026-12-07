@@ -12,7 +12,17 @@
 #ifndef DEEPEP_UBX_EP16_DIRECT_FLAT_SEND
 #define DEEPEP_UBX_EP16_DIRECT_FLAT_SEND 0
 #endif
+#ifndef DEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT
+#define DEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT 0
+#endif
+#ifndef DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST
+#define DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST 0
+#endif
 namespace deep_ep::ubx_combine_ep16::direct {
+static_assert(DEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT==0 || DEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT==1);
+static_assert(DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST==0 || DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST==1);
+constexpr bool kEarlyCredit=DEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT!=0;
+constexpr bool kRemoteFirst=DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST!=0;
 constexpr uint32_t kLanes=6U;
 static_assert(DEEPEP_UBX_EP16_DIRECT_FLAT_SEND<=1);
 constexpr bool kFlatSend=DEEPEP_UBX_EP16_DIRECT_FLAT_SEND!=0;
@@ -72,7 +82,17 @@ UBX_DIRECT_INLINE constexpr uint64_t State(uint32_t core){return kControlBase+ui
 UBX_DIRECT_INLINE constexpr uint64_t Request(uint32_t helper){return kControlBase+32768U+uint64_t(helper)*512U;}
 UBX_DIRECT_INLINE constexpr uint64_t Response(uint32_t helper){return Request(helper)+32U;}
 UBX_DIRECT_INLINE constexpr uint64_t Assignment(uint32_t helper){return Request(helper)+64U;}
-UBX_DIRECT_INLINE constexpr uint32_t Target(uint32_t rank,uint32_t core,uint32_t step){return (rank+core+step)&15U;}
+UBX_DIRECT_INLINE constexpr uint32_t Target(uint32_t rank,uint32_t core,uint32_t step){
+    if constexpr(kRemoteFirst){
+        if(step<12U){
+            const uint32_t group=((rank>>2U)+1U+(core+step/4U)%3U)&3U;
+            return group*4U+((rank+core+step)&3U);
+        }
+        if(step<15U)return (rank&~3U)+((rank+1U+(core+step-12U)%3U)&3U);
+        return rank;
+    }
+    return (rank+core+step)&15U;
+}
 } // namespace deep_ep::ubx_combine_ep16::direct
 
 #undef UBX_DIRECT_INLINE

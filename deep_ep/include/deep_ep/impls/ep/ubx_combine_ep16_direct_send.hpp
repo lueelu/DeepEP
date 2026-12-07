@@ -111,6 +111,7 @@ __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::Loca
     const WorkRange range=SplitRange(rows,ctx.core,ctx.send_cores);
     if(!range.count)return;
     EP_DEVICE_ASSERT(ctx.expert_out!=nullptr && range.count<=kMaxRowsPerSender);
+    const bool creditPrefetched=PrefetchBankCredits(ctx,bank,w);
     // Initialize disjoint input/wire buffers before the metadata DMA.
     // Vector initialization can overlap MTE2 and Scalar bucket construction.
     SendPipeline pipe(w);pipe.Init();
@@ -120,7 +121,7 @@ __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::Loca
         EP_DEVICE_ASSERT(ctx.bs==32U);
         uint32_t targets=0U;
         for(uint32_t i=0U;i<range.count;++i)targets|=1U<<ValidateSendRow(ctx,meta,i);
-        AcquireBankCredits(ctx,bank,targets,w);
+        AcquireBankCredits(ctx,bank,targets,w,creditPrefetched);
         // No UB linked list: a rank/core rotation spreads the first row, while
         // every immutable local row is still sent exactly once.
         const uint32_t first=(ctx.rank+ctx.core)%range.count;
@@ -143,7 +144,7 @@ __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::Loca
     }
     uint32_t targets=0U;
     for(uint32_t source=0U;source<16U;++source)if(head[source]!=kNoToken)targets|=1U<<source;
-    AcquireBankCredits(ctx,bank,targets,w);
+    AcquireBankCredits(ctx,bank,targets,w,creditPrefetched);
     for(uint32_t step=0U;step<16U;++step){
         const uint32_t source=Target(ctx.rank,ctx.core,step);
         for(uint32_t i=head[source];i!=kNoToken;i=meta.GetValue(i*8U+5U)){
