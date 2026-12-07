@@ -15,6 +15,18 @@
 #endif
 
 namespace deepep {
+struct SessionOptions {
+    bool megamoe = false;
+    bool megamoe_train = false;
+    bool udma = false;
+    bool dedicated_peer_qp = false;
+    uint64_t maximum_bytes = (1ULL << 63) - 1U;
+    uint64_t required_peer_transports = 0;
+    bool mpi = false;
+    bool combine_only = false;
+    bool use_1g_huge_pages = false;
+};
+
 // The framework owns ACL initialization, device and context. Only this workspace
 // and the SHMEM instance are owned here. Destruction is an explicit collective.
 class Session {
@@ -23,6 +35,8 @@ public:
     Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma = false,
             bool megamoe = false, bool mpi = false, bool combine_only = false, bool use_1g_huge_pages = false,
             const std::vector<uint8_t>& uid_bytes = {}, bool megamoe_train = false);
+    Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout,
+            const SessionOptions& options, const std::vector<uint8_t>& uid_bytes = {});
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
     ~Session() = default;  // Never start collectives from Python GC/interpreter exit.
@@ -108,6 +122,10 @@ public:
     {
         return udma_;
     }
+    const std::string& peer_access_error() const
+    {
+        return peer_access_error_;
+    }
 
 private:
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED
@@ -131,6 +149,7 @@ private:
     int rank_ = 0;
     int world_ = 0;
     bool udma_ = false;
+    std::string peer_access_error_;
     bool combine_only_ = false;
     bool sparse_qp_enabled_ = false;
     bool peer_table_ = false;

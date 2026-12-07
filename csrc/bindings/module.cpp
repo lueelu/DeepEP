@@ -14,6 +14,10 @@
 #include "ops/low_latency.hpp"
 
 namespace py = pybind11;
+#ifdef DEEPEP_BUILD_MEGAMOE
+#include "runtime/megamoe_session.hpp"
+#endif
+
 PYBIND11_MODULE(_C, module)
 {
     module.attr("runtime_protocol") = 1;
@@ -68,16 +72,12 @@ PYBIND11_MODULE(_C, module)
         .def_property_readonly("use_1g_huge_pages", &deepep::Session::use_1g_huge_pages)
         .def_property_readonly("workspace_allocation_bytes", &deepep::Session::workspace_allocation_bytes)
         .def_property_readonly("sparse_qp_enabled", &deepep::Session::sparse_qp_enabled)
-        .def_property_readonly("peer_table", &deepep::Session::peer_table);
+        .def_property_readonly("peer_table", &deepep::Session::peer_table)
+        .def_property_readonly("peer_access_error", &deepep::Session::peer_access_error);
 #ifdef DEEPEP_BUILD_MEGAMOE
-    module.def(
-        "create_megamoe_runtime",
-        [](int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool bf16) {
-            return std::make_unique<deepep::Session>(rank, size, bytes, endpoint, timeout, false, !bf16, false, false,
-                                                     false, std::vector<uint8_t>{}, bf16);
-        },
-        py::arg("rank"), py::arg("size"), py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"), py::kw_only(),
-        py::arg("bf16") = false, py::call_guard<py::gil_scoped_release>());
+    module.def("create_megamoe_runtime", &deepep::megamoe::create_runtime, py::arg("rank"), py::arg("size"),
+               py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"), py::kw_only(), py::arg("bf16") = false,
+               py::arg("backend") = "mte", py::call_guard<py::gil_scoped_release>());
     module.def("megamoe_workspace_address", &deepep::Session::workspace_address);
 #endif
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED

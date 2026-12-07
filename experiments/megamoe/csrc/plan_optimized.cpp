@@ -105,6 +105,7 @@ int64_t OptimizedBufferSize(int64_t world, int64_t experts, int64_t tokens, int6
 
 void Plan::enable_compute_replay()
 {
+    TORCH_CHECK(!urma_plan_, "Compute replay is not supported on URMA plans");
     TORCH_CHECK(optimized_available() && tiling_.groupedMatmulMode == optimized::GROUPED_MATMUL_MODE_A8W4 &&
                     tiling_.sharedExpertNum == 0,
                 "Compute replay requires the optimized W4A8 kernel with no shared experts");

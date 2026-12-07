@@ -100,7 +100,9 @@ class Runtime:
     ):
         global _OWNERS
         native = require_native("Runtime.__init__")
-        integer("capacity", capacity, 2 << 20, (1 << 30) if self._megamoe else (1 << 63) - 1)
+        megamoe_backend = getattr(self, "_megamoe_backend", "mte")
+        max_capacity = ((32 << 30) if megamoe_backend == "urma" else (1 << 30)) if self._megamoe else (1 << 63) - 1
+        integer("capacity", capacity, 2 << 20, max_capacity)
         if capacity % (2 << 20):
             raise ValueError("capacity must be aligned to 2 MiB")
         integer("timeout", timeout, 1, 3600)
@@ -156,6 +158,8 @@ class Runtime:
                 raise RuntimeError("Rebuild with DEEPEP_BUILD_MEGAMOE=ON")
             if self._megamoe_train:
                 factory = partial(factory, bf16=True)
+            elif megamoe_backend != "mte":
+                factory = partial(factory, backend=megamoe_backend)
         else:
             from .buffers._elastic_layout import WORLD_SIZES
 
@@ -213,6 +217,7 @@ class Runtime:
                     + 8 * int(use_1g_huge_pages)
                     + 16 * int(debug_collectives)
                     + 32 * int(self._megamoe_train)
+                    + 64 * int(self._megamoe and megamoe_backend == "urma")
                 )
                 if store_group:
                     values = group.all_gather(local_values, "runtime configuration")
@@ -284,6 +289,10 @@ class Runtime:
                 )
             )
             _OWNERS.add(self)
+            peer_error = getattr(self.native, "peer_access_error", "")
+            if peer_error:
+                self.close()
+                raise RuntimeError(peer_error)
             if capacity == 8 << 30 and 16 <= size <= 256:
                 # LL peers must finish initialization before any payload writes.
                 self.native.barrier()
