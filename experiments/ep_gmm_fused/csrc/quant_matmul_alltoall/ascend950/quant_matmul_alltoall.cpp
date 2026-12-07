@@ -415,6 +415,8 @@ at::Tensor QuantMatmulAllToAllImpl(const at::Tensor& a, const at::Tensor& b, con
     auto executionLock = group.Lock();
     const auto& config = group.GetConfig(a.device().index());
     TORCH_CHECK(config.worldSize == epSize, "ep_size must equal the SHMEM group's world_size");
+    TORCH_CHECK(config.ranksPerNode == CATCCOS_HIERARCHICAL_GROUP_SIZE,
+                "group_size differs from the QMMA compiled group size");
     TORCH_CHECK(!lanes.has_value() || *lanes == config.lanes, "lanes must equal the SHMEM group's lanes");
 
     const uint32_t interval = ResolveInterval(shape.m, commInterval, TileMFor(shape, format, epSize));

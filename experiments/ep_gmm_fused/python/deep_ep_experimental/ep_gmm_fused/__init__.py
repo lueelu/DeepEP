@@ -13,6 +13,7 @@ from ._version import __version__ as __version__
 
 _EXPORTS = {
     "ops": [
+        "alltoall_matmul",
         "alltoallv_gmm",
         "gmm_alltoallv",
         "all_to_allv_grouped_matmul",

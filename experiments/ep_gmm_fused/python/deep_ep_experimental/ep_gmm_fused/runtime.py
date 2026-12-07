@@ -35,12 +35,14 @@ class ShmemGroupConfig:
     world_size: int
     lanes: int
     heap_size: int
+    group_size: int = 16
 
+
+_shmem_config: Optional[ShmemGroupConfig] = None
+_shmem_anchor: Optional[torch.Tensor] = None
 
 _config: Optional[UdmaConfig] = None
 _anchor: Optional[torch.Tensor] = None
-_shmem_config: Optional[ShmemGroupConfig] = None
-_shmem_anchor: Optional[torch.Tensor] = None
 _group_ref = None
 _lock = threading.RLock()
 _leases = 0
@@ -276,20 +278,20 @@ def init_shmem_group(
     world_size: Optional[int] = None,
     local_rank: Optional[int] = None,
     init_method: Optional[str] = None,
+    group_size: Optional[int] = None,
     lanes: int = 1,
     heap_size: int = 1 << 30,
 ) -> ShmemGroupConfig:
-    """在 Ascend950 上集体创建可供算子复用的 SHMEM 通信域。
+    """Collectively initialize a shared Ascend950 SHMEM communication domain.
 
-    传入已初始化的 HCCL 或 Gloo 进程组时，从组中取 rank 和 world_size，
-    并由组内 rank 0 广播 SHMEM unique ID。没有进程组时，显式传入 rank、
-    world_size 和形如 "ip:port" 的 init_method。local_rank 默认取当前 NPU
-    （进程组模式）或 rank（地址模式），跨机时可显式指定本机设备号。
-
-    单机使用 UDMA，跨机同时使用 UDMA 和 RoCE。每节点 rank 数由编译时的
-    CATCCOS_HIERARCHICAL_GROUP_SIZE 决定，rank 按节点连续排列，最多双机 32 rank。lanes 为每对
-    rank 的 QP 数，范围为 1 到 4。heap_size 按各算子的对称内存总需求设置（字节）。
-    每个进程持有一个通信域。所有 rank 按相同顺序初始化、调用算子并执行 destroy_shmem_group()。
+    A ProcessGroup exchanges the SHMEM unique ID. Without one, pass rank,
+    world_size, local_rank and an IPv4 ``ip:port`` endpoint explicitly.
+    Equal ``rank // group_size`` selects UDMA; other groups use RoCE.
+    If group_size is omitted, use the compiled CATCCOS_HIERARCHICAL_GROUP_SIZE
+    so existing QMMA callers retain their communication topology.
+    Host placement does not select the transport. All ranks initialize,
+    call operators and destroy the group in the same order on one host thread.
+    ``heap_size`` covers the combined symmetric workspaces of its operators.
     """
     import torch_npu
 
@@ -321,10 +323,12 @@ def init_shmem_group(
         if core.runtime_busy():
             raise RuntimeError("A SHMEM runtime already exists in this process")
 
-        config = ShmemGroupConfig(rank, world_size, lanes, heap_size)
+        if group_size is None:
+            group_size = torch.ops.deep_ep_ep_gmm_fused._shmem_group_size()
+        config = ShmemGroupConfig(rank, world_size, lanes, heap_size, group_size)
         torch_npu.npu.synchronize()
         torch.ops.deep_ep_ep_gmm_fused._initialize_shmem_group(
-            anchor, rank, world_size, lanes, heap_size, init_method, uid
+            anchor, rank, world_size, lanes, heap_size, init_method, uid, group_size
         )
         _shmem_anchor, _shmem_config = anchor, config
         return config
