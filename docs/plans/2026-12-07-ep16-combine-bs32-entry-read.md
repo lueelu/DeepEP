@@ -11,3 +11,11 @@ Aligned32B state and unaligned4B count use the same DataCopy/DataCopyPad overloa
 Fresh .81 private gate:batch1 smoke4/full17 exact BS32 cases before same-build separate0/batched1 timing. Early-credit1/RemoteFirst0,seed1,50clock-align graph Level1 pure kernel samples,slow Mean/P99/tail10. Require independentFP32golden0 and16healthyidle pre/post. No BS64/128,Group4 or seed sweep. Stop on first phase failure. No gain assumed;target25.9us remains unmet.
 
 Per-packet posting is still separate:current8packed event IDs protect16wire slots as pairs. A valid immediate schedule must prove each event's previous consumer has acknowledged it before reuse while preserving UB data retirement. Do not turn each pair into two unacknowledged Set operations.
+
+## Host81 result
+
+bf92e76de8125b3e106a34d75a1d02cc9b39b20e passed4smoke+17full exact checks,16healthyidle pre/post. Early-credit1/RemoteFirst0 fixed:separate Mean/P99/tail10(us)=28.45/30.65/28.28;batched=28.19/29.53/28.40. Matched Mean gain0.26us (~0.9%);tail10 did not improve. New best measured Mean28.19us,target gap2.29us;do not claim statistically stable improvement from one seed/run. Next posting experiment keeps entry-read1 and a matched same-build control.
+
+Root /root/deepep-build-validation/ubx-ep16-combine-bs32-entry-read-bf92e76-host81-v1
+Run bs32-entry-read-gate-1796603729576118338
+Wheel SHA256 bb64af9bdf54d29d75f7194f25f4890b50b78802baca02a956b7b9531cb12033
