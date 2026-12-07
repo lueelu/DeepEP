@@ -29,6 +29,7 @@ using namespace AscendC;
 namespace GmmKernel {
 
 constexpr uint32_t L1_TILE_K = 256U;
+constexpr uint32_t L1_TILE_K_W4A4 = 512U;
 
 // 根据数据类型路径选择对应的 BlockMmad 实现。
 template <bool IsA8W4, typename C>
@@ -107,11 +108,21 @@ struct Config {
         typename BlockMmad::L1Params l1Params;
     };
 
+    // A/B 均为 4bit 即 W4A4（A8W4 和 8bit general 路径都不满足）。
+    static constexpr bool IS_MX_W4A4 =
+        Catlass::SizeOfBits<ElementA>::value == 4 && Catlass::SizeOfBits<ElementB>::value == 4;   
+    // 在类作用域（host）求值，避免在 __aicore__ 函数体内调用 host constexpr 函数。
+    static constexpr uint32_t L1_SCALE_FACTOR_K =
+        MxL1ScaleFactorK<ElementA, ElementB, ElementMxScaleA, ElementMxScaleB>(IS_MX_W4A4 ? L1_TILE_K_W4A4 : L1_TILE_K);
+
     static __aicore__ inline BlockMmadTilingConfig SelectBlockMmadTilingConfig(uint32_t, uint32_t, uint32_t tileM)
     {
         // A8W4 selects kaL1/kbL1 from the actual slice M/N inside the CATLASS blocks.
-        // Generic MX uses the source adapter's fixed K256 / scale-K512 plan.
-        return {tileM, L1_TILE_N, {L1_TILE_K, IsA8W4 ? 4096U : 512U}};
+        // Generic MX uses the source adapter's fixed K / scale-K plan (L1_SCALE_FACTOR_K = MxL1ScaleFactorK).
+        // W4A4: K=512 / scale-K=8192（F=16）; scaleKL1 等于 block 内的 L1_TILE_K * L1_SCALE_FACTOR_K
+        constexpr uint64_t kL1 = IsA8W4 ? L1_TILE_K : (IS_MX_W4A4 ? L1_TILE_K_W4A4 : L1_TILE_K);
+        constexpr uint64_t scaleKL1 = IsA8W4 ? 4096U : kL1 * L1_SCALE_FACTOR_K;
+        return {tileM, L1_TILE_N, {kL1, scaleKL1}};
     }
 
     struct ProblemConfig {

@@ -215,6 +215,9 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
+        AscendTimerTileScope tileTimer(gmmAddrInfo.timer,
+                                       IsShared ? AscendTimer::AIC_SHARED_GMM1 : AscendTimer::AIC_GMM1, mLoc, nLoc,
+                                       Get<M_VALUE>(actualShape), config.tileN);
         auto gmBlockA = workSet.gmA.Slice(Te::MakeCoord(mLoc, kLoc),
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<K_VALUE>(actualShape)));
         auto gmBlockScaleA =
@@ -243,6 +246,11 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
         } else {
             NotifyVector();
             vecSetSyncCom = 1;
+        }
+
+        if (gmmAddrInfo.timer != nullptr && gmmAddrInfo.timer->Enabled()) {
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
         }
     }
 }
@@ -620,7 +628,14 @@ __aicore__ inline void Gmm1Aiv0EpilogueGeneric(WorkSet& workSet, const GMMAddrIn
             NotifyCube(pingpongIdx);
             pingpongIdx = 1U - pingpongIdx;
         } else {
+            // 非交错路径只有一组 UB tile：这里等到的就是 AIC 的 MMAD 完成通知。
             WaitForCube();
+            if (gmmAddrInfo.timer != nullptr && gmmAddrInfo.timer->Enabled()) {
+                // WaitForCube 的等待挂在 V 流水上，标量不阻塞，这段等待会被计入后续 SwiGLU 段；
+                // 用 V→S 让标量等到 AIC 的 fixpipe 真正完成，仅计时路径付费。
+                SetFlag<HardEvent::V_S>(EVENT_ID0);
+                WaitFlag<HardEvent::V_S>(EVENT_ID0);
+            }
             Gmm1Aiv0EpilogueTileGeneric<IsWaveFlagGrained>(config, activationQuantOp, gmmAddrInfo, actualShape, mLoc,
                                                            nLoc);
             NotifyCube();

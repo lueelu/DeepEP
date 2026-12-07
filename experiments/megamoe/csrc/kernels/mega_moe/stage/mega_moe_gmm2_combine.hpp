@@ -550,6 +550,9 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
+        AscendTimerTileScope tileTimer(gmmAddrInfo.timer,
+                                       IsShared ? AscendTimer::AIC_SHARED_GMM2 : AscendTimer::AIC_GMM2, mLoc, nLoc,
+                                       Get<M_VALUE>(actualShape), config.tileN);
 
         // Slice only builds tensor views. Keep it ahead of the synchronization waits so the
         // current tile's address calculation is not inserted into the compute critical path.
@@ -589,6 +592,12 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         } else if constexpr (IsShared && !IsLayered) {
             NotifySharedExpertTileCompletion(mLoc, gmmAddrInfo.sharedExpertGmm2TileCounter);
         }
+        // A4W4 不命中上面任何分支，tile 内没有排空：显式等 fixpipe 把 L0C 写回完成，
+        // 否则这段尾巴会落在 AIC_GMM2 区间之外，被误算成 tile 间空泡。
+        if (gmmAddrInfo.timer != nullptr && gmmAddrInfo.timer->Enabled()) {
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        }
     }
 }
 
@@ -610,7 +619,8 @@ __aicore__ inline void CombineTokenRange(Scheduler& scheduler, TensorC& l0cOutGm
 
         int32_t expectedReadySequence = gmTileSequence + 1;
         {
-            AscendTimerWaitScope wait(gmmAddrInfo.timer, AscendTimer::AIV_COMBINE_WAIT);
+            // 只把等待从 AIV_COMBINE 区间中切出，不单独产出 WAIT 事件。
+            AscendTimerSilentWaitScope wait(gmmAddrInfo.timer, AscendTimer::AIV_COMBINE);
             WaitUntilGmFlagAtLeast(gmmAddrInfo.gmmToEpilogueFlag, expectedReadySequence);
         }
         auto tensorBlockGm = l0cOutGm.Slice(Te::MakeCoord(mLoc, nLoc),
@@ -853,7 +863,8 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
                                       const GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
                                       const BlockJobContext& blockJob, void* blockMmadContext = nullptr,
                                       bool allowWeightL2Bypass = false, uint32_t rowOffsetInExpert = 0U,
-                                      const Params* params = nullptr, int32_t* gmTileSequence = nullptr)
+                                      const Params* params = nullptr, int32_t* gmTileSequence = nullptr,
+                                      bool reverseBlocks = false)
 {
     static_assert(!IsShared || !NotifyCombineTileReady, "Shared expert GMM2 has its own completion counter");
     static_assert(!IsLayered || !NotifyCombineTileReady, "Layered GMM2 selects its synchronization through IsLayered");
@@ -872,7 +883,9 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
         return;
     }
 
-    uint32_t startLoopIdx = GetGmmFirstOwnedTile(config.blockIdx, config.blockNum, startBlockIdx);
+    // 与 HandleWaveProblemWithoutWork 的“无 tile 核判定”共用同一映射，否则被判定为无活的核
+    // 会让它本应负责的 tile 永远不被写出。
+    uint32_t startLoopIdx = GetGmmFirstOwnedTile(config.blockIdx, config.blockNum, startBlockIdx, reverseBlocks);
     using BlockMmad = typename GmmConfig::BlockMmad;
     using MmadContext = GmmKernel::BlockMmadContext<BlockMmad>;
     auto* typedBlockMmadContext = reinterpret_cast<MmadContext*>(blockMmadContext);
@@ -1059,7 +1072,8 @@ __aicore__ inline void RunGmm2ByMode(const GmmExecutionConfig& gmmConfig, const 
                                      uint32_t rowOffsetInExpert = 0U, const Params* params = nullptr,
                                      int32_t* gmTileSequence = nullptr)
 {
-    if constexpr (EnableA8W4 || EnableA4W4) {
+    // A4W4 的 GMM2 与 GMM1 同走通用 MX 路径，不再借用 A8W4 prologue。
+    if constexpr (EnableA8W4) {
         RunGmm2A8W4<A8W4ElementA, WeightType, bfloat16_t, QuantScaleType, QuantScaleType, Gmm1TileM,
                     TopkWeightsPrefetch, IsShared, false, IsWaveFlagGrained, NotifyCombineTileReady>(
             problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob,
@@ -1150,7 +1164,6 @@ __aicore__ inline void RunWaveCombineStage(const MoeStageCommonConfig& common, c
     WorkRange currentCoreTokenRange = GetWaveCombineOwnedRange<IncludeAiv0>(
         job, currentExpertTokenNum, static_cast<uint64_t>(state.globalTokenStartIndex));
     if (currentCoreTokenRange.count != 0U) {
-        AscendTimerWaitScope wait(gmmAddrInfo.timer, AscendTimer::AIV_COMBINE_WAIT);
         WaitWaveGmm2Ready(job, params, expertIdx);
     }
     for (uint32_t processedTokenNum = 0U; processedTokenNum < currentCoreTokenRange.count;) {
@@ -1235,7 +1248,8 @@ __aicore__ inline void RunTokenCombineSlice(const MoeStageCommonConfig& common, 
                                   static_cast<uint32_t>(-1), count);
         if constexpr (!InputReadyChecked) {
             if (done == 0U) {
-                AscendTimerWaitScope wait(timer.Enabled() ? &timer : nullptr, AscendTimer::AIV_COMBINE_WAIT);
+                // 只把等待从 AIV_COMBINE 区间中切出，不单独产出 WAIT 事件。
+                AscendTimerSilentWaitScope wait(timer.Enabled() ? &timer : nullptr, AscendTimer::AIV_COMBINE);
                 WaitUntilGmFlagAtLeast(GetTokenCombineReadyCounter(params, state.expertIdx, rowStart),
                                        static_cast<int32_t>(GetTokenCombineProducerCount(common, job, rowCount)));
             }

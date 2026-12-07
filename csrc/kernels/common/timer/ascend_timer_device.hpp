@@ -144,8 +144,9 @@ public:
     }
 
     // 起点复用原有同步；Combine 结束点等待本核流水完成，计入异步搬运耗时。
-    __aicore__ inline bool StartTile(typename Schema::DynamicTimingType type, uint32_t m, uint32_t n, uint32_t rows,
-                                     uint32_t tileN = 256U)
+    // TimingType 可为 Schema::DynamicTimingType 或同槽扩展枚举（如 A4W4DynamicTimingType）。
+    template <typename TimingType>
+    __aicore__ inline bool StartTile(TimingType type, uint32_t m, uint32_t n, uint32_t rows, uint32_t tileN = 256U)
     {
         if (!Enabled() || expert_ < 0) {
             return false;
@@ -198,7 +199,8 @@ public:
     }
 
     // 每次 slice 独立记录；依赖等待会把当前执行段拆成真实的前后两段。
-    __aicore__ inline void StartSpan(typename Schema::DynamicTimingType type)
+    template <typename TimingType>
+    __aicore__ inline void StartSpan(TimingType type)
     {
         if (!Enabled()) {
             return;
@@ -209,7 +211,8 @@ public:
         activeIndex_ = BeginRaw(activeType_, AscendC::GetSystemCycle(), activeWaveId_);
     }
 
-    __aicore__ inline void EndSpan(typename Schema::DynamicTimingType type)
+    template <typename TimingType>
+    __aicore__ inline void EndSpan(TimingType type)
     {
         if (!Enabled() || activeType_ != static_cast<int>(type)) {
             return;
@@ -220,7 +223,9 @@ public:
         activeIndex_ = -1;
     }
 
-    __aicore__ inline bool BeginWait(typename Schema::DynamicTimingType type)
+    // record=false 时只按原逻辑切分外层区间，不产生 WAIT 事件（用于隐去等待、保留纯计算 span）。
+    template <typename TimingType>
+    __aicore__ inline bool BeginWait(TimingType type, bool record = true)
     {
         if (!Enabled() || (!Schema::kStandaloneWait && activeType_ < 0) || waitType_ >= 0) {
             return false;
@@ -229,11 +234,12 @@ public:
         // 避免把其他流水排空时间误计为数据依赖等待。
         int64_t cycle = AscendC::GetSystemCycle();
         waitType_ = static_cast<int>(type);
+        waitRecord_ = record;
         if (tileActive_ && Schema::kPairWaitSlots) {
             // 一个 tile 最多一次输入等待；无等待的 tile 在 WAIT 数组中保留空槽。
             waitIndex_ = activeIndex_;
             dynamicCounts_[waitType_] = dynamicCounts_[activeType_];
-            if (waitIndex_ >= 0) {
+            if (record && waitIndex_ >= 0) {
                 WriteMetadata(waitType_, waitIndex_);
                 WriteWave(DynamicTimingIndex(waitType_, waitIndex_), activeWaveId_);
                 WriteStart(DynamicTimingIndex(waitType_, waitIndex_), cycle);
@@ -242,7 +248,7 @@ public:
             if (!tileActive_ && activeType_ >= 0) {
                 EndRaw(activeType_, activeIndex_, cycle);
             }
-            waitIndex_ = BeginRaw(waitType_, cycle, activeType_ >= 0 ? activeWaveId_ : waveId_);
+            waitIndex_ = record ? BeginRaw(waitType_, cycle, activeType_ >= 0 ? activeWaveId_ : waveId_) : -1;
         }
         return true;
     }
@@ -253,9 +259,12 @@ public:
             return;
         }
         int64_t cycle = AscendC::GetSystemCycle();
-        EndRaw(waitType_, waitIndex_, cycle);
+        if (waitRecord_) {
+            EndRaw(waitType_, waitIndex_, cycle);
+        }
         waitType_ = -1;
         waitIndex_ = -1;
+        waitRecord_ = true;
         if (tileActive_ && Schema::kPairWaitSlots) {
             // 覆盖等待前的起点，不生成“准备工作冒充 tile”的区间。
             if (activeIndex_ >= 0) {
@@ -321,6 +330,7 @@ private:
     int activeIndex_ = -1;
     int waitType_ = -1;
     int waitIndex_ = -1;
+    bool waitRecord_ = true;
     bool tileActive_ = false;
     int expert_ = -1;
     int nTile_ = -1;
@@ -416,8 +426,9 @@ class BasicAscendTimerTileScope {
     using Schema = typename Timer::SchemaType;
 
 public:
-    __aicore__ inline BasicAscendTimerTileScope(Timer* timer, typename Schema::DynamicTimingType type, uint32_t m,
-                                                uint32_t n, uint32_t rows, uint32_t tileN = 256U)
+    template <typename TimingType>
+    __aicore__ inline BasicAscendTimerTileScope(Timer* timer, TimingType type, uint32_t m, uint32_t n, uint32_t rows,
+                                                uint32_t tileN = 256U)
         : timer_(timer != nullptr && timer->StartTile(type, m, n, rows, tileN) ? timer : nullptr)
     {
     }
@@ -439,8 +450,9 @@ class BasicAscendTimerSpanScope {
     using Schema = typename Timer::SchemaType;
 
 public:
-    __aicore__ inline BasicAscendTimerSpanScope(Timer* timer, typename Schema::DynamicTimingType type)
-        : timer_(timer), type_(type)
+    template <typename TimingType>
+    __aicore__ inline BasicAscendTimerSpanScope(Timer* timer, TimingType type)
+        : timer_(timer), type_(static_cast<typename Schema::DynamicTimingType>(type))
     {
         if (timer_ != nullptr) {
             if constexpr (Schema::kIndependentSpans) {
@@ -473,7 +485,8 @@ class BasicAscendTimerWaitScope {
     using Schema = typename Timer::SchemaType;
 
 public:
-    __aicore__ inline BasicAscendTimerWaitScope(Timer* timer, typename Schema::DynamicTimingType type)
+    template <typename TimingType>
+    __aicore__ inline BasicAscendTimerWaitScope(Timer* timer, TimingType type)
         : timer_(timer != nullptr && timer->BeginWait(type) ? timer : nullptr)
     {
     }

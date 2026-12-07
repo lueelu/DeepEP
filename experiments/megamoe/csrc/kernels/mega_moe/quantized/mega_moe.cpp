@@ -56,7 +56,7 @@ __schedmode__(1) __global__
 }
 
 extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel_do(
-    uint32_t block_dim, uint32_t ub_bytes, void* stream, bool is_a8w4, uint8_t* context, uint8_t* x, uint8_t* x_scales,
+    uint32_t block_dim, uint32_t ub_bytes, void* stream, uint32_t mma_mode, uint8_t* context, uint8_t* x, uint8_t* x_scales,
     uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1, uint8_t* weight2, uint8_t* weight_scales1,
     uint8_t* weight_scales2, uint8_t* shared_weight1, uint8_t* shared_weight2, uint8_t* shared_weight_scales1,
     uint8_t* shared_weight_scales2, uint8_t* y, uint8_t* expert_token_nums, uint8_t* workspace, uint8_t* timer,
@@ -64,6 +64,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
 {
     const auto& tiling = *reinterpret_cast<const MegaMoeOptimizedTilingData*>(tiling_host);
     static_assert(sizeof(MegaMoeOptimizedTilingData) == 224, "MegaMoE tiling ABI changed");
+    const bool is_a8w4 = mma_mode == 1U;
     if (is_a8w4) {
         using MegaMoeOptimizedImpl::Aiv1ResidentUbLayout;
         static_assert(Aiv1ResidentUbLayout::MetaWords == MegaMoeOptimizedImpl::META_INFO_SIZE &&

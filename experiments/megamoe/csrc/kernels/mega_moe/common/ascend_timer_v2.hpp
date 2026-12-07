@@ -57,11 +57,29 @@ enum DynamicTimingType {
     DYNAMIC_TYPE_COUNT_ENUM
 };
 
+// A4W4 专用事件表：与 A8W4 共槽的成员取值与 DynamicTimingType 对应项一致
+//（协议同槽同名，行为不变）；A4W4 特有事件从 W4A8 段之后追加，协议名带 A4W4_ 前缀。
+enum A4W4DynamicTimingType {
+    A4W4_AIV_DISPATCH = AIV_DISPATCH,
+    A4W4_AIV_COMBINE = AIV_COMBINE,
+    A4W4_AIC_GMM1_WAIT = AIC_GMM1_WAIT,
+    A4W4_AIC_GMM1 = AIC_GMM1,
+    A4W4_AIC_GMM2_WAIT = AIC_GMM2_WAIT,
+    A4W4_AIC_GMM2 = AIC_GMM2,
+    // A4W4 无 W4→W8 反量化 prologue，把 AIV0 侧 GMM1 拆成三段：等 AIC 出 tile / SwiGLU / 激活量化。
+    // GMM2 在 A4W4 没有 AIV 阶段（RunGmm2Generic 立即返回），不设 PROLOGUE 项。
+    A4W4_AIV_SWIGLU = DYNAMIC_TYPE_COUNT_ENUM,    // 31 gate/up SwiGLU 向量计算
+    A4W4_AIV_QUANT,                               // 32 fp4 量化向量计算（含 V 排空）
+    A4W4_AIV_STORE,                               // 33 UB→GM 搬出 + DMA 排空
+    A4W4_DYNAMIC_TYPE_COUNT_ENUM,
+};
+
 // W4 tile 事件按真实任务编号；WAIT 复用对应计算任务的编号。
 // 为大 BS 的 tile 依赖等待预留空间，超限由主机校验明确报错。
 static constexpr int MAX_DYNAMIC_ITER = 4096;
 static constexpr int N_CORE_COUNT = 96;
-static constexpr int DYNAMIC_TYPE_COUNT = DYNAMIC_TYPE_COUNT_ENUM;
+// 全局槽位数 = W4A8 共享段（31）+ A4W4 特有段（3）。
+static constexpr int DYNAMIC_TYPE_COUNT = A4W4_DYNAMIC_TYPE_COUNT_ENUM;
 static constexpr int N_TIMING_ITEM_PER_CORE = FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT * MAX_DYNAMIC_ITER;
 static constexpr int N_TIMING_COUNTER_PER_CORE = N_TIMING_ITEM_PER_CORE * 2;
 static constexpr int N_TIMING_COUNTER_PER_CORE_ALIGN = (N_TIMING_COUNTER_PER_CORE + 15) / 16 * 16;

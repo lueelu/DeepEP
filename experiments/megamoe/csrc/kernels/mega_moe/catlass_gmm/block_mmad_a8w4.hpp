@@ -643,8 +643,11 @@ protected:
     uint32_t l1MxScaleBListId{0};
 
     constexpr static uint8_t AIC_SYNC_AIV_MODE = 4;
-    constexpr static uint16_t AIV_SYNC_AIC_FLAG = 6;
-    constexpr static uint16_t AIC_SYNC_AIV_FLAG = 8;
+    // NOTE: 必须与 mega_moe_utils.hpp 的通用 GMM1 UB 握手 flag(4/6) 错开。
+    // A4W4 混合路径下 AIV0 同时承担 generic GMM1 epilogue(flag 6) 与 A8W4 GMM2 prologue(flag 6/7)，
+    // 复用同一 flag 会让两条独立令牌链互相吞并，导致 AIC 读到未完成的 L1B 权重。
+    constexpr static uint16_t AIV_SYNC_AIC_FLAG = 10;
+    constexpr static uint16_t AIC_SYNC_AIV_FLAG = 12;
 
     TileMmad tileMmad;
     CopyL1ToL0A copyL1ToL0A;

@@ -92,7 +92,7 @@ def mte_config_supported(
     mma_type: str,
     num_shared_experts: int,
 ) -> bool:
-    if mma_type not in ("fp8xfp4", "fp8xfp8"):
+    if mma_type not in ("fp8xfp4", "fp8xfp8", "fp4xfp4"):
         return False
     if not (2 <= world <= 128 and 1 <= max_tokens <= 65536 and 1 <= topk <= 32):
         return False
@@ -102,7 +102,7 @@ def mte_config_supported(
         return False
     if not (256 <= intermediate <= 4096 and intermediate % 128 == 0):
         return False
-    if not (0 <= num_shared_experts <= 8) or (num_shared_experts > 0 and mma_type != "fp8xfp4"):
+    if not (0 <= num_shared_experts <= 8) or (num_shared_experts > 0 and mma_type not in ("fp8xfp4", "fp4xfp4")):
         return False
     return True
 
