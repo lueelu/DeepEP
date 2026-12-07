@@ -22,6 +22,7 @@
 #include "../kernels/combine/low_latency/combine_layout.h"
 #include "../kernels/combine/low_latency/ep_memory_server_dedup_combine_tiling.h"
 #include "kernels/ep/dispatch.hpp"
+#include <deep_ep/layout/ep/dispatch_ep16.hpp>
 #include "deep_ep/comm/comm_args.hpp"
 #include "../kernels/combine/low_latency/launch.hpp"
 #include "../kernels/runtime/clock_alignment.h"
@@ -404,24 +405,41 @@ void bind_low_latency(py::module_& module)
         void* source_weights_out = get("source_weights", {capacity, k}, "float32");
         void* input_scales = fp8 ? get("scales", {b, (h + 127) / 128}, scale_dtype) : nullptr;
         void* profile_out = reference_profile(tensors, cores);
+        void* ubx_row_meta = nullptr;
+        void* ubx_group4_source_plan = nullptr;
+        void* ubx_group4_owner_weights = nullptr;
+        const bool ep16_roce = session.ll_rdma() && session.world() == 16;
+        if (ep16_roce) {
+            if (profile_out != nullptr)
+                throw std::invalid_argument("Group4 v1 Dispatch does not support reference-profile capture");
+            if (cores != 56U || capacity > 512 || k != 8 || e != 384 || !fp8)
+                throw std::invalid_argument(
+                    "Group4 v1 Dispatch requires EP16 FP8 E384 K8 BS1..512 and 56 AIV");
+            if (deep_ep::ep16_dispatch::WorkspaceBytes(h, capacity) > uint64_t(deep_ep::jit_num_ubuf_bytes_per_vec_core()))
+                throw std::invalid_argument("Group4 Dispatch workspace exceeds available UB");
+            const deep_ep::ep16_dispatch::DispatchBank bank(b, capacity, h, k, 1U);
+            if (!bank.Fits(1U) || bank.end > session.capacity())
+                throw std::invalid_argument("Group4 Dispatch overlaps reserved Combine memory or SHMEM bounds");
+            ubx_row_meta = get("ubx_row_meta", {c, 8}, "int32");
+
+            ubx_group4_source_plan = get("ubx_group4_source_plan", {b}, "int32");
+            ubx_group4_owner_weights = get("ubx_group4_owner_weights", {c, 8}, "float32");
+        }
         void* rdma_remote_base = session.ll_rdma() ? session.workspace() : nullptr;
         void* rdma_stage_base = session.ll_rdma() ? session.ll_rdma_stage() : nullptr;
         session.workspace();  // Validate the owning context before launch.
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
-        deep_ep::launch_dispatch(
-            x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out,
-            expert_token_nums_out, send_counts_out, token_type_out, destination_index_out,
-            relay_read_index_out, source_mask_out, source_weights_out, input_scales,
-            peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out,
-            session.rank(), b, deep_ep::kNumRanksPerHost,
-            session.ll_rdma() ? int(deep_ep::rdma::kBackend) : 0,
-            session.ll_rdma() ? int(session.ll_rdma_qps()) : 0,
-            int64_t(session.capacity()), shmemx_get_ffts_config(),
-            session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
-            int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),
-            int(group), fp8, dedup, session.ll_rdma(),
-            reinterpret_cast<void*>(stream_address));
+        deep_ep::launch_dispatch(x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out, expert_token_nums_out,
+                                 send_counts_out, token_type_out, destination_index_out, relay_read_index_out,
+                                 source_mask_out, source_weights_out, input_scales, peer_ptrs, rdma_remote_base,
+                                 rdma_stage_base, profile_out, session.rank(), b, deep_ep::kNumRanksPerHost,
+                                 session.ll_rdma() ? int(deep_ep::rdma::kBackend) : 0,
+                                 session.ll_rdma() ? int(session.ll_rdma_qps()) : 0, int64_t(session.capacity()),
+                                 shmemx_get_ffts_config(), session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
+                                 int(deep_ep::jit_num_ubuf_bytes_per_vec_core()), int(group), fp8, dedup,
+                                 session.ll_rdma(), reinterpret_cast<void*>(stream_address), ubx_row_meta,
+                                 ubx_group4_source_plan, ubx_group4_owner_weights);
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {
