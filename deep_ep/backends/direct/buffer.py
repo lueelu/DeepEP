@@ -10,7 +10,10 @@ from typing import Any, List, Optional, Tuple, Union
 
 from deep_ep._backend_lock import LOCK as _BOOTSTRAP_LOCK
 
+from deep_ep.errors import NotifyWaitAborted
+
 from ._native import get_native_class, load_native_module
+from ._lifecycle import BufferLifecycle, exclusive, raise_if_notify_aborted, remember_init
 from .config import Config, _MAX_NUM_AIV
 from .event import EventHandle, EventOverlap
 from deep_ep.token_layout import PermuteHandle
@@ -39,7 +42,7 @@ def _is_blackwell() -> bool:
     return False
 
 
-class Buffer:
+class Buffer(BufferLifecycle):
     """Own one CANN SHMEM communication session and symmetric workspace.
 
     UDMA defaults to automatic peer/rank host tuning. Core counts
@@ -84,6 +87,7 @@ class Buffer:
         """Whether this Buffer requests a separate combine rendezvous (read-only)."""
         return self._combine_notify
 
+    @remember_init
     def __init__(
         self,
         group: Any,
@@ -369,9 +373,13 @@ class Buffer:
         handle.validate(self)
 
     def barrier(self) -> None:
-        self._ensure_alive()
+        self._ensure_alive(allow_aborted=True)
         self._native.barrier()
 
+    def _destroy_for_reinitialize(self) -> None:
+        self.destroy()
+
+    @exclusive
     def destroy(self) -> None:
         """Free the communication workspace when no operation is active."""
 
@@ -423,7 +431,7 @@ class Buffer:
     def get_comm_stream(self) -> Any:
         """Return the internal NPU communication stream."""
 
-        self._ensure_alive()
+        self._ensure_alive(allow_aborted=True)
         return self._communication_stream
 
     def _finish_comm_event(self, async_finish: bool, extra_tensors: Tuple[Any, ...]) -> EventOverlap:
@@ -574,42 +582,46 @@ class Buffer:
             ) = _unpack_v1_handle(handle)
             num_recv_tokens = int(recv_src_idx.size(0))
             with _use_comm_stream_after_dependency(self._communication_stream, previous_event):
-                (
-                    recv_x,
-                    recv_x_scales,
-                    _recv_topk_idx,
-                    _recv_topk_weights,
-                    _num_recv_tokens_per_expert_list,
-                    _rank_prefix_matrix,
-                    _channel_prefix_matrix,
-                    _recv_channel_prefix_matrix,
-                    _recv_src_idx,
-                    _send_head,
-                    dispatch_plan,
-                ) = self._native.intranode_dispatch_with_plan(
-                    x_tensor,
-                    x_scales,
-                    None,
-                    None,
-                    None,
-                    is_token_in_rank_from_handle,
-                    None,
-                    num_recv_tokens,
-                    rank_prefix_matrix,
-                    channel_prefix_matrix,
-                    expert_alignment,
-                    num_worst_tokens,
-                    num_aiv,
-                    nvl_send,
-                    nvl_recv,
-                    zero_copy,
-                    allocation_stream_id,
-                    self.num_max_tokens_per_rank,
-                    config.udma_peers_per_worker,
-                    config.udma_wqes_per_visit,
-                    getattr(handle, "_dispatch_plan", None),
-                    launch_policy.native_plan() if launch_policy else [],
-                )
+                try:
+                    (
+                        recv_x,
+                        recv_x_scales,
+                        _recv_topk_idx,
+                        _recv_topk_weights,
+                        _num_recv_tokens_per_expert_list,
+                        _rank_prefix_matrix,
+                        _channel_prefix_matrix,
+                        _recv_channel_prefix_matrix,
+                        _recv_src_idx,
+                        _send_head,
+                        dispatch_plan,
+                    ) = self._native.intranode_dispatch_with_plan(
+                        x_tensor,
+                        x_scales,
+                        None,
+                        None,
+                        None,
+                        is_token_in_rank_from_handle,
+                        None,
+                        num_recv_tokens,
+                        rank_prefix_matrix,
+                        channel_prefix_matrix,
+                        expert_alignment,
+                        num_worst_tokens,
+                        num_aiv,
+                        nvl_send,
+                        nvl_recv,
+                        zero_copy,
+                        allocation_stream_id,
+                        self.num_max_tokens_per_rank,
+                        config.udma_peers_per_worker,
+                        config.udma_wqes_per_visit,
+                        getattr(handle, "_dispatch_plan", None),
+                        launch_policy.native_plan() if launch_policy else [],
+                    )
+                except Exception as exc:
+                    raise_if_notify_aborted(self, exc)
+                    raise
             if not zero_copy:
                 _record_recv_outputs_on_current_stream(recv_x, recv_x_scales)
             plan_refs = () if dispatch_plan is None else (dispatch_plan,)
@@ -632,42 +644,46 @@ class Buffer:
         if num_tokens_per_expert is None:
             raise ValueError("num_tokens_per_expert is required for non-cached dispatch")
         with _use_comm_stream_after_dependency(self._communication_stream, previous_event):
-            (
-                recv_x,
-                recv_x_scales,
-                recv_topk_idx,
-                recv_topk_weights,
-                num_recv_tokens_per_expert_list,
-                rank_prefix_matrix,
-                channel_prefix_matrix,
-                recv_channel_prefix_matrix,
-                recv_src_idx,
-                send_head,
-                dispatch_plan,
-            ) = self._native.intranode_dispatch_with_plan(
-                x_tensor,
-                x_scales,
-                topk_idx,
-                topk_weights,
-                num_tokens_per_rank,
-                is_token_in_rank,
-                num_tokens_per_expert,
-                0,
-                None,
-                None,
-                expert_alignment,
-                num_worst_tokens,
-                num_aiv,
-                nvl_send,
-                nvl_recv,
-                zero_copy,
-                allocation_stream_id,
-                self.num_max_tokens_per_rank,
-                config.udma_peers_per_worker,
-                config.udma_wqes_per_visit,
-                None,
-                launch_policy.native_plan() if launch_policy else [],
-            )
+            try:
+                (
+                    recv_x,
+                    recv_x_scales,
+                    recv_topk_idx,
+                    recv_topk_weights,
+                    num_recv_tokens_per_expert_list,
+                    rank_prefix_matrix,
+                    channel_prefix_matrix,
+                    recv_channel_prefix_matrix,
+                    recv_src_idx,
+                    send_head,
+                    dispatch_plan,
+                ) = self._native.intranode_dispatch_with_plan(
+                    x_tensor,
+                    x_scales,
+                    topk_idx,
+                    topk_weights,
+                    num_tokens_per_rank,
+                    is_token_in_rank,
+                    num_tokens_per_expert,
+                    0,
+                    None,
+                    None,
+                    expert_alignment,
+                    num_worst_tokens,
+                    num_aiv,
+                    nvl_send,
+                    nvl_recv,
+                    zero_copy,
+                    allocation_stream_id,
+                    self.num_max_tokens_per_rank,
+                    config.udma_peers_per_worker,
+                    config.udma_wqes_per_visit,
+                    None,
+                    launch_policy.native_plan() if launch_policy else [],
+                )
+            except Exception as exc:
+                raise_if_notify_aborted(self, exc)
+                raise
         if not zero_copy:
             _record_recv_outputs_on_current_stream(recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights)
         v1_handle = _V1Handle(
@@ -983,11 +999,13 @@ class Buffer:
         if slot is not self._slot or slot.owner is not self:
             raise ValueError("Slot belongs to a different Buffer")
 
-    def _ensure_alive(self) -> None:
+    def _ensure_alive(self, *, allow_aborted: bool = False) -> None:
         if self._destroyed:
             raise RuntimeError("Buffer has been destroyed")
         if self._failed_event_tensors is not None:
             raise RuntimeError("Buffer has a failed completion event; call destroy() before replacing it")
+        if not allow_aborted and getattr(self, "_host_wait_aborted", False):
+            raise NotifyWaitAborted("Notify wait was aborted; reinitialize the Buffer before reuse")
 
     def __del__(self) -> None:
         try:

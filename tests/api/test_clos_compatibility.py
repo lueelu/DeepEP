@@ -608,6 +608,9 @@ def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
         b = object.__new__(m.ElasticBuffer)
         b._destroyed = False
         b._native = SimpleNamespace(_intranode_combine_begin=begin)
+        def forbidden_lock(*args, **kwargs):
+            raise AssertionError('combine acquired a lifecycle lock')
+        b._lifecycle_lock = SimpleNamespace(acquire=forbidden_lock)
         b.num_device_aiv = 64
         b.transport = "udma"
         b._udma_auto_policy = SimpleNamespace(for_launch=lambda n, *a, **kw: (
@@ -1423,3 +1426,258 @@ def test_shmem_init_timeout_rank_disagreement_rejected_before_uid(endpoint):
         else:
             raise AssertionError('timeout rank mismatch accepted')
     """)
+
+
+@pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])
+def test_notify_abort_and_collective_reinitialize(api):
+    run_host(f"""
+        from threading import Thread, Event
+        from deep_ep import NotifyWaitAborted
+        from deep_ep.backends.direct import buffer as v1, elastic as v2, api as public
+        from deep_ep.backends.direct._lifecycle import raise_if_notify_aborted
+        m = v1 if {api!r} == 'Buffer' else v2
+        cls = getattr(public, {api!r})
+        calls, natives = [], []
+        group = object()
+        m._resolve_group_or_comm = lambda group, comm: (0, 2, group)
+        m.get_global_comm_stream = lambda: SimpleNamespace(synchronize=lambda: calls.append('sync'))
+        v1._is_capturing = lambda: False
+        v2._validate_group_consensus = lambda *args: None
+        v2.ElasticBuffer.barrier = lambda *args, **kwargs: calls.append('barrier')
+        def bootstrap(*args, **kwargs):
+            calls.append('bootstrap')
+            return [len(natives) + 1], 'same-group'
+        m._prepare_shmem_bootstrap = bootstrap
+        class Native:
+            fail_destroy = False
+            fail_init = False
+            def __init__(self, *args):
+                if Native.fail_init:
+                    raise RuntimeError('injected init failure')
+                self.args = args
+                self.aborted = Event()
+                natives.append(self)
+                calls.append('init')
+            def num_device_aiv(self):
+                return 64
+            def abort_host_wait(self):
+                self.aborted.set()
+            def destroy(self):
+                calls.append('destroy')
+                if self.fail_destroy:
+                    raise RuntimeError('injected finalize failure')
+        m.get_native_class = lambda _: Native
+        options = dict(num_bytes=128 << 20, transport='udma', udma_auto_policy=False,
+                       udma_schedule='peer', udma_dispatch_peer_order='rank',
+                       udma_combine_peer_order='rank', udma_workers_per_peer=1, udma_qps_per_worker=1,
+                       combine_notify=True, shmem_init_timeout_secs=900)
+        if {api!r} == 'ElasticBuffer':
+            options.update(udma_peers_per_worker=1, udma_wqes_per_visit=8)
+        b = cls(group, **options)
+        b.machine_type = 'global_clos'
+        b.machine_selection = dict(machine_type='global_clos', source='explicit')
+        old_native = b._native
+        b.abort_host_wait()
+        b.abort_host_wait()
+        assert old_native.aborted.is_set()
+        assert b.get_comm_stream() is b._communication_stream
+        try:
+            b.dispatch(None)
+        except NotifyWaitAborted:
+            pass
+        else:
+            raise AssertionError('aborted Buffer reused')
+        try:
+            b.combine(None, None)
+        except NotifyWaitAborted:
+            pass
+        else:
+            raise AssertionError('aborted Buffer accepted combine')
+        if {api!r} == 'ElasticBuffer':
+            old_token = b._handle_token
+        c = b.reinitialize()
+        assert c is not b and type(c) is cls and b._destroyed
+        assert c.group is group and c.combine_notify and c.shmem_init_timeout_secs == 900
+        assert c.machine_type == b.machine_type and c.machine_selection == b.machine_selection
+        assert c.machine_selection is not b.machine_selection
+        assert not c._host_wait_aborted and not c._native.aborted.is_set()
+        assert calls.index('destroy') < calls.index('init', calls.index('init') + 1)
+        assert old_native.args[:7] == c._native.args[:7]
+        assert old_native.args[7] != c._native.args[7]  # fresh UID
+        assert old_native.args[8:] == c._native.args[8:]
+        if {api!r} == 'ElasticBuffer':
+            assert c._handle_token is not old_token
+            stale = object.__new__(v2.EPHandle)
+            stale._buffer_token = old_token
+            try:
+                c._validate_handle(stale)
+            except ValueError as exc:
+                assert 'different ElasticBuffer' in str(exc)
+            else:
+                raise AssertionError('old handle accepted after reinitialization')
+        try:
+            b.reinitialize()
+        except RuntimeError as exc:
+            assert 'already replaced' in str(exc)
+        else:
+            raise AssertionError('old Buffer created a second replacement')
+        # A failed teardown must not enter bootstrap or construct a new runtime.
+        c._native.fail_destroy = True
+        before = len(natives)
+        try:
+            c.reinitialize()
+        except RuntimeError as exc:
+            assert 'finalize failure' in str(exc)
+        else:
+            raise AssertionError('finalize failure swallowed')
+        assert len(natives) == before and not c._destroyed
+        c._native.fail_destroy = False
+        # Simulate a host dispatch waiting in native code while a stop thread aborts.
+        entered, errors = Event(), []
+        before_stop = len(calls)
+        def polling(obj):
+            obj._ensure_alive()
+            entered.set()
+            assert obj._native.aborted.wait(5), 'stop thread could not abort'
+            try:
+                raise RuntimeError('[DEEPEP_NOTIFY_WAIT_ABORTED] test native wait')
+            except Exception as exc:
+                raise_if_notify_aborted(obj, exc)
+                raise
+        def worker():
+            try:
+                polling(c)
+            except Exception as exc:
+                errors.append(exc)
+        thread = Thread(target=worker)
+        thread.start()
+        assert entered.wait(5)
+        # Upper layer owns stop/join ordering. Do not destroy while polling runs.
+        c.abort_host_wait()
+        thread.join(5)
+        assert not thread.is_alive() and len(errors) == 1
+        assert isinstance(errors[0], NotifyWaitAborted)
+        assert 'destroy' not in calls[before_stop:]
+        # Failed reconstruction leaves the original object destroyed, never resurrected.
+        Native.fail_init = True
+        try:
+            c.reinitialize()
+        except RuntimeError as exc:
+            assert 'init failure' in str(exc)
+        else:
+            raise AssertionError('init failure swallowed')
+        assert c._destroyed
+        Native.fail_init = False
+        d = c.reinitialize()
+        assert not d._destroyed and not d._host_wait_aborted
+        d._destroy_for_reinitialize()
+    """)
+
+
+@pytest.mark.parametrize("api", ["v1", "v2_host_entry", "v2_with_handle"])
+def test_dispatch_cancellation_without_operation_lock(api):
+    run_host(f"""
+        import os
+        from contextlib import nullcontext
+        from deep_ep import NotifyWaitAborted
+        from deep_ep.backends.direct import buffer as v1, elastic as v2
+        from deep_ep.backends.direct.config import Config
+        m = v1 if {api!r} == 'v1' else v2
+        cls = m.Buffer if {api!r} == 'v1' else m.ElasticBuffer
+        b = object.__new__(cls)
+        def forbidden_lock(*args, **kwargs):
+            raise AssertionError('dispatch acquired a lifecycle lock')
+        b._lifecycle_lock = SimpleNamespace(acquire=forbidden_lock)
+        b._destroyed = False
+        b._host_wait_aborted = False
+        b._failed_event_tensors = None
+        b._communication_stream = None
+        b._udma_auto_policy = None
+        x = SimpleNamespace(size=lambda dim: (16, 2816)[dim], element_size=lambda: 2)
+        error = RuntimeError('ordinary native timeout')
+        calls = []
+        def dispatch(*args):
+            calls.append(args)
+            raise error
+        b._native = SimpleNamespace(intranode_dispatch_with_plan=dispatch,
+            intranode_dispatch_from_topk=dispatch, intranode_dispatch_with_handle=dispatch,
+            get_dispatch_layout_v2_simt=lambda *a: (object(), None, object(), object()))
+        m._get_allocation_stream_id = lambda *a: None
+        if {api!r} == 'v1':
+            b._num_max_tokens_per_rank = 16
+            b.transport = 'mte'
+            b.group_size = 2
+            v1._is_capturing = lambda: False
+            v1._use_comm_stream_after_dependency = lambda *a: nullcontext()
+            options = dict(config=Config(8), num_tokens_per_rank=object(),
+                           num_tokens_per_expert=object(), is_token_in_rank=object())
+        else:
+            b.num_max_tokens_per_rank = 16
+            os.environ['DEEPEP_CLOS_DISPATCH_HOST_ENTRY'] = '1' if {api!r} == 'v2_host_entry' else '0'
+            os.environ['DEEPEP_CLOS_V2_SIMT_LAYOUT'] = '1'
+            b.transport = 'udma'
+            b._udma_schedule = 'peer'
+            b.use_fp8_dispatch = b.allow_hybrid_mode = False
+            b._fused_layout_notify = False
+            b._udma_config = Config(8)
+            b.group = object()
+            b.num_ranks, b.num_device_aiv = 2, 64
+            b.hidden, b.num_topk = 2816, 8
+            b.num_bytes = 128 << 20
+            b.get_buffer_size_hint = lambda *a: 1
+            v2._validate_dispatch_scope = lambda *a: None
+            v2._validate_dispatch_tensors = lambda *a: None
+            v2._try_record_event = lambda *a: None
+            v2._use_stream_after_event = lambda *a: nullcontext()
+            v2.load_native_module = lambda: SimpleNamespace(dispatch_host_entry_version=1, v2_simt_layout_version=1)
+            options = dict(topk_idx=SimpleNamespace(size=lambda dim: (16, 8)[dim]),
+                           num_experts=256, num_sms=8, notify_num_sms=8, do_expand=False)
+        try:
+            b.dispatch(x, **options)
+        except RuntimeError as exc:
+            assert exc is error, repr(exc)
+        else:
+            raise AssertionError('ordinary native failure swallowed')
+        assert len(calls) == 1 and not b._host_wait_aborted
+        error = RuntimeError('[DEEPEP_NOTIFY_WAIT_ABORTED] cancelled')
+        try:
+            b.dispatch(x, **options)
+        except NotifyWaitAborted as exc:
+            assert exc.__cause__ is error
+        else:
+            raise AssertionError('native cancellation was not translated')
+        assert len(calls) == 2 and b._host_wait_aborted
+        try:
+            b.dispatch(x, **options)
+        except NotifyWaitAborted:
+            pass
+        else:
+            raise AssertionError('aborted Buffer reused')
+        assert len(calls) == 2
+        assert b.get_comm_stream() is None
+        sync = []
+        if {api!r} == 'v1':
+            b._native.barrier = lambda: sync.append('barrier')
+            b.barrier()
+            assert sync == ['barrier']
+        else:
+            v2._current_npu_stream = lambda: None
+            v2._synchronize_npu_device = lambda: sync.append('sync')
+            b._native.elastic_barrier = lambda cores: sync.append(('barrier', cores))
+            b.barrier(use_comm_stream=False, with_cpu_sync=True)
+            assert sync == ['sync', ('barrier', 1), 'sync']
+        assert b._host_wait_aborted
+        b._destroyed = True
+    """)
+
+
+def test_notify_abort_exception_is_available_without_torch():
+    run_host(
+        """
+        import sys
+        from deep_ep import NotifyWaitAborted
+        assert issubclass(NotifyWaitAborted, RuntimeError)
+        assert 'torch' not in sys.modules
+    """,
+        dtypes=False,
+    )

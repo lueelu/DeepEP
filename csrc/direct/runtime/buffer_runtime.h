@@ -46,6 +46,7 @@ public:
     void Barrier();
     void Destroy();
     void AbortInitialization();
+    void AbortHostWait();
     std::vector<std::string> MteMappingErrors() const;
     int64_t CommMetaPtr() const;
     int64_t WorkspacePtr() const;
@@ -195,6 +196,8 @@ private:
     bool symmetric_workspace_active_{false};
 
     std::shared_ptr<ShmemInstance> shmem_;
+    // Kept independently of shmem_: abort never dereferences a released runtime.
+    const std::shared_ptr<NotifyHostWait> notify_host_wait_;
     void* comm_meta_ptr_{nullptr};
     void* workspace_ptr_{nullptr};
     void* dispatch_output_control_{nullptr};

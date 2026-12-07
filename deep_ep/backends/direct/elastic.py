@@ -7,7 +7,10 @@ import os
 from contextlib import contextmanager, nullcontext
 from typing import Any, List, Optional, Tuple, Union
 
+from deep_ep.errors import NotifyWaitAborted
+
 from ._native import get_native_class, load_native_module
+from ._lifecycle import BufferLifecycle, exclusive, raise_if_notify_aborted, remember_init
 from .buffer import (
     _BOOTSTRAP_LOCK,
     _compact_extra_tensors,
@@ -100,7 +103,7 @@ class EPHandle:
         return self.num_sms
 
 
-class ElasticBuffer:
+class ElasticBuffer(BufferLifecycle):
     """DeepEP V2 intranode buffer with an API independent from V1 ``Buffer``.
 
     Fresh dispatch defaults to 32 communication AIVs; UDMA peer notify
@@ -129,6 +132,7 @@ class ElasticBuffer:
         """Whether fresh UDMA dispatch fuses layout into notify (read-only)."""
         return self._fused_layout_notify
 
+    @remember_init
     def __init__(
         self,
         group: Any,
@@ -544,6 +548,10 @@ class ElasticBuffer:
         )
         return _checked_align(total, _ELASTIC_BUFFER_ALIGNMENT, "elastic buffer")
 
+    def _destroy_for_reinitialize(self) -> None:
+        self._destroy_runtime()
+
+    @exclusive
     def destroy(self) -> None:
         """Synchronize and release an explicit-lifetime V2 runtime."""
 
@@ -551,6 +559,7 @@ class ElasticBuffer:
             raise RuntimeError("destroy() requires explicitly_destroy=True at construction")
         self._destroy_runtime()
 
+    @exclusive
     def _destroy_runtime(self) -> None:
         """Run DeepEP's collective teardown path once."""
 
@@ -572,7 +581,7 @@ class ElasticBuffer:
     ) -> None:
         """Order compute around one all-rank device barrier."""
 
-        self._ensure_alive()
+        self._ensure_alive(allow_aborted=True)
         _validate_bool("use_comm_stream", use_comm_stream)
         _validate_bool("with_cpu_sync", with_cpu_sync)
         _validate_bool("sequential", sequential)
@@ -608,15 +617,15 @@ class ElasticBuffer:
         return EventHandle()
 
     def get_comm_stream(self) -> Any:
-        self._ensure_alive()
+        self._ensure_alive(allow_aborted=True)
         return self._communication_stream
 
     def get_physical_domain_size(self) -> Tuple[int, int]:
-        self._ensure_alive()
+        self._ensure_alive(allow_aborted=True)
         return 1, self.num_ranks
 
     def get_logical_domain_size(self) -> Tuple[int, int]:
-        self._ensure_alive()
+        self._ensure_alive(allow_aborted=True)
         return 1, self.num_ranks
 
     def get_theoretical_num_sms(
@@ -1008,36 +1017,48 @@ class ElasticBuffer:
                     if getattr(load_native_module(), "dispatch_metadata_output_version", 0) != 2:
                         raise RuntimeError("rebuild host and kernels for cached metadata output experiments")
                     extra = (handle._dispatch_layout[5], not do_expand)
-                result = self._native.intranode_dispatch_with_plan(
-                    *dispatch_args, policy.native_plan() if policy else [], *extra, *notify_args
-                )
+                try:
+                    result = self._native.intranode_dispatch_with_plan(
+                        *dispatch_args, policy.native_plan() if policy else [], *extra, *notify_args
+                    )
+                except Exception as exc:
+                    raise_if_notify_aborted(self, exc)
+                    raise
                 public_handle = None
             elif host_entry:
-                result, public_handle, is_token_in_rank = self._native.intranode_dispatch_from_topk(
-                    x_tensor,
-                    x_scales,
-                    kernel_topk_idx,
-                    topk_weights,
-                    resolved_num_experts,
-                    resolved_alignment,
-                    0 if resolved_do_cpu_sync else resolved_capacity * self.num_ranks,
-                    config.num_aiv,
-                    config.num_max_nvl_chunked_send_tokens,
-                    config.num_max_nvl_chunked_recv_tokens,
-                    allocation_stream_id,
-                    resolved_capacity,
-                    config.udma_peers_per_worker,
-                    config.udma_wqes_per_visit,
-                    do_expand,
-                    policy.native_plan() if policy else [],
-                    simt_layout == "1",
-                    *notify_args,
-                )
+                try:
+                    result, public_handle, is_token_in_rank = self._native.intranode_dispatch_from_topk(
+                        x_tensor,
+                        x_scales,
+                        kernel_topk_idx,
+                        topk_weights,
+                        resolved_num_experts,
+                        resolved_alignment,
+                        0 if resolved_do_cpu_sync else resolved_capacity * self.num_ranks,
+                        config.num_aiv,
+                        config.num_max_nvl_chunked_send_tokens,
+                        config.num_max_nvl_chunked_recv_tokens,
+                        allocation_stream_id,
+                        resolved_capacity,
+                        config.udma_peers_per_worker,
+                        config.udma_wqes_per_visit,
+                        do_expand,
+                        policy.native_plan() if policy else [],
+                        simt_layout == "1",
+                        *notify_args,
+                    )
+                except Exception as exc:
+                    raise_if_notify_aborted(self, exc)
+                    raise
             else:
                 # Permute writes the final expert prefix before this API returns.
-                result, public_handle = self._native.intranode_dispatch_with_handle(
-                    *dispatch_args, do_expand, policy.native_plan() if policy else [], *notify_args
-                )
+                try:
+                    result, public_handle = self._native.intranode_dispatch_with_handle(
+                        *dispatch_args, do_expand, policy.native_plan() if policy else [], *notify_args
+                    )
+                except Exception as exc:
+                    raise_if_notify_aborted(self, exc)
+                    raise
             (
                 recv_x,
                 recv_x_scales,
@@ -1357,9 +1378,11 @@ class ElasticBuffer:
         if handle._buffer_token is not self._handle_token:
             raise ValueError("EPHandle belongs to a different ElasticBuffer")
 
-    def _ensure_alive(self) -> None:
+    def _ensure_alive(self, *, allow_aborted: bool = False) -> None:
         if self._destroyed or self._native is None:
             raise RuntimeError("ElasticBuffer has been destroyed")
+        if not allow_aborted and getattr(self, "_host_wait_aborted", False):
+            raise NotifyWaitAborted("Notify wait was aborted; reinitialize the Buffer before reuse")
 
     def __del__(self) -> None:
         try:

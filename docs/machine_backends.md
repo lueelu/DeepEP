@@ -303,3 +303,61 @@ SDK 初始化状态，禁止覆盖另一后端的 QP/heap 配置。必须在整�
 自动机型选择；`check_machine.py` 的检查结果不会改变这些脚本的后端。
 后端专用测试也可直接导入 `deep_ep.backends.direct`。
 导入、CPU 契约检查、编译成功都不等于 NPU 精度或性能验证通过。
+
+### 中断 notify 主机等待与正常重建
+
+Direct 后端（Global Clos 的 V1/V2）增加 `abort_host_wait()` 和 `reinitialize()`：
+
+- `abort_host_wait()` 可由另一个 Python 线程调用，仅设置当前 Buffer 的原子取消标志，
+  不获取通信操作锁，不执行设备同步。正在轮询映射内存的 notify 计数等待抛出
+  `deep_ep.NotifyWaitAborted`；没有取消时仍按原超时规则退出。
+- 可中断的是 UDMA fresh dispatch 的 mapped host-count 路径，包括融合 notify。
+  cached/fixed-capacity 路径没有这段计数等待；MTE、禁用 host polling 或映射失败后的
+  阻塞 `.cpu()` 回读、SDK/设备同步不在可中断范围。取消不会停止 kernel 或撤销 WQE。
+- 取消标志保持有效，后续通信调用会被拒绝，不提供原地 clear。调用方须停止提交、
+  等待正在执行的 Python 调用退出，并确保设备任务可以正常结束后，再进行集合销毁。
+  **host 取消返回不代表设备已停止；如果某些 rank 未提交后续通信，不能直接假设
+  正常销毁会成功。**本接口不提供设备故障恢复或失联对端下的单边释放。
+- `reinitialize()` 在同一组所有 rank 上以相同顺序调用，使用原构造参数先销毁旧对象的
+  native 资源，再返回新的同后端 Buffer。必须接收返回值；旧对象保持 destroyed，
+  旧 handle、图捕获及 SHMEM-backed Tensor 不能用于新对象。新 UID 使用原初始化流程生成，
+  显式 endpoint 配置也保持原值；构造时依赖的环境配置应保持不变。
+- `reinitialize()` 不要求 `explicitly_destroy=True`，但保留正常销毁的同步和全员参与要求。
+  正常 dispatch/combine 不获取新增的生命周期锁；上层必须先停止提交并 join 所有 host 调用，
+  库不自动检测它们是否仍在执行。生命周期锁只防止销毁／重建互相并发。
+  销毁失败不会开始新建；新建失败时旧对象保持已销毁。
+  不支持成员替换、切换 EP group 或重置失效的设备运行时。
+
+**设备强制停止后的限制：** `abort_host_wait()` 只中断 CPU 轮询，与上层的设备停止、
+kernel 强制终止或设备 reset 不同。如果设备 kernel 在 SHMEM 同步过程中被停止，
+各 rank 的 barrier 轮次和信号槽可能只完成部分更新。旧实例上的下一次设备 barrier
+不具备修复这些状态的能力，可能继续等待或超时；不能把“再做一次全卡同步”作为恢复保证。
+
+设备同步返回错误不等于通信已安全结束；即使本地任务已停止，也不能据此证明远端访问已结束。
+SHMEM finalize 内部的 Host control barrier 只协调清理进度，不修复设备侧同步状态。
+当前 `reinitialize()` 仍走正常设备同步、barrier 和 SHMEM finalize 路径，
+不绕过这些步骤强行释放资源。因此 **CPU 取消与正常 Buffer 重建是两个独立能力，
+不是强制停止 kernel 后的完整恢复协议**。强制停止、死对端或成员替换后的可靠清理和重建，
+需要 SHMEM 与设备运行时提供相应支持，本接口暂不保证。
+
+```python
+from deep_ep import NotifyWaitAborted
+
+# 通信线程：捕获主动取消，与原有超时异常分别处理。
+try:
+    result = buffer.dispatch(x, topk_idx=topk_idx, num_experts=256)
+except NotifyWaitAborted:
+    pass  # 通知上层停止流程；此处不代表设备工作已完成。
+
+# 停止线程：只中断当前 Buffer 的 host 计数等待。
+buffer.abort_host_wait()
+
+# 独立的正常重建流程：所有 rank 都可用，上层已停止提交并 join 所有 host 调用，
+# 已确认既有设备工作正常完成，且没有强制停止 kernel/reset 设备。
+# 不要将这行无条件放到上面的异常处理里。
+buffer = buffer.reinitialize()
+```
+
+远端验证需重编 Host 扩展；kernel ABI 和 SHMEM 依赖未改变。先验证正常
+fresh/cached/combine 与多轮重建，再验证另一线程的取消响应和新旧 handle 隔离；
+取消后不得直接宣称故障域可以正常销毁。

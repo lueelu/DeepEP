@@ -21,6 +21,10 @@ def __getattr__(name):
         from . import token_layout
 
         return getattr(token_layout, name)
+    if name == "NotifyWaitAborted":
+        from .errors import NotifyWaitAborted
+
+        return NotifyWaitAborted
     # Keep package import metadata-only; Direct helpers load Torch on demand.
     if name in {"topk_idx_t", "Handle", "Slot", "SlotState"}:
         from .backends import direct
