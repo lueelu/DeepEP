@@ -8,7 +8,7 @@
 - 最新同配置 plain profiling 测得 **28.32 µs**；最近原配对控制组为 **28.31 µs**。这些来自不同轮次，不应把最好值当成稳定保证。
 - 当前保留：24 Send + 32 Recv、16 wire 槽、配对发送、提前读取本地 credit、合并入口 state/count 读取、原来的晚 Clear。
 - 当前不采用：固定 event ID、bulk/lazy flags、更多 Send 核、RemoteFirst、提前 Clear、合并退出写回、首包单发、全部逐包发。固定 event ID 曾有小收益，但未与最新组合验证。
-- 当前没有实机任务运行。下一项 probe filter 只完成本地代码、CPU 检查与只读审查，尚未提交绿区。
+- 最新完成的实机任务为47b1a54 profiling。下一项 probe filter 已完成本地代码、CPU 检查与只读审查，尚无实机结果。
 - 按用户 2026-12-07 指示：今天不终止占用进程；发现占用就等待空闲。待测脚本已去掉自动清理占用进程的调用。
 - 原版参考来自用户所述 `lueelu/deepep`；尚未拿到对应 25.90 µs 的确切 commit 和命令，未宣称已完成原版同口径复测。
 
@@ -19,7 +19,7 @@
 | 最好配置的功能代码 | `codex/ubx-ep16-combine-bs32-entry-read`，代码 `bf92e76de8125b3e106a34d75a1d02cc9b39b20e` | `/users/lzq/workspace/DeepEP-ubx-ep16-combine-bs32-entry-read` |
 | 最新 profiling 代码 | `codex/ubx-ep16-combine-bs32-startup-profile`，代码 `47b1a54a2e70c6d144d2452476fcc1b87ab50c52` | `/users/lzq/workspace/DeepEP-ubx-ep16-combine-bs32-startup-profile` |
 | 已否定的发送对照 | `codex/ubx-ep16-combine-bs32-posting`，代码 `20df4ef95c34c2834688576b9492f2113aa9d1c0` | `/users/lzq/workspace/DeepEP-ubx-ep16-combine-bs32-posting` |
-| 下一项未实机验证的实验 | `codex/ubx-ep16-combine-bs32-probe-filter`，当前未提交 | `/users/lzq/workspace/DeepEP-ubx-ep16-combine-bs32-probe-filter` |
+| 下一项未实机验证的实验 | `codex/ubx-ep16-combine-bs32-probe-filter`，`af2a7aabe9a99bc79d21cf40674427ece32c5c01` | `/users/lzq/workspace/DeepEP-ubx-ep16-combine-bs32-probe-filter` |
 
 上表列代码 commit；分支后续另有报告提交。默认路径未切换为这些实验配置。
 
