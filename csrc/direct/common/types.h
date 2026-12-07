@@ -191,7 +191,7 @@ struct alignas(8) CombineTilingData {
     uint32_t combine_direct_self = 0;
 };
 
-struct alignas(8) ExpandTilingData {
+struct alignas(8) PermuteTilingData {
     uint32_t num_recv_tokens;
     uint32_t hidden;
     uint32_t num_topk;
@@ -210,7 +210,7 @@ struct alignas(8) ExpandTilingData {
     uint64_t single_source_slots;
 };
 
-struct alignas(8) AggregateTilingData {
+struct alignas(8) UnpermuteTilingData {
     uint32_t num_recv_tokens;
     uint32_t num_expanded_tokens;
     uint32_t hidden;

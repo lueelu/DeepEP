@@ -271,7 +271,7 @@ public:
         return n;
     }
 
-    // Phase 0 is the serial baseline; 1 submits single payloads before aggregate;
+    // Phase 0 is the serial baseline; 1 submits single payloads before unpermute;
     // 2 submits the complement and all weight fields. The returned count is the
     // number of candidate fields consumed, including skipped fields. Thus peer
     // visits and token ownership remain identical to the original scheduler.

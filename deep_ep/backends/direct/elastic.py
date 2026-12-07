@@ -7,7 +7,10 @@ import os
 from contextlib import contextmanager, nullcontext
 from typing import Any, List, Optional, Tuple, Union
 
+from deep_ep.errors import NotifyWaitAborted
+
 from ._native import get_native_class, load_native_module
+from ._lifecycle import BufferLifecycle, exclusive, raise_if_notify_aborted, remember_init
 from .buffer import (
     _BOOTSTRAP_LOCK,
     _compact_extra_tensors,
@@ -100,7 +103,7 @@ class EPHandle:
         return self.num_sms
 
 
-class ElasticBuffer:
+class ElasticBuffer(BufferLifecycle):
     """DeepEP V2 intranode buffer with an API independent from V1 ``Buffer``.
 
     Fresh dispatch defaults to 32 communication AIVs; UDMA peer notify
@@ -129,6 +132,7 @@ class ElasticBuffer:
         """Whether fresh UDMA dispatch fuses layout into notify (read-only)."""
         return self._fused_layout_notify
 
+    @remember_init
     def __init__(
         self,
         group: Any,
@@ -314,13 +318,10 @@ class ElasticBuffer:
         self._handle_token = object()
 
         self.transport = transport
-        # Internal baseline switch; not part of the public ElasticBuffer API.
-        self._use_single_source_combine = True
-        # Private experimental A/B switch. Keep the serial path as the default;
-        # both choices retain peer/QP ownership and final completion semantics.
+        # Retained only to reject obsolete private overlap experiments: expanded
+        # combine now always consumes a fully materialized unpermute tensor.
         self._use_early_single_source_combine = False
-        # Experimental aggregate/send pipeline. 0 retains the serial baseline.
-        self._aggregate_pipeline_chunk_tokens = 0
+        self._unpermute_pipeline_chunk_tokens = 0
         _validate_group_consensus(resolved_group, "udma_peers_per_worker", udma_peers_per_worker)
         _validate_group_consensus(resolved_group, "udma_wqes_per_visit", udma_wqes_per_visit)
         native_type = get_native_class("BufferRuntime")
@@ -547,6 +548,10 @@ class ElasticBuffer:
         )
         return _checked_align(total, _ELASTIC_BUFFER_ALIGNMENT, "elastic buffer")
 
+    def _destroy_for_reinitialize(self) -> None:
+        self._destroy_runtime()
+
+    @exclusive
     def destroy(self) -> None:
         """Synchronize and release an explicit-lifetime V2 runtime."""
 
@@ -554,6 +559,7 @@ class ElasticBuffer:
             raise RuntimeError("destroy() requires explicitly_destroy=True at construction")
         self._destroy_runtime()
 
+    @exclusive
     def _destroy_runtime(self) -> None:
         """Run DeepEP's collective teardown path once."""
 
@@ -575,7 +581,7 @@ class ElasticBuffer:
     ) -> None:
         """Order compute around one all-rank device barrier."""
 
-        self._ensure_alive()
+        self._ensure_alive(allow_aborted=True)
         _validate_bool("use_comm_stream", use_comm_stream)
         _validate_bool("with_cpu_sync", with_cpu_sync)
         _validate_bool("sequential", sequential)
@@ -611,15 +617,15 @@ class ElasticBuffer:
         return EventHandle()
 
     def get_comm_stream(self) -> Any:
-        self._ensure_alive()
+        self._ensure_alive(allow_aborted=True)
         return self._communication_stream
 
     def get_physical_domain_size(self) -> Tuple[int, int]:
-        self._ensure_alive()
+        self._ensure_alive(allow_aborted=True)
         return 1, self.num_ranks
 
     def get_logical_domain_size(self) -> Tuple[int, int]:
-        self._ensure_alive()
+        self._ensure_alive(allow_aborted=True)
         return 1, self.num_ranks
 
     def get_theoretical_num_sms(
@@ -698,14 +704,19 @@ class ElasticBuffer:
         do_zero_padding: bool = False,
         use_tma_aligned_col_major_sf: bool = False,
         notify_num_sms: Optional[int] = None,
+        permute_num_sms: int = 0,
     ) -> Tuple[Any, Optional[Any], Optional[Any], EPHandle, EventOverlap]:
         """Dispatch through the intranode kernel, optionally expanding rows.
 
-        num_sms selects communication (and expansion) AIVs. notify_num_sms
+        num_sms selects communication AIVs. permute_num_sms independently selects
+        expansion AIVs; zero uses all available device AIVs. notify_num_sms
         selects fresh notify AIVs/logical channels (default 32 for UDMA
         peer dispatch). None inherits cached channels; zero explicitly follows
         num_sms for fresh calls. Independent counts require UDMA
-        peer scheduling. Cached calls cannot change the routing layout.
+        peer scheduling. Cached calls cannot change the routing layout; their
+        synchronization-only notify kernel follows the resolved num_sms.
+        Cached UDMA peer calls may override num_sms without modifying the
+        handle's default core count or logical channels. Zero reuses that default.
         """
 
         host_timing = None
@@ -767,8 +778,8 @@ class ElasticBuffer:
             ):
                 raise ValueError("cached dispatch arguments must match EPHandle")
             resolved_num_sms = handle.num_sms if num_sms == 0 else num_sms
-            if resolved_num_sms != handle.num_sms:
-                raise ValueError("cached dispatch num_sms must match EPHandle")
+            if resolved_num_sms != handle.num_sms and not (self.transport == "udma" and self._udma_schedule == "peer"):
+                raise ValueError("independent cached dispatch cores require UDMA peer dispatch")
             resolved_do_cpu_sync = False
         else:
             if topk_idx is None:
@@ -823,6 +834,11 @@ class ElasticBuffer:
                 f"{self.num_bytes}"
             )
         _validate_num_sms(resolved_num_sms, self.num_device_aiv)
+        _validate_nonnegative_int("permute_num_sms", permute_num_sms)
+        permute_sms = permute_num_sms or min(_MAX_NUM_AIV, self.num_device_aiv)
+        _validate_num_sms(permute_sms, self.num_device_aiv, communication=False)
+        if permute_num_sms and not do_expand:
+            raise ValueError("permute_num_sms requires do_expand=True")
         if notify_num_sms is not None:
             _validate_nonnegative_int("notify_num_sms", notify_num_sms)
         handle_channels = getattr(handle, "num_channels", handle.num_sms) if cached_mode else resolved_num_sms
@@ -841,8 +857,8 @@ class ElasticBuffer:
                 raise ValueError("independent notify cores require UDMA peer dispatch")
             if getattr(load_native_module(), "dispatch_notify_cores_version", 0) != 1:
                 raise RuntimeError("rebuild Host/kernel libraries for independent notify cores")
-        if split_notify and do_expand and self._aggregate_pipeline_chunk_tokens:
-            raise ValueError("independent notify cores do not support aggregate pipeline dispatch")
+        if do_expand and (self._use_early_single_source_combine or self._unpermute_pipeline_chunk_tokens):
+            raise ValueError("expanded dispatch/combine requires contiguous serial aggregation")
         notify_args = (resolved_notify_sms,) if split_notify else ()
         policy = (
             self._udma_auto_policy.for_launch(
@@ -860,10 +876,6 @@ class ElasticBuffer:
         if not cached_mode and self.num_max_tokens_per_rank == 0:
             self.num_max_tokens_per_rank = resolved_capacity
 
-        single_source_slots = getattr(handle, "_single_source_slots", None) if cached_mode else None
-        make_single_source = (
-            not cached_mode and do_expand and self.transport == "udma" and self._use_single_source_combine
-        )
         fused_layout = "1" if self.fused_layout_notify and not cached_mode else "0"
         # Independent V2 layout follows dispatch's resolved core count by default.
         # Explicit fusion owns layout itself; it needs no separate layout launch.
@@ -890,7 +902,7 @@ class ElasticBuffer:
                 raise ValueError("notify HOST_PREP/DEFER_PLAN require fused layout notify")
             if getattr(load_native_module(), "fused_notify_pipeline_version", 0) != 1:
                 raise RuntimeError("rebuild native/device libraries for notify pipeline options")
-        if make_single_source or (fused_layout == "1" and host_prep == "0"):
+        if fused_layout == "1" and host_prep == "0":
             import torch
 
             allocation_stream = self._communication_stream if allocate_on_comm_stream else _current_npu_stream()
@@ -1005,36 +1017,48 @@ class ElasticBuffer:
                     if getattr(load_native_module(), "dispatch_metadata_output_version", 0) != 2:
                         raise RuntimeError("rebuild host and kernels for cached metadata output experiments")
                     extra = (handle._dispatch_layout[5], not do_expand)
-                result = self._native.intranode_dispatch_with_plan(
-                    *dispatch_args, policy.native_plan() if policy else [], *extra, *notify_args
-                )
+                try:
+                    result = self._native.intranode_dispatch_with_plan(
+                        *dispatch_args, policy.native_plan() if policy else [], *extra, *notify_args
+                    )
+                except Exception as exc:
+                    raise_if_notify_aborted(self, exc)
+                    raise
                 public_handle = None
             elif host_entry:
-                result, public_handle, is_token_in_rank = self._native.intranode_dispatch_from_topk(
-                    x_tensor,
-                    x_scales,
-                    kernel_topk_idx,
-                    topk_weights,
-                    resolved_num_experts,
-                    resolved_alignment,
-                    0 if resolved_do_cpu_sync else resolved_capacity * self.num_ranks,
-                    config.num_aiv,
-                    config.num_max_nvl_chunked_send_tokens,
-                    config.num_max_nvl_chunked_recv_tokens,
-                    allocation_stream_id,
-                    resolved_capacity,
-                    config.udma_peers_per_worker,
-                    config.udma_wqes_per_visit,
-                    do_expand,
-                    policy.native_plan() if policy else [],
-                    simt_layout == "1",
-                    *notify_args,
-                )
+                try:
+                    result, public_handle, is_token_in_rank = self._native.intranode_dispatch_from_topk(
+                        x_tensor,
+                        x_scales,
+                        kernel_topk_idx,
+                        topk_weights,
+                        resolved_num_experts,
+                        resolved_alignment,
+                        0 if resolved_do_cpu_sync else resolved_capacity * self.num_ranks,
+                        config.num_aiv,
+                        config.num_max_nvl_chunked_send_tokens,
+                        config.num_max_nvl_chunked_recv_tokens,
+                        allocation_stream_id,
+                        resolved_capacity,
+                        config.udma_peers_per_worker,
+                        config.udma_wqes_per_visit,
+                        do_expand,
+                        policy.native_plan() if policy else [],
+                        simt_layout == "1",
+                        *notify_args,
+                    )
+                except Exception as exc:
+                    raise_if_notify_aborted(self, exc)
+                    raise
             else:
-                # Expand writes the final expert prefix before this API returns.
-                result, public_handle = self._native.intranode_dispatch_with_handle(
-                    *dispatch_args, do_expand, policy.native_plan() if policy else [], *notify_args
-                )
+                # Permute writes the final expert prefix before this API returns.
+                try:
+                    result, public_handle = self._native.intranode_dispatch_with_handle(
+                        *dispatch_args, do_expand, policy.native_plan() if policy else [], *notify_args
+                    )
+                except Exception as exc:
+                    raise_if_notify_aborted(self, exc)
+                    raise
             (
                 recv_x,
                 recv_x_scales,
@@ -1062,19 +1086,14 @@ class ElasticBuffer:
                 previous_event_before_epilogue.current_stream_wait()
             if do_expand:
                 if cached_mode:
-                    offsets, actual_counts, mapping, aligned_counts = handle._expand_layout
-                    expand_topk_idx = None
+                    offsets, actual_counts, mapping, aligned_counts = handle._permute_layout
+                    permute_topk_idx = None
                 else:
                     if not num_recv_tokens_per_expert_list:
                         raise RuntimeError("expanded dispatch requires per-expert counts")
                     aligned_counts = list(num_recv_tokens_per_expert_list)
                     offsets = actual_counts = mapping = None
-                    expand_topk_idx = recv_topk_idx
-                    if make_single_source:
-                        with _use_comm_stream(allocation_stream):
-                            single_source_slots = torch.empty(
-                                (num_recv_tokens,), dtype=torch.int32, device=recv_x.device
-                            )
+                    permute_topk_idx = recv_topk_idx
                 (
                     recv_x,
                     recv_x_scales,
@@ -1082,10 +1101,10 @@ class ElasticBuffer:
                     offsets,
                     actual_counts,
                     mapping,
-                ) = self._native.expand(
+                ) = self._native.permute(
                     recv_x,
                     recv_x_scales,
-                    expand_topk_idx,
+                    permute_topk_idx,
                     recv_topk_weights,
                     [] if cached_mode else aligned_counts,
                     resolved_alignment,
@@ -1093,18 +1112,18 @@ class ElasticBuffer:
                     offsets,
                     actual_counts,
                     mapping,
-                    resolved_num_sms,
+                    permute_sms,
                     allocation_stream_id,
                     None if cached_mode else public_handle[1],
                     None if cached_mode else public_handle[3],
-                    None if cached_mode else single_source_slots,
+                    None,
                 )
                 recv_topk_idx = None
                 num_expanded_tokens = int(recv_x.size(0))
-                expand_layout = (offsets, actual_counts, mapping, aligned_counts)
+                permute_layout = (offsets, actual_counts, mapping, aligned_counts)
             else:
                 num_expanded_tokens = 0
-                expand_layout = None
+                permute_layout = None
             if cached_mode:
                 # The routing indices came from the handle, not this call.
                 recv_topk_idx = None
@@ -1136,8 +1155,7 @@ class ElasticBuffer:
             handle._dispatch_layout = dispatch_layout
             handle.num_channels = resolved_notify_sms
             handle._dispatch_plan = dispatch_plan
-            handle._expand_layout = expand_layout
-            handle._single_source_slots = single_source_slots
+            handle._permute_layout = permute_layout
 
         # Only returned data is registered on the caller/consumer stream.
         # Handle metadata remains owned and protected for communication-stream use.
@@ -1197,6 +1215,7 @@ class ElasticBuffer:
         *,
         combine_num_sms: int = 0,
         reduce_num_sms: int = 0,
+        unpermute_num_sms: int = 0,
     ) -> Tuple[Any, Optional[Any], EventOverlap]:
         """Combine intranode rows, aggregating expanded rows first.
 
@@ -1205,7 +1224,10 @@ class ElasticBuffer:
         communication stream after communication and before final reduction.
         combine_num_sms/reduce_num_sms independently select UDMA communication
         and final reduction AIVs. Zero inherits num_sms (or the handle when it
-        is also zero). Dispatch layout and pre-combine aggregation are unchanged.
+        is also zero). unpermute_num_sms independently selects ordinary
+        pre-combine aggregation AIVs; zero uses all available device AIVs.
+        Private early-single/pipeline modes are rejected: unpermute always
+        materializes contiguous rows before combine.
         """
 
         self._ensure_alive()
@@ -1229,24 +1251,23 @@ class ElasticBuffer:
         reduce_sms = reduce_num_sms or resolved_num_sms
         _validate_num_sms(comm_sms, self.num_device_aiv)
         _validate_num_sms(reduce_sms, self.num_device_aiv, communication=False)
+        _validate_nonnegative_int("unpermute_num_sms", unpermute_num_sms)
+        unpermute_sms = unpermute_num_sms or min(_MAX_NUM_AIV, self.num_device_aiv)
+        _validate_num_sms(unpermute_sms, self.num_device_aiv, communication=False)
+        if unpermute_num_sms and not handle.do_expand:
+            raise ValueError("unpermute_num_sms requires an expanded handle")
+        if handle.do_expand and (self._use_early_single_source_combine or self._unpermute_pipeline_chunk_tokens):
+            raise ValueError("expanded dispatch/combine requires contiguous serial aggregation")
         if self.transport != "udma" and (comm_sms != handle.num_sms or reduce_sms != handle.num_sms):
             raise ValueError("independent combine/reduce core counts require UDMA")
-        if (
-            comm_sms != getattr(handle, "num_channels", handle.num_sms)
-            and handle.do_expand
-            and self._aggregate_pipeline_chunk_tokens
-        ):
-            raise ValueError("aggregate pipeline requires combine cores to match dispatch channels")
         policy = (
             self._udma_auto_policy.for_launch(
                 comm_sms,
                 int(x.size(1)) * x.element_size(),
                 "weighted" if topk_weights is not None else "combine",
                 bf16=str(x.dtype) == "torch.bfloat16",
-                # Serial aggregate completes on this stream before communication.
-                # Only overlapping aggregate paths retain the expanded fallback.
-                expanded=handle.do_expand
-                and (self._use_early_single_source_combine or bool(self._aggregate_pipeline_chunk_tokens)),
+                # Serial unpermute completes on this stream before communication.
+                expanded=False,
             )
             if self._udma_auto_policy is not None
             else None
@@ -1266,46 +1287,22 @@ class ElasticBuffer:
             send_head,
         ) = handle._dispatch_layout
 
-        pipeline_chunk = self._aggregate_pipeline_chunk_tokens if handle.do_expand else 0
-        if pipeline_chunk:
-            if self._udma_qps_per_worker != 1:
-                raise ValueError("aggregate pipeline requires udma_qps_per_worker=1")
-            if pipeline_chunk not in (32, 64):
-                raise ValueError("aggregate pipeline chunk must be 32 or 64")
-            if (
-                self.transport != "udma"
-                or self._udma_schedule not in ("peer", "token")
-                or comm_sms not in (32, 64)
-                or not self._use_single_source_combine
-                or self._use_early_single_source_combine
-            ):
-                raise ValueError("aggregate pipeline requires expanded UDMA, 32/64 AIV and serial baseline selection")
-            if self._udma_schedule == "token" and (comm_sms != 32 or self.num_ranks > 8):
-                raise ValueError("self-send aggregate pipeline requires 32 AIV and EP <= 8")
         dependency = previous_event or _try_record_event(None)
         with _use_stream_after_event(self._communication_stream, dependency):
             combine_x, combine_topk_weights = x, topk_weights
-            single_source_slots = (
-                getattr(handle, "_single_source_slots", None)
-                if handle.do_expand and self.transport == "udma" and self._use_single_source_combine
-                else None
-            )
-            early_aggregate_map = None
-            if single_source_slots is not None and (self._use_early_single_source_combine or pipeline_chunk):
-                _, _, early_aggregate_map, _ = handle._expand_layout
-            elif handle.do_expand:
-                _, _, recv_to_expanded_idx, _ = handle._expand_layout
+            if handle.do_expand:
+                _, _, recv_to_expanded_idx, _ = handle._permute_layout
                 # Preserve combine's separate weight output. Passing these as
-                # aggregate's route weights would multiply them into x.
-                combine_x, combine_topk_weights = self._native.aggregate(
+                # unpermute's route weights would multiply them into x.
+                combine_x, combine_topk_weights = self._native.unpermute(
                     x,
                     None,
                     topk_weights,
                     recv_to_expanded_idx,
-                    resolved_num_sms,
+                    unpermute_sms,
                     allocation_stream_id,
-                    single_source_slots,
-                    rank_prefix_matrix if single_source_slots is not None else None,
+                    None,
+                    None,
                 )
             epilogue = self._native._intranode_combine_begin(
                 combine_x,
@@ -1323,10 +1320,10 @@ class ElasticBuffer:
                 handle.num_max_tokens_per_rank,
                 config.udma_peers_per_worker,
                 config.udma_wqes_per_visit,
-                x if single_source_slots is not None else None,
-                single_source_slots,
-                early_aggregate_map,
-                pipeline_chunk,
+                None,
+                None,
+                None,
+                0,
                 reduce_sms,
                 policy.native_plan() if policy else [],
                 send_channel_prefix_matrix,
@@ -1381,9 +1378,11 @@ class ElasticBuffer:
         if handle._buffer_token is not self._handle_token:
             raise ValueError("EPHandle belongs to a different ElasticBuffer")
 
-    def _ensure_alive(self) -> None:
+    def _ensure_alive(self, *, allow_aborted: bool = False) -> None:
         if self._destroyed or self._native is None:
             raise RuntimeError("ElasticBuffer has been destroyed")
+        if not allow_aborted and getattr(self, "_host_wait_aborted", False):
+            raise NotifyWaitAborted("Notify wait was aborted; reinitialize the Buffer before reuse")
 
     def __del__(self) -> None:
         try:
