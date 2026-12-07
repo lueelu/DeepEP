@@ -7,7 +7,7 @@
 #include <ubx/kernels/ep_memory_server_dedup_combine_tiling.h>
 
 template <uint32_t Group, uint32_t Hidden, uint32_t TopK, uint32_t Experts, uint32_t UbBytes, bool WholeTable,
-          bool RemoteFirst, bool LocalHierarchy>
+          bool RemoteFirst, bool LocalHierarchy, bool Group4 = false>
 __aicore__ inline void CombinePut(GM_ADDR comm, GM_ADDR expert, GM_ADDR destination, GM_ADDR counts, GM_ADDR weights,
                                   GM_ADDR types, GM_ADDR relay, GM_ADDR mask, GM_ADDR output, GM_ADDR tiling,
                                   uint32_t rowLimit)
@@ -25,7 +25,8 @@ __aicore__ inline void CombinePut(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinat
         AscendC::Trap();
         return;
     }
-    const bool dedup = deep_ep::EpServerDedupEnabled(td->numMaxTokensPerRank, args->rankSize);
+    static_assert(!Group4 || (LocalHierarchy && TopK == 8U));
+    const bool dedup = Group4 || deep_ep::EpServerDedupEnabled(td->numMaxTokensPerRank, args->rankSize);
     if constexpr (LocalHierarchy) {
         // The session maps every peer for MTE before creating the EP16 handle.
         if (!dedup || args->rankSize != UbxDispatch::kLlPhysicalRanksPerHost ||
@@ -35,7 +36,7 @@ __aicore__ inline void CombinePut(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinat
             return;
         }
     }
-    UbxCombine::CombineMemoryServerDedupKernel<Group, UbBytes, WholeTable, RemoteFirst, LocalHierarchy> kernel;
+    UbxCombine::CombineMemoryServerDedupKernel<Group, UbBytes, WholeTable, RemoteFirst, LocalHierarchy, Group4> kernel;
     kernel.Init(comm, expert, destination, counts, weights, types, relay, mask, output,
                 td->bs, Hidden, TopK, Experts, td->dtype, magic, dedup, rowLimit);
     kernel.Process();

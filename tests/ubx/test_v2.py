@@ -233,3 +233,23 @@ def test_reject_legacy_dispatch_before_submission(setup):
     with pytest.raises(ValueError, match="PUT1"):
         setup.buffer.combine(setup.x, setup.handle)
     assert not any(row[0] == "launch" for row in setup.log)
+
+
+def test_first_hit_handle_needs_only_delivery_tensors(setup, monkeypatch):
+    s = setup
+    s.runtime.world_size = 16
+    del s.handle._put_route_tag
+    monkeypatch.setattr(sys.modules['torch'], 'int32', 'torch.int32', raising=False)
+    s.handle.ubx_combine_meta_version, s.handle.ubx_group4_sameplane = 1, 0
+    names = ('ubx_row_meta', 'ubx_direct_weights', 'ubx_group4_source_plan', 'ubx_group4_owner_weights')
+    for name in names:
+        setattr(s.handle, name, s.Tensor((1,)))
+    for name in ('relay_read_index', 'source_mask', 'source_weights', 'token_type', 'destination_index'):
+        delattr(s.handle, name)
+    s.buffer.combine(s.x, s.handle)
+    tensors = next(entry[1] for entry in s.log if entry[0] == 'launch')
+    assert all(tensors[name] is getattr(s.handle, name) for name in names)
+    assert tensors['group4_scratch'].shape == (16 * 20,)
+    s.runtime.world_size = 32
+    with pytest.raises(ValueError, match="EP16"):
+        s.buffer.combine(s.x, s.handle)
