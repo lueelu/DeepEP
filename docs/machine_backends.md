@@ -140,8 +140,11 @@ Mesh+Clos 保留其 endpoint/MPI bootstrap；Clos 保留默认 UID 与显式 `sh
 
 | 环境变量 | 默认值 | 等待范围 |
 |---|---:|---|
-| `DEEPEP_NPU_TIMEOUT_SECONDS` | DeepEP 轮询 10 秒，SHMEM 首次初始化 60 秒 | Dispatch/Combine completion flag、FP8 scale ready、流水 Combine unpermute ready，以及 SHMEM 集合和本卡软件同步 |
+| `DEEPEP_NPU_TIMEOUT_SECONDS` | DeepEP 设备轮询 10 秒，SHMEM 设备同步沿用 SDK 设置 | Dispatch/Combine completion flag、FP8 scale ready，以及 SHMEM 集合和本卡软件同步 |
 | `DEEPEP_CPU_TIMEOUT_SECONDS` | 120 | Fresh Notify 后，CPU 等待映射到 Host 的接收计数 |
+
+`Buffer` 和 `ElasticBuffer` 的初始化参数 `shmem_init_timeout_secs` 默认 600 秒，
+用于 SHMEM 初始化、创建和 bootstrap 控制操作。设备同步超时由上表中的 NPU 环境变量控制。
 
 `DEEPEP_NPU_TIMEOUT_SECONDS` 显式设置时接受 1–4294 秒，DeepEP 和 SHMEM 使用同一阈值，
 各自从进入等待时开始计时。SHMEM 在首次成功初始化时锁定进程级阈值，活跃实例存在时
@@ -276,10 +279,10 @@ unpermute 对零贡献行直接写正零；单贡献且无 payload 乘权时直�
 保留负零、NaN payload，不再执行 FP32 转换和加零。带乘权或多贡献行仍按原路由顺序
 在 FP32 中累加。独立返回的 FP32 权重值不属于 payload 乘权，不影响单贡献复制条件。
 
-设备回归入口（每 rank 复用一个 Buffer）：
+单卡独立算子回归入口，无需构造 Buffer 或初始化通信组：
 
 ```bash
-torchrun --standalone --nproc_per_node=2 tests/clos/source/check_token_layout.py
+python tests/clos/source/check_token_layout.py --device 0
 ```
 
 检查 BF16/FP16、零/单/多贡献、乘权与独立权重输出、空分区、非对齐及跨 UB 分块的
@@ -314,8 +317,9 @@ Direct 后端（Global Clos 的 V1/V2）增加 `abort_host_wait()` 和 `reinitia
 - 可中断的是 UDMA fresh dispatch 的 mapped host-count 路径，包括融合 notify。
   cached/fixed-capacity 路径没有这段计数等待；MTE、禁用 host polling 或映射失败后的
   阻塞 `.cpu()` 回读、SDK/设备同步不在可中断范围。取消不会停止 kernel 或撤销 WQE。
-- 取消标志保持有效，后续通信调用会被拒绝，不提供原地 clear。调用方须停止提交、
-  等待正在执行的 Python 调用退出，并确保设备任务可以正常结束后，再进行集合销毁。
+- 取消标志持续有效，后续 `dispatch()` 和 `combine()` 会抛出 `deep_ep.NotifyWaitAborted`。
+  `barrier()` 仍可用于设备任务能够正常结束时的集合收尾。调用方须停止提交，
+  等待正在执行的 Python 调用退出，并确认设备任务能够正常结束后再进行集合销毁。
   **host 取消返回不代表设备已停止；如果某些 rank 未提交后续通信，不能直接假设
   正常销毁会成功。**本接口不提供设备故障恢复或失联对端下的单边释放。
 - `reinitialize()` 在同一组所有 rank 上以相同顺序调用，使用原构造参数先销毁旧对象的
@@ -358,6 +362,6 @@ buffer.abort_host_wait()
 buffer = buffer.reinitialize()
 ```
 
-远端验证需重编 Host 扩展；kernel ABI 和 SHMEM 依赖未改变。先验证正常
+远端验证需配套重编 Host 扩展和 kernel，以匹配 permute/unpermute 的导出符号。先验证正常
 fresh/cached/combine 与多轮重建，再验证另一线程的取消响应和新旧 handle 隔离；
 取消后不得直接宣称故障域可以正常销毁。

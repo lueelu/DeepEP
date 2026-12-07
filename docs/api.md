@@ -41,9 +41,9 @@ Mesh+Clos 与 Direct 的同步调用均先建立计算流依赖，再返回 `eve
 
 ## 独立 permute / unpermute
 
-两者使用 Direct 本地 kernel，在调用方当前 NPU 流执行，不初始化 SHMEM、不切换到通信流、
-不等待 CPU 完成。仍需安装原生 Host/kernel 及其动态库依赖。`num_sms=0` 默认使用当前设备
-可用且当前编译目标支持的全部 AIV；也可传入合法的偶数核数，不继承 dispatch/combine 核数。
+两者使用 Direct 本地 kernel，由 Host 异步提交到调用方当前 NPU 流。运行需要安装原生
+Host/kernel 及其动态库依赖，可以独立于 SHMEM 和通信流调用。`num_sms=0` 默认使用当前设备
+可用且当前编译目标支持的全部 AIV，也可传入合法的偶数核数。
 
 ```python
 import torch
@@ -89,9 +89,10 @@ done.wait(producer)
 token_x.record_stream(producer)  # 后续在 producer 流消费
 ```
 
-V2 `do_expand=True` 的 combine 同样先完整生成连续 unpermute 输出，再使用普通 combine
-发送布局；不再从 expanded 原始输入跳读单来源行。Buffer 成员方法也统一命名为 permute/unpermute，其通信流和
-返回事件约定不变。单卡精度及跨流生命周期检查：
+V2 `dispatch(..., do_expand=True)` 在通信流上提交 permute，展开输出和专家前缀在对应的
+设备任务完成后就绪。异步调用返回的事件可用于在消费流上建立依赖。使用展开 handle 的 V2
+combine 先完整生成连续 unpermute 输出，再使用普通 combine 发送布局。Buffer 成员方法同样
+使用 `permute()` 和 `unpermute()`，沿用各自的流与事件约定。单卡精度及跨流生命周期检查：
 `python tests/clos/source/check_token_layout.py --device 0`。
 
 ## 初始化与资源
