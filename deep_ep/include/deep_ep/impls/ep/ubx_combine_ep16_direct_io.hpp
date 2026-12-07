@@ -30,6 +30,21 @@ __aicore__ inline void Read(uint64_t address,AscendC::LocalTensor<uint8_t> ub,ui
     }
     sync::Sync<AscendC::HardEvent::MTE2_S>();
 }
+// State and immutable send_counts can share one entry MTE2 completion.
+// Separate destinations preserve the state until Scalar extracts its epoch.
+__aicore__ inline void ReadEntry(const Context& ctx,uint64_t state,AscendC::LocalTensor<uint8_t> w){
+    if constexpr(kBatchEntry){
+        if(ctx.core<ctx.send_cores){
+            sync::Sync<AscendC::HardEvent::S_MTE2>();
+            Load(state,w,32U);
+            AscendC::DataCopyPad(w[SendLayout::scratch],Input(uint64_t(ctx.send_counts)+383U*4U),
+                AscendC::DataCopyExtParams{1U,4U,0U,0U,0U},AscendC::DataCopyPadExtParams<uint8_t>{false,0U,0U,0U});
+            sync::Sync<AscendC::HardEvent::MTE2_S>();
+            return;
+        }
+    }
+    Read(state,w,32U);
+}
 __aicore__ inline void Write(uint64_t address,AscendC::LocalTensor<uint8_t> ub,uint32_t bytes){
     sync::Sync<AscendC::HardEvent::S_MTE3>();Store(address,ub,bytes);sync::Sync<AscendC::HardEvent::MTE3_S>();
 }

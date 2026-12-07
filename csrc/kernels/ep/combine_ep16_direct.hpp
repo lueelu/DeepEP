@@ -29,9 +29,10 @@ static bool combine_ep16_direct_startup_option(const char* name){
 static void launch_combine_ep16_direct(void* expert_out,void* send_counts,void* row_meta,
     void* source_plan,void* source_weights,void* y_out,void* peer_ptrs,
     int rank,int bs,int capacity_rows,int64_t peer_bytes,int cores,int ub_bytes,uint32_t send_cores,void* stream) {
+    const bool entry_read=combine_ep16_direct_startup_option("DEEPEP_UBX_EP16_DIRECT_ENTRY_READ");
     const bool early_credit=combine_ep16_direct_startup_option("DEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT");
     const bool remote_first=combine_ep16_direct_startup_option("DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST");
-    if((early_credit || remote_first) && (bs!=32 || send_cores!=24U))
+    if((entry_read || early_credit || remote_first) && (bs!=32 || send_cores!=24U))
         throw std::invalid_argument("Direct startup experiments require BS32 and 24 Send cores");
     const bool flat_send=combine_ep16_direct_flat_send();
     if(flat_send && bs!=32)throw std::invalid_argument("Direct flat-send experiment is BS32-only");
@@ -53,6 +54,7 @@ static void __instantiate_kernel() {{ auto p=reinterpret_cast<void*>(&combine_ep
     options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_FLAT_SEND="+std::to_string(flat_send?1U:0U));
     options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT="+std::to_string(early_credit?1U:0U));
     options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST="+std::to_string(remote_first?1U:0U));
+    options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_ENTRY_READ="+std::to_string(entry_read?1U:0U));
     const char* validate=std::getenv("DEEPEP_UBX_EP16_DIRECT_VALIDATE_METADATA");
     if(validate && std::string(validate)=="1")
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_VALIDATE_METADATA=1");

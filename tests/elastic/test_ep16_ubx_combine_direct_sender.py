@@ -68,6 +68,7 @@ namespace deep_ep::ubx_combine_ep16::direct {
 #ifndef DEEPEP_UBX_EP16_DIRECT_FLAT_SEND
 #define DEEPEP_UBX_EP16_DIRECT_FLAT_SEND 0
 #endif
+constexpr bool kBatchEntry=DEEPEP_UBX_EP16_DIRECT_ENTRY_READ!=0;
 constexpr bool kRemoteFirst=DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST!=0;
 constexpr bool kFlatSend=DEEPEP_UBX_EP16_DIRECT_FLAT_SEND!=0;
 constexpr unsigned kSendInputs=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES?2:6;
@@ -116,6 +117,7 @@ int main(){
   Context c{bases.data(),expert.data(),reinterpret_cast<uint8_t*>(prefix.data()),reinterpret_cast<uint8_t*>(meta.data()),nullptr,nullptr,nullptr,3,32,count,0,1,55,gen};
   // One synthetic sender owns this bounded range; production host admits24/28.
   auto beforeLoads=inputLoads;storeLoadCounts.clear();
+  if(kBatchEntry)Read(uint64_t(c.send_counts)+383U*4U,{ub.data()+32+SendLayout::scratch},4U);
   RunSend(c,Bank{}, {ub.data()+32});
   if(count)assert(!storeLoadCounts.empty() && storeLoadCounts.front()-beforeLoads==(count<kWireRetireWidth+1?count:kWireRetireWidth+1));
   else assert(storeLoadCounts.empty());
@@ -136,5 +138,6 @@ int main(){
 }
 '''
     src=tmp_path/'send.cpp';src.write_text(code);exe=tmp_path/'send'
-    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES='+str(wire_option),'-DDEEPEP_UBX_EP16_DIRECT_FLAT_SEND='+str(flat_send),'-DDEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT='+str(early_credit),'-DDEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST='+str(remote_first),'-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
-    subprocess.run([str(exe)],check=True)
+    for entry_read in ([0,1] if (wire_option,flat_send,early_credit,remote_first)==(16,0,1,0) else [0]):
+        subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES='+str(wire_option),'-DDEEPEP_UBX_EP16_DIRECT_FLAT_SEND='+str(flat_send),'-DDEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT='+str(early_credit),'-DDEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST='+str(remote_first),'-DDEEPEP_UBX_EP16_DIRECT_ENTRY_READ='+str(entry_read),'-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+        subprocess.run([str(exe)],check=True)

@@ -270,3 +270,66 @@ int main(){
 ''')
     subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT='+str(early_credit),'-O2','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
+
+@pytest.mark.parametrize('entry_read',[0,1])
+def test_production_entry_state_and_count_dma(tmp_path,entry_read):
+    cc=shutil.which('c++')
+    if not cc:pytest.skip('requires C++17')
+    source=(ROOT/'deep_ep/include/deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp').read_text()
+    begin=source.index('__aicore__ inline void ReadEntry(')
+    function=source[begin:source.index('__aicore__ inline void Write(',begin)]
+    src=tmp_path/'entry.cpp';exe=tmp_path/'entry'
+    src.write_text(r'''
+#define __aicore__
+#include <deep_ep/layout/ep/ubx_combine_ep16_direct.hpp>
+#include <array>
+#include <vector>
+#include <functional>
+#include <cassert>
+#include <cstring>
+namespace AscendC {
+enum class HardEvent{S_MTE2,MTE2_S};
+template<class T>struct LocalTensor{uint8_t*p;LocalTensor operator[](unsigned n)const{return {p+n*sizeof(T)};}};
+struct DataCopyExtParams{unsigned n,bytes,src,dst,reserved;};
+template<class T>struct DataCopyPadExtParams{bool pad;T left,right,value;};
+inline std::vector<std::function<void()>> pending;
+inline unsigned issues=0,waits=0;
+inline void copy(LocalTensor<uint8_t> dst,uint64_t address,unsigned bytes){
+ ++issues;pending.push_back([=]{std::memcpy(dst.p,reinterpret_cast<void*>(address),bytes);});
+}
+inline void DataCopyPad(LocalTensor<uint8_t> dst,uint64_t address,DataCopyExtParams p,DataCopyPadExtParams<uint8_t> pad){
+ assert(p.n==1 && p.bytes==4 && !p.src && !p.dst && !pad.pad);copy(dst,address,4);
+}
+}
+namespace deep_ep::ubx_combine_ep16::direct {
+struct Context{uint8_t*send_counts;unsigned core,send_cores;};
+namespace sync{template<AscendC::HardEvent E>void Sync(){
+ if constexpr(E==AscendC::HardEvent::MTE2_S){++AscendC::waits;for(auto& f:AscendC::pending)f();AscendC::pending.clear();}
+}}
+inline uint64_t Input(uint64_t p){return p;}
+inline void Load(uint64_t p,AscendC::LocalTensor<uint8_t> dst,unsigned bytes){assert(bytes==32);AscendC::copy(dst,p,bytes);}
+inline void Read(uint64_t p,AscendC::LocalTensor<uint8_t> dst,unsigned bytes){
+ sync::Sync<AscendC::HardEvent::S_MTE2>();Load(p,dst,bytes);sync::Sync<AscendC::HardEvent::MTE2_S>();
+}
+''' + function + r'''
+}
+int main(){
+ namespace d=deep_ep::ubx_combine_ep16::direct;
+ std::array<uint32_t,8> state;state.fill(42);
+ std::array<uint32_t,384> counts{};
+ for(unsigned core:{0U,15U,23U,24U,55U})for(unsigned rows:{0U,1U,256U,16384U}){
+  counts[383]=rows;std::vector<uint8_t>ub(d::kUbBytes+64,0xA5);
+  d::Context ctx{reinterpret_cast<uint8_t*>(counts.data()),core,24};
+  AscendC::issues=AscendC::waits=0;
+  d::ReadEntry(ctx,uint64_t(state.data()),{ub.data()+32});
+  assert(std::memcmp(ub.data()+32,state.data(),32)==0);
+  assert(AscendC::pending.empty()&&AscendC::waits==1);
+  assert(AscendC::issues==unsigned(d::kBatchEntry&&core<24?2:1));
+  uint32_t got;std::memcpy(&got,ub.data()+32+d::SendLayout::scratch,4);
+  assert(got==(d::kBatchEntry&&core<24?rows:0xA5A5A5A5U));
+  for(unsigned i=0;i<32;++i)assert(ub[i]==0xA5&&ub[ub.size()-1-i]==0xA5);
+ }
+}
+''')
+    subprocess.run([cc,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_ENTRY_READ='+str(entry_read),'-O2','-Wall','-Wextra','-Werror','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)

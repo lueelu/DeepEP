@@ -105,7 +105,7 @@ __aicore__ inline uint32_t ValidateSendRow(const Context& ctx,AscendC::LocalTens
 }
 
 __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t>w){
-    Read(uint64_t(ctx.send_counts)+383U*4U,w[SendLayout::scratch],4U);
+    if constexpr(!kBatchEntry)Read(uint64_t(ctx.send_counts)+383U*4U,w[SendLayout::scratch],4U);
     const uint32_t rows=w[SendLayout::scratch].ReinterpretCast<uint32_t>().GetValue(0U);
     EP_DEVICE_ASSERT(rows<=ctx.capacity_rows && rows<=kMaxLocalRows);
     const WorkRange range=SplitRange(rows,ctx.core,ctx.send_cores);

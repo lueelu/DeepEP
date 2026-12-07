@@ -23,7 +23,7 @@ __aicore__ inline void RunDirect(
     pipe.InitBuffer(buffer,kUbBytes);
     const auto w=buffer.Get<uint8_t>();
     const uint64_t state=ctx.peer_bases[ctx.rank]+State(ctx.core);
-    Read(state,w[0U],32U);
+    ReadEntry(ctx,state,w);
     const uint32_t previous=w.ReinterpretCast<uint32_t>().GetValue(0U);
     EP_DEVICE_ASSERT(previous!=UINT32_MAX);
     ctx.generation=previous+1U;
