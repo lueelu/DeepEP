@@ -18,22 +18,47 @@ namespace deep_ep {
 constexpr int kNumUbAlignmentBytes = 32;
 constexpr uint32_t kNumRanksPerHost = 16U;
 constexpr uint32_t kNumMaxRanksPerGroup = 16U;
-constexpr __aicore__ __forceinline__ uint32_t LlGroupForWorld(uint32_t world) { return world <= 16U ? 4U : 16U; }
-constexpr __aicore__ __forceinline__ uint8_t LlTilingKeyForWorld(uint32_t world) { return uint8_t(LlGroupForWorld(world)); }
-constexpr __aicore__ __forceinline__ bool LlTilingKeyValid(uint32_t world, uint8_t key) { return key == LlTilingKeyForWorld(world); }
-constexpr __aicore__ __forceinline__ bool LlSameHost(uint32_t rank, uint32_t peer, uint32_t ranksPerHost = kNumRanksPerHost) {
+constexpr __aicore__ __forceinline__ uint32_t LlGroupForWorld(uint32_t world)
+{
+    return world <= 16U ? 4U : 16U;
+}
+constexpr __aicore__ __forceinline__ uint8_t LlTilingKeyForWorld(uint32_t world)
+{
+    return uint8_t(LlGroupForWorld(world));
+}
+constexpr __aicore__ __forceinline__ bool LlTilingKeyValid(uint32_t world, uint8_t key)
+{
+    return key == LlTilingKeyForWorld(world);
+}
+constexpr __aicore__ __forceinline__ bool LlSameHost(uint32_t rank, uint32_t peer,
+                                                     uint32_t ranksPerHost = kNumRanksPerHost)
+{
     return ranksPerHost != 0U && rank / ranksPerHost == peer / ranksPerHost;
 }
+
+// Dispatch roles are asymmetric: once 40 cores are active the send group is
+// fixed at 32 and the rest receive, so at least eight receivers remain. Smaller
+// launches keep the previous even split. Host reporting and the device layout
+// must use the same helpers.
+constexpr __aicore__ __forceinline__ uint32_t LlDispatchSendCores(uint32_t active)
+{
+    return active >= 40U ? 32U : active / 2U;
 }
+constexpr __aicore__ __forceinline__ uint32_t LlDispatchRecvCores(uint32_t active)
+{
+    return active - LlDispatchSendCores(active);
+}
+}  // namespace deep_ep
 
 namespace deep_ep {
 // Count frames and the full Dispatch C API are one wire. The remote/local
 // histogram split is gone, so this protocol is the only LL count identity.
-constexpr uint32_t kLlCoreProtocolVersion = 36U; // multi-host direct counts, 512B DataAsFlag frames, raw C API
-constexpr __aicore__ __forceinline__ bool LlCoreCountValid(uint32_t cores) {
+constexpr uint32_t kLlCoreProtocolVersion = 37U;  // generation-tagged same-host Smooth prefix readiness
+constexpr __aicore__ __forceinline__ bool LlCoreCountValid(uint32_t cores)
+{
     return cores >= 16U && cores % 2U == 0U;
 }
-}
+}  // namespace deep_ep
 
 namespace deep_ep {
 namespace rdma {
@@ -41,9 +66,8 @@ constexpr uint32_t kBackend = 1U;
 constexpr uint32_t kCoreBytes = 128U * 1024U;
 // ABI v3 tail: addresses[0]=unbiased symmetric workspace, [1]=per-core staging;
 // config[0]=backend, [1]=QP count. Remote peerMems are NULL in RDMA mode.
-}
+}  // namespace rdma
 }  // namespace deep_ep
-
 
 namespace deep_ep {
 // The dedup resource layout is fixed for the lifetime of the binary. The
@@ -125,11 +149,13 @@ constexpr int DISPATCH_DEDUP_FLAG_BUFF_BYTES = 4 * 1024 * 1024;
 
 }  // namespace deep_ep
 
-
 namespace deep_ep {
 // Wire FP8 does not imply internal quantization. Values also form the tiling ABI.
+// SmoothInt8 is not a prequantized input: BF16 tokens enter and the kernel emits
+// per-token dynamic INT8 output with one FP32 dequant scale per expanded row.
 enum class EpServerDedupInputMode : uint8_t {
     Plain16 = 0,
+    SmoothInt8 = 1,
     PrequantizedFp8Packs = 2,
 };
 }  // namespace deep_ep
@@ -140,6 +166,5 @@ constexpr uint64_t kEpServerDedupWindowBytes = kEpServerDedupPeerBytes / 2U;
 constexpr uint64_t kEpServerDedupControlBytes = 2ULL * 1024U * 1024U;
 // Runtime owns the domain's final flag region. Leave the same tail unused in
 // window 0 so both windows have identical capacity and shape-independent stride.
-constexpr uint64_t kEpServerDedupWindowUsableBytes =
-    kEpServerDedupWindowBytes - DISPATCH_DEDUP_FLAG_BUFF_BYTES;
+constexpr uint64_t kEpServerDedupWindowUsableBytes = kEpServerDedupWindowBytes - DISPATCH_DEDUP_FLAG_BUFF_BYTES;
 }  // namespace deep_ep
