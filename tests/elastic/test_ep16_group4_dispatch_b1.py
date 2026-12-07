@@ -148,5 +148,3 @@ int main(){
     cmd[1:1]=[f'-DDEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK={dispatch_mask}',f'-DDEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE={sameplane}']
     subprocess.run(cmd,check=True)
     subprocess.run([str(exe)],check=True)
-
-
