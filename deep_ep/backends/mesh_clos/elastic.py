@@ -419,18 +419,19 @@ class ElasticBuffer:
         if not isinstance(hidden, torch.Tensor) or hidden.ndim != 2:
             return None
         b, h = hidden.shape
+        if not isinstance(topk_idx, torch.Tensor) or topk_idx.ndim != 2:
+            return None
+        k = topk_idx.shape[1]
+        capacity_limit = 512 if runtime.world_size == 16 and runtime.ll_backend == "rdma" and k == 8 else 256
         if (
             type(capacity) is not int
-            or not b <= capacity <= 256
+            or not b <= capacity <= capacity_limit
             or runtime.world_size not in (16, 32, 64, 128, 256)
             or topk_weights is None
         ):
             return None
         if hidden.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
             return None
-        if not isinstance(topk_idx, torch.Tensor) or topk_idx.ndim != 2:
-            return None
-        k = topk_idx.shape[1]
         if type(num_experts) is not int or num_experts < runtime.world_size or num_experts % runtime.world_size:
             return None
         if (self.hidden and h != self.hidden) or (self.num_topk and k != self.num_topk):
@@ -706,8 +707,8 @@ class ElasticBuffer:
 
         Supports H <= 7168: BF16 (H divisible by 16) or FP8 E4M3FN (H divisible by 128,
         with FP32 [T,H/128] scales),
-        Fresh calls with resolved num_max_tokens_per_rank <= 256 prefer LL;
-        unsupported LL options use HT only before payload launch. HT supports
+        Fresh calls prefer LL up to capacity 256, or 512 for EP16 RDMA with
+        TopK 8. Unsupported LL options use HT only before payload launch. HT supports
         fresh/cached expanded routing with expert_alignment=1, num_qps=0/2,
         and num_compute_units=0/32 for BF16 or 0/64 for FP8. These hints do
         not change the peer-table rear-core schedule.

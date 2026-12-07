@@ -21,7 +21,7 @@ def parser():
     result.add_argument("--ffn-hidden", type=int, default=256)
     result.add_argument("--topk", type=int, default=8)
     result.add_argument("--experts", type=int, default=384)
-    result.add_argument("--capacity", type=int, default=256)
+    result.add_argument("--capacity", type=int, help="Fixed Dispatch capacity for every BS (default: max(256, BS) per call)")
     result.add_argument("--dtype", choices=["bf16", "fp16"], default="bf16")
     result.add_argument("--seed", type=int, default=0)
     result.add_argument("--repeat", type=int, default=3)
@@ -125,8 +125,6 @@ def check_close(actual, expected, dtype):
 
 def main(argv=None):
     args = parser().parse_args(argv)
-    if not 1 <= min(args.tokens) <= max(args.tokens) <= args.capacity <= 256:
-        raise ValueError("Require 1 <= tokens <= capacity <= 256")
     if args.hidden < 4 or args.ffn_hidden < 1 or not 1 <= args.topk <= 16 or args.repeat < 3 or args.seed < 0:
         raise ValueError("Require H>=4, FFN hidden>=1, K=1..16, repeat>=3 and seed>=0")
     if os.environ.get("DEEPEP_LL_BACKEND", "rdma") != "rdma" or not os.environ.get("DEEPEP_SHMEM_ENDPOINT"):
@@ -135,6 +133,10 @@ def main(argv=None):
     world, rank, local = (int(os.environ[key]) for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"))
     if int(os.environ["LOCAL_WORLD_SIZE"]) != 16 or world not in (16, 32, 64, 128, 256):
         raise ValueError("Use 16 participating ranks per host, EP16/32/64/128/256")
+    limit = 512 if world == 16 and args.topk == 8 else 256
+    session_capacity = args.capacity if args.capacity is not None else max(256, max(args.tokens))
+    if min(args.tokens) < 1 or not max(args.tokens) <= session_capacity <= limit:
+        raise ValueError(f"Require 1 <= tokens <= capacity <= {limit}")
     if not world <= args.experts <= 1024 or args.experts % world:
         raise ValueError("Require EP<=E<=1024 and E divisible by EP")
 
@@ -163,7 +165,7 @@ def main(argv=None):
     buffer = deep_ep.ElasticBuffer(
         group=dist.group.WORLD,
         num_bytes=8 << 30,
-        num_max_tokens_per_rank=args.capacity,
+        num_max_tokens_per_rank=session_capacity,
         hidden=0,
         num_topk=0,
         explicitly_destroy=True,
@@ -186,6 +188,7 @@ def main(argv=None):
         )
     with torch.no_grad():
         for bs in args.tokens:
+            capacity = args.capacity if args.capacity is not None else max(256, bs)
             retained = []
             for iteration in range(args.repeat):
                 if rank == 0:
@@ -203,7 +206,7 @@ def main(argv=None):
                         topk_idx=indices,
                         topk_weights=weights.npu(),
                         num_experts=args.experts,
-                        num_max_tokens_per_rank=args.capacity,
+                        num_max_tokens_per_rank=capacity,
                         do_expand=True,
                         do_cpu_sync=False,
                     )
@@ -279,7 +282,7 @@ def main(argv=None):
                     retained.extend((value, snapshot, expected) for value, snapshot in combined)
 
                 reference.agree_check(verify, args, rank)
-                record = {"bs": bs, "round": iteration + 1, "correctness": "PASS", **metrics}
+                record = {"bs": bs, "capacity": capacity, "round": iteration + 1, "correctness": "PASS", **metrics}
                 (rank_dir / f"bs-{bs}-round-{iteration + 1}.json").write_text(json.dumps(record) + "\n")
                 reports = [None] * world
                 dist.all_gather_object(reports, record)
@@ -291,7 +294,7 @@ def main(argv=None):
                     with (args.output / "summary.jsonl").open("a") as stream:
                         stream.write(
                             json.dumps(
-                                dict(options, world=world, bs=bs, round=iteration + 1, correctness="PASS", **maximum)
+                                dict(options, world=world, bs=bs, capacity=capacity, round=iteration + 1, correctness="PASS", **maximum)
                             )
                             + "\n"
                         )

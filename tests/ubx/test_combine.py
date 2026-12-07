@@ -26,7 +26,7 @@ def parser():
     result.add_argument("--experts", type=int, default=384)
     result.add_argument("--shape", type=int, nargs=2, action="append", metavar=("HIDDEN", "EXPERTS"),
                         help="Repeat to run multiple shapes on one buffer, overriding --hidden and --experts")
-    result.add_argument("--capacity", type=int, default=256)
+    result.add_argument("--capacity", type=int, help="Fixed Dispatch capacity for every BS (default: max(256, BS) per call)")
     result.add_argument("--dtype", choices=["bf16", "fp16"], default="bf16")
     result.add_argument("--handle-format", choices=("dispatch", "group4-dispatch"), default="dispatch")
     result.add_argument("--seed", type=int, default=0)
@@ -277,9 +277,11 @@ def reference_output(torch, reference, tokens, rank, hidden, experts, w):
 
 def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash, samples):
     rank_dir = args.output / f"rank-{rank}"
+    capacity = args.capacity if args.capacity is not None else max(256, bs)
     correctness = dict(
         correctness="PASS", rank=rank, world=world, bs=bs, route=args.route, route_sha256=route_hash,
-        handle_format=args.handle_format, received_rows=rows, expert_storage_rows=storage_rows, dtype=args.dtype, exact_rows=args.exact_rows,
+        handle_format=args.handle_format, capacity=capacity,
+        received_rows=rows, expert_storage_rows=storage_rows, dtype=args.dtype, exact_rows=args.exact_rows,
     )
     (rank_dir / f"bs-{bs}-correctness.json").write_text(json.dumps(correctness) + "\n")
     if args.check_only:
@@ -287,7 +289,7 @@ def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash,
     gathered = reference.host_gather(args, samples, f"combine.bs{bs}.samples")
     if rank == 0:
         report = rank_mean_report(gathered, args.perf_tail)
-        row = dict(bs=bs, timer=args.timer, route=args.route, handle_format=args.handle_format, world=world, route_sha256=route_hash, clock_quality=args.clock_quality,
+        row = dict(bs=bs, capacity=capacity, timer=args.timer, route=args.route, handle_format=args.handle_format, world=world, route_sha256=route_hash, clock_quality=args.clock_quality,
                    **{key: value for key, value in report.items() if key != "iterations_us"})
         (args.output / f"bs-{bs}-rank-mean.json").write_text(
             json.dumps(dict(row, iterations_us=report["iterations_us"], samples_by_rank=gathered), indent=2))
@@ -304,9 +306,6 @@ def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash,
 
 def main(argv=None):
     args = parser().parse_args(argv)
-    limit = 256
-    if not 0 < max(args.tokens) <= args.capacity <= limit or min(args.tokens) < 1:
-        raise ValueError(f"Require 0 < tokens <= capacity <= {limit}")
     if args.warmup < 0 or min(args.iters, args.perf_tail, args.clock_lead_us, args.clock_interval_us) < 1:
         raise ValueError("Invalid warmup/iteration count")
     if os.environ.get("DEEPEP_LL_BACKEND", "rdma") != "rdma":
@@ -315,6 +314,10 @@ def main(argv=None):
     world, rank, local = (int(os.environ[key]) for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"))
     if int(os.environ["LOCAL_WORLD_SIZE"]) != 16 or world not in (16, 32, 64, 128, 256):
         raise ValueError("Use the Dispatch topology: 16 participating ranks per host")
+    limit = 512 if world == 16 and args.topk == 8 else 256
+    session_capacity = args.capacity if args.capacity is not None else max(256, max(args.tokens))
+    if min(args.tokens) < 1 or not max(args.tokens) <= session_capacity <= limit:
+        raise ValueError(f"Require 1 <= tokens <= capacity <= {limit}")
     if args.handle_format.startswith("group4") and (world != 16 or args.dtype != "bf16" or args.topk != 8):
         raise ValueError("Group4 requires EP16 BF16 K8")
     cases = [(*case, args.route) for case in benchmark_cases(args, world)]
@@ -351,7 +354,7 @@ def main(argv=None):
     buffer = deep_ep.ElasticBuffer(
         group=dist.group.WORLD,
         num_bytes=8 << 30,
-        num_max_tokens_per_rank=args.capacity,
+        num_max_tokens_per_rank=session_capacity,
         hidden=0,
         num_topk=0,
         explicitly_destroy=True,
@@ -371,6 +374,7 @@ def main(argv=None):
             if args.shape and rank == 0 and bs == args.tokens[0]:
                 print(f"H={args.hidden} E={args.experts}", flush=True)
             args.num_tokens = bs
+            capacity = args.capacity if args.capacity is not None else max(256, bs)
             if args.route == "rank-hot":
                 routes = [[list(range(args.topk)) for _ in range(bs)] for _ in range(world)]
             else:
@@ -388,7 +392,7 @@ def main(argv=None):
                 topk_idx=indices,
                 topk_weights=weights,
                 num_experts=args.experts,
-                num_max_tokens_per_rank=args.capacity,
+                num_max_tokens_per_rank=capacity,
                 do_expand=True,
                 do_cpu_sync=args.exact_rows,
             )
@@ -402,10 +406,10 @@ def main(argv=None):
                 if args.exact_rows and recv.shape[0] != rows:
                     raise AssertionError(f"Expected {rows} expert rows, got {recv.shape[0]}")
                 # In direct-only mode Dispatch does not write token_type.
-                if args.check_only and args.handle_format == "dispatch" and (world > 16 or args.capacity > 32):
+                if args.check_only and args.handle_format == "dispatch" and (world > 16 or capacity > 32):
                     check_put_destinations(entries, handle.token_type[:rows].tolist(),
                                            handle.destination_index[:rows].tolist(), rank, world,
-                                           bs, args.capacity, args.topk)
+                                           bs, capacity, args.topk)
 
             reference.agree_check(check_dispatch, args, rank)
             expert = reference.prepare_experts(recv, [len(rows) for rows in entries], rank, args.experts, world, dtype)
