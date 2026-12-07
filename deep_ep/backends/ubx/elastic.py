@@ -53,8 +53,6 @@ def combine(
     runtime = runtime_of(buffer)
     runtime.ensure_alive()
     combine_path = _parse_ep16_combine_path()
-    if combine_path == "plane8":
-        raise NotImplementedError("Plane8 Dispatch metadata is available; plane8 Combine is not implemented yet")
     if handle._buffer_token is not buffer._handle_token or handle.metadata_only:
         raise ValueError("UBX Combine requires this buffer's successful LL Dispatch handle")
     if not handle.do_expand or handle.expert_alignment != 1:
@@ -104,11 +102,19 @@ def combine(
         runtime.world_size == 16
         and getattr(handle, "ubx_combine_meta_version", 0) == 1
     )
+    plane8 = combine_path == "plane8"
+    if plane8 and not use_ep16_mte:
+        raise ValueError("Plane8 Combine requires an EP16 Dispatch metadata handle")
     if use_ep16_mte:
         if x.dtype != torch.bfloat16:
             raise ValueError("UBX EP16 Combine supports bfloat16 expert output only")
         combine_mode = _parse_ep16_combine_mode()
         direct = combine_path == "direct"
+        if plane8 and combine_mode != 2:
+            raise ValueError("Plane8 Combine requires BF16 partial mode v2")
+        if plane8 and any(getattr(handle, name, None) is None for name in
+                          ("ubx_plane8_source_plan", "ubx_owner_weights", "ubx_direct_weights")):
+            raise ValueError("Plane8 Combine requires plane8 metadata and an owned weight snapshot")
         if direct and combine_mode != 1:
             raise ValueError("Direct Combine requires FP32 mode v1")
         if direct and getattr(handle, "ubx_direct_weights", None) is None:
@@ -137,16 +143,21 @@ def combine(
                         "ubx_pair_plan": handle.ubx_pair_plan,
                         "comm_args": runtime.low_latency_comm_args,
                     }
-                    if direct:
+                    if direct or plane8:
                         tensors.pop("ubx_pair_plan")
                         tensors["source_weights"] = handle.ubx_direct_weights
+                    if plane8:
+                        tensors.pop("ubx_source_plan")
+                        tensors["ubx_plane8_source_plan"] = handle.ubx_plane8_source_plan
+                        tensors["ubx_owner_weights"] = handle.ubx_owner_weights
                     retained = (*tensors.values(), *biases, handle)
                     runtime.notify_inflight = retained
                     for value in (*tensors.values(), *biases):
                         if not isinstance(value, torch.Tensor):
                             raise ValueError("UBX EP16 Combine handle is missing a required metadata tensor")
                         value.record_stream(runtime.stream)
-                    launch = native.combine_ep16_direct_ubx if direct else native.combine_ep16_ubx
+                    launch = (native.combine_ep16_plane8_ubx if plane8 else
+                              native.combine_ep16_direct_ubx if direct else native.combine_ep16_ubx)
                     launch(
                         runtime.native, tensors, b, h, k, e,
                         handle.num_max_tokens_per_rank, capacity_rows, dtype, combine_mode,
