@@ -7,8 +7,8 @@
 - Combine BS32 最好测得 **28.19 µs**，用户提供的原版参考为 **25.90 µs**，仍差 **2.29 µs（8.8%）**。目标未达到。
 - 最新同配置 plain profiling 测得 **28.32 µs**；最近原配对控制组为 **28.31 µs**。这些来自不同轮次，不应把最好值当成稳定保证。
 - 当前保留：24 Send + 32 Recv、16 wire 槽、配对发送、提前读取本地 credit、合并入口 state/count 读取、原来的晚 Clear。
-- 当前不采用：固定 event ID、bulk/lazy flags、更多 Send 核、RemoteFirst、提前 Clear、合并退出写回、首包单发、全部逐包发。固定 event ID 曾有小收益，但未与最新组合验证。
-- 最新完成的实机任务为47b1a54 profiling。下一项 probe filter 已完成本地代码、CPU 检查与只读审查，尚无实机结果。
+- 当前不采用：固定 event ID、bulk/lazy flags、更多 Send 核、RemoteFirst、提前 Clear、合并退出写回、首包单发、全部逐包发、probe filter。固定 event ID 曾有小收益，但未与最新组合验证。
+- 最新 probe-filter 已完成功能和性能采集，但最终空闲检查未通过；没有显示值得采用的收益。只读诊断确认该任务相关进程为0，未重跑或终止进程。
 - 按用户 2026-12-07 指示：今天不终止占用进程；发现占用就等待空闲。待测脚本已去掉自动清理占用进程的调用。
 - 原版参考来自用户所述 `lueelu/deepep`；尚未拿到对应 25.90 µs 的确切 commit 和命令，未宣称已完成原版同口径复测。
 
@@ -19,7 +19,7 @@
 | 最好配置的功能代码 | `codex/ubx-ep16-combine-bs32-entry-read`，代码 `bf92e76de8125b3e106a34d75a1d02cc9b39b20e` | `/users/lzq/workspace/DeepEP-ubx-ep16-combine-bs32-entry-read` |
 | 最新 profiling 代码 | `codex/ubx-ep16-combine-bs32-startup-profile`，代码 `47b1a54a2e70c6d144d2452476fcc1b87ab50c52` | `/users/lzq/workspace/DeepEP-ubx-ep16-combine-bs32-startup-profile` |
 | 已否定的发送对照 | `codex/ubx-ep16-combine-bs32-posting`，代码 `20df4ef95c34c2834688576b9492f2113aa9d1c0` | `/users/lzq/workspace/DeepEP-ubx-ep16-combine-bs32-posting` |
-| 下一项未实机验证的实验 | `codex/ubx-ep16-combine-bs32-probe-filter`，`af2a7aabe9a99bc79d21cf40674427ece32c5c01` | `/users/lzq/workspace/DeepEP-ubx-ep16-combine-bs32-probe-filter` |
+| 已测试但不采用的 probe 实验 | `codex/ubx-ep16-combine-bs32-probe-filter`，`af2a7aabe9a99bc79d21cf40674427ece32c5c01` | `/users/lzq/workspace/DeepEP-ubx-ep16-combine-bs32-probe-filter` |
 
 上表列代码 commit；分支后续另有报告提交。默认路径未切换为这些实验配置。
 
@@ -66,6 +66,7 @@ Wheel SHA256：`bb64af9bdf54d29d75f7194f25f4890b50b78802baca02a956b7b9531cb12033
 | 提前 Clear `4c50378` | late 28.37；early 28.69 | 不采用 |
 | 入口读取 `bf92e76` | separate 28.45；batched 28.19 | 下一轮继续使用 batched；tail10 未改善 |
 | 发包方式 `20df4ef` | paired 28.31；first-single 29.09；immediate 30.04 | 保留配对 |
+| probe filter `af2a7aa` | full 28.49；filtered 28.45 | 差别很小，P99/tail10变差；最终占用检查未通过，不采用 |
 
 最新三组发包对照的完整主要数字：
 
@@ -189,10 +190,32 @@ plain 最慢卡的 PipeUtilization：Vec **8.93%**、Scalar **18.08%**、MTE2 **
 
 该轮 plain Mean29.09、diag29.61；首包核中位数4.851；credit区间2.005；同轮最晚raw25.869、最后state28.464、尾差2.595 µs。完整本地报告在 `/users/lzq/workspace/DeepEP-ubx-ep16-combine-bs32-profile/docs/plans/2026-12-06-ep16-combine-bs32-profile.md`。两次 profiling 的差别不是同轮消融，不应逐项相加推导收益。
 
-## 下一项实验与今日运行约束
+## Probe-filter 结果与今日运行约束
 
-probe filter 尚未实机运行：先读取8个 packet 的最后32B flag块，共256B；采样不齐时返回 false；采样通过后仍读取全部3840B并检查960个 word，绝不只凭采样判定 Ready。正向采样会多一次检查，收益未知。
+probe filter 的实现：先读取8个 packet 的最后32B flag块，共256B；采样不齐时返回 false；采样通过后仍读取全部3840B并检查960个 word，绝不只凭采样判定 Ready。正向采样会多一次检查，收益未知。
 
-CPU 检查中，tail64个 word 的缺失被采样拦截，其余896个缺失被完整检查拦截。Receiver0/1定向复跑2项通过，其余Host/protocol/wire23项通过；独立审查未发现具体生产缺陷。初次 fixture 缺少 `kPacketBytes` 常量导致编译失败，已补齐后复跑。尚无 CANN 编译、硬件正确性或性能结论。
+CPU 检查中，tail64个 word 的缺失被采样拦截，其余896个缺失被完整检查拦截。Receiver0/1定向复跑2项通过，其余Host/protocol/wire23项通过；独立审查未发现具体生产缺陷。初次 fixture 缺少 `kPacketBytes` 常量导致编译失败，已补齐后复跑。随后 CANN 构建、4项 smoke、17项精确校验和两组性能 worker 均完成，退出码0。
 
 从本次用户指示起，后续待执行脚本仅查询占用并等待空闲，不调用旧的自动清理脚本，不向占用者发送信号。若等待超过当前执行预算，保留 WAITING_FOR_IDLE 和日志；恢复前先检查保存记录，不能把等待算作测试通过，也不能重跑已完成阶段。若自己的 worker 超过预算，记录 RUNNING_AFTER_TIMEOUT，不发信号，先查运行状态后再决定后续操作。
+
+
+Probe-filter 保存的性能结果如下；不将 Mean 的0.04 µs差别解释为确定收益：
+
+| 配置 | Mean | P99 | tail10 |
+|---|---:|---:|---:|
+| 完整轮询 | 28.49 | 30.29 | 28.18 |
+| probe filter | 28.45 | 30.67 | 28.30 |
+
+原 gate 为 **FAIL**：最后一次占用快照为 ok16、busy1、idle16=false，发生在所有阶段完成后；此前 post-correctness 也曾只读等待 busy1。没有 kernel/精度错误证据，但不能把原始 receipt 改成 PASS，或声称完整空闲验收已通过。只读恢复检查确认 clock_filtered 的原 PID 已不存在，针对该 root 的完整进程扫描为0。没有重跑测试，没有向占用进程发送信号。
+
+数据目录：
+
+```text
+/root/deepep-build-validation/ubx-ep16-combine-bs32-probe-filter-af2a7aa-host81-v1/bs32-probe-filter-gate-1796607522531495868
+```
+
+其中 `receipt.json` 保留原 FAIL 和占用快照，`clock_full.json` / `clock_filtered.json` 保留性能结果，`correctness_filtered_smoke.json` / `correctness_filtered_full.json` 保留校验结果。原始构建回执留在绿区。该轮只是 probe 对照，不替代上文47b1a54的逐核 cycle profiling。
+
+首次只读诊断的嵌套反斜杠转义失败，随后改成编译检查过的独立诊断脚本才读回保存结果。恢复脚本版本为 CrossZoneScript `46e2e4ec894731f147f9da6b9c10506bee128d96`。本次恢复始终只读。
+
+后续 harness 已修正最终状态处理：先只读等待最终空闲快照，再标记完成，不立即追加一个可能与新占用竞争的快照去覆盖它。修正不会重写本轮原始记录，也没有触发重跑。四包突发、直接 MTE2 装 wire 和原版确切基线复测尚未执行。
