@@ -1,5 +1,8 @@
 #pragma once
 #include <deep_ep/impls/ep/ubx_combine_ep16_group4_fast_io.hpp>
+#if (DEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK & 2)
+#include <deep_ep/impls/ep/ubx_ep16/group4_fast_receiver_plan.h>
+#endif
 namespace deep_ep::ubx_combine_ep16::group4_fast {
 // One set of input/output events spans M4 and M5; output slots retire lazily.
 class Receiver {
@@ -39,6 +42,15 @@ public:
         for(uint32_t begin=0;begin<rows;begin+=kMetadataBatch){
             const uint32_t count=rows-begin<kMetadataBatch?rows-begin:kMetadataBatch;
             Read(uint64_t(ctx_.row_meta)+uint64_t(begin)*32U,w_[L::metadata],count*32U);
+#if (DEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK & 2)
+            sync::Sync<AscendC::HardEvent::S_V>();
+            deep_ep::ubx_ep16::BuildGroup4ReceiverRows(w_[L::metadata],count,begin,ctx_.bs,ctx_.rank,ordinal,
+                w_[L::rows],w_[L::owners],w_[L::words],w_[L::scratch]);
+            // Also retire the Vector metadata reader before the next MTE2
+            // load. Read's S_MTE2 carries this dependency to that overwrite.
+            sync::Sync<AscendC::HardEvent::V_S>();
+            EP_DEVICE_ASSERT(w_[L::scratch].ReinterpretCast<uint32_t>().GetValue(0U)==0U);
+#else
             const auto meta=w_[L::metadata].ReinterpretCast<uint32_t>();
             for(uint32_t i=0;i<count;++i){
                 const uint32_t s=meta.GetValue(i*8U),t=meta.GetValue(i*8U+1U),k=meta.GetValue(i*8U+2U),word=meta.GetValue(i*8U+5U);
@@ -52,18 +64,23 @@ public:
                 table.SetValue(slot*8U+k,begin+i);
                 if(word&0x8000U){owners.SetValue(slot,begin+i);words.SetValue(slot,word);}
             }
+#endif
         }
         const auto pending=w_[L::pending].ReinterpretCast<uint32_t>();
         uint32_t left=0U;
-        // Same destination group/lane order as Clos singleton senders.
-        for(uint32_t groupStep=0;groupStep<3U;++groupStep)for(uint32_t laneStep=0;laneStep<4U;++laneStep){
-            const uint32_t source=plan::ClosTarget(ctx_.rank,groupStep,laneStep);
-            const uint32_t sourceIndex=plan::RemoteIndex(source,ctx_.rank);
-            for(uint32_t token=0;token<ctx_.bs;++token){
-                const uint32_t task=sourceIndex*ctx_.bs+token;
-                if(task%kRecvCores!=ordinal)continue;
-                const uint32_t slot=task/kRecvCores;
-                if(owners.GetValue(slot)!=kNoRow)pending.SetValue(left++,slot);
+        if constexpr(kPlanMask&1U){
+            left=plan::BuildPending(owners,pending,ordinal,ctx_.bs,ctx_.rank);
+        }else{
+            // Same destination group/lane order as Clos singleton senders.
+            for(uint32_t groupStep=0;groupStep<3U;++groupStep)for(uint32_t laneStep=0;laneStep<4U;++laneStep){
+                const uint32_t source=plan::ClosTarget(ctx_.rank,groupStep,laneStep);
+                const uint32_t sourceIndex=plan::RemoteIndex(source,ctx_.rank);
+                for(uint32_t token=0;token<ctx_.bs;++token){
+                    const uint32_t task=sourceIndex*ctx_.bs+token;
+                    if(task%kRecvCores!=ordinal)continue;
+                    const uint32_t slot=task/kRecvCores;
+                    if(owners.GetValue(slot)!=kNoRow)pending.SetValue(left++,slot);
+                }
             }
         }
         // All owner weights are independent 32B reads, one completion batch.

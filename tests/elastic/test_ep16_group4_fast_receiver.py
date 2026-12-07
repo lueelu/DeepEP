@@ -5,7 +5,8 @@ import subprocess
 import pytest
 ROOT=Path(__file__).resolve().parents[2]
 
-def test_group4_fast_receiver_local_remote_partial_final_and_flags(tmp_path):
+@pytest.mark.parametrize('plan_mask',[0,1])
+def test_group4_fast_receiver_local_remote_partial_final_and_flags(tmp_path,plan_mask):
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     stub=tmp_path/'deep_ep/impls/ep/ubx_combine_ep16_group4_fast_io.hpp'
@@ -22,6 +23,7 @@ def test_group4_fast_receiver_local_remote_partial_final_and_flags(tmp_path):
 #include <cstdint>
 #include <functional>
 #define __aicore__
+#include <deep_ep/impls/ep/ubx_ep16/group4_fast_plan.h>
 #define EP_DEVICE_ASSERT(x) assert(x)
 #define PIPE_V 1
 struct bfloat16_t{uint16_t bits;};
@@ -72,17 +74,15 @@ struct Pipe{template<AscendC::HardEvent E>int AllocEventID(){for(int i=0;i<7;++i
 inline Pipe*GetTPipePtr(){static Pipe p;return &p;}
 
 namespace deep_ep::ubx_combine_ep16::group4_fast {
+constexpr unsigned kPlanMask=DEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK;
 constexpr unsigned kMaxBs=128,kLanes=6,kTopK=8,kHidden=3584,kRawDataBytes=7168,kInputStride=7424,kPacketBytes=7680,kFlagBlocks=120,kFlagWords=960,kNoRow=UINT32_MAX,kTaskSlots=56,kRecvCores=28,kMetadataBatch=1024;
 struct RecvLayout{static constexpr unsigned rows=0,owners=1792,words=2048,metadata=2304,plans=35072,weights=35584,ownerWeights=39680,pending=41472,flags=41728,sum=45568,work=45824,zero=47872,acc=51968,cast=66304,product=80640,input=94976,output=input+6*7424,bf16=output+2*7680,scratch=bf16+7424,bytes=scratch+512;};
 struct Context{const uint64_t*peer_bases;uint8_t*expert_out,*send_counts,*row_meta,*source_plan,*source_weights,*owner_weights,*y_out;unsigned rank,bs,capacity_rows,core,member_cores,generation,local_rows;};
 struct WorkRange{unsigned begin,count;};
 inline WorkRange SplitRange(unsigned n,unsigned c,unsigned p){return {n*c/p,n*(c+1)/p-n*c/p};}
 namespace direct{constexpr unsigned kMaxLocalRows=16384;}
-namespace plan{
-inline unsigned RemoteIndex(unsigned s,unsigned local){return ((s/4<local/4?s/4:s/4-1)*4)|(s&3);}
-inline bool SameGroup(unsigned a,unsigned b){return a/4==b/4;}
-inline unsigned ClosTarget(unsigned r,unsigned g,unsigned l){return (((r/4+1+g)&3)*4)|((r+l)&3);}
-}
+namespace plan=deep_ep::ubx_ep16::group4_fast;
+
 inline unsigned SourceRank(unsigned i,unsigned local){return ((i/4<local/4?i/4:i/4+1)*4)|(i&3);}
 inline unsigned Popcount8(unsigned x){return __builtin_popcount(x&255);}
 struct Bank{
@@ -163,5 +163,5 @@ int main(){
 }
 '''
     src=tmp_path/'recv.cpp';src.write_text(code);exe=tmp_path/'recv'
-    subprocess.run([compiler,'-std=c++17','-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-DDEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK='+str(plan_mask),'-std=c++17','-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

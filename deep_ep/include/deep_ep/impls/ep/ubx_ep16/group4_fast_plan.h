@@ -50,5 +50,28 @@ UBX_GROUP4_INLINE constexpr uint32_t ClosTarget(uint32_t rank,uint32_t groupStep
 UBX_GROUP4_INLINE constexpr uint32_t FmTarget(uint32_t rank,uint32_t core,uint32_t step){
     return (rank&~3U)|((rank+1U+(core+step)%3U)&3U);
 }
+// Ordering key is exactly ClosTarget(groupStep,laneStep), then token ascending.
+UBX_GROUP4_INLINE constexpr uint32_t PendingKey(uint32_t source,uint32_t token,uint32_t local){
+    const uint32_t groupStep=((source>>2U)+4U-(local>>2U)-1U)&3U;
+    return ((groupStep*4U+((source+16U-local)&3U))*128U)+token;
+}
+template<class Owners,class Pending>
+UBX_GROUP4_INLINE uint32_t BuildPending(const Owners& owners,const Pending& pending,
+    uint32_t ordinal,uint32_t bs,uint32_t local){
+    uint32_t keys[56],left=0U;
+    for(uint32_t slot=0;slot<56U;++slot){
+        if(owners.GetValue(slot)==UINT32_MAX)continue;
+        const uint32_t task=ordinal+slot*28U;
+        const uint32_t source=RemoteSource(task/bs,local),token=task%bs;
+        const uint32_t key=PendingKey(source,token,local);
+        uint32_t i=left;
+        while(i && keys[i-1U]>key){
+            keys[i]=keys[i-1U];pending.SetValue(i,pending.GetValue(i-1U));--i;
+        }
+        keys[i]=key;pending.SetValue(i,slot);++left;
+    }
+    return left;
+}
+
 }
 #undef UBX_GROUP4_INLINE

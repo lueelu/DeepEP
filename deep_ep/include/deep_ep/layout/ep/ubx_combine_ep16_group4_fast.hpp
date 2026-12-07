@@ -7,7 +7,12 @@
 #else
 #define UBX_GROUP4_LAYOUT_INLINE inline
 #endif
+#ifndef DEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK
+#define DEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK 0
+#endif
 namespace deep_ep::ubx_combine_ep16::group4_fast {
+constexpr uint32_t kPlanMask=DEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK;
+static_assert(kPlanMask<=3U,"Group4Fast planning mask must be0..3");
 namespace plan=deep_ep::ubx_ep16::group4_fast;
 constexpr uint32_t kSendCores=28U,kRecvCores=28U,kTaskSlots=56U,kMetadataBatch=1024U;
 constexpr uint32_t kPacketBytes=direct::kPacketBytes,kInputStride=direct::kInputStride,kLanes=6U;

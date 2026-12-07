@@ -9,6 +9,13 @@ static uint32_t combine_ep16_group4_fast_fm_cores() {
         throw std::invalid_argument("Group4Fast FM cores must be 20, 21 or 22");
     return uint32_t(std::stoul(value));
 }
+static inline uint32_t combine_ep16_group4_fast_plan_mask() {
+    const char* raw=std::getenv("DEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK");
+    const std::string value=raw?raw:"0";
+    if(value!="0" && value!="1" && value!="2" && value!="3")
+        throw std::invalid_argument("Group4Fast plan mask must be 0, 1, 2 or 3");
+    return uint32_t(std::stoul(value));
+}
 static void launch_combine_ep16_group4_fast(void* expert_out,void* send_counts,void* row_meta,
     void* group4_fast_source_plan,void* source_weights,void* owner_weights,void* y_out,void* peer_ptrs,
     int rank,int bs,int capacity_rows,int64_t peer_bytes,int cores,int ub_bytes,uint32_t fm_cores,void* stream) {
@@ -27,6 +34,7 @@ static void __instantiate_kernel() {{auto p=reinterpret_cast<void*>(&combine_ep1
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags=combine_ep16_flags(0U);
     options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES=16");
+    options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK="+std::to_string(combine_ep16_group4_fast_plan_mask()));
     const auto kernel=jit->compile("combine_ep16_group4_fast",source,options);
     deep_jit::ascend::LaunchOptions launch;
     launch.stream=static_cast<aclrtStream>(stream);launch.num_blocks=cores;launch.num_ubuf_bytes=ub_bytes;
