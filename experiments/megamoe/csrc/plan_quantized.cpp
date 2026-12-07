@@ -290,8 +290,9 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     } else {
         FillPeerAddresses(context.epHcclBuffer_, reinterpret_cast<void*>(symmetric_address), world);
     }
-    ASCEND_DEEPEP_CHECK_ACL(
-        aclrtMemcpy(context_.data_ptr(), sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE));
+    auto host_tensor = torch::from_blob(&context, {static_cast<int64_t>(sizeof(context))},
+                                        torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU));
+    context_.copy_(host_tensor, /*non_blocking=*/false);
 }
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,

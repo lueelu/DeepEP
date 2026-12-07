@@ -154,10 +154,9 @@ void InitializeMegaMoeBF16Context(torch::Tensor context, void* symmetric_buffer,
     host_context.epRankId = static_cast<uint32_t>(rank);
     host_context.rankSizePerServer = static_cast<uint32_t>(world_size);
     deepep::megamoe::FillPeerAddresses(host_context.epHcclBuffer, symmetric_buffer, world_size);
-    const auto copy_status =
-        aclrtMemcpy(context.data_ptr(), context_bytes, &host_context, sizeof(host_context), ACL_MEMCPY_HOST_TO_DEVICE);
-    TORCH_CHECK(copy_status == ACL_SUCCESS, "failed to initialize MegaMoe BF16 communication context, acl error ",
-                copy_status);
+    auto host_tensor = torch::from_blob(&host_context, {static_cast<int64_t>(sizeof(host_context))},
+                                        torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU));
+    context.narrow(0, 0, static_cast<int64_t>(sizeof(host_context))).copy_(host_tensor, /*non_blocking=*/false);
 }
 
 uint64_t ForwardTransientWorkspaceBytes(const MegaMoeBf16TilingData& tiling)
