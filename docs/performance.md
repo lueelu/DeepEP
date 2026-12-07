@@ -5,7 +5,7 @@ Modified by Joyce_An 2026
 
 # 性能测量与复现
 
-仓库包含 HT、LL kernel 测量入口和通用 benchmark 协议，计时和统计口径各不相同。运行方式见[测试入口](../tests/README.md)与 [benchmark 工具](../benchmarks/README.md)。
+A5 1D PoD（`mesh_clos`）的 HT/LL 设备测试、全 Clos（`global_clos`）带宽脚本与通用 benchmark 协议采用各自的计时与汇总方法。运行方式见[测试入口](../tests/README.md)与 [benchmark 工具](../benchmarks/README.md)。
 
 ## 测量入口与范围
 
@@ -14,9 +14,10 @@ Modified by Joyce_An 2026
 | HT profiler 入口 | torch_npu profiler 记录的 Notify、cached dispatch 或 combine kernel 耗时 | 保存各 rank 统计，不自动汇总 |
 | HT peer-table 入口 | NPU Event 计时；另有独立插桩采样 | 按每次采样取 rank MAX，再计算均值与中位数 |
 | LL 系统测试 | torch_npu profiler 记录的 dispatch/combine kernel task 耗时 | 先算各 rank 均值，再报告最大 rank 均值 |
+| 全 Clos V1/V2 带宽 | 通信 kernel、其他设备阶段及 caller-stream Event 分开测量 | 每项计时逐样本取 rank MAX，再对样本求均值 |
 | 通用 benchmark 协议 | 同步 Host 墙钟，包含调用至结果可消费的等待 | 逐 iteration 取 rank MAX，再求均值与分位数 |
 
-HT、LL 入口可以执行设备测量；通用入口当前支持配置规划，其 native 测量适配器未接入。通用协议的 CPU 测试和 dry-run 不产生设备性能结论。
+HT、LL 和全 Clos 入口可在对应设备上测量。通用入口目前提供配置规划，native 测量适配器尚未接入。
 
 ## HT kernel 耗时
 
@@ -43,6 +44,41 @@ dispatch 和 combine 分别采集 profiler 记录，combine 所需的 dispatch �
 默认测量前检查 dispatch、combine 和重复调用的正确性。`--skip-check` 会标记跳过精度，不能将该结果写成精度通过。发布记录应保留配置、源码和依赖版本、各 rank 样本、profiler 输出及正常退出记录。`summary.json` 中的配置和路径可能包含本地信息，公开前检查导出内容。
 
 LL ST 不直接输出逻辑带宽，也不测量完整专家计算。不得将其 kernel 时间标为端到端时延，或把独立测量的 dispatch/combine 简单相加当作实测 roundtrip。
+
+## 全 Clos 带宽测试
+
+全 Clos 的 [V1](../benchmarks/clos/bench_v1_bandwidth.py) 与 [V2](../benchmarks/clos/bench_v2_bandwidth.py) 脚本使用固定的 Global Clos 后端。每种配置分别测量 fresh dispatch、cached dispatch、无权重 Combine 和带权重 Combine。普通 V1/V2 Buffer 默认 `combine_notify=False`。这两个脚本都以 `combine_notify=True` 构造 Buffer，单独计时前置 Combine Notify，派生带宽时按下文口径排除。 [运行命令](../tests/README.md#单机和多机带宽)
+
+### 逻辑带宽的字节数
+
+记 `R_r` 为 rank `r` 在 dispatch 时接收的逻辑行数。每个源 token 按有效的目标 EP rank 去重，同一个目标 rank 上的多个专家只算一行，忽略无效槽位，包含本 rank 的路由。展开与非展开使用同一 `R_r`。令 `H` 为 hidden，`K` 为 top-k，当前构建的索引为 int64。
+
+| 操作 | 单 rank 的 `official_logical_bytes` |
+| --- | --- |
+| BF16 fresh / cached dispatch | `R_r * (2*H + K*(8+4))` |
+| FP8 fresh / cached dispatch | `R_r * (H + 4*ceil(H/128) + K*(8+4))` |
+| 无权重 / 带权重 Combine | `R_r * 2*H`，即对应 dispatch 行数的 BF16 hidden |
+
+Dispatch 按全 K 的索引和 FP32 权重计入分子。即使 cached dispatch 在这些脚本中只传 payload 和可选 FP8 scale，也采用相同逻辑分子。Combine 分子只计 BF16 hidden。结果也分别保存远端 payload、应用字节等统计。逻辑带宽不用于推导物理链路带宽或利用率。 [字节统计源码](../benchmarks/clos/stage_metrics.py)
+
+### 通信、其他阶段与完整 API
+
+| 指标 | 计时边界 |
+| --- | --- |
+| `comm_us` | profiler 记录的通信 kernel 耗时之和，包含 kernel 内的本地工作、同步、元数据和必要的数据搬运。V2 early-submit Combine 计 `early_submit_us + late_comm_us`，不含其间可能并行推进的传输区间。 |
+| `notify_us`、`reduce_us` | Notify 和 V2 最终 Reduce 分开记录，均不计入 `comm_us`。layout、expand 和 aggregate 也单列。 |
+| `combine_stage_us` | V2 的 `aggregate_us + comm_us`，不含 Notify 或最终 Reduce。`combine_stage_span_us` 还涵盖这组 kernel 之间的间隔。 |
+| `fused_combine_us` | V1 Combine 的通信和归约在同一 kernel 内计时。用该分母得到 `logical_fused_combine_GBps`，独立通信和 Reduce 指标为空。`combine_with_reduce_us` 再加 aggregate。 |
+| `device_sum_us`、`device_span_us` | 完整 API 样本的设备 kernel 耗时之和，以及首个 kernel 开始至最后一个 kernel 结束的区间。后者包含 kernel 间隔。 |
+| `caller_us` | 独立于 profiler 的 caller-stream NPU Event 样本，围住 API 提交及返回事件的等待。涵盖该流观察到的完整调用区间，setup、输入准备、专家计算、校验和采样前对齐位于区间外。 |
+
+`official_logical_GBps = official_logical_bytes / (comm_us * 1000)`，按十进制 GB/s 报告。V1 的融合 Combine 单独报告，不能套用这个通信分母。每个 rank 对本 rank 的各阶段样本求均值。全作业的 `rank="all"` 将各 rank 的字节数相加，对每个计时字段，先按样本序号在所有 rank 中取最大耗时，再对这些最大值求均值。全作业带宽用该字节和与对应耗时计算。同一统计表中各阶段的最大值可能来自不同 rank，完整 API 时延使用独立的完整区间样本。
+
+### 采样前对齐
+
+V2 的四种操作在预热、profiler（含保护轮）和独立 Event 计时的每轮开始前，先完成可选 L2 清理，再调用 `buffer.barrier(use_comm_stream=True, with_cpu_sync=True)`，随后才打采样标记并调用算子。该 barrier 在现有通信流上执行，并等待当前 rank 的设备同步。L2 清理、外部 barrier、采样标记及保护轮均在测量范围之外。报告使用 `sampling.all_rank_sync_each_iteration=true` 记录对齐条件，解析旧报告时仍采用其原有配置。
+
+V1 每轮只对 Combine 执行 `torch.npu.synchronize()` 和 `buffer.barrier()`，然后执行可选 L2 清理。两脚本都在调用和采样结束标记后等待本卡完成，再提交下一轮，报告记录 `sampling.host_sync_each_iteration=true`。这些外部等待位于 kernel 和 caller-stream Event 计时之外。比较带宽时需匹配对齐及缓存配置。
 
 ## 通用 benchmark 协议
 
@@ -74,4 +110,4 @@ LL ST 不直接输出逻辑带宽，也不测量完整专家计算。不得将�
 
 比较结果需保持版本、dtype/量化、负载、拓扑、路由、缓存策略、计时边界和统计方法一致。没有匹配的实测基线就不填写加速比；未测量不填 0。各测试的实际精度判据见[精度说明](precision.md)，不能用统一的“L2 通过”覆盖不同入口。
 
-通用结果格式见[结果说明](../benchmarks/results/README.md)；HT、LL 分别使用各自的 summary、rank 统计和 profiler 文件。MegaMoE 记录完整融合前向，与相同语义的非融合流程比较，不与单独 EP kernel 时间混用。
+HT、LL 和全 Clos 使用各自的 summary、rank 统计与 profiler 文件。通用协议另有[结果格式说明](../benchmarks/results/README.md)。MegaMoE 记录完整融合前向，与相同语义的非融合流程比较，不与单独 EP kernel 时间混用。

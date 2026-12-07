@@ -1,237 +1,77 @@
-# Mesh+PCIe、Mesh+Clos 与 Global Clos
+# 硬件与机型后端
 
-一个安装包包含两个独立实现，共用 `dependencies.lock.json` 固定的 CANN SHMEM。
-Mesh+Clos 保留本仓已有的 HT、LL、
-实验组件和接口限制。Direct 实现包含 V1 Buffer、V2 ElasticBuffer、
-MTE/UDMA、fresh/cached、FP8/BF16、expand/aggregate 以及资源接口。
-各实现继续使用自己的 kernel、工作区、QP 调度和 handle，功能范围不互相推导。
-Mesh+PCIe（`mesh_pcie`，当前适配 board `0x6c`）使用 Direct 的 MTE kernel，
-Global Clos（`global_clos`）使用 Direct 的 UDMA kernel，不复制公共实现或 SHMEM。
+一个安装包包含 A5 1D PoD 的 Mesh+Clos 实现和全 Clos、Atlas 350 共用的 Direct 实现。二者使用同一份锁定的 CANN SHMEM SDK，各自管理 kernel、工作区、调度和 handle。安装要求见[构建指南](build.md)。
 
-V1 的统一入口为 `deep_ep/buffer.py`，V2 的统一入口为
-`deep_ep/buffers/elastic.py`。拓扑入口和公共实现目录如下：
+| 硬件或部署 | `machine_type` | 当前实现 |
+| --- | --- | --- |
+| [Atlas 950 SuperPoD（华为云 A5 1D PoD）](#atlas-950-superpod华为云-a5-1d-pod) | `mesh_clos` | Mesh+Clos V2 HT/LL，V1 资源接口 |
+| [灵衢全 Clos 组网](#灵衢全-clos-组网) | `global_clos` | Direct UDMA V1/V2 |
+| [Atlas 350 加速卡](#atlas-350-加速卡) | `mesh_pcie` | 单机 Direct MTE V1/V2 |
 
-```text
-deep_ep/backends/
-├── mesh_pcie/       # Mesh+PCIe：同机和远端映射检查，选择 MTE
-├── mesh_clos/       # Mesh+Clos：域内 Full Mesh，域间 Clos
-├── global_clos/     # Global Clos：选择 UDMA
-└── direct/         # Mesh+PCIe 与 Global Clos 共用的接口、资源和调度实现
-```
-
-“域”表示物理互联域，不是 EP、TP 或 PP 进程组。`direct` 是内部实现名称，
-表示按 EP peer 直接组织通信，不表示物理直连，也不是第四种 `machine_type`。
-Mesh+PCIe 当前仍要求已适配的四卡 Mesh 产品、同机 EP 和有效的远端内存映射；
-名称调整不扩大硬件支持范围。构造时选择一次后端，
-后续 dispatch/combine 直接调用对应实现。Python 公开入口统一为 `deep_ep`；
-V1 的 `deep_ep.buffers.legacy` 仅保留兼容导入，不存放另一份算子实现。
-
-旧的 `ascend_deepep` 及其 `buffer`、`elastic`、`config`、`event` 等公开子模块
-作为兼容入口转发到同一套实现，构造 Buffer 时仍自动选择机型。兼容映射集中在
-`ascend_deepep/__init__.py`，旧子模块动态注册，访问导出对象时才加载对应实现，
-不再为每个旧路径保留单独的转发文件。兼容入口不包含
-另一份原生库，也不恢复已移除的参数。安装时同一 Python 环境只保留一种 DeepEP
-发行包；官方 DeepEP 与本仓共享 `deep_ep` 导入名，应使用独立环境。
-
-公开 Config 默认使用 32 AIV。Clos V1 未传 Config 时使用 `set_num_sms` 设置的
-当前核数，初始值为 32；V2 fresh dispatch 的默认核数为 32，cached dispatch 和
-combine 未指定核数时沿用 handle 中的核数，包括显式 64 核的 handle。
-显式核数继续校验；Mesh+Clos 的调度不受这一默认值调整影响。
-
-## 构建
-
-继续使用本仓的[编译安装流程](build.md)，同一 Python 环境需有匹配的 Torch/torch_npu。
-Mesh+Clos 和 Direct 共用一份 SHMEM SDK。
-构建产物包括 `_C`、`_clos_C` 和各自的 device library；二者加载同一 SDK 的 `libshmem.so`。
-`_clos_C` 和 `libdeepep_clos_kernels.so` 保留二进制名称，实际承载 Direct 的 MTE/UDMA
-两条路径；源码位于 `csrc/direct/`，构建定义位于 `cmake/Direct.cmake`。
-升级目录布局时应使用干净的构建暂存目录。安装会拒绝残留的旧 backend 实现，
-避免将两套 Python 模块同时打进 wheel；旧机型参数仍作为输入别名接受，
-识别结果、日志和新配置统一使用上表中的拓扑名称。
-构建面向 Ascend950，统一使用 64-bit top-k 索引。
+使用 `deep_ep.Buffer`（V1）或 `deep_ep.ElasticBuffer`（V2）进入对应后端。源码入口分别为 [buffer.py](../deep_ep/buffer.py) 和 [buffers/elastic.py](../deep_ep/buffers/elastic.py)。`deep_ep.buffers.legacy` 和 `ascend_deepep` 的旧导入路径通过兼容层转发。拓扑中的「域」指物理互联域，应用仍用 EP 进程组组织 rank。`direct` 是供两个后端共用的内部实现，公开接口的 `machine_type` 取值见上表和 `auto`。
 
 ## 运行前检查机型
 
-在已安装本项目的 Python 环境中，检查本机参与任务的物理卡号，例如预期全 Clos 的八卡：
+在每台主机传入作业使用的物理芯片 ID。以下以预期为全 Clos 的八卡为例。
 
 ```bash
 python -u scripts/check_machine.py --physical-devices 0 1 2 3 4 5 6 7 \
     --expect global_clos --json machine_check.json
 ```
 
-`--expect` 也可设为 `mesh_clos` 或 `mesh_pcie`，仅校验自动识别结果，不强制改变选择。
-成功打印 `MACHINE_CHECK_PASSED` 并返回 0；识别失败、机型不符或各卡结果不一致返回非零。
-省略 `--expect` 可先查看识别结果。报告记录识别模块的实际路径、SHA 和逐卡证据；
-输出文件须不存在。无需编译或加载 native 扩展；代码尚未安装时可加
-`--implementation source` 检查当前 checkout，但这不证明已安装包的版本一致。
+`--expect` 校验结果，可取 `mesh_clos`、`global_clos` 或 `mesh_pcie`。省略时只报告识别结果。成功打印 `MACHINE_CHECK_PASSED` 并返回 0。识别失败、机型不符或各卡结果不一致时返回非零。JSON 路径须不存在，报告记录识别模块路径、SHA 和逐卡证据。默认使用已安装 Python 实现，可加 `--implementation source` 检查当前源码。
 
-脚本与 Buffer 共用拓扑分类逻辑，只读取 rootinfo/topo，必要时执行限时 5 秒的 DCMI
-管理查询；不导入 Torch，不设置 NPU，不创建 Buffer/SHMEM 会话或分配设备内存。
-卡号必须是物理 chip ID，不是 EP rank 或可见设备的逻辑编号。此检查不验证逻辑卡号映射、
-链路健康或通信正确性。实际任务应使用相同代码、拓扑文件及物理设备，并通过
-`buffer.machine_type` / `buffer.machine_selection` 确认最终选择。多机需每台分别检查。
+检查脚本与 Buffer 共用[分类逻辑](../deep_ep/_machine.py)，只读取 rootinfo/topo 和必要的 DCMI 查询。卡号是物理芯片 ID。脚本不创建 SHMEM 会话或运行通信，也不验证链路健康、逻辑卡号映射和通信正确性。任务启动后通过 `buffer.machine_type` 和 `buffer.machine_selection` 核对实际结果。
 
 ## 选择后端
 
-在调用方设置当前 NPU 后构造 Buffer。两个类均接受：
+先绑定当前 NPU，再用 `machine_type="auto"`（默认值）或明确的 `machine_type` 创建 Buffer。构造阶段选择一次后端。传入 EP ProcessGroup 或 MPI communicator 时，进程在启动 SHMEM 前协调选择和探测错误。A5 的显式 rank/world_size 入口由调用方保证各 rank 选择一致。显式选择跳过 DeepEP 拓扑探测，SHMEM 仍执行自身初始化。旧值 `pod`、`clos_only`、`card_4pmesh` 分别作为三个机型的输入别名。通信引擎由后端确定。
+
+自动探测读取 `/etc/hccl_rootinfo.json` 中相应设备引用的 topo 文件，并按 `TOPO_FILE_DESC` 和有效 NPU 端点解释边。主机 NIC 的 `d2h` 和仅涉及主机的 PCIe 边均不计入 NPU 互联。
+
+| 证据 | 选择 |
+| --- | --- |
+| NPU Mesh 与 Clos 共存，且 DCMI board 为 `0x03` / `0x07` | `mesh_clos` |
+| 有 NPU Clos，且无 NPU Mesh | `global_clos` |
+| 完整四卡 NPU Mesh，且 DCMI board 为 `0x6c` | `mesh_pcie` |
+
+缺少默认 rootinfo 时，DCMI board 回退规则为 `0x03` / `0x07` → `mesh_clos`、`0x46` / `0x48` → `global_clos`、`0x6c` → `mesh_pcie`。DCMI 限时 5 秒且不重试。已有的文件解析失败、缺少可用端点或拓扑无法分类时会报错。可用 `rootinfo_path="/path/to/rootinfo.json"` 指定有效文件，指定的文件出错时不触发回退。文件与板号描述配置，现场可用性由驱动和 SHMEM 初始化及设备测试确认。
+
+V2 `get_buffer_size_hint(..., machine_type=...)` 应与实际构造使用同一种后端。容量查询不增加跨 rank 同步，也可以由构造函数根据 shape 计算容量。引导、进程组和生命周期见 [API 指南](api.md)。
+
+## Atlas 950 SuperPoD（华为云 A5 1D PoD）
+
+当前适配采用域内 8 卡 Full Mesh、跨域 Clos。华为云 A5 1D PoD 资源基于 Atlas 950 SuperPoD。DeepEP `mesh_clos` V2 使用 SHMEM、MTE 和 URMA 实现域内及跨域通信。其中连续 8 个 EP rank 构成一个逻辑 server，需按互联约束配置 rank。 [华为云 A5 1D PoD 介绍](https://support.huaweicloud.com/resmgmt-modelarts/resmgmt-a5_0002.html) · [组网架构](https://support.huaweicloud.com/resmgmt-modelarts/resmgmt-a5_0003.html)
+
+- V2 支持展开布局的 HT Prefill 和 LL Decode。LL 由调用条件选择，工作区恰好为 8 GiB。常规 `ElasticBuffer` 默认使用 1 GiB 大页。大页分配失败会报错，可以显式设置 `use_1g_huge_pages=False` 走常规 SHMEM 分配。 [路径、权重与容量](elastic.md)
+- V1 仅提供资源构造、通信流、事件与销毁。V1 dispatch/combine 未实现。 [API 差异](api.md#容量与运行时)
+- MegaMoE 是可选实验组件。 [构建、示例与测试](../experiments/megamoe/README.md)
+- HT 和 LL 使用不同的设备测试和计时方式。 [A5 1D PoD 测试](../tests/README.md#atlas-950-superpod华为云-a5-1d-pod) · [性能口径](performance.md)
+
+## 灵衢全 Clos 组网
+
+该部署的 NPU 通过灵衢 Clos 互联，拓扑中没有 8 卡 Full Mesh 直连域。DeepEP `global_clos` 选择 Direct UDMA 承载 payload，MTE 承担元数据与本地搬运。EP 按实际进程组工作，支持单机 16 rank，软件不按 `rank // 8` 划分。交换芯片、拓扑级数与端口布线以现场可核实的部署资料为准。 [灵衢（UnifiedBus）协议介绍](https://www.huawei.com/cn/news/2025/9/hc-xu-keynote-speech)
+
+V1/V2 均支持 fresh/cached dispatch 与 combine。V2 支持 BF16/FP8 payload 与展开或非展开布局。fresh dispatch 的通信默认使用 32 AIV，UDMA peer 路径的 Notify 核数可独立设置。cached dispatch 和 combine 默认继承 dispatch handle 的通信核数，UDMA V2 combine 可单独设置通信和最终归约核数。 [V2 示例](../README.md#灵衢全-clos-组网) · [独立核数](elastic.md#global-clos-v2-的独立-combine--reduce-核数)
+
+### 全 Clos V1 入口
+
+使用公共 V1 `Buffer` 和 `Config`。先计算工作区容量，再按 `get_dispatch_layout(topk_idx, num_experts)` → `dispatch(...)` → `combine(..., handle)` 调用。未传入 Config 时默认使用 32 AIV，可通过 `Buffer.set_num_sms` 更改默认值。
 
 ```python
-buffer = deep_ep.ElasticBuffer(
-    group=ep_group,
-    num_max_tokens_per_rank=8192,
-    hidden=6144,
-    num_topk=8,
-    explicitly_destroy=True,
-    machine_type="auto",  # auto / mesh_clos / global_clos / mesh_pcie
-)
-print(buffer.machine_type, buffer.machine_selection)
-```
+import deep_ep
 
-公开 `deep_ep.Buffer` / `deep_ep.ElasticBuffer` 的通信引擎由机型决定：
-
-| `machine_type` | 物理拓扑 | 当前通信实现 |
-| --- | --- | --- |
-| `auto` | 自动识别 | 应用对应拓扑规则 |
-| `mesh_clos` | 域内 Full Mesh，域间 Clos | V2 使用 MTE + UDMA |
-| `global_clos` | 全局 Clos 互联 | UDMA payload，MTE 元数据/本地搬运 |
-| `mesh_pcie` | 域内 Full Mesh，域间 PCIe | MTE，不创建 UDMA QP/Jetty |
-
-`auto` 读取当前物理 device 对应的 `/etc/hccl_rootinfo.json` 及其中引用的 topo 文件。
-`TOPO_FILE_DESC` 按 topo 边声明解释；有 Clos 且无 NPU Mesh 的设备选择 `global_clos`。
-Mesh+Clos 还需已核对的 Mesh+Clos board 规则（0x03/0x07）。完整四卡 Mesh 域与 board `0x6c`
-共同选择 `mesh_pcie`；主机 NIC 的 `d2h` 声明不算 NPU Clos。
-缺省文件缺失时按 DCMI board 自动选择：`0x03/0x07` 为 `mesh_clos`，
-`0x46/0x48` 为 `global_clos`，`0x6c` 为 `mesh_pcie`。已有文件仍优先按拓扑判断。
-板号只决定 DeepEP 后端；后续 SHMEM 根据硬件信息自动生成 RootInfo 并建链，
-无需创建 `/etc/hccl_rootinfo.json`，但仍需驱动提供的 topo 文件及相应硬件查询可用。
-DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛盾或
-不完整拓扑报错，要求显式指定，不能仅凭“16 卡”或某一 EID 位推断机型。
-`rootinfo_path="/path/to/rootinfo.json"` 可指定文件；显式文件错误不会悄悄回退。
-这些信息是拓扑声明，不证明物理连接健康或带宽利用率。
-
-现场无法自动识别且已确认机型时，可显式设置 `machine_type`。显式选择跳过
-自动探测，但不修改 SHMEM 自身的拓扑初始化；依赖的驱动/SDK 仍须支持该环境。
-传入 EP ProcessGroup/MPI communicator 时，构造阶段先核对全组的后端选择和探测错误，
-再进入 SHMEM 初始化。保留 Mesh+Clos 的显式 rank/world_size/MPI 启动方式；没有 EP group 时
-不增加框架进程组，调用方须保证全体 rank 选择一致。
-
-后端只在构造时选择一次。全 Clos 按实际 EP group 的 rank 数工作，保留单服务器
-16 卡，不加入 `rank // 8` 的分组假设。rank ID 和物理 device ID 不是同一个编号。
-
-显式选择 Clos 的 V1 示例：
-
-```python
 config = deep_ep.Config(num_sms=32)
 num_bytes = config.get_nvl_buffer_size_hint(6144 * 2, ep_group.size(), 8192)
 buffer = deep_ep.Buffer(
-    ep_group, num_nvl_bytes=num_bytes, explicitly_destroy=True,
-    machine_type="global_clos",
+    ep_group, num_nvl_bytes=num_bytes, machine_type="global_clos",
+    explicitly_destroy=True,
 )
-# 原 V1 get_dispatch_layout -> dispatch -> combine 调用和返回语义保持不变。
 ```
 
-V2 的 `get_buffer_size_hint(..., machine_type=...)` 也须选择同一后端；容量查询是
-非 collective，不增加跨 rank 同步。直接让构造函数按 shape 计算可避免选错 hint。
-Mesh+Clos 保留其 endpoint/MPI bootstrap；Clos 保留默认 UID 与显式 `shmem_ip_port` 方式。
+完整调用见[单机公开 API 精度用例](../tests/README.md#单机公开-api-精度)。多 Buffer 共存、秩顺序和资源释放见 [API 指南](api.md#global-clos-多-buffer)。
 
-## 全 Clos 超时配置
-
-在创建 Buffer 前为各 rank 设置相同的环境变量。两个变量均接受正整数，单位为秒。
-
-| 环境变量 | 默认值 | 等待范围 |
-|---|---:|---|
-| `DEEPEP_NPU_TIMEOUT_SECONDS` | DeepEP 轮询 10 秒，SHMEM 首次初始化 60 秒 | Dispatch/Combine completion flag、FP8 scale ready、流水 Combine aggregate ready，以及 SHMEM 集合和本卡软件同步 |
-| `DEEPEP_CPU_TIMEOUT_SECONDS` | 120 | Fresh Notify 后，CPU 等待映射到 Host 的接收计数 |
-
-`DEEPEP_NPU_TIMEOUT_SECONDS` 显式设置时接受 1–4294 秒，DeepEP 和 SHMEM 使用同一阈值，
-各自从进入等待时开始计时。SHMEM 在首次成功初始化时锁定进程级阈值，活跃实例存在时
-不接受不同的显式配置。变量未设置时，后续 SHMEM 实例继承进程中已锁定的阈值。
-
-设备超时直接打印阶段、rank、`aiv_core_idx`、等待对象、`timeout_s` 和 `elapsed_us`，
-随后触发设备异常。Ascend950 的 `elapsed_us` 由系统计数器差值除以 1000 得到。
-SHMEM 同步超时通过 `SHMEM_SYNC_TIMEOUT` 打印对应 PE、核、等待阶段及信号值后触发设备异常。
-CPU 超时向 stderr 打印第一个未就绪的计数槽位和耗时，随后抛出异常。
-
-CPU 阈值适用于默认 Host polling 路径。`DEEPEP_CLOS_NOTIFY_HOST_POLL=0` 或映射不可用时，
-计数回读走同步拷贝，不使用这个阈值。NPU 阈值不覆盖硬件同步指令或 SHMEM 的独立 quiet。
-同步超时后，由作业管理器停止失败通信组的所有 worker，并在新进程中重建通信组和 Buffer。
-
-## 全 Clos 精度与带宽测试
-
-Clos 提供以下精度与带宽测试入口：
-
-```bash
-python benchmarks/clos/bench_v1_bandwidth.py --ep-size 8 --output clos_v1_ep8
-python benchmarks/clos/bench_v2_bandwidth.py --ep-size 8 --output clos_v2_ep8
-```
-
-每个入口默认使用 32 AIV，覆盖 BF16/FP8 × 展开/不展开共 4 组配置，每组先做精度
-检查，再测 fresh dispatch、cached dispatch、无 weight combine 和带 weight combine。
-可通过 `--aiv 20` 指定核数；`--dtypes bf16 --expand 0` 可缩小功能组合。
-保留 token/hidden/top-k、路由分布、bias、多机和报告重算选项。
-V2 通信带宽分母仅为通信 kernel 耗时，notify/reduce 单列；V1 的 fused combine
-保留融合耗时，不能将其当作独立通信耗时。
-
-带宽脚本接受 EP128 和 EP256。EP256 默认 16 台、每台 16 rank；每台 8 rank 时用
-`--nnodes 32`，各节点的 `--node-rank` 为 0 到 31。EP32 默认两机、每机 16 rank；
-每机只有 8 卡时显式设置 `--nnodes 4`。所有节点
-使用相同的 `--ep-size`、`--nnodes`、`--master-addr` 和 `--run-id`，分别设置
-`--node-rank`。例如两机时在 node0/node1 分别执行以下命令并替换 node-rank：
-
-```bash
-python benchmarks/clos/bench_v2_bandwidth.py --ep-size 32 --nnodes 2 --node-rank 0 \
-    --master-addr <NODE0_IP> --run-id clos_v2_ep32 --output clos_v2_ep32_node0
-```
-
-两个入口共用四个辅助模块：`bandwidth_multinode.py` 负责多机协调与结果收集，
-`route_workloads.py` 负责路由生成，`profiling.py` 负责采样执行，
-`stage_metrics.py` 负责采样标记、profiler 解析和阶段指标统计。
-
-V1/V2 带宽脚本在每轮预热和 profiling 调用后等待本卡 NPU 执行完成，再提交下一轮，
-避免未完成输出和分配持续积压。该 Host 等待位于采样结束标记之外，不计入 kernel
-带宽分母；报告通过 `sampling.host_sync_each_iteration=true` 记录此测量方式。
-V2 的 fresh/cached dispatch、无权重/带权重 combine 在每轮预热、profiling（含边界
-保护轮次）和独立 Event 计时前，先执行可选 L2 清理，再等待本卡 NPU 完成，最后通过
-`buffer.runtime.barrier()` 对齐当前通信组的所有 rank，之后才开始计时并调用算子。
-L2 清理与外层同步均不计入耗时；报告通过 `all_rank_sync_each_iteration=true` 标识
-这一采样方式，旧报告仍按其原有顺序解析。V1 保留原行为，仅 combine 通过
-`buffer.barrier()` 在可选缓存清理之前对齐 rank。上述调整不改变算子内部同步。
-SHMEM Host barrier 内部的设备 barrier kernel 仅在采样区间之外排除，原始 profiler 仍保留它。
-它减少 rank 间的启动偏差，但不保证 kernel 同时启动；不同对齐条件下的性能需区分比较。
-
-Direct 原生实现集中在 `csrc/direct/`：`bindings/` 提供 Python 注册，`runtime/`
-管理 Buffer 和 SHMEM，`ops/` 处理参数、tensor 分配和 kernel 下发，`common/`
-存放 host/device 共用定义。设备实现位于 `kernels/`，按 dispatch、combine、notify、
-expand、aggregate 分组。`ops/stream_allocator.h` 由 V1/V2 共用，保持分配流与
-执行流的生命周期约束。dispatch/combine 中无 `_udma` 后缀的通信 kernel 使用 MTE，
-带 `_udma` 后缀的 kernel 使用 UDMA；`ops/launcher.cpp` 按选定引擎下发。
-
-## Mesh+PCIe：四卡 Mesh 与跨域 PCIe
-
-V1 Buffer 和 V2 ElasticBuffer 均支持 `machine_type="mesh_pcie"`。自动识别或显式
-指定后固定使用 MTE，无需传入引擎参数。UDMA token 调度会在初始化前集体报错；
-当前适配只支持同机 EP ProcessGroup/MPI communicator。
-
-```python
-buffer = deep_ep.ElasticBuffer(
-    group=ep_group,
-    num_max_tokens_per_rank=8192, hidden=6144, num_topk=8,
-    machine_type="mesh_pcie", explicitly_destroy=True,
-)
-assert buffer.transport == "mte"
-```
-
-初始化前比较组内 Linux boot ID；缺失或不同则拒绝，不用 hostname 或 rank 编号猜同机。
-SHMEM 初始化后、DeepEP 算子启动前，逐 peer 查询 metadata/workspace 的 Runtime 内存范围。
-地址仅非空不足以通过：映射必须覆盖整个区间，查询不支持、失败或范围不足均集体报错并
-释放本次 native 资源，不回退为盲读。失败路径不执行 DeepEP 的设备 barrier。
-这些检查只在构造阶段运行，fresh/cached 热路径、分核及通信同步不变。
-
-此变更需要按原构建流程重新编译安装 native 扩展；旧库缺少查询方法会拒绝初始化。
-映射存在不等于物理链路健康或已验证性能。Mesh+PCIe 域内 EP4、跨域 EP8/EP16、多组 EP4 的
-NPU 精度与稳定性尚待实机验证；不能将 Mesh+Clos 环境结果视为 Mesh+PCIe 验证通过。
-
-## Global Clos V2 的 notify 与通信核数
+### Global Clos V2 的 notify 与通信核数
 
 UDMA peer 路径的 fresh dispatch 默认使用32个 notify AIV 和32个逻辑 channel，
 通信、独立 layout 及 expand 的核数仍由 `num_sms` 决定。融合 layout/notify 时整个融合
@@ -261,16 +101,46 @@ MTE、token 调度和 V1 保留原有默认核数规则，不支持独立 notify
 每个 case 内的 fresh/cached/combine 复用同一 Buffer 和 handle，profiler 分别检查 notify
 与通信的实际核数。本参数不改变采样、精度检查或已有多 case 的会话划分。
 
-## 生命周期
+### Direct 初始化参数
 
-同一进程不能并存 Mesh+Clos 和 Direct SHMEM 会话。初始化/销毁使用共享锁，native 端检查
-SDK 初始化状态，禁止覆盖另一后端的 QP/heap 配置。必须在整个 EP group 中按相同顺序
-完成操作、`destroy()` 后再重建。handle 不能跨 Buffer 或后端复用；公共 EventHandle
-可作为 Clos 的 previous_event/epilogue 依赖，等待语义和原有 stream 顺序保留。
+这些公开构造参数适用于 Global Clos 和 Atlas 350 共用的 Direct 实现。各 EP rank 须使用一致配置。
 
-业务代码通过 `deep_ep.Buffer` / `deep_ep.ElasticBuffer` 选择后端。
-`benchmarks/clos/` 保留现有命令路径，其带宽入口通过 `deep_ep.backends.global_clos`
-使用固定的 Global Clos 后端，不经过公开入口的
-自动机型选择；`check_machine.py` 的检查结果不会改变这些脚本的后端。
-后端专用测试也可直接导入 `deep_ep.backends.direct`。
-导入、CPU 契约检查、编译成功都不等于 NPU 精度或性能验证通过。
+| 参数 | 默认值 | 范围 |
+| --- | --- | --- |
+| `shmem_init_timeout_secs` | `600` | V1/V2 SHMEM 初始化参数，设置 `shm_init_timeout`、`shm_create_timeout` 和 `control_operation_timeout`。覆盖 UID 和显式 IP/port 引导及控制操作。接受 1～4294967 的整数。 |
+| `fused_layout_notify` | `False` | V2 可选开关。打开时将 layout 并入 fresh UDMA dispatch 的 Notify，cached dispatch 和 combine 沿用原流程。MTE 不支持开启。 |
+| `combine_notify` | `False` | V1/V2 普通调用默认关闭 UDMA Combine 的独立前置 `cached_notify_combine_kernel`，完成同步仍执行。全 Clos V1/V2 带宽脚本固定开启。此构造参数取代旧的 `DEEPEP_CLOS_PROFILE_COMBINE_NOTIFY` 环境变量。 |
+| `use_1g_huge_pages` | `False` | V1/V2 默认使用常规 SHMEM 工作区分配。显式开启时由 CANN VMM 为对称工作区提供 1 GiB 大页映射，须满足运行环境的页和地址对齐要求。 |
+
+`shmem_init_timeout_secs` 不覆盖 UDMA channel 建链轮询、设备端计算和同步的 watchdog、外部进程组或 TCPStore 的超时。
+
+### 全 Clos 超时配置
+
+| 变量 | 未设置时 | 等待范围 |
+| --- | --- | --- |
+| `DEEPEP_NPU_TIMEOUT_SECONDS` | DeepEP 设备轮询 10 秒，SHMEM 设备同步继承 SDK 的已锁定阈值或初始默认 60 秒 | Dispatch/Combine 完成标志、FP8 scale ready、Combine aggregate ready，以及 SHMEM 集合和板内软件同步 |
+| `DEEPEP_CPU_TIMEOUT_SECONDS` | 120 秒 | fresh Notify 后，CPU 等待映射到 Host 的接收计数 |
+
+显式设置 `DEEPEP_NPU_TIMEOUT_SECONDS` 时，范围为 1～4294 秒，DeepEP 与 SHMEM 从各自进入等待时开始计时。SHMEM 设备同步配置是进程级状态，活跃实例存在时不能改成另一显式阈值。默认 Host polling 可用 `DEEPEP_CLOS_NOTIFY_HOST_POLL=0` 关闭，映射失败也会回退为同步回读，这两种情况不使用 Host polling 的阈值。
+
+设备超时日志标记阶段、rank、AIV 和等待对象，SHMEM 同步超时打印 `SHMEM_SYNC_TIMEOUT`。Host 轮询超时打印未就绪的计数槽位和用时。失败后由作业管理器终止通信组中的 worker，并在新进程中重建。
+
+### 全 Clos 精度与带宽测试
+
+公开 API 精度入口可检查自动选择或显式构造。带宽脚本直接导入 `deep_ep.backends.global_clos`，固定使用全 Clos 后端。单机和多机运行方式以及报告边界见[全 Clos 测试](../tests/README.md#灵衢全-clos-组网)与[全 Clos 带宽口径](performance.md#全-clos-带宽测试)。
+
+## Atlas 350 加速卡
+
+Atlas 350 加速卡使用 Ascend 950PR 芯片。官方产品规格将专用 UnifiedBus（灵衢）连接器列为卡间互联，支持四卡全互连，主机接口为 PCIe。`mesh_pcie` 是 DeepEP 对该适配的后端名。 [Atlas 350 产品规格](https://www.hiascend.com/hardware/accelerator-card)
+
+V1/V2 在此后端固定使用 Direct MTE，不创建 UDMA QP/Jetty。须提供同一主机上的 EP ProcessGroup 或 MPI communicator。当前 DeepEP `mesh_pcie` 后端没有跨机 RDMA 路径。 [单机 EP4 示例](../README.md#atlas-350-加速卡)
+
+- SHMEM 初始化前比较组内各进程的 Linux boot ID。缺失或不一致时报错，用于保证同一 EP 组在同一主机。后端只允许 peer 调度。
+- SHMEM 初始化后，检查每个 peer 的 metadata 和 workspace 的完整映射范围。查询不可用、失败或映射不全时，各 rank 共同拒绝初始化并释放已创建的 native 资源。失败清理不经过设备 barrier。
+- 现有测试覆盖机型识别、同机约束、映射校验以及共用的 Direct MTE 通信逻辑。Atlas 350 公开后端的专用设备验收入口仍缺失。 [Atlas 350 测试范围](../tests/README.md#atlas-350-加速卡)
+
+## 源码和生命周期
+
+[Mesh+Clos Python](../deep_ep/backends/mesh_clos) 和 [Direct Python](../deep_ep/backends/direct) 集中组织实现。[Direct C++](../csrc/direct) 下的 `bindings/`、`runtime/`、`ops/` 和 `kernels/` 分别负责绑定、运行时、下发和算子。Direct 仍使用 `_clos_C` 和 `libdeepep_clos_kernels.so` 二进制名称，构建定义见 [Direct.cmake](../cmake/Direct.cmake)。两个实现加载同一 SDK 的 `libshmem.so`，构建统一使用 64 位 top-k 索引。
+
+同一进程中的 Mesh+Clos 和 Direct SHMEM 会话互斥。切换后端前按 EP 组一致的顺序完成通信和销毁。通信流、事件和 handle 的用法见 [API 指南](api.md#生命周期与失败处理)。
