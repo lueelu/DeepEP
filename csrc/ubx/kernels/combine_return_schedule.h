@@ -35,6 +35,13 @@ COMBINE_RETURN_INLINE constexpr bool CombineSplitLocal(uint32_t group, uint32_t 
     return group == 4U && world == 16U && dedup;
 }
 
+// Keep the original burst boundary for the overlapped DIRECT scan. Only a
+// complete queue that fits one burst can release the extra FM packet lanes.
+COMBINE_RETURN_INLINE constexpr uint32_t CombineMemberRing(uint32_t active, uint32_t owned, bool whole)
+{
+    return whole && owned == active && active > 2U ? 2U : active;
+}
+
 COMBINE_RETURN_INLINE constexpr uint32_t CombineFmCores(uint32_t senders)
 {
     return senders - senders / 4U;

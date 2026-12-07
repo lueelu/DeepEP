@@ -72,7 +72,7 @@ public:
         flags_ = Allocate<float>(EpCombineM5FlagBytes(h, k));
         work_ = Allocate<float>(EpCombineM5WorkBytes(h, k));
         sumFlags_ = Allocate<float>(32U);
-        rdmaBatch_->EnablePrepare();
+        if constexpr (!SplitLocal) rdmaBatch_->EnablePrepare();
         inputs_ = scratch[layout.inputOffset].ReinterpretCast<uint16_t>();
         outputs_ = scratch[layout.outputOffset];
         expert_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expert));
@@ -92,19 +92,33 @@ public:
         // Must precede output-flag initialization: the snapshot aliases those
         // future output slots. No payload DMA has started on this receive core.
 
-        planned_ = plan_.Prepare(planScratch_, planScratchBytes_, rows_, types_, table2_, tokens_,
-                                 uint32_t(args_->rankSize), uint32_t(args_->rank),
-                                 CombineReceiveCoreIndex(GetBlockIdx(), GetBlockNum(), recvCores_), recvCores_);
+        const uint32_t core = CombineReceiveCoreIndex(GetBlockIdx(), GetBlockNum(), recvCores_);
+        if constexpr (SplitLocal)
+            planned_ =
+                plan_.PrepareTypeOrder(planScratch_, planScratchBytes_, rows_, types_, tokens_, core, recvCores_);
+        else
+            planned_ = plan_.Prepare(planScratch_, planScratchBytes_, rows_, types_, table2_, tokens_,
+                                     uint32_t(args_->rankSize), uint32_t(args_->rank), core, recvCores_);
 
         // Hand Vector scratch back to MTE2 before any input lane can overwrite
         // it. Preserve the caller's seeded MTE3_V output events.
         SetFlag<HardEvent::V_MTE2>(7U);
         WaitFlag<HardEvent::V_MTE2>(7U);
 
-
+        uint32_t flagLanes = outputLanes_;
+        if constexpr (SplitLocal) {
+            if (planned_) {
+                const uint32_t count = plan_.End(0U);
+                // Output event ownership passes to final reduction even on idle cores.
+                if (!count) return 0U;
+                if (count < flagLanes) flagLanes = count;
+                // These DMA destinations are disjoint from the packet flags below.
+                IssueReadyMetadata(count);
+            }
+        }
         for (uint32_t lane = 0; lane < inputLanes_; ++lane) SetFlag<HardEvent::V_MTE2>(lane);
         uint64_t flagMask[2] = {0xffU, 0U};
-        for (uint32_t lane = 0; lane < outputLanes_; ++lane) {
+        for (uint32_t lane = 0; lane < flagLanes; ++lane) {
             Duplicate<float>(outputs_[lane * packetBytes_].ReinterpretCast<float>()[120U], 1.0f, flagMask,
                              uint8_t(blocks_), 1U, 16U);
         }
@@ -137,14 +151,8 @@ private:
         }
     }
 
-    __aicore__ inline uint32_t ProcessReadyTasks(uint32_t servers, uint32_t ownServer)
+    __aicore__ inline void IssueReadyMetadata(uint32_t count)
     {
-        uint32_t owner = 0U, count = 0U;
-        if (planned_)
-            count = plan_.End(servers - 1U);
-        else
-            for (uint32_t step = 0; step < servers; ++step)
-                count = SelectServer(CombineReturnServer<Group>(servers, ownServer, step), owner, step == 0U, count);
         // Reuse the already reserved table caches AFTER all server scans.
         // No additional UB or fewer payload lanes; larger task sets fall back.
         readyCached_ = count != 0U && count <= EpCombineReadyCacheCapacity(k_);
@@ -159,9 +167,19 @@ private:
                 DataCopyPad(readyTable3_[task * readyTable3Stride_], table3_[uint64_t(row) * k_ * 2U],
                             {1U, k_ * 8U, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
             }
-
-            Sync<HardEvent::MTE2_S>();
         }
+    }
+
+    __aicore__ inline uint32_t ProcessReadyTasks(uint32_t servers, uint32_t ownServer)
+    {
+        uint32_t owner = 0U, count = 0U;
+        if (planned_)
+            count = plan_.End(SplitLocal ? 0U : servers - 1U);
+        else
+            for (uint32_t step = 0; step < servers; ++step)
+                count = SelectServer(CombineReturnServer<Group>(servers, ownServer, step), owner, step == 0U, count);
+        if (!SplitLocal || !planned_) IssueReadyMetadata(count);
+        if (readyCached_) Sync<HardEvent::MTE2_S>();
 
         for (uint32_t task = 0; task < count; ++task) {
             LoadReadyMetadata(task);
@@ -409,7 +427,7 @@ private:
         const uint64_t offset =
             window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET + (uint64_t(token) * k_ + topk) * packetBytes_;
 
-        SendReturnPacket(*rdmaBatch_, args_, source, offset, output, packetBytes_);
+        SendReturnPacket<SplitLocal>(*rdmaBatch_, args_, source, offset, output, packetBytes_);
 
         SetFlag<HardEvent::MTE3_V>(lane);
     }
