@@ -94,6 +94,7 @@ static void launch_dispatch(
     void* profile_out,
     void* ubx_row_meta_out, void* ubx_source_plan_out, void* ubx_pair_plan_out,
     void* ubx_plane8_source_plan_out, void* ubx_owner_weights_out,
+    void* ubx_group4_source_plan_out, void* ubx_group4_owner_weights_out,
     const int& rank_idx, const int& num_tokens,
     const int& physical_ranks_per_host, const int& backend,
     const int& stage_block_num, const int64_t& peer_mem_bytes,
@@ -118,7 +119,7 @@ static void launch_dispatch(
         "x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out, expert_token_nums_out, "
         "send_counts_out, token_type_out, destination_index_out, relay_read_index_out, source_mask_out, "
         "source_weights_out, input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out, "
-        "ubx_row_meta_out, ubx_source_plan_out, ubx_pair_plan_out, ubx_plane8_source_plan_out, ubx_owner_weights_out, "
+        "ubx_row_meta_out, ubx_source_plan_out, ubx_pair_plan_out, ubx_plane8_source_plan_out, ubx_owner_weights_out, ubx_group4_source_plan_out, ubx_group4_owner_weights_out, "
         "rank_idx, num_tokens, physical_ranks_per_host, backend, stage_block_num, "
         "peer_mem_bytes, ffts_val, OrdinaryCoreContext()";
     std::string source = std::format(R"(
@@ -137,6 +138,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void dispatch_jit
     __gm__ uint8_t* profile_out,
     __gm__ uint8_t* ubx_row_meta_out, __gm__ uint8_t* ubx_source_plan_out, __gm__ uint8_t* ubx_pair_plan_out,
     __gm__ uint8_t* ubx_plane8_source_plan_out, __gm__ uint8_t* ubx_owner_weights_out,
+    __gm__ uint8_t* ubx_group4_source_plan_out, __gm__ uint8_t* ubx_group4_owner_weights_out,
     int32_t rank_idx, int32_t num_tokens, int32_t physical_ranks_per_host, int32_t backend,
     int32_t stage_block_num, int64_t peer_mem_bytes, int64_t ffts_val)
 {{
@@ -158,6 +160,8 @@ static void __instantiate_kernel() {{
     options.extra_bisheng_flags = dispatch_flags();
     if (ubx_plane8_source_plan_out)
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_PLANE8_META=1");
+    if (ubx_group4_source_plan_out)
+        options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_META=1");
     const auto kernel = jit->compile("dispatch", source, options);
 
     // Launch. One explicit parameter per kernel argument.
@@ -176,6 +180,7 @@ static void __instantiate_kernel() {{
                 profile_out,
                 ubx_row_meta_out, ubx_source_plan_out, ubx_pair_plan_out,
                 ubx_plane8_source_plan_out, ubx_owner_weights_out,
+                ubx_group4_source_plan_out, ubx_group4_owner_weights_out,
                 rank_idx, num_tokens,
                 physical_ranks_per_host, backend,
                 stage_block_num, peer_mem_bytes,

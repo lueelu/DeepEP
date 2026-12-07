@@ -1,4 +1,7 @@
 #pragma once
+#if defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
+#include <deep_ep/impls/ep/ubx_ep16/group4_fast_plan.h>
+#endif
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_io.hpp>
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_zero_control.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/zero_receiver_plan.h>
@@ -13,7 +16,7 @@ struct ZeroReceiverPayloadIo {
     uint32_t localRank=0U,bs=0U,beginRow=0U;
     uint32_t pendingOffset=u::ZeroReceiverUbLayout::pending,nextOffset=u::ZeroReceiverUbLayout::nextPending;
     uint32_t slotTask[u::kReceiverSlots]={};
-#if defined(DEEPEP_UBX_EP16_PLANE8_META)
+#if defined(DEEPEP_UBX_EP16_PLANE8_META) || defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
     __gm__ uint8_t* ownerWeights=nullptr;
 #endif
     using L=u::ZeroReceiverUbLayout;
@@ -73,10 +76,23 @@ struct ZeroReceiverPayloadIo {
             EP_DEVICE_ASSERT(reserved==0U);
 #endif
             uint32_t matchedK=u::zero::kTopKEp16,matchCount=0U;
+#if defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
+            u::group4_fast::RowPlan groupPlan;
+#endif
             for(uint32_t p=0U;p<4U;++p) {
                 const uint32_t pair=trailerSrc.GetValue(1U+p);
                 if((pair&0xFFFFU)==expert) {matchedK=2U*p;++matchCount;}
                 if((pair>>16U)==expert) {matchedK=2U*p+1U;++matchCount;}
+#if defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
+                // One scan serves both row association and the local 4P plan.
+                for(uint32_t half=0;half<2U;++half){
+                    const uint32_t e=half?pair>>16U:pair&65535U;
+                    if(e>=384U || (e/24U>>2U)!=(localRank>>2U))continue;
+                    const uint32_t k=p*2U+half;
+                    groupPlan.mask|=1U<<k;
+                    if(groupPlan.owner==8U){groupPlan.owner=k;groupPlan.reducer=e/24U;}
+                }
+#endif
             }
             EP_DEVICE_ASSERT(matchCount==1U && matchedK<u::zero::kTopKEp16);
             // Read only the matched top-k weight word instead of all 8 weights.
@@ -88,11 +104,19 @@ struct ZeroReceiverPayloadIo {
             metaDst.SetValue(2U,matchedK);
             metaDst.SetValue(3U,weightBits);
             metaDst.SetValue(4U,expert);
-#if defined(DEEPEP_UBX_EP16_PLANE8_META)
+#if defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
+            if(u::group4_fast::SameGroup(source,localRank) || !(groupPlan.mask&(groupPlan.mask-1U))){
+                groupPlan.owner=8U;groupPlan.reducer=16U;
+            }
+            const bool isOwner=groupPlan.owner==matchedK;
+            metaDst.SetValue(5U,u::group4_fast::RowWord(groupPlan,matchedK));
+#elif defined(DEEPEP_UBX_EP16_PLANE8_META)
             const uint32_t opposite=reserved&255U;
             const bool hasPartial=(opposite&(opposite-1U))!=0U;
             const bool isOwner=hasPartial && matchedK==((reserved>>8U)&7U);
             metaDst.SetValue(5U,reserved|(uint32_t(isOwner)<<15U));
+#endif
+#if defined(DEEPEP_UBX_EP16_PLANE8_META) || defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
             if(isOwner) {
                 // MTE2->MTE3 dependency for this slot was already consumed by
                 // OutputRow. Record its reuse event only after this extra read.
@@ -104,7 +128,7 @@ struct ZeroReceiverPayloadIo {
 #endif
             metaDst.SetValue(6U,0U);
             metaDst.SetValue(7U,0U);
-#if defined(DEEPEP_UBX_EP16_PLANE8_META)
+#if defined(DEEPEP_UBX_EP16_PLANE8_META) || defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
             io.Record(slot);
 #endif
         }
@@ -112,7 +136,7 @@ struct ZeroReceiverPayloadIo {
         u::Sync<AscendC::HardEvent::S_MTE2>();
     }
     __aicore__ inline void Record(uint32_t slot) {
-#if !defined(DEEPEP_UBX_EP16_PLANE8_META)
+#if !defined(DEEPEP_UBX_EP16_PLANE8_META) && !defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
         io.Record(slot);
 #else
         (void)slot; // DecodeRowMetaBatch records after the owner-weight DMA.
@@ -180,6 +204,8 @@ __aicore__ inline void RunZeroReceiver(DispatchContext& ctx,uint32_t core,const 
         io,w,epoch,uint64_t(ctx.view.local_ptr())+mem.recv,ctx.view.rank,mem.bs,range.begin};
 #if defined(DEEPEP_UBX_EP16_PLANE8_META)
     payload.ownerWeights=ctx.ubx_owner_weights;
+#elif defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
+    payload.ownerWeights=ctx.ubx_group4_owner_weights;
 #endif
     trace.Mark(u::profile::PlanEnd,range.tasks,range.tasks);
     if constexpr (kEmitCombineMeta) CopyZeroReceiverPayloadsWithCombineMeta(payload,range.begin,range.tasks);

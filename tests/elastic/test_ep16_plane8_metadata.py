@@ -139,7 +139,7 @@ def test_actual_count_producer_plane_blocks_are_disjoint_and_preserve_routes(tmp
     if not compiler:pytest.skip('requires C++17')
     source=(ROOT/'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_zero_control.hpp').read_text()
     start=source.index('    if(target<mem.bs/8U)')
-    block=source[start:source.index('\n#endif',start)]
+    block=source[start:source.index('\n#elif defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)',start)]
     src=tmp_path/'count.cpp';exe=tmp_path/'count'
     src.write_text(r'''
 #define __aicore__

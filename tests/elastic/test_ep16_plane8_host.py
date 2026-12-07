@@ -25,7 +25,7 @@ def test_plane8_dispatch_abi_and_paired_admission(tmp_path):
 '''+abi+'''
 void admit(bool plan,bool weights,bool emit_combine_meta){
  int b=32,c=4096;
- auto has_tensor=[&](const char* key){return std::string(key)=="ubx_plane8_source_plan"?plan:weights;};
+ auto has_tensor=[&](const char* key){return std::string(key)=="ubx_plane8_source_plan"?plan:(std::string(key)=="ubx_owner_weights"?weights:false);};
  unsigned calls=0;
  auto get=[&](const char* key,std::vector<int> shape,const char* dtype)->void*{
   ++calls;

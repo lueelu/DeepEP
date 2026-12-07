@@ -10,8 +10,8 @@ from ...utils.event import EventHandle, EventOverlap
 
 def _parse_ep16_combine_path():
     value = os.environ.get("DEEPEP_UBX_EP16_COMBINE_PATH", "pair").strip().lower()
-    if value not in ("pair", "direct", "plane8"):
-        raise ValueError("DEEPEP_UBX_EP16_COMBINE_PATH must be pair, direct or plane8")
+    if value not in ("pair", "direct", "plane8", "group4_fast"):
+        raise ValueError("DEEPEP_UBX_EP16_COMBINE_PATH must be pair, direct, plane8 or group4_fast")
     return value
 
 
@@ -103,7 +103,8 @@ def combine(
         and getattr(handle, "ubx_combine_meta_version", 0) == 1
     )
     plane8 = combine_path == "plane8"
-    if plane8 and not use_ep16_mte:
+    group4_fast = combine_path == "group4_fast"
+    if (plane8 or group4_fast) and not use_ep16_mte:
         raise ValueError("Plane8 Combine requires an EP16 Dispatch metadata handle")
     if use_ep16_mte:
         if x.dtype != torch.bfloat16:
@@ -115,6 +116,11 @@ def combine(
         if plane8 and any(getattr(handle, name, None) is None for name in
                           ("ubx_plane8_source_plan", "ubx_owner_weights", "ubx_direct_weights")):
             raise ValueError("Plane8 Combine requires plane8 metadata and an owned weight snapshot")
+        if group4_fast and combine_mode != 2:
+            raise ValueError("group4_fast Combine requires BF16 partial mode v2")
+        if group4_fast and any(getattr(handle, name, None) is None for name in
+                               ("ubx_group4_source_plan", "ubx_group4_owner_weights", "ubx_direct_weights")):
+            raise ValueError("group4_fast Combine requires group4 metadata and an owned weight snapshot")
         if direct and combine_mode != 1:
             raise ValueError("Direct Combine requires FP32 mode v1")
         if direct and getattr(handle, "ubx_direct_weights", None) is None:
@@ -143,20 +149,25 @@ def combine(
                         "ubx_pair_plan": handle.ubx_pair_plan,
                         "comm_args": runtime.low_latency_comm_args,
                     }
-                    if direct or plane8:
+                    if direct or plane8 or group4_fast:
                         tensors.pop("ubx_pair_plan")
                         tensors["source_weights"] = handle.ubx_direct_weights
                     if plane8:
                         tensors.pop("ubx_source_plan")
                         tensors["ubx_plane8_source_plan"] = handle.ubx_plane8_source_plan
                         tensors["ubx_owner_weights"] = handle.ubx_owner_weights
+                    if group4_fast:
+                        tensors.pop("ubx_source_plan")
+                        tensors["ubx_group4_source_plan"] = handle.ubx_group4_source_plan
+                        tensors["ubx_group4_owner_weights"] = handle.ubx_group4_owner_weights
                     retained = (*tensors.values(), *biases, handle)
                     runtime.notify_inflight = retained
                     for value in (*tensors.values(), *biases):
                         if not isinstance(value, torch.Tensor):
                             raise ValueError("UBX EP16 Combine handle is missing a required metadata tensor")
                         value.record_stream(runtime.stream)
-                    launch = (native.combine_ep16_plane8_ubx if plane8 else
+                    launch = (native.combine_ep16_group4_fast_ubx if group4_fast else
+                              native.combine_ep16_plane8_ubx if plane8 else
                               native.combine_ep16_direct_ubx if direct else native.combine_ep16_ubx)
                     launch(
                         runtime.native, tensors, b, h, k, e,

@@ -549,7 +549,10 @@ class ElasticBuffer:
                         if combine_path == "plane8":
                             tensors["ubx_plane8_source_plan"] = torch.empty((b,), dtype=torch.int32, device=hidden.device)
                             tensors["ubx_owner_weights"] = torch.empty((c, 8), dtype=torch.float32, device=hidden.device)
-                        if combine_path in ("direct", "plane8"):
+                        if combine_path == "group4_fast":
+                            tensors["ubx_group4_source_plan"] = torch.empty((b,), dtype=torch.int32, device=hidden.device)
+                            tensors["ubx_group4_owner_weights"] = torch.empty((c, 8), dtype=torch.float32, device=hidden.device)
+                        if combine_path in ("direct", "plane8", "group4_fast"):
                             tensors["ubx_direct_weights"] = topk_weights.clone()
                     retained += tuple(value for value in tensors.values() if value is not None)
                     runtime.notify_inflight = retained
@@ -593,6 +596,9 @@ class ElasticBuffer:
                         if "ubx_plane8_source_plan" in tensors:
                             result.ubx_plane8_source_plan = tensors["ubx_plane8_source_plan"]
                             result.ubx_owner_weights = tensors["ubx_owner_weights"]
+                        if "ubx_group4_source_plan" in tensors:
+                            result.ubx_group4_source_plan = tensors["ubx_group4_source_plan"]
+                            result.ubx_group4_owner_weights = tensors["ubx_group4_owner_weights"]
                         if "ubx_direct_weights" in tensors:
                             result.ubx_direct_weights = tensors["ubx_direct_weights"]
                     # Expert counts remain kernel scratch; handle count tensors stay None.

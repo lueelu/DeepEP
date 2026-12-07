@@ -1,5 +1,8 @@
 // S2b-Zero control plane: 16 independent count producers and six relays.
 #pragma once
+#if defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
+#include <deep_ep/impls/ep/ubx_ep16/group4_fast_plan.h>
+#endif
 #if defined(DEEPEP_UBX_EP16_PLANE8_META)
 #include <deep_ep/impls/ep/ubx_ep16/plane8_plan.h>
 #endif
@@ -122,6 +125,19 @@ __aicore__ inline void ProduceZeroCountsWithCombineMeta(DispatchContext& ctx,uin
         }
         WriteGm(uint64_t(ctx.ubx_plane8_source_plan)+uint64_t(target)*32U,
             w[sourcePlanOffset],32U);
+    }
+#elif defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
+    if(target<mem.bs/8U){
+        u::Sync<AscendC::HardEvent::V_S>();
+        const auto routes=w.ReinterpretCast<uint32_t>();
+        const auto out=w[sourcePlanOffset].ReinterpretCast<uint32_t>();
+        for(uint32_t i=0;i<8U;++i){
+            const uint32_t token=target*8U+i;
+            uint32_t experts[8];
+            for(uint32_t k=0;k<8U;++k)experts[k]=routes.GetValue(token*8U+k);
+            out.SetValue(i,u::group4_fast::SourceWord(rank,experts));
+        }
+        WriteGm(uint64_t(ctx.ubx_group4_source_plan)+uint64_t(target)*32U,w[sourcePlanOffset],32U);
     }
 #endif
 }

@@ -1,0 +1,54 @@
+#pragma once
+#include <cstdint>
+#if defined(__CCE_AICORE__) || defined(__CCE__) || defined(__NPU_ARCH__)
+#define UBX_GROUP4_INLINE __aicore__ inline
+#else
+#define UBX_GROUP4_INLINE inline
+#endif
+namespace deep_ep::ubx_ep16::group4_fast {
+struct RowPlan {uint32_t mask=0U,owner=8U,reducer=16U;};
+UBX_GROUP4_INLINE constexpr bool SameGroup(uint32_t a,uint32_t b){return (a>>2U)==(b>>2U);}
+UBX_GROUP4_INLINE RowPlan BuildRowPlan(uint32_t source,uint32_t local,const uint32_t* expert){
+    RowPlan p;
+    for(uint32_t k=0;k<8U;++k){
+        if(expert[k]>=384U || (expert[k]/24U>>2U)!=(local>>2U))continue;
+        p.mask|=1U<<k;
+        if(p.owner==8U){p.owner=k;p.reducer=expert[k]/24U;}
+    }
+    if(SameGroup(source,local) || !(p.mask&(p.mask-1U))){p.owner=8U;p.reducer=16U;}
+    return p;
+}
+UBX_GROUP4_INLINE uint32_t RowWord(const RowPlan& p,uint32_t k){
+    return p.owner==8U?p.mask:p.mask|(p.owner<<8U)|(p.reducer<<11U)|(uint32_t(k==p.owner)<<15U);
+}
+UBX_GROUP4_INLINE uint32_t SourceWord(uint32_t source,const uint32_t* expert){
+    uint32_t masks[4]={},owners[4]={8U,8U,8U,8U},valid=0U;
+    for(uint32_t k=0;k<8U;++k){
+        if(expert[k]>=384U)continue;
+        const uint32_t group=expert[k]/24U>>2U;
+        valid|=1U<<k;masks[group]|=1U<<k;
+        if(owners[group]==8U)owners[group]=k;
+    }
+    uint32_t expected=valid,partial=0U;
+    for(uint32_t group=0;group<4U;++group){
+        if(group==(source>>2U) || !(masks[group]&(masks[group]-1U)))continue;
+        const uint32_t owner=1U<<owners[group];
+        expected=(expected&~masks[group])|owner;partial|=owner;
+    }
+    return expected|(partial<<8U);
+}
+UBX_GROUP4_INLINE constexpr uint32_t RemoteIndex(uint32_t source,uint32_t local){
+    return (((source>>2U)<(local>>2U)?(source>>2U):(source>>2U)-1U)<<2U)|(source&3U);
+}
+UBX_GROUP4_INLINE constexpr uint32_t RemoteSource(uint32_t index,uint32_t local){
+    const uint32_t group=index>>2U;
+    return ((group<(local>>2U)?group:group+1U)<<2U)|(index&3U);
+}
+UBX_GROUP4_INLINE constexpr uint32_t ClosTarget(uint32_t rank,uint32_t groupStep,uint32_t laneStep){
+    return ((((rank>>2U)+1U+groupStep)&3U)<<2U)|((rank+laneStep)&3U);
+}
+UBX_GROUP4_INLINE constexpr uint32_t FmTarget(uint32_t rank,uint32_t core,uint32_t step){
+    return (rank&~3U)|((rank+1U+(core+step)%3U)&3U);
+}
+}
+#undef UBX_GROUP4_INLINE
