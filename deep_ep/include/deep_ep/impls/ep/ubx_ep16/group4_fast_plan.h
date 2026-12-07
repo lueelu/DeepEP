@@ -9,6 +9,10 @@
 #define DEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE 0
 #endif
 static_assert(DEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE==0 || DEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE==1);
+#ifndef DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK
+#define DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK 0
+#endif
+static_assert(DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK>=0 && DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK<=3);
 namespace deep_ep::ubx_ep16::group4_fast {
 struct RowPlan {uint32_t mask=0U,owner=8U,reducer=16U;};
 UBX_GROUP4_INLINE constexpr bool SameGroup(uint32_t a,uint32_t b){return (a>>2U)==(b>>2U);}
@@ -22,6 +26,20 @@ UBX_GROUP4_INLINE bool PreferCandidate(uint32_t source,uint32_t current,uint32_t
 }
 UBX_GROUP4_INLINE void IncludeRow(RowPlan& p,uint32_t source,uint32_t k,uint32_t rank){
     p.mask|=1U<<k;
+    if(p.owner==8U || PreferCandidate(source,p.reducer,rank)){p.owner=k;p.reducer=rank;}
+}
+// D1-1 preserves even same-group mask bits while avoiding rank division and
+// owner election for rows whose source belongs to this local 4P group.
+UBX_GROUP4_INLINE void IncludeExpertFast(RowPlan& p,uint32_t source,uint32_t local,uint32_t k,uint32_t expert){
+    const uint32_t groupBase=local&~3U,expertBase=groupBase*24U;
+    if(expert<expertBase || expert>=expertBase+96U)return;
+    p.mask|=1U<<k;
+    if(SameGroup(source,local))return;
+#if !DEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE
+    if(p.owner!=8U)return;
+#endif
+    const uint32_t offset=expert-expertBase;
+    const uint32_t rank=groupBase+(offset>=72U?3U:offset>=48U?2U:offset>=24U?1U:0U);
     if(p.owner==8U || PreferCandidate(source,p.reducer,rank)){p.owner=k;p.reducer=rank;}
 }
 UBX_GROUP4_INLINE RowPlan BuildRowPlan(uint32_t source,uint32_t local,const uint32_t* expert){
@@ -55,6 +73,36 @@ UBX_GROUP4_INLINE uint32_t SourceWord(uint32_t source,const uint32_t* expert){
     }
     uint32_t expected=valid,partial=0U;
     for(uint32_t group=0;group<4U;++group){
+        if(group==(source>>2U) || !(masks[group]&(masks[group]-1U)))continue;
+        const uint32_t owner=1U<<owners[group];
+        expected=(expected&~masks[group])|owner;partial|=owner;
+    }
+    return expected|(partial<<8U);
+}
+// D1-1 SourcePlan equivalent: ID thresholds replace rank/group division.
+UBX_GROUP4_INLINE uint32_t SourceWordFast(uint32_t source,const uint32_t* expert){
+    uint32_t masks[4]={},owners[4]={8U,8U,8U,8U},valid=0U;
+#if DEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE
+    uint32_t reducers[4]={16U,16U,16U,16U};
+#endif
+    for(uint32_t k=0U;k<8U;++k){
+        const uint32_t e=expert[k];
+        if(e>=384U)continue;
+        const uint32_t group=e>=288U?3U:e>=192U?2U:e>=96U?1U:0U;
+        valid|=1U<<k;masks[group]|=1U<<k;
+#if DEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE
+        if(group==(source>>2U))continue;
+        const uint32_t offset=e-group*96U;
+        const uint32_t rank=group*4U+(offset>=72U?3U:offset>=48U?2U:offset>=24U?1U:0U);
+        if(owners[group]==8U || PreferCandidate(source,reducers[group],rank)){
+            owners[group]=k;reducers[group]=rank;
+        }
+#else
+        if(owners[group]==8U)owners[group]=k;
+#endif
+    }
+    uint32_t expected=valid,partial=0U;
+    for(uint32_t group=0U;group<4U;++group){
         if(group==(source>>2U) || !(masks[group]&(masks[group]-1U)))continue;
         const uint32_t owner=1U<<owners[group];
         expected=(expected&~masks[group])|owner;partial|=owner;

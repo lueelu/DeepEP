@@ -56,6 +56,9 @@ struct ZeroReceiverPayloadIo {
         const uint32_t* readySlots,const uint32_t* readyRows,const uint32_t* readyTasks,uint32_t readyCount) {
         // One wave MTE2_S wait for up to 8 disjoint UB slots, overlapped while MTE3 drains OutputDense to GM.
         u::Sync<AscendC::HardEvent::MTE2_S>();
+#if defined(DEEPEP_UBX_EP16_GROUP4_FAST_META) && (DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK & 2)
+        uint32_t ownerRows[8],ownerCount=0U;
+#endif
         for(uint32_t j=0U;j<readyCount;++j) {
             const uint32_t slot=readySlots[j],row=readyRows[j],taskSlot=readyTasks[j];
             const uint32_t bucket=taskSlot/bs;
@@ -87,9 +90,13 @@ struct ZeroReceiverPayloadIo {
                 // One scan serves both row association and the local 4P plan.
                 for(uint32_t half=0;half<2U;++half){
                     const uint32_t e=half?pair>>16U:pair&65535U;
-                    if(e>=384U || (e/24U>>2U)!=(localRank>>2U))continue;
                     const uint32_t k=p*2U+half;
+#if (DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK & 1)
+                    u::group4_fast::IncludeExpertFast(groupPlan,source,localRank,k,e);
+#else
+                    if(e>=384U || (e/24U>>2U)!=(localRank>>2U))continue;
                     u::group4_fast::IncludeRow(groupPlan,source,k,e/24U);
+#endif
                 }
 #endif
             }
@@ -119,8 +126,14 @@ struct ZeroReceiverPayloadIo {
             if(isOwner) {
                 // MTE2->MTE3 dependency for this slot was already consumed by
                 // OutputRow. Record its reuse event only after this extra read.
+#if defined(DEEPEP_UBX_EP16_GROUP4_FAST_META) && (DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK & 2)
+                const auto snapshot=w[L::ownerSnapshot+ownerCount*32U].ReinterpretCast<uint32_t>();
+                for(uint32_t k=0U;k<8U;++k)snapshot.SetValue(k,weightSrc.GetValue(k));
+                ownerRows[ownerCount++]=row;
+#else
                 CopyOutGm(uint64_t(ownerWeights)+uint64_t(row)*32U,
                     w[slot*4096U+u::zero::kWeightsUbOffset],32U);
+#endif
             }
 #else
             metaDst.SetValue(5U,0U);
@@ -131,6 +144,16 @@ struct ZeroReceiverPayloadIo {
             io.Record(slot);
 #endif
         }
+#if defined(DEEPEP_UBX_EP16_GROUP4_FAST_META) && (DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK & 2)
+        if(ownerCount){
+            // Snapshot records are disjoint from all eight receive slots and
+            // RowMeta. Retire the whole write batch before reusing this frame.
+            u::Sync<AscendC::HardEvent::S_MTE3>();
+            for(uint32_t i=0U;i<ownerCount;++i)
+                CopyOutGm(uint64_t(ownerWeights)+uint64_t(ownerRows[i])*32U,w[L::ownerSnapshot+i*32U],32U);
+            u::Sync<AscendC::HardEvent::MTE3_S>();
+        }
+#endif
         // Release UB read ownership before the next batch's MTE2 loads can reuse any of these slots.
         u::Sync<AscendC::HardEvent::S_MTE2>();
     }

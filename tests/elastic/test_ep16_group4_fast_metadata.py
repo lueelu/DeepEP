@@ -121,12 +121,14 @@ int main(){
 
 
 
-def test_actual_group4_count_blocks_disjoint_against_independent_oracle(tmp_path):
+@pytest.mark.parametrize('dispatch_mask',[0,1,2,3])
+@pytest.mark.parametrize('sameplane',[0,1])
+def test_actual_group4_count_blocks_disjoint_against_independent_oracle(tmp_path,dispatch_mask,sameplane):
     compiler=shutil.which('c++')
     if not compiler: pytest.skip('requires C++17')
     source=(ROOT/'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_zero_control.hpp').read_text()
     start=source.index('    if(target<mem.bs/8U){',source.index('#elif defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)'))
-    block=source[start:source.index('\n#endif',start)]
+    block=source[start:source.index('\n    }\n#endif',start)+6]
     src=tmp_path/'count.cpp';exe=tmp_path/'count'
     src.write_text(r'''
 #define __aicore__
@@ -154,6 +156,9 @@ void Produce(unsigned rank,unsigned target,unsigned bs,AscendC::LocalTensor<uint
 unsigned Reference(unsigned rank,const uint32_t*route){
  unsigned out=0,partial=0;
  for(unsigned g=0;g<4;++g){unsigned n=0,mask=0,first=8;for(unsigned k=0;k<8;++k)if(route[k]<384 && route[k]/96==g){if(first==8)first=k;++n;mask|=1U<<k;}
+#if DEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE
+ for(unsigned k=0;k<8;++k)if(route[k]<384 && route[k]/96==g && (((route[k]/24)^rank)&2U)==0U){first=k;break;}
+#endif
  if(g!=rank/4 && n>=2){out|=1U<<first;partial|=1U<<first;}else out|=mask;
  }return out|(partial<<8);
 }
@@ -173,5 +178,5 @@ int main(){
  assert(writes==(32/8+64/8+128/8)*16);
 }
 ''')
-    subprocess.run([compiler,'-std=c++17','-O2','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-O2','-I',str(ROOT/'deep_ep/include'),f'-DDEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK={dispatch_mask}',f'-DDEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE={sameplane}',str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

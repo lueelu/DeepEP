@@ -18,6 +18,13 @@
 #include "runtime/jit.hpp"
 
 namespace deep_ep {
+inline uint32_t group4_fast_dispatch_mask() {
+    const char* raw=std::getenv("DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK");
+    const std::string value=raw?raw:"0";
+    if(value!="0" && value!="1" && value!="2" && value!="3")
+        throw std::invalid_argument("Group4Fast dispatch mask must be 0, 1, 2 or 3");
+    return uint32_t(value[0]-'0');
+}
 inline uint32_t group4_fast_sameplane() {
     const char* raw=std::getenv("DEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE");
     const std::string value=raw?raw:"0";
@@ -170,6 +177,7 @@ static void __instantiate_kernel() {{
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_PLANE8_META=1");
     if (ubx_group4_source_plan_out) {
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_META=1");
+        options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK="+std::to_string(group4_fast_dispatch_mask()));
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE="+std::to_string(group4_sameplane));
     }
     const auto kernel = jit->compile("dispatch", source, options);

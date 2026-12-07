@@ -135,7 +135,11 @@ __aicore__ inline void ProduceZeroCountsWithCombineMeta(DispatchContext& ctx,uin
             const uint32_t token=target*8U+i;
             uint32_t experts[8];
             for(uint32_t k=0;k<8U;++k)experts[k]=routes.GetValue(token*8U+k);
+#if (DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK & 1)
+            out.SetValue(i,u::group4_fast::SourceWordFast(rank,experts));
+#else
             out.SetValue(i,u::group4_fast::SourceWord(rank,experts));
+#endif
         }
         WriteGm(uint64_t(ctx.ubx_group4_source_plan)+uint64_t(target)*32U,w[sourcePlanOffset],32U);
     }
