@@ -17,6 +17,14 @@ namespace UbxCombine {
 constexpr uint64_t kGroup4DataOffset = 2ULL << 30;
 constexpr uint64_t kGroup4StateOffset = kGroup4DataOffset - (1ULL << 20);
 
+// The caller already validates EP16, BF16/K8, B and H. Packet arithmetic uses
+// 64 bits and includes both the final inbox and every peer's member slots.
+constexpr uint64_t Group4BankEnd(uint32_t bs, uint32_t hidden)
+{
+    const uint64_t packet = ((uint64_t(hidden) * 2U + 479U) / 480U) * 512U;
+    return kGroup4DataOffset + 17ULL * bs * 8U * packet;
+}
+
 struct Group4Route {
     uint32_t kind, destination, tokenOrOwner, slot, members;
 };

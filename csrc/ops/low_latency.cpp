@@ -476,9 +476,7 @@ void bind_low_latency(py::module_& module)
         if (group4) {
             if (!session.ll_rdma() || world != 16 || k != 8 || dtype != "bfloat16")
                 throw std::invalid_argument("Group4 metadata requires EP16, K8 and BF16");
-            const uint64_t packet = ((uint64_t(h) * 2U + 479U) / 480U) * 512U;
-            if (UbxCombine::kGroup4DataOffset + (world + 1U) * b * k * packet >
-                deep_ep::kEpServerDedupWindowUsableBytes)
+            if (UbxCombine::Group4BankEnd(b, h) > deep_ep::kEpServerDedupWindowUsableBytes)
                 throw std::invalid_argument("Group4 Combine exceeds its symmetric bank");
             const auto shape = tensors["ubx_row_meta"].attr("shape").cast<Shape>();
             if (shape.size() != 2 || shape[0] < input_shape[0] || shape[1] != 8)
