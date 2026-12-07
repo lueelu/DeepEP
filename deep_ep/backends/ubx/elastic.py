@@ -15,6 +15,20 @@ def _parse_ep16_combine_path():
     return value
 
 
+def _parse_group4_sameplane():
+    value = os.environ.get("DEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE", "0")
+    if value not in ("0", "1"):
+        raise ValueError("Group4Fast sameplane must be 0 or 1")
+    return int(value)
+
+
+def _check_group4_sameplane(handle):
+    value = _parse_group4_sameplane()
+    if getattr(handle, "ubx_group4_sameplane", None) != value:
+        raise ValueError("Group4Fast sameplane differs from Dispatch handle; redispatch in a new Session")
+    return value
+
+
 def _parse_ep16_combine_mode() -> int:
     raw = os.environ.get("DEEPEP_UBX_EP16_COMBINE_MODE", "v1").strip().lower()
     mapping = {
@@ -121,6 +135,8 @@ def combine(
         if group4_fast and any(getattr(handle, name, None) is None for name in
                                ("ubx_group4_source_plan", "ubx_group4_owner_weights", "ubx_direct_weights")):
             raise ValueError("group4_fast Combine requires group4 metadata and an owned weight snapshot")
+        if group4_fast:
+            sameplane = _check_group4_sameplane(handle)
         if direct and combine_mode != 1:
             raise ValueError("Direct Combine requires FP32 mode v1")
         if direct and getattr(handle, "ubx_direct_weights", None) is None:
@@ -169,6 +185,8 @@ def combine(
                     launch = (native.combine_ep16_group4_fast_ubx if group4_fast else
                               native.combine_ep16_plane8_ubx if plane8 else
                               native.combine_ep16_direct_ubx if direct else native.combine_ep16_ubx)
+                    if group4_fast:
+                        tensors["ubx_group4_sameplane"] = sameplane
                     launch(
                         runtime.native, tensors, b, h, k, e,
                         handle.num_max_tokens_per_rank, capacity_rows, dtype, combine_mode,

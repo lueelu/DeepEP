@@ -16,7 +16,7 @@ public:
         AscendC::Duplicate(w_[L::zero].ReinterpretCast<float>(),0.0f,kFlagWords);
         AscendC::Duplicate(w_[L::bf16+kRawDataBytes].ReinterpretCast<uint32_t>(),uint32_t(0),8U);
         uint64_t mask[2]={0xffU,0U};
-        for(uint32_t i=0;i<2U;++i){
+        for(uint32_t i=0;i<kOutputSlots;++i){
             AscendC::Duplicate<float>(w_[L::output+i*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
             outputFree_[i]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[i]);
@@ -133,7 +133,7 @@ public:
         }
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
         GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE2>(probeFree_);
-        for(uint32_t i=0;i<2U;++i){
+        for(uint32_t i=0;i<kOutputSlots;++i){
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[i]);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_V>(outputFree_[i]);
         }
@@ -144,10 +144,19 @@ private:
         if(!valid)return true;
         using L=RecvLayout;
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
-        AscendC::DataCopy(w_[L::flags],Input(address+480U),AscendC::DataCopyParams{uint16_t(kFlagBlocks),1U,15U,0U});
+        const FlagSpan span=kTightProbe?TightSpan(valid):FlagSpan{0U,8U};
+        AscendC::DataCopy(w_[L::flags],Input(address+uint64_t(span.low)*kPacketBytes+480U),
+            AscendC::DataCopyParams{uint16_t(span.count*15U),1U,15U,0U});
         sync::Sync<AscendC::HardEvent::MTE2_V>();
-        AscendC::ReduceSum(w_[L::sum].ReinterpretCast<float>(),w_[L::flags].ReinterpretCast<float>(),
-            w_[L::work].ReinterpretCast<float>(),uint32_t(64U),uint32_t(kFlagWords/64U),uint32_t(8U));
+        // Gap slots have no producer in this generation and were cleared by
+        // their prior consumer before whole-bank release. Eight words per
+        // fragment are checked; the tight masked-repeat load has a256B guard.
+        if constexpr(kTightProbe)
+            AscendC::ReduceSum(w_[L::sum].ReinterpretCast<float>(),w_[L::flags].ReinterpretCast<float>(),
+                w_[L::work].ReinterpretCast<float>(),uint32_t(8U),span.count*15U,uint32_t(1U));
+        else
+            AscendC::ReduceSum(w_[L::sum].ReinterpretCast<float>(),w_[L::flags].ReinterpretCast<float>(),
+                w_[L::work].ReinterpretCast<float>(),uint32_t(64U),uint32_t(kFlagWords/64U),uint32_t(8U));
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
         sync::Sync<AscendC::HardEvent::V_S>();
         return w_[L::sum].ReinterpretCast<float>().GetValue(0U)==float(Popcount8(valid)*120U);
@@ -191,7 +200,7 @@ private:
             AscendC::PipeBarrier<PIPE_V>();
         }
         inputSequence_+=count;
-        const uint32_t out=completed_++&1U;
+        const uint32_t out=completed_++%kOutputSlots;
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[out]);
         const auto output=w_[L::output+out*kPacketBytes];
         uint64_t clearAddress;
@@ -215,11 +224,23 @@ private:
             clearAddress=ctx_.peer_bases[ctx_.rank]+bank_.Raw(token,0U)+480U;
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[out]);
-        if(!partial || clearMembers)
-            AscendC::DataCopy(Output(clearAddress),w_[L::zero],AscendC::DataCopyParams{uint16_t(kFlagBlocks),1U,0U,15U});
+        if(!partial || clearMembers){
+            if constexpr(kTightProbe){
+                uint32_t clearMask=valid;
+                if(partial){
+                    clearMask=0U;
+                    const auto table=w_[L::rows].ReinterpretCast<uint32_t>();
+                    for(uint32_t k=0U;k<8U;++k)
+                        if((valid&(1U<<k)) && table.GetValue(slot*8U+k)==kNoRow)clearMask|=1U<<k;
+                }
+                const auto span=TightSpan(clearMask);
+                if(span.count)AscendC::DataCopy(Output(clearAddress+uint64_t(span.low)*kPacketBytes),w_[L::zero],
+                    AscendC::DataCopyParams{uint16_t(span.count*15U),1U,0U,15U});
+            }else AscendC::DataCopy(Output(clearAddress),w_[L::zero],AscendC::DataCopyParams{uint16_t(kFlagBlocks),1U,0U,15U});
+        }
     }
     const Context& ctx_;const Bank& bank_;AscendC::LocalTensor<uint8_t> w_;
     uint32_t inputSequence_=0U,completed_=0U;
-    int32_t inputFree_[kLanes],inputReady_[kLanes],outputFree_[2],probeFree_;
+    int32_t inputFree_[kLanes],inputReady_[kLanes],outputFree_[kOutputSlots],probeFree_;
 };
 } // namespace deep_ep::ubx_combine_ep16::group4_fast

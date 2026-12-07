@@ -448,6 +448,14 @@ void bind_low_latency(py::module_& module)
         }
         void* rdma_remote_base = session.ll_rdma() ? session.workspace() : nullptr;
         void* rdma_stage_base = session.ll_rdma() ? session.ll_rdma_stage() : nullptr;
+        uint32_t group4_sameplane=0U;
+        if(has_group4_plan){
+            group4_sameplane=deep_ep::group4_fast_sameplane();
+            if(!tensors.contains("ubx_group4_sameplane") ||
+               py::cast<uint32_t>(tensors["ubx_group4_sameplane"])!=group4_sameplane)
+                throw std::invalid_argument("Group4Fast Dispatch sameplane snapshot differs from environment");
+            session.pin_combine_ep16_path(3U,deep_ep::combine_ep16_group4_fast_fm_cores(),group4_sameplane);
+        }
         session.workspace();  // Validate the owning context before launch.
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
@@ -466,7 +474,7 @@ void bind_low_latency(py::module_& module)
             session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
             int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),
             int(group), fp8, dedup, session.ll_rdma(), emit_combine_meta,
-            reinterpret_cast<void*>(stream_address));
+            reinterpret_cast<void*>(stream_address),group4_sameplane);
     });
     module.def("combine_ep16_ubx", [](Session& session, py::dict tensors, int b, int h, int k, int e,
                                       int capacity, int capacity_rows, const std::string& dtype,
@@ -680,14 +688,18 @@ void bind_low_latency(py::module_& module)
         void* source_weights = get("source_weights", {b, k}, "float32");
         void* y_out = get("output", {b, h}, dtype.c_str());
         const uint32_t fm_cores=deep_ep::combine_ep16_group4_fast_fm_cores();
-        session.pin_combine_ep16_path(3U,fm_cores);
+        const uint32_t sameplane=deep_ep::group4_fast_sameplane();
+        if(!tensors.contains("ubx_group4_sameplane") ||
+           py::cast<uint32_t>(tensors["ubx_group4_sameplane"])!=sameplane)
+            throw std::invalid_argument("Group4Fast Combine sameplane differs from Dispatch handle");
+        session.pin_combine_ep16_path(3U,fm_cores,sameplane);
         session.workspace();
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
         deep_ep::launch_combine_ep16_group4_fast(expert_out,send_counts,ubx_row_meta,group4_source_plan,
             source_weights,owner_weights,y_out,peer_ptrs,session.rank(),b,int(input_shape[0]),int64_t(session.capacity()),
             int(cores),int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),fm_cores,
-            reinterpret_cast<void*>(stream_address));
+            reinterpret_cast<void*>(stream_address),sameplane);
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {

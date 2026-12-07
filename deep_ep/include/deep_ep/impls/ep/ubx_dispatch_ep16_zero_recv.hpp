@@ -89,8 +89,7 @@ struct ZeroReceiverPayloadIo {
                     const uint32_t e=half?pair>>16U:pair&65535U;
                     if(e>=384U || (e/24U>>2U)!=(localRank>>2U))continue;
                     const uint32_t k=p*2U+half;
-                    groupPlan.mask|=1U<<k;
-                    if(groupPlan.owner==8U){groupPlan.owner=k;groupPlan.reducer=e/24U;}
+                    u::group4_fast::IncludeRow(groupPlan,source,k,e/24U);
                 }
 #endif
             }

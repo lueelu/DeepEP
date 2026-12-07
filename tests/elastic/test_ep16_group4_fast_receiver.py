@@ -6,7 +6,9 @@ import pytest
 ROOT=Path(__file__).resolve().parents[2]
 
 @pytest.mark.parametrize('plan_mask',[0,1])
-def test_group4_fast_receiver_local_remote_partial_final_and_flags(tmp_path,plan_mask):
+@pytest.mark.parametrize('tight',[0,1])
+@pytest.mark.parametrize('output_slots',[2,4,6])
+def test_group4_fast_receiver_local_remote_partial_final_and_flags(tmp_path,plan_mask,tight,output_slots):
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     stub=tmp_path/'deep_ep/impls/ep/ubx_combine_ep16_group4_fast_io.hpp'
@@ -53,10 +55,10 @@ template<HardEvent E>void WaitFlag(int i){assert(flags[int(E)][i]);flags[int(E)]
 }
 template<int P>void PipeBarrier(){vec.drain(vec.issued);}
 template<class T>void Duplicate(LocalTensor<T>d,T v,unsigned n){vec.add([=]{for(unsigned i=0;i<n;++i)d.SetValue(i,v);});}
-inline unsigned payloadLoads=0,maxPendingLoads=0;
+inline unsigned payloadLoads=0,maxPendingLoads=0,lastProbeCount=0,lastClearCount=0;
 inline std::function<void(uint8_t*)> afterFlagRead;
-inline void DataCopy(LocalTensor<uint8_t>d,GlobalTensor s,DataCopyParams p){if(p.len==15)++payloadLoads;m2.add([=]{for(unsigned i=0;i<p.n;++i)std::memcpy(d.p+i*(p.len+p.dst)*32,s.p+i*(p.len+p.src)*32,p.len*32);if(p.n==120 && afterFlagRead)afterFlagRead(s.p);});if(m2.issued-m2.done>maxPendingLoads)maxPendingLoads=m2.issued-m2.done;}
-inline void DataCopy(GlobalTensor d,LocalTensor<uint8_t>s,DataCopyParams p){m3.add([=]{for(unsigned i=0;i<p.n;++i)std::memcpy(d.p+i*(p.len+p.dst)*32,s.p+i*(p.len+p.src)*32,p.len*32);});}
+inline void DataCopy(LocalTensor<uint8_t>d,GlobalTensor s,DataCopyParams p){if(p.len==15)++payloadLoads;else if(p.len==1)lastProbeCount=p.n;m2.add([=]{for(unsigned i=0;i<p.n;++i)std::memcpy(d.p+i*(p.len+p.dst)*32,s.p+i*(p.len+p.src)*32,p.len*32);if(p.n==120 && afterFlagRead)afterFlagRead(s.p);});if(m2.issued-m2.done>maxPendingLoads)maxPendingLoads=m2.issued-m2.done;}
+inline void DataCopy(GlobalTensor d,LocalTensor<uint8_t>s,DataCopyParams p){lastClearCount=p.n;m3.add([=]{for(unsigned i=0;i<p.n;++i)std::memcpy(d.p+i*(p.len+p.dst)*32,s.p+i*(p.len+p.src)*32,p.len*32);});}
 struct CopyParams{unsigned a,b,d,s;};
 inline void Copy(LocalTensor<int32_t>d,LocalTensor<int32_t>s,uint64_t mask,uint8_t repeats,CopyParams p){
  vec.add([=]{for(unsigned r=0;r<repeats;++r)for(unsigned i=0;i<mask;++i)d.SetValue(r*p.d*8+i,s.GetValue(r*p.s*8+i));});
@@ -64,7 +66,7 @@ inline void Copy(LocalTensor<int32_t>d,LocalTensor<int32_t>s,uint64_t mask,uint8
 template<class T>void Duplicate(LocalTensor<T>d,T value,uint64_t* mask,uint8_t repeat,unsigned,unsigned stride){
  assert(mask[0]==255&&mask[1]==0);vec.add([=]{for(unsigned r=0;r<repeat;++r)for(unsigned i=0;i<8;++i)d.SetValue(r*stride*8+i,value);});
 }
-inline void ReduceSum(LocalTensor<float>d,LocalTensor<float>s,LocalTensor<float>,unsigned mask,unsigned repeat,unsigned stride){assert(mask==64&&repeat==15&&stride==8);vec.add([=]{float v=0;for(unsigned i=0;i<960;++i)v+=s.GetValue(i);d.SetValue(0,v);});}
+inline void ReduceSum(LocalTensor<float>d,LocalTensor<float>s,LocalTensor<float>,unsigned mask,unsigned repeat,unsigned stride){assert((mask==64&&repeat==15&&stride==8)||(mask==8&&repeat<=120&&stride==1));vec.add([=]{float v=0;for(unsigned r=0;r<repeat;++r)for(unsigned i=0;i<mask;++i)v+=s.GetValue(r*stride*8+i);d.SetValue(0,v);});}
 inline void Cast(LocalTensor<float>d,LocalTensor<bfloat16_t>s,RoundMode,unsigned n){vec.add([=]{for(unsigned i=0;i<n;++i)d.SetValue(i,fp(s.GetValue(i)));});}
 inline void Cast(LocalTensor<bfloat16_t>d,LocalTensor<float>s,RoundMode,unsigned n){vec.add([=]{for(unsigned i=0;i<n;++i)d.SetValue(i,bf(s.GetValue(i)));});}
 inline void Muls(LocalTensor<float>d,LocalTensor<float>s,float w,unsigned n){vec.add([=]{for(unsigned i=0;i<n;++i)d.SetValue(i,s.GetValue(i)*w);});}
@@ -76,7 +78,11 @@ inline Pipe*GetTPipePtr(){static Pipe p;return &p;}
 namespace deep_ep::ubx_combine_ep16::group4_fast {
 constexpr unsigned kPlanMask=DEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK;
 constexpr unsigned kMaxBs=128,kLanes=6,kTopK=8,kHidden=3584,kRawDataBytes=7168,kInputStride=7424,kPacketBytes=7680,kFlagBlocks=120,kFlagWords=960,kNoRow=UINT32_MAX,kTaskSlots=56,kRecvCores=28,kMetadataBatch=1024;
-struct RecvLayout{static constexpr unsigned rows=0,owners=1792,words=2048,metadata=2304,plans=35072,weights=35584,ownerWeights=39680,pending=41472,flags=41728,sum=45568,work=45824,zero=47872,acc=51968,cast=66304,product=80640,input=94976,output=input+6*7424,bf16=output+2*7680,scratch=bf16+7424,bytes=scratch+512;};
+constexpr bool kTightProbe=DEEPEP_UBX_EP16_GROUP4_FAST_TIGHT_PROBE!=0;
+constexpr unsigned kOutputSlots=DEEPEP_UBX_EP16_GROUP4_FAST_OUTPUT_SLOTS;
+struct FlagSpan{unsigned low,count;};
+inline FlagSpan TightSpan(unsigned m){m&=255;if(!m)return{0,0};unsigned lo=0,hi=7;while(!(m&(1U<<lo)))++lo;while(!(m&(1U<<hi)))--hi;return{lo,hi-lo+1};}
+struct RecvLayout{static constexpr unsigned rows=0,owners=1792,words=2048,metadata=2304,plans=35072,weights=35584,ownerWeights=39680,pending=41472,flags=41728,sum=45568+(kTightProbe?256:0),work=sum+256,zero=work+2048,acc=zero+4096,cast=acc+14336,product=cast+14336,input=product+14336,output=input+6*7424,bf16=output+kOutputSlots*7680,scratch=bf16+7424,bytes=scratch+512;};
 struct Context{const uint64_t*peer_bases;uint8_t*expert_out,*send_counts,*row_meta,*source_plan,*source_weights,*owner_weights,*y_out;unsigned rank,bs,capacity_rows,core,member_cores,generation,local_rows;};
 struct WorkRange{unsigned begin,count;};
 inline WorkRange SplitRange(unsigned n,unsigned c,unsigned p){return {n*c/p,n*(c+1)/p-n*c/p};}
@@ -128,10 +134,37 @@ int main(){
   // Check every physical flag word, not only the first word per fragment.
   const auto probe=bank.Raw(0,0);for(unsigned k=0;k<8;++k)fill(bank.Raw(0,k),0);
   for(unsigned bit=0;bit<960;++bit){auto offset=probe+(bit/120)*7680+((bit%120)/8)*512+480+(bit%8)*4;float zero=0,one=1;std::memcpy(gm.data()+offset,&zero,4);assert(!recv.Ready(uint64_t(gm.data())+probe,255));std::memcpy(gm.data()+offset,&one,4);}
+
+  if(bs==32U && source==0U){
+   for(unsigned mask:{0U,1U,128U,0x24U,0xaaU,0x81U}){
+    std::memset(gm.data(),0,8*7680);
+    for(unsigned k=0;k<8;++k)if(mask&(1U<<k))fill(bank.Raw(0,k),1);
+    auto span=TightSpan(mask);
+    // Poison excluded slots outside the span to verify address bounds. Gaps
+    // inside the span stay zero, as guaranteed by unique-writer/bank lifetime.
+    if(kTightProbe&&mask)for(unsigned k=0;k<8;++k)if(k<span.low||k>=span.low+span.count)fill(bank.Raw(0,k),2);
+    assert(recv.Ready(uint64_t(gm.data())+bank.Raw(0,0),mask));
+    if(mask)assert(AscendC::lastProbeCount==(kTightProbe?span.count*15:120));
+    for(unsigned k=0;k<8;++k)if(mask&(1U<<k)){
+     float z=0,one=1;auto off=bank.Raw(0,k)+14*512+480+7*4;
+     std::memcpy(gm.data()+off,&z,4);assert(!recv.Ready(uint64_t(gm.data())+bank.Raw(0,0),mask));std::memcpy(gm.data()+off,&one,4);
+    }
+    recv.Reduce(rank,0,mask,0,false);
+    m3.drain(m3.issued);
+    if(kTightProbe&&mask)for(unsigned k=0;k<8;++k)for(unsigned f=0;f<15;++f){
+     float flag;std::memcpy(&flag,gm.data()+bank.Raw(0,k)+f*512+480,4);
+     assert(flag==((k<span.low||k>=span.low+span.count)?1.0f:0.0f));
+    }
+   }
+  }
+
   // Clear temporary probe packets so M5 cannot accidentally consume them.
   std::memset(gm.data(),0,8*7680);
   unsigned ordinal=(plan::RemoteIndex(source,rank)*bs+token)%28;
+  assert(recv.Ready(uint64_t(gm.data())+bank.Member(source,token,0),1U<<1));
+  assert(AscendC::lastProbeCount==(kTightProbe?15U:120U));
   recv.PartialStage(ordinal);
+  assert(AscendC::lastClearCount==(kTightProbe?15U:120U));
   assert(contiguousReads>=2); // all reducer-local contributing rows bypass inbox
   assert(!m3.tasks.empty());
   // Observe original M4 packet without retiring its outputFree event. Delay
@@ -163,5 +196,5 @@ int main(){
 }
 '''
     src=tmp_path/'recv.cpp';src.write_text(code);exe=tmp_path/'recv'
-    subprocess.run([compiler,'-DDEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK='+str(plan_mask),'-std=c++17','-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-DDEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK='+str(plan_mask),'-DDEEPEP_UBX_EP16_GROUP4_FAST_TIGHT_PROBE='+str(tight),'-DDEEPEP_UBX_EP16_GROUP4_FAST_OUTPUT_SLOTS='+str(output_slots),'-std=c++17','-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

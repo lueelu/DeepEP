@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <format>
 #include <stdexcept>
 #include <string>
@@ -17,6 +18,13 @@
 #include "runtime/jit.hpp"
 
 namespace deep_ep {
+inline uint32_t group4_fast_sameplane() {
+    const char* raw=std::getenv("DEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE");
+    const std::string value=raw?raw:"0";
+    if(value!="0" && value!="1")throw std::invalid_argument("Group4Fast sameplane must be 0 or 1");
+    return value=="1"?1U:0U;
+}
+
 
 // Host admission. Mirrors the device DispatchUBLayout constants; capacity
 // (not the actual token count) determines the GM and UB footprint.
@@ -104,7 +112,7 @@ static void launch_dispatch(
     const int& num_experts, const int& num_vec_cores, const int& num_ub_bytes,
     const int& num_ranks_per_group, const bool& prequantized,
     const bool& dedup, const bool& rdma, const bool& emit_combine_meta,
-    void* stream) {
+    void* stream, uint32_t group4_sameplane=0U) {
     EP_HOST_ASSERT(num_vec_cores > 0 && num_max_tokens_per_rank > 0);
     EP_HOST_ASSERT(num_hidden_bytes > 0 && num_experts > 0 && num_topk > 0);
     EP_HOST_ASSERT(num_ranks > 0 && num_ranks_per_group > 0 && num_ub_bytes > 0);
@@ -160,8 +168,10 @@ static void __instantiate_kernel() {{
     options.extra_bisheng_flags = dispatch_flags();
     if (ubx_plane8_source_plan_out)
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_PLANE8_META=1");
-    if (ubx_group4_source_plan_out)
+    if (ubx_group4_source_plan_out) {
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_META=1");
+        options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE="+std::to_string(group4_sameplane));
+    }
     const auto kernel = jit->compile("dispatch", source, options);
 
     // Launch. One explicit parameter per kernel argument.
