@@ -7,6 +7,7 @@
 #include <c10/core/DeviceGuard.h>
 #include <torch/library.h>
 
+#include <algorithm>
 #include <limits>
 
 #include <acl/acl.h>
@@ -15,6 +16,7 @@
 namespace deepep::ep_gmm_fused {
 namespace {
 
+constexpr uint32_t kDefaultGroupSize = CATCCOS_HIERARCHICAL_GROUP_SIZE;
 constexpr uint32_t kMaxWorldSize = 32;
 constexpr uint64_t kHeapAlignment = 2ULL * 1024 * 1024;
 constexpr uint64_t kHeapReserve = 16ULL * 1024 * 1024;
@@ -126,7 +128,7 @@ ShmemGroup& ShmemGroup::Instance()
 
 uint32_t ShmemGroup::MaxWorldSize()
 {
-    return kMaxWorldSize;
+    return std::min(kMaxWorldSize, 2U * kDefaultGroupSize);
 }
 
 void ShmemGroup::Initialize(int32_t device, int64_t rank, int64_t worldSize, int64_t lanes, int64_t heapBytes,
@@ -137,9 +139,8 @@ void ShmemGroup::Initialize(int32_t device, int64_t rank, int64_t worldSize, int
     TORCH_CHECK(!initialized_, "SHMEM group is already initialized");
     TORCH_CHECK(worldSize >= 2 && worldSize <= kMaxWorldSize && rank >= 0 && rank < worldSize,
                 "invalid SHMEM topology");
-    TORCH_CHECK(groupSize >= 1 && groupSize <= 16 && (groupSize & (groupSize - 1)) == 0 &&
-                    (worldSize <= groupSize || worldSize == 2 * groupSize),
-                "invalid SHMEM rank group size");
+    if (groupSize == 0) groupSize = kDefaultGroupSize;
+    TORCH_CHECK(groupSize >= 1 && groupSize <= 32 && worldSize <= 2 * groupSize, "invalid SHMEM rank group size");
     TORCH_CHECK(lanes >= 1 && lanes <= 4, "SHMEM lanes must be in [1, 4]");
     TORCH_CHECK(heapBytes > 0, "SHMEM heap_size must be positive");
     const char* soc = aclrtGetSocName();
@@ -205,9 +206,10 @@ TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 {
     m.def(
         "_initialize_shmem_group(Tensor device_anchor, int rank, int world_size, int lanes, int heap_size, "
-        "str endpoint, int[] uid, int group_size=16) -> ()",
+        "str endpoint, int[] uid, int group_size=0) -> ()",
         &InitializeShmemGroup);
     m.def("_destroy_shmem_group(Tensor device_anchor) -> ()", &DestroyShmemGroup);
+    m.def("_shmem_group_size() -> int", []() -> int64_t { return kDefaultGroupSize; });
 }
 
 }  // namespace deepep::ep_gmm_fused

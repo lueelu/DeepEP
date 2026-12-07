@@ -21,6 +21,13 @@ def _two_hosts(group):
 
 
 def select_backend(group, capacity=None, ranks_per_node=0):
+    import os
+
+    override = os.environ.get("DEEPEP_MEGAMOE_BACKEND", "").strip().lower()
+    if override in ("urma", "mte", "ep32"):
+        selected = override
+        collective_check(group, "MegaMoE product selection", None, selected)
+        return selected
     # Product identity is distinct from fabric topology. Unknown products keep
     # the MTE entry; its existing shape/platform/peer checks still apply.
     try:

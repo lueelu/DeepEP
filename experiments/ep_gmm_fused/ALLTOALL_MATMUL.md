@@ -25,7 +25,9 @@ python -m pip install -v --no-build-isolation --no-deps .
 ```
 
 `EP_GMM_FUSED_ALLTOALL_GROUP_SIZE` 默认 16，可选 1、2、4、8、16，属于 kernel 的编译参数。
-`init_shmem_group(group_size=...)` 必须使用相同值，Python 默认值为 16。改变编译值需要重建 wheel。
+`init_shmem_group(group_size=...)` 必须使用相同值。省略 `group_size` 时，沿用 QMMA 的编译配置
+`CATCCOS_HIERARCHICAL_GROUP_SIZE`（默认 16）；本算子建议显式指定。改变编译值需要重建 wheel。
+与 QMMA 共用通信域时，两个算子的编译分组值必须相同；各自管理工作区，初始化一次后可以交替调用。
 总 rank 数须为 2～32，且符合 kernel 的一个或两个连续 rank 分组约束。
 
 **传输由 `group_size` 决定，与物理主机数不等价：**

@@ -67,6 +67,7 @@ DEFAULT_SDK_DIR=$(realpath -m -- "${DEFAULT_SDK_DIR}")
 if [[ -e "${SDK_DIR}/deepep-sdk.json" ]]; then
     # Never silently rebuild or relabel a mismatched SDK.
     "${PYTHON}" "${SCRIPT_DIR}/record_shmem_sdk.py" --sdk "${SDK_DIR}" --check
+    "${PYTHON}" "${SCRIPT_DIR}/shmem_sdk_identity.py" "${SDK_DIR}"
     echo "Reusing verified SHMEM SDK: ${SDK_DIR}"
 elif [[ "${SDK_DIR}" != "${DEFAULT_SDK_DIR}" ]]; then
     echo "error: SHMEM_ROOT=${SDK_DIR} has no deepep-sdk.json; provide a recorded SDK or unset SHMEM_ROOT to build ${DEFAULT_SDK_DIR}" >&2
@@ -89,16 +90,8 @@ else
         echo "error: SHMEM source changed during the build; SDK identity was not recorded" >&2
         exit 1
     fi
-    # Read the compiled doorbell ABI from build flags; do not infer it from hosts.
-    PI_MODE=$("${PYTHON}" - "${SCRIPT_DIR}" "${SHMEM_DIR}" <<'PY'
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from build_shmem import rdma_build_mode
-print(rdma_build_mode(Path(sys.argv[2])))
-PY
-    )
-    "${PYTHON}" "${SCRIPT_DIR}/record_shmem_sdk.py" --sdk "${SDK_DIR}" --revision "${SHMEM_COMMIT}" --hns-1825-pi-on-chip "${PI_MODE}"
+    "${PYTHON}" "${SCRIPT_DIR}/record_shmem_sdk.py" --sdk "${SDK_DIR}" \
+        --revision "${SHMEM_COMMIT}" --build-source "${SHMEM_DIR}"
     "${PYTHON}" "${SCRIPT_DIR}/record_shmem_sdk.py" --sdk "${SDK_DIR}" --check
 fi
 

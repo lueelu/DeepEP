@@ -14,7 +14,9 @@ import signal
 import subprocess
 import sys
 
+from . import qmma_run
 from .framework.cases import generate, load_cases, save_cases
+from .framework.qmma_cases import QMMA
 from .performance.metrics import summarize
 
 
@@ -135,11 +137,13 @@ def report_run(root, baseline=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("accuracy", "bench", "profile", "report"))
-    parser.add_argument("--suite", choices=("smoke", "model", "generalization", "all", "nightly"), default="smoke")
+    parser.add_argument(
+        "--suite", choices=("smoke", "model", "generalization", "all", "nightly", "qmma"), default="smoke"
+    )
     parser.add_argument("--cases", help="saved schema_version=1 case manifest (exact replay)")
     parser.add_argument("--case-id")
-    parser.add_argument("--ep-size", type=int, choices=(1, 2, 4, 8))
-    parser.add_argument("--operator", choices=("alltoallv_gmm", "gmm_alltoallv", "composition"))
+    parser.add_argument("--ep-size", type=int, choices=(1, 2, 4, 8, 16, 32))
+    parser.add_argument("--operator", choices=("alltoallv_gmm", "gmm_alltoallv", "composition", QMMA))
     parser.add_argument("--category", action="append", help="include category; repeat to select several")
     parser.add_argument("--exclude-category", action="append", default=[])
     parser.add_argument("--model", help="model ID substring")
@@ -186,7 +190,15 @@ def main(argv=None):
         parser.error("multi-node runs require a shared --run-id, shared output filesystem and --nproc-per-node")
     if not 0 <= args.node_rank < args.nnodes:
         parser.error("node-rank outside nnodes")
-    cases = load_cases(args.cases) if args.cases else generate(args.suite, args.seed)
+    if args.cases:
+        cases = load_cases(args.cases)
+    elif args.suite == "qmma":
+        try:
+            cases = qmma_run.generate_cases(args)
+        except ValueError as error:
+            parser.error(str(error))
+    else:
+        cases = generate(args.suite, args.seed)
     from .framework.catalog import category
 
     cases = [
@@ -202,6 +214,12 @@ def main(argv=None):
     cases = cases[args.shard_index :: args.shard_count]
     if not cases:
         parser.error("case selection is empty")
+    qmma_selection = [c for c in cases if c.operator == QMMA]
+    if qmma_selection:
+        try:
+            qmma_run.validate_cases(args, qmma_selection, bootstrap=args.bootstrap)
+        except ValueError as error:
+            parser.error(str(error))
     if args.mode != "accuracy" and any(c.expected_error for c in cases):
         parser.error("select positive cases for benchmark/profiling")
     if args.mode != "accuracy" and any(
@@ -266,6 +284,8 @@ def run_cases(args, parser, cases, *, baseline=None, worker_args=None):
         ]
         if worker_args is not None:
             command += worker_args(args, case_file, directory)
+        elif case.operator == QMMA:
+            command += qmma_run.worker_args(args, case_file, directory)
         else:
             command += [
                 "experiments.ep_gmm_fused.tests.framework.worker",
@@ -292,7 +312,14 @@ def run_cases(args, parser, cases, *, baseline=None, worker_args=None):
             if profiler_config:
                 command += ["--profiler-config", str(profiler_config)]
         selections.append(
-            {"case_id": case.case_id, "world_size": world, "category": category(case), "scenario": case.scenario}
+            {
+                "case_id": case.case_id,
+                "world_size": world,
+                "node_count": args.nnodes,
+                "ranks_per_node": nproc,
+                "category": category(case),
+                "scenario": case.scenario,
+            }
         )
         commands.append(command)
     plan = {

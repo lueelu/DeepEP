@@ -76,7 +76,7 @@ class SymmBuffer:
     """Collective resource owner. All ranks construct/call/destroy in the same order.
 
     num_experts is global; intermediate_hidden is the post-SwiGLU width.
-    This Beta supports nonempty, same-BS calls and one in-flight operation per buffer.
+    This Beta supports nonempty calls (with per-rank variable BS on URMA) and one in-flight operation per buffer.
     Use base to share one symmetric allocation and local Plan workspace across sequential configs.
     """
 
@@ -367,6 +367,7 @@ def transform_weights_for_mega_moe(
     Scales accept packed int16 [..., N, K/64], E8M0 [..., N, K/64, 2], or packed
     int32 [..., N, K/128].
     """
+    import torch
     from .weights import _expert_group, prepare_weights_for_mega_moe
 
     if activation != "swiglu":
@@ -374,10 +375,28 @@ def transform_weights_for_mega_moe(
     if _expert_group(l1_weights) is not None or _expert_group(l2_weights) is not None:
         owner = prepare_weights_for_mega_moe(l1_weights, l2_weights)
         return owner.l1, owner.l2
-    w1, s1 = _pair(l1_weights, "l1_weights")
-    w2, s2 = _pair(l2_weights, "l2_weights")
+
+    def _weight_pair(value, name):
+        if isinstance(value, torch.Tensor):
+            return value, None
+        if isinstance(value, tuple) and len(value) == 2 and value[1] is None and isinstance(value[0], torch.Tensor):
+            return value[0], None
+        return _pair(value, name)
+
+    w1, s1 = _weight_pair(l1_weights, "l1_weights")
+    w2, s2 = _weight_pair(l2_weights, "l2_weights")
     if w1.ndim != w2.ndim or w1.ndim not in (2, 3):
         raise ValueError("Both projections must be 3D routed weights or 2D shared weights")
+    if w1.dtype == torch.bfloat16 or w2.dtype == torch.bfloat16:
+        if w1.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16:
+            raise ValueError("Both projections must have the same weight dtype")
+        if w1.ndim != 2 or s1 is not None or s2 is not None:
+            raise ValueError("BF16 weights must be 2D shared tensors without scales")
+        if w1.device.type != "npu" or w2.device != w1.device:
+            raise ValueError("Move weights to the same NPU before preparing")
+        return (w1.contiguous(), None), (w2.contiguous(), None)
+    if s1 is None or s2 is None:
+        raise TypeError("Non-BF16 weights must be (data, scale) tensor pairs")
     if w1.ndim == 3:
         return _transform_nd_pairs((w1, s1), (w2, s2), shared=False, single_expert=False)
     first, second = _transform_nd_pairs((w1.unsqueeze(0), s1.unsqueeze(0)), (w2.unsqueeze(0), s2.unsqueeze(0)),
@@ -581,17 +600,29 @@ def _run_locked(
     if shared_l1_weights is not None:
         if sym_buffer._backend_name == "ep32" and hasattr(shared_l1_weights, "ep32"):
             shared_l1_weights = shared_l1_weights.ep32
-        sw1, ss1 = _pair(shared_l1_weights, "shared_l1_weights")
-        sw2, ss2 = _pair(shared_l2_weights, "shared_l2_weights")
+
+        def _shared_pair(value, name):
+            if isinstance(value, torch.Tensor):
+                return value, None
+            if isinstance(value, tuple) and len(value) == 2 and value[1] is None and isinstance(value[0], torch.Tensor):
+                return value[0], None
+            return _pair(value, name)
+
+        sw1, ss1 = _shared_pair(shared_l1_weights, "shared_l1_weights")
+        sw2, ss2 = _shared_pair(shared_l2_weights, "shared_l2_weights")
         if sw2.ndim == 2 and sw1.ndim == 3:
-            sw2, ss2 = sw2.reshape((1, *sw2.shape)), ss2.reshape((1, *ss2.shape))
+            sw2 = sw2.reshape((1, *sw2.shape))
+            if ss2 is not None:
+                ss2 = ss2.reshape((1, *ss2.shape))
         if sw1.ndim == 2:
             if sym_buffer.num_shared_experts != 1:
                 raise ValueError("2D shared weights require num_shared_experts=1")
             sw1 = sw1.reshape((1, *sw1.shape))
-            ss1 = ss1.reshape((1, *ss1.shape))
+            if ss1 is not None:
+                ss1 = ss1.reshape((1, *ss1.shape))
             sw2 = sw2.reshape((1, *sw2.shape))
-            ss2 = ss2.reshape((1, *ss2.shape))
+            if ss2 is not None:
+                ss2 = ss2.reshape((1, *ss2.shape))
         if (sym_buffer._backend_name == "ep32" and sw1.dtype == torch.float8_e4m3fn
                 and not isinstance(shared_l1_weights, _SharedFp8Pair)):
             # Plain upstream FP8 pairs are planar. Prepared pairs already own this layout.
@@ -601,8 +632,6 @@ def _run_locked(
     clamp = normalize_clamp(activation_clamp)
     b = sym_buffer
     urma = b._backend_name == "urma"
-    if urma and scales is None:
-        raise TypeError("URMA input requires (FP8 E4M3, E8M0 scales)")
     if scales is not None and scales.dtype == torch.int16 and tuple(scales.shape) == (data.shape[0], b.hidden // 64):
         scales = scales.contiguous().view(torch.uint8).view(torch.float8_e8m0fnu).reshape((data.shape[0], b.hidden // 32))
     if data.ndim != 2 or not 0 < data.shape[0] <= b.num_max_tokens_per_rank or data.shape[1] != b.hidden:
@@ -660,11 +689,11 @@ def _run_locked(
                     import torch_npu
 
                     if (
-                        weight.dtype != torch.float8_e4m3fn
+                        weight.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
                         or not weight.is_contiguous()
                         or torch_npu.get_npu_format(weight) != 2
                     ):
-                        raise ValueError("URMA shared weights require contiguous ND FP8 E4M3")
+                        raise ValueError("URMA shared weights require contiguous ND FP8 E4M3 or BF16")
                 elif weight.dtype == torch.uint8:
                     _check_fp4_weight_format(weight, name)
     if cumulative_stats is not None:

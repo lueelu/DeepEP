@@ -369,6 +369,52 @@ all_to_allv_grouped_matmul = alltoallv_gmm
 grouped_matmul_all_to_allv = gmm_alltoallv
 
 
+def quant_matmul_alltoall(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: Optional[torch.Tensor] = None,
+    b_scale: Optional[torch.Tensor] = None,
+    *,
+    format: int,
+    comm_interval: int = 0,
+    lanes: Optional[int] = None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """
+    本函数做两件事:(1) 在本卡上计算 Y = A x B;(2) 把 Y 按列平均切成 world_size 份,
+    第 j 份通过 AllToAll 寄给第 j 张卡。调用结束后,每张卡都拿到
+    [world_size*m, n/world_size] 的 BF16 结果,其中第 i 段 m 行来自 rank i。
+
+    参数:
+        a:   输入矩阵。MXFP8: [m, k],1 字节元素;MXFP4: [m, k/2](两个 4 位值打包成 1 字节);
+             BF16: [m, k],torch.bfloat16。
+        b:   权重矩阵。MXFP8: [k, n];MXFP4: [k, n/2];BF16: [k, n]。
+        a_scale: A 的缩放系数,仅 MX 格式需要。形状 [m, padded_groups],每元素 1 字节(E8M0)。
+        b_scale: B 的缩放系数,仅 MX 格式需要。形状 [padded_groups/2, n, 2]。
+             其中 groups = ceil(k / 32)(每 32 个元素共享一个缩放系数),padded_groups 是把 groups 补成偶数。
+        format: 0 = MXFP8,1 = MXFP4,2 = BF16。
+        comm_interval: 通信间隔,即每算完多少个 M 方向的 tile 就发起一次通信。0 表示自动:
+             min(32, max(1, ceil(m / 256)))。
+        lanes: 通信队列对个数。一般不传(默认用初始化时的值);传了则必须与初始化时的值一致。
+        out:  可选,预先分配好的输出张量。形状必须是 [world_size*m, n/world_size],BF16、连续、与 a 同一块 NPU。
+
+    返回:
+        torch.Tensor,形状 [world_size*m, n/world_size],dtype 为 torch.bfloat16。传了 out 时返回的就是 out 本身。
+
+    注意:
+        - 调用前必须已在所有 rank 上执行 init_shmem_group()，ep_size 取初始化时的 world_size。
+        - 这是集合通信操作:所有 rank 必须以相同的参数、相同的顺序调用。
+        - 算子排入当前 NPU stream 后返回。跨 stream 传递输入或输出时，调用方负责建立流依赖。
+        - k 必须是 32 的倍数;n 必须能被 world_size 整除,且 n/world_size 必须是 256 的倍数(BF16 为 128 的倍数)。
+        - init_shmem_group() 时的 heap_size 须覆盖算子所需的对称内存，否则会报 "shape exceeds heap_size"。
+    """
+    ep_size = get_shmem_config().world_size
+    native = torch.ops.deep_ep_ep_gmm_fused
+    if out is None:
+        return native.quant_matmul_alltoall(a, b, a_scale, b_scale, format, comm_interval, ep_size, lanes)
+    return native.quant_matmul_alltoall_out(a, b, a_scale, b_scale, format, comm_interval, ep_size, out, lanes)
+
+
 def alltoall_matmul(a, b, *, a_scale=None, b_scale=None, out=None, window_rows=512, ring_slots=4):
     """Compute AllToAll(A) @ B.T on the current NPU stream, producing BF16 [M,N].
 

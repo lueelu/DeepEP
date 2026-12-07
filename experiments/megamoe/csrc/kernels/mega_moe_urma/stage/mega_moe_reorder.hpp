@@ -91,6 +91,50 @@ __aicore__ inline void ReorderGmm2Tile(const Arguments& args, const Fragment& fr
     timer.TraceEnd(TraceEvent::Gmm2Reorder, start, meta);
 }
 
+// Asynchronous variant: enqueues MTE3 stores and arms a ping-pong MTE3_S event
+// (EVENT_ID2 / EVENT_ID3) without blocking Scalar. The caller immediately releases
+// the UB mailbox on PIPE_MTE3 and drains the previous tile's MTE3_S + AtomicAdd.
+template <class S>
+__aicore__ inline void ReorderGmm2TileAsync(const Arguments& args, const Fragment& fragment, uint32_t fragmentIndex,
+                                            uint32_t tile, uint32_t slot, Timer& timer)
+{
+    using namespace AscendC;
+    const uint32_t h = S::kHidden;
+    const uint32_t n = tile * kReorderColumns;
+    const uint32_t columns = h - n < kReorderColumns ? h - n : kReorderColumns;
+    GlobalTensor<bfloat16_t> remote, self;
+    remote.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(args.gmm2Output));
+    self.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(args.symmetric + args.config.returnYOffset));
+    LocalTensor<bfloat16_t> source(TPosition::VECCALC, 0U, kComputeTileM * kReorderColumns);
+    const uint64_t start = timer.TraceBegin();
+    auto cursor = RuntimeSegments<S>(args, fragment).MakeCursor();
+    RowSegment segment{};
+    while (cursor.Next(segment)) {
+        const bool local = segment.sourceRank == args.config.rank;
+        const uint64_t row = local ? segment.returnRow : segment.receiveRow;
+        const DataCopyExtParams copy{static_cast<uint16_t>(segment.rows), columns * 2U,
+                                     (kReorderColumns - columns) * 2U / 32U, (h - columns) * 2U, 0U};
+        if (local)
+            DataCopyPad(self[row * h + n], source[segment.tileRow * kReorderColumns], copy);
+        else
+            DataCopyPad(remote[row * h + n], source[segment.tileRow * kReorderColumns], copy);
+    }
+    if (slot == 0U)
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID2);
+    else
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID3);
+    TraceMeta meta;
+    meta.fragment = fragmentIndex;
+    meta.expert = fragment.expert;
+    meta.row = fragment.rowBegin;
+    meta.rows = fragment.rows;
+    meta.tileM = 0U;
+    meta.tileN = n;
+    meta.columns = columns;
+    meta.bytes = static_cast<uint64_t>(fragment.rows) * columns * 2U;
+    timer.TraceEnd(TraceEvent::Gmm2Reorder, start, meta);
+}
+
 }  // namespace MegaMoeUrma
 
 namespace MegaMoeUrma {

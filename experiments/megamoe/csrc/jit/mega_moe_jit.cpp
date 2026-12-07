@@ -253,7 +253,8 @@ std::string UrmaSpec(const MegaMoeUrma::Config& config)
     return std::to_string(config.sourceRowCapacity) + ", " + std::to_string(config.hidden) + ", " +
            std::to_string(config.intermediate) + ", " + std::to_string(config.topk) + ", " +
            std::to_string(config.localExperts) + ", " + std::to_string(config.world) + ", " +
-           std::to_string(config.topkWeightsType);
+           std::to_string(config.topkWeightsType) + ", " + std::to_string(config.cubeCores) + ", " +
+           std::to_string(config.vectorCores) + ", " + std::to_string(config.sharedIsBf16);
 }
 
 std::string UrmaSource(bool shared, const std::string& spec)
@@ -263,7 +264,9 @@ std::string UrmaSource(bool shared, const std::string& spec)
         "#include <kernels/mega_moe_urma/mega_moe_urma_entry.hpp>\n\n"
         "extern \"C\" __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_urma_jit("
         "MegaMoeUrma::Arguments args)\n{\n"
-        "    MegaMoeUrmaEntry::" + std::string(shared ? "SharedBody" : "RoutedBody") + "<" + spec + ">(args);\n}\n";
+        "    // Copy by-value kernel arguments out of shared GM PARA_BASE onto each core's private stack.\n"
+        "    MegaMoeUrma::Arguments local = args;\n"
+        "    MegaMoeUrmaEntry::" + std::string(shared ? "SharedBody" : "RoutedBody") + "<" + spec + ">(local);\n}\n";
     for (uint32_t slot = 0; slot < 4U; ++slot) {
         source += "extern \"C\" __sk__ __mix__(1, 2) void mega_moe_urma_jit_sk" + std::to_string(slot) +
                   "(const MegaMoeUrma::Arguments* args, sk::SkSystemArgs* system_args)\n{\n"

@@ -35,7 +35,7 @@ class ShmemGroupConfig:
     world_size: int
     lanes: int
     heap_size: int
-    group_size: int
+    group_size: int = 16
 
 
 _shmem_config: Optional[ShmemGroupConfig] = None
@@ -278,7 +278,7 @@ def init_shmem_group(
     world_size: Optional[int] = None,
     local_rank: Optional[int] = None,
     init_method: Optional[str] = None,
-    group_size: int = 16,
+    group_size: Optional[int] = None,
     lanes: int = 1,
     heap_size: int = 1 << 30,
 ) -> ShmemGroupConfig:
@@ -287,6 +287,8 @@ def init_shmem_group(
     A ProcessGroup exchanges the SHMEM unique ID. Without one, pass rank,
     world_size, local_rank and an IPv4 ``ip:port`` endpoint explicitly.
     Equal ``rank // group_size`` selects UDMA; other groups use RoCE.
+    If group_size is omitted, use the compiled CATCCOS_HIERARCHICAL_GROUP_SIZE
+    so existing QMMA callers retain their communication topology.
     Host placement does not select the transport. All ranks initialize,
     call operators and destroy the group in the same order on one host thread.
     ``heap_size`` covers the combined symmetric workspaces of its operators.
@@ -321,6 +323,8 @@ def init_shmem_group(
         if core.runtime_busy():
             raise RuntimeError("A SHMEM runtime already exists in this process")
 
+        if group_size is None:
+            group_size = torch.ops.deep_ep_ep_gmm_fused._shmem_group_size()
         config = ShmemGroupConfig(rank, world_size, lanes, heap_size, group_size)
         torch_npu.npu.synchronize()
         torch.ops.deep_ep_ep_gmm_fused._initialize_shmem_group(

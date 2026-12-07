@@ -8,10 +8,11 @@ import pytest
 from . import alltoall_matmul_run, run
 from .framework.alltoall_matmul_cases import alltoall_matmul_cases
 from .framework.cases import CaseSpec, load_cases, save_cases
+from .framework.qmma_cases import QmmaCase
 
 
 def test_cases_round_trip_with_existing_gmm(tmp_path):
-    cases = [CaseSpec(), *alltoall_matmul_cases(7, 8, 8)]
+    cases = [CaseSpec(), QmmaCase(format=2, m=17, n=12288, k=4096, ep_size=4), *alltoall_matmul_cases(7, 8, 8)]
     path = tmp_path / "cases.json"
     save_cases(path, cases)
     assert load_cases(path) == cases
