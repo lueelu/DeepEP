@@ -373,6 +373,9 @@ def main():
         ignore=shutil.ignore_patterns("__pycache__"),
     )
     shutil.copy2(source / "pytest.ini", output / "pytest.ini")
+    # Keep source-dependent checks runnable without putting the checkout on sys.path.
+    for name in ("csrc", "scripts"):
+        (output / name).symlink_to(source / name, target_is_directory=True)
     run(
         [
             python,
