@@ -10,8 +10,8 @@ from ...utils.event import EventHandle, EventOverlap
 
 def _parse_ep16_combine_path():
     value = os.environ.get("DEEPEP_UBX_EP16_COMBINE_PATH", "pair").strip().lower()
-    if value not in ("pair", "direct"):
-        raise ValueError("DEEPEP_UBX_EP16_COMBINE_PATH must be pair or direct")
+    if value not in ("pair", "direct", "plane8"):
+        raise ValueError("DEEPEP_UBX_EP16_COMBINE_PATH must be pair, direct or plane8")
     return value
 
 
@@ -52,6 +52,9 @@ def combine(
 
     runtime = runtime_of(buffer)
     runtime.ensure_alive()
+    combine_path = _parse_ep16_combine_path()
+    if combine_path == "plane8":
+        raise NotImplementedError("Plane8 Dispatch metadata is available; plane8 Combine is not implemented yet")
     if handle._buffer_token is not buffer._handle_token or handle.metadata_only:
         raise ValueError("UBX Combine requires this buffer's successful LL Dispatch handle")
     if not handle.do_expand or handle.expert_alignment != 1:
@@ -105,7 +108,7 @@ def combine(
         if x.dtype != torch.bfloat16:
             raise ValueError("UBX EP16 Combine supports bfloat16 expert output only")
         combine_mode = _parse_ep16_combine_mode()
-        direct = _parse_ep16_combine_path() == "direct"
+        direct = combine_path == "direct"
         if direct and combine_mode != 1:
             raise ValueError("Direct Combine requires FP32 mode v1")
         if direct and getattr(handle, "ubx_direct_weights", None) is None:

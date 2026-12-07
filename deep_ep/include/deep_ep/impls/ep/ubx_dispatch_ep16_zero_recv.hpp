@@ -13,6 +13,9 @@ struct ZeroReceiverPayloadIo {
     uint32_t localRank=0U,bs=0U,beginRow=0U;
     uint32_t pendingOffset=u::ZeroReceiverUbLayout::pending,nextOffset=u::ZeroReceiverUbLayout::nextPending;
     uint32_t slotTask[u::kReceiverSlots]={};
+#if defined(DEEPEP_UBX_EP16_PLANE8_META)
+    __gm__ uint8_t* ownerWeights=nullptr;
+#endif
     using L=u::ZeroReceiverUbLayout;
     __aicore__ inline void InitPending(uint32_t tasks) {
         const auto p=w[pendingOffset].ReinterpretCast<uint32_t>();
@@ -63,7 +66,12 @@ struct ZeroReceiverPayloadIo {
             const uint32_t version=trailerSrc.GetValue(6U);
             const uint32_t reserved=trailerSrc.GetValue(7U);
             EP_DEVICE_ASSERT(version==u::zero::kCombineMetaVersion && srcRank==source &&
-                             tokenId<bs && reserved==0U && localExpert<u::zero::kExpertsPerRankEp16);
+                             tokenId<bs && localExpert<u::zero::kExpertsPerRankEp16);
+#if defined(DEEPEP_UBX_EP16_PLANE8_META)
+            EP_DEVICE_ASSERT((reserved>>15U)==0U);
+#else
+            EP_DEVICE_ASSERT(reserved==0U);
+#endif
             uint32_t matchedK=u::zero::kTopKEp16,matchCount=0U;
             for(uint32_t p=0U;p<4U;++p) {
                 const uint32_t pair=trailerSrc.GetValue(1U+p);
@@ -80,14 +88,36 @@ struct ZeroReceiverPayloadIo {
             metaDst.SetValue(2U,matchedK);
             metaDst.SetValue(3U,weightBits);
             metaDst.SetValue(4U,expert);
+#if defined(DEEPEP_UBX_EP16_PLANE8_META)
+            const uint32_t opposite=reserved&255U;
+            const bool hasPartial=(opposite&(opposite-1U))!=0U;
+            const bool isOwner=hasPartial && matchedK==((reserved>>8U)&7U);
+            metaDst.SetValue(5U,reserved|(uint32_t(isOwner)<<15U));
+            if(isOwner) {
+                // MTE2->MTE3 dependency for this slot was already consumed by
+                // OutputRow. Record its reuse event only after this extra read.
+                CopyOutGm(uint64_t(ownerWeights)+uint64_t(row)*32U,
+                    w[slot*4096U+u::zero::kWeightsUbOffset],32U);
+            }
+#else
             metaDst.SetValue(5U,0U);
+#endif
             metaDst.SetValue(6U,0U);
             metaDst.SetValue(7U,0U);
+#if defined(DEEPEP_UBX_EP16_PLANE8_META)
+            io.Record(slot);
+#endif
         }
         // Release UB read ownership before the next batch's MTE2 loads can reuse any of these slots.
         u::Sync<AscendC::HardEvent::S_MTE2>();
     }
-    __aicore__ inline void Record(uint32_t slot) {io.Record(slot);}
+    __aicore__ inline void Record(uint32_t slot) {
+#if !defined(DEEPEP_UBX_EP16_PLANE8_META)
+        io.Record(slot);
+#else
+        (void)slot; // DecodeRowMetaBatch records after the owner-weight DMA.
+#endif
+    }
 };
 template<class IO>
 __aicore__ inline void CopyZeroReceiverPayloadsWithCombineMeta(IO& io,uint32_t begin,uint32_t tasks) {
@@ -148,6 +178,9 @@ __aicore__ inline void RunZeroReceiver(DispatchContext& ctx,uint32_t core,const 
     ReceiverDeviceIo io{w,GetTPipePtr(),&ctx,&mem};io.Init();io.BeginTokens();
     ZeroReceiverPayloadIo<kEmitCombineMeta> payload{
         io,w,epoch,uint64_t(ctx.view.local_ptr())+mem.recv,ctx.view.rank,mem.bs,range.begin};
+#if defined(DEEPEP_UBX_EP16_PLANE8_META)
+    payload.ownerWeights=ctx.ubx_owner_weights;
+#endif
     trace.Mark(u::profile::PlanEnd,range.tasks,range.tasks);
     if constexpr (kEmitCombineMeta) CopyZeroReceiverPayloadsWithCombineMeta(payload,range.begin,range.tasks);
     else u::CopyZeroReceiverPayloads(payload,range.begin,range.tasks);

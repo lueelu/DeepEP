@@ -424,6 +424,16 @@ void bind_low_latency(py::module_& module)
             ubx_source_plan_out = get("ubx_source_plan", {b}, "int32");
             ubx_pair_plan_out = get("ubx_pair_plan", {b}, "uint8");
         }
+        const bool has_plane8_plan = has_tensor("ubx_plane8_source_plan");
+        const bool has_owner_weights = has_tensor("ubx_owner_weights");
+        void* ubx_plane8_source_plan_out = nullptr;
+        void* ubx_owner_weights_out = nullptr;
+        if (has_plane8_plan || has_owner_weights) {
+            if (!has_plane8_plan || !has_owner_weights || !emit_combine_meta)
+                throw std::invalid_argument("Plane8 metadata requires both plane8 outputs and existing EP16 metadata");
+            ubx_plane8_source_plan_out = get("ubx_plane8_source_plan", {b}, "int32");
+            ubx_owner_weights_out = get("ubx_owner_weights", {c, 8}, "float32");
+        }
         void* rdma_remote_base = session.ll_rdma() ? session.workspace() : nullptr;
         void* rdma_stage_base = session.ll_rdma() ? session.ll_rdma_stage() : nullptr;
         session.workspace();  // Validate the owning context before launch.
@@ -435,6 +445,7 @@ void bind_low_latency(py::module_& module)
             relay_read_index_out, source_mask_out, source_weights_out, input_scales,
             peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out,
             ubx_row_meta_out, ubx_source_plan_out, ubx_pair_plan_out,
+            ubx_plane8_source_plan_out, ubx_owner_weights_out,
             session.rank(), b, deep_ep::kNumRanksPerHost,
             session.ll_rdma() ? int(deep_ep::rdma::kBackend) : 0,
             session.ll_rdma() ? int(session.ll_rdma_qps()) : 0,

@@ -1,5 +1,8 @@
 // S2b-Zero control plane: 16 independent count producers and six relays.
 #pragma once
+#if defined(DEEPEP_UBX_EP16_PLANE8_META)
+#include <deep_ep/impls/ep/ubx_ep16/plane8_plan.h>
+#endif
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_io.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/zero_bitmap.h>
 namespace deep_ep::ubx_dispatch_ep16 {
@@ -104,6 +107,23 @@ __aicore__ inline void ProduceZeroCountsWithCombineMeta(DispatchContext& ctx,uin
         CopyOutGm(uint64_t(ctx.ubx_source_plan),w[sourcePlanOffset],mem.bs*4U);
     }
     u::Sync<AscendC::HardEvent::MTE3_S>();
+#if defined(DEEPEP_UBX_EP16_PLANE8_META)
+    // Disjoint aligned 8-token blocks: 4 / 8 / 16 count producers participate.
+    // Keep original Pair source plan and remote count publication unchanged.
+    if(target<mem.bs/8U) {
+        u::Sync<AscendC::HardEvent::V_S>();
+        const auto routes=w.ReinterpretCast<uint32_t>();
+        const auto out=w[sourcePlanOffset].ReinterpretCast<uint32_t>();
+        for(uint32_t i=0U;i<8U;++i) {
+            const uint32_t token=target*8U+i;
+            uint32_t experts[8];
+            for(uint32_t k=0U;k<8U;++k) experts[k]=routes.GetValue(token*8U+k);
+            out.SetValue(i,u::plane8::SourceWord(u::plane8::BuildTokenPlan(rank,token,experts)));
+        }
+        WriteGm(uint64_t(ctx.ubx_plane8_source_plan)+uint64_t(target)*32U,
+            w[sourcePlanOffset],32U);
+    }
+#endif
 }
 __aicore__ inline void RelayZeroCounts(DispatchContext& ctx,uint32_t core,
     const u::ZeroBankLayout& mem,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch) {

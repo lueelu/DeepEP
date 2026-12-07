@@ -1,5 +1,8 @@
 // EP16 zero sender: immutable token packets and stable source ordinals.
 #pragma once
+#if defined(DEEPEP_UBX_EP16_PLANE8_META)
+#include <deep_ep/impls/ep/ubx_ep16/plane8_plan.h>
+#endif
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_zero_control.hpp>
 namespace deep_ep::ubx_dispatch_ep16 {
 constexpr uint32_t kZeroSenderUbBytes=u::kLocalWorkspaceBytes;
@@ -175,7 +178,12 @@ __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32
             trailerWords.SetValue(4U,trailerExperts[6]|(trailerExperts[7]<<16U));
             trailerWords.SetValue(5U,args.rank);
             trailerWords.SetValue(6U,u::zero::kCombineMetaVersion);
+#if defined(DEEPEP_UBX_EP16_PLANE8_META)
+            const auto planePlan=u::plane8::BuildTokenPlan(args.rank,token,trailerExperts);
+            trailerWords.SetValue(7U,u::plane8::RowWord(planePlan,u::plane8::kNoPartial));
+#else
             trailerWords.SetValue(7U,0U);
+#endif
         }
         io.TokenInitReady(slot);
         u::ReadLocalToken(io,args,token,offset);

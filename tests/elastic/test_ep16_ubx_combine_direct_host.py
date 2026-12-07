@@ -76,7 +76,7 @@ def test_direct_python_selector(monkeypatch):
     ns={'os':os};exec(compile(ast.Module(body=funcs,type_ignores=[]),'<production-selector>','exec'),ns)
     monkeypatch.delenv('DEEPEP_UBX_EP16_COMBINE_PATH',raising=False)
     assert ns['_parse_ep16_combine_path']()=='pair'
-    for value,expected in [('direct','direct'),(' pair ','pair'),('DIRECT','direct')]:
+    for value,expected in [('direct','direct'),(' pair ','pair'),('DIRECT','direct'),('plane8','plane8')]:
         monkeypatch.setenv('DEEPEP_UBX_EP16_COMBINE_PATH',value)
         assert ns['_parse_ep16_combine_path']()==expected
     for value in ('','v1','unknown'):
@@ -88,9 +88,9 @@ def test_direct_dispatch_snapshot_has_independent_storage():
     tree=ast.parse((ROOT/'deep_ep/backends/mesh_clos/elastic.py').read_text())
     branch=next(node for node in ast.walk(tree) if isinstance(node,ast.If)
                 and isinstance(node.test,ast.Compare)
-                and isinstance(node.test.left,ast.Call)
-                and isinstance(node.test.left.func,ast.Name)
-                and node.test.left.func.id=='_parse_ep16_combine_path')
+                and isinstance(node.test.left,ast.Name)
+                and node.test.left.id=='combine_path'
+                and isinstance(node.test.ops[0],ast.In))
     class Weights:
         calls=0
         def __init__(self,values):self.values=list(values)
@@ -99,11 +99,13 @@ def test_direct_dispatch_snapshot_has_independent_storage():
             return Weights(self.values)
     original=Weights([1,2,3])
     tensors={}
-    ns={'tensors':tensors,'topk_weights':original,'_parse_ep16_combine_path':lambda:'direct'}
+    ns={'tensors':tensors,'topk_weights':original,'combine_path':'direct'}
     code=compile(ast.Module(body=[branch],type_ignores=[]),'<production-dispatch-snapshot>','exec')
     exec(code,ns)
     saved=tensors['ubx_direct_weights'];original.values[:]=[7,8,9]
     assert saved.values==[1,2,3] and Weights.calls==1
-    ns['tensors']={};ns['_parse_ep16_combine_path']=lambda:'pair'
+    ns['tensors']={};ns['combine_path']='pair'
     exec(code,ns)
     assert ns['tensors']=={} and Weights.calls==1
+    ns['combine_path']='plane8';exec(code,ns)
+    assert ns['tensors']['ubx_direct_weights'].values==[7,8,9] and Weights.calls==2
