@@ -5,8 +5,9 @@ Modified by Joyce_An 2026
 
 # EpGmmFused Beta
 
-Ascend950 上的两个 BF16 通算融合算子：`alltoallv_gmm`（AllToAllV → GMM）和
-`gmm_alltoallv`（GMM → AllToAllV）。
+Ascend950 上的通算融合算子：`alltoallv_gmm`（AllToAllV → GMM）、
+`gmm_alltoallv`（GMM → AllToAllV）和 `quant_matmul_alltoall`（QMMA，支持 MXFP8/MXFP4/BF16）。
+QMMA 的编译和单机、双机命令见[操作指南](tests/README.md#qmma-操作指南)。
 
 本目录包含内核、Host、Python API 和设备验证工具。根构建按 `DEEPEP_BUILD_EP_GMM_FUSED`
 选择完整实验单元。Linux/CANN 原生构建、
@@ -15,14 +16,15 @@ Ascend950 精度、性能和流水采集仍需实机验收。核心 `deep_ep` �
 
 ```text
 ep_gmm_fused/
-├── csrc/                    # 两个算子的 Host/Device、工作区、CatCCOS overlay
+├── csrc/                    # 算子的 Host/Device、工作区、CatCCOS overlay
 ├── python/deep_ep_experimental/ep_gmm_fused/
 ├── tests/                   # 精度泛化、性能、采集
 └── CMakeLists.txt           # 根 CMake 的可选子单元
 ```
 
-SHMEM 的初始化、内部对称工作区和销毁复用根 `csrc/runtime/session.hpp/.cpp` 的可选 UDMA 入口。
-本模块借用固定 `400 MiB + 4 KiB` 工作区，负责算子布局和实际执行流同步。产品包不依赖测试目录。
+两个 GMM 算子的 SHMEM 初始化、内部对称工作区和销毁复用根 `csrc/runtime/session.hpp/.cpp` 的可选 UDMA 入口，
+借用固定 `400 MiB + 4 KiB` 工作区。QMMA 使用公共 `init_shmem_group()` 建立通信域，
+并按形状分配自己的对称工作区。通信域单机使用 UDMA，跨机同时使用 UDMA 与 RoCE。产品包不依赖测试目录。
 
 ## 构建
 
@@ -34,12 +36,27 @@ Host 编译器与核心 runtime 的通用要求见[根构建指南](../../docs/b
 source /path/to/ascend-toolkit/set_env.sh
 export DEEPEP_NPU_ARCH=Ascend950
 python -m pip install -r requirements-build.txt -r requirements-dev.txt
+git submodule update --init --recursive -- third-party/shmem
 bash scripts/prepare_ep_gmm_fused_dependencies.sh
 # 将脚本末尾输出的 export 命令复制到当前终端，再执行：
 # 编译打包
 DEEPEP_BUILD_EP_GMM_FUSED=ON python -m build --wheel --no-isolation
 # 单独安装：替换为本次生成的实际文件名
 python -m pip install --force-reinstall --no-deps dist/实际文件名.whl
+```
+
+QMMA 支持以下构建参数；wheel 构建通过同名环境变量传入，直接使用 CMake 时通过 `-D` 传入：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `CATCCOS_HIERARCHICAL_GROUP_SIZE` | `16` | 每个 UDMA 域的连续 rank 数，编译取值 `1..32`。跨机时须与每节点 rank 数一致，双机 `2x4/2x8/2x16` 分别设置 `4/8/16`。 |
+| `ENABLE_TIMER` | `OFF` | `ON/OFF`，仅为 QMMA 开启 CatCCOS AscendTimer 打点和 CSV 导出。 |
+
+例如，构建每节点 8 卡并开启 QMMA 计时的 wheel：
+
+```bash
+DEEPEP_BUILD_EP_GMM_FUSED=ON CATCCOS_HIERARCHICAL_GROUP_SIZE=8 ENABLE_TIMER=ON \
+  python -m build --wheel --no-isolation
 ```
 
 更新代码后重新编译，再安装生成的 wheel，无需先卸载。
@@ -62,7 +79,7 @@ fi
 `python -m pip show ascend-deepep` 与 `python -I -m pip show ascend-deepep`；
 后者忽略当前目录、`PYTHONPATH` 和用户级包目录，不作为日常必需参数。
 
-根构建固定 CatCCOS `878c2e0a504be8c49c03b5e1157a7c714a628e29`、其 CATLASS gitlink，
+根构建固定 CatCCOS提交 `766b9e2a0d41b3a302a5e97a81d8493bc2f91acf` 及其 CATLASS gitlink，
 SHMEM 沿用主线 [dependencies.lock.json](../../dependencies.lock.json) 固定的提交。
 `SHMEM_SOURCE_PATH` 为同一提交的干净源码，提供 device 私有头；`SHMEM_ROOT` 为已记录身份的外部 SDK。
 `CATCCOS_SOURCE_PATH` 可显式指定；提交不匹配、源码脏或子模块不匹配时停止。
@@ -71,7 +88,7 @@ SHMEM 沿用主线 [dependencies.lock.json](../../dependencies.lock.json) 固定
 成功后调用 `scripts/record_shmem_sdk.py` 记录身份；已有 manifest 不匹配时停止，不自动改写身份。
 可用 `python scripts/record_shmem_sdk.py --sdk "$SHMEM_ROOT" --check` 单独校验。
 默认安装目录为 `${SHMEM_SOURCE_PATH}/install/shmem`；显式指定其他 SDK 路径时只校验，不覆盖。
-版本、头文件或哈希不匹配会报错；安装包不携带另一套 SHMEM/memfabric 动态库。
+版本、头文件或哈希不匹配会报错；wheel 使用主线统一打包的 SHMEM 运行库，详见[根构建指南](../../docs/build.md)。
 准备脚本最后输出 `export` 命令，须复制到当前终端执行；可用 `PYTHON` 指定该脚本的解释器。
 
 仅开启本模块时，`DEEPEP_LINEINFO=ON` 默认选择 RelWithDebInfo 以支持指令 PC/源码映射；
@@ -99,6 +116,10 @@ CPU 构建回归位于 `tests/runtime/test_ep_gmm_fused_build.py`，由根目录
 它覆盖元数据位置及模块启用/关闭时的打包行为，不替代真实 Bisheng 编译和设备验收。
 
 ## 初始化和调用
+
+`init_shmem_group(group=ep_group, heap_size=...)` 可为采用相同拓扑的 Ascend950 算子建立 SHMEM 通信域。
+算子通过 `get_shmem_config()` 读取组配置。各 rank 按相同顺序调用算子并执行 `destroy_shmem_group()`，
+销毁时等待已登记的算子完成，再释放工作区和通信域。也可以显式传入 `rank`、`world_size` 和 `init_method="ip:port"` 握手。
 
 安装包含 EP_GMM_FUSED 的 wheel 后，准备按全局专家排列的 BF16 输入、每卡专家权重和路由计数。
 以下片段在 EP4 域内依次调用两个算子，每卡 2 个专家；返回结果保持源 rank 的专家分组顺序，

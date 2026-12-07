@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
 # Modified by zhu-mingzhe71 2026
-"""EP_GMM_FUSED adapter for the public Session's UDMA communication domain."""
+"""EP_GMM_FUSED adapters for UDMA and hierarchical SHMEM groups."""
 
 import ipaddress
 import os
@@ -29,8 +29,18 @@ class UdmaConfig:
     members: tuple = ()
 
 
+@dataclass(frozen=True)
+class ShmemGroupConfig:
+    rank: int
+    world_size: int
+    lanes: int
+    heap_size: int
+
+
 _config: Optional[UdmaConfig] = None
 _anchor: Optional[torch.Tensor] = None
+_shmem_config: Optional[ShmemGroupConfig] = None
+_shmem_anchor: Optional[torch.Tensor] = None
 _group_ref = None
 _lock = threading.RLock()
 _leases = 0
@@ -225,3 +235,114 @@ def udma_group(**kwargs) -> Iterator[UdmaConfig]:
             if _leases == 0 and _context_owned:
                 _context_owned = False
                 destroy_udma_group()
+
+
+def _shmem_group_rank_and_size(group, rank, world_size, init_method):
+    if any(value is not None for value in (rank, world_size, init_method)):
+        raise ValueError("group cannot be combined with rank, world_size or init_method")
+    dist = torch.distributed
+    if not dist.is_initialized():
+        raise RuntimeError("initialize torch.distributed before using group")
+    rank = dist.get_rank(group)
+    if rank < 0:
+        raise ValueError("this process is not a member of group")
+    return rank, dist.get_world_size(group)
+
+
+def _broadcast_shmem_unique_id(group, root, rank, device, uid_size, create_id, *, dtype=torch.uint8):
+    """Broadcast status before UID bytes so every member observes a root failure."""
+    dist = torch.distributed
+    uid = torch.empty(uid_size, dtype=dtype, device=device)
+    status = torch.ones(1, dtype=dtype, device=device)
+    root_error = None
+    if rank == 0:
+        try:
+            uid.copy_(torch.tensor(create_id(), dtype=dtype, device=device))
+        except Exception as error:
+            root_error = error
+            status.zero_()
+    # broadcast expects the global source rank even for a subgroup.
+    dist.broadcast(status, src=root, group=group)
+    if not status.item():
+        raise RuntimeError("EP root failed to create SHMEM unique ID") from root_error
+    dist.broadcast(uid, src=root, group=group)
+    return uid.cpu().tolist()
+
+
+def init_shmem_group(
+    *,
+    group=None,
+    rank: Optional[int] = None,
+    world_size: Optional[int] = None,
+    local_rank: Optional[int] = None,
+    init_method: Optional[str] = None,
+    lanes: int = 1,
+    heap_size: int = 1 << 30,
+) -> ShmemGroupConfig:
+    """在 Ascend950 上集体创建可供算子复用的 SHMEM 通信域。
+
+    传入已初始化的 HCCL 或 Gloo 进程组时，从组中取 rank 和 world_size，
+    并由组内 rank 0 广播 SHMEM unique ID。没有进程组时，显式传入 rank、
+    world_size 和形如 "ip:port" 的 init_method。local_rank 默认取当前 NPU
+    （进程组模式）或 rank（地址模式），跨机时可显式指定本机设备号。
+
+    单机使用 UDMA，跨机同时使用 UDMA 和 RoCE。每节点 rank 数由编译时的
+    CATCCOS_HIERARCHICAL_GROUP_SIZE 决定，rank 按节点连续排列，最多双机 32 rank。lanes 为每对
+    rank 的 QP 数，范围为 1 到 4。heap_size 按各算子的对称内存总需求设置（字节）。
+    每个进程持有一个通信域。所有 rank 按相同顺序初始化、调用算子并执行 destroy_shmem_group()。
+    """
+    import torch_npu
+
+    global _shmem_anchor, _shmem_config
+    with _lock:
+        if _shmem_config is not None:
+            raise RuntimeError("SHMEM group is already initialized")
+        if group is not None:
+            rank, world_size = _shmem_group_rank_and_size(group, rank, world_size, init_method)
+            local_rank = torch_npu.npu.current_device() if local_rank is None else local_rank
+            init_method = ""
+        else:
+            if rank is None or world_size is None or init_method is None:
+                raise ValueError("rank, world_size and init_method are required without a process group")
+            local_rank = rank if local_rank is None else local_rank
+
+        torch_npu.npu.set_device(local_rank)
+        device = f"npu:{local_rank}"
+        anchor = torch.empty(0, dtype=torch.uint8, device=device)
+        core = require_native("EP_GMM_FUSED")
+        importlib.import_module(f"{__package__}._C")
+        uid = []
+        if group is not None:
+            control_device = _control_device(group, device)
+            root = torch.distributed.get_process_group_ranks(group)[0]
+            uid = _broadcast_shmem_unique_id(
+                group, root, rank, control_device, core.udma_unique_id_size(), core.udma_unique_id, dtype=torch.int32
+            )
+        if core.runtime_busy():
+            raise RuntimeError("A SHMEM runtime already exists in this process")
+
+        config = ShmemGroupConfig(rank, world_size, lanes, heap_size)
+        torch_npu.npu.synchronize()
+        torch.ops.deep_ep_ep_gmm_fused._initialize_shmem_group(
+            anchor, rank, world_size, lanes, heap_size, init_method, uid
+        )
+        _shmem_anchor, _shmem_config = anchor, config
+        return config
+
+
+def destroy_shmem_group() -> None:
+    """等待已登记算子的任务完成，再集体释放其对称内存并销毁通信域。"""
+    global _shmem_anchor, _shmem_config
+    with _lock:
+        if _shmem_config is not None:
+            torch.ops.deep_ep_ep_gmm_fused._destroy_shmem_group(_shmem_anchor)
+            _shmem_anchor = None
+            _shmem_config = None
+
+
+def get_shmem_config() -> ShmemGroupConfig:
+    """Return the configuration of the process-local SHMEM group."""
+    config = _shmem_config
+    if config is None:
+        raise RuntimeError("SHMEM group is not initialized; call init_shmem_group() first")
+    return config
