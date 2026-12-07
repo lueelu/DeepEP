@@ -58,6 +58,14 @@ void check(uint32_t s, uint32_t t, const std::array<uint32_t,8>& e) {
     }
 }
 int main(){
+    // Every candidate subset/ordinal validates compressed-rank selection,
+    // including the masks not reached by the two-rank route sweep below.
+    for (unsigned mask=1;mask<256;++mask) {
+        std::vector<unsigned> indices;
+        for(unsigned i=0;i<8;++i)if(mask&(1U<<i))indices.push_back(i);
+        assert(p::CountRanks(mask)==indices.size());
+        for(unsigned i=0;i<indices.size();++i)assert(p::SelectRank(mask,i)==indices[i]);
+    }
     for(unsigned s=0;s<16;++s) {
         std::set<uint32_t> indices;
         for(unsigned d=0;d<16;++d)if((s&2)==(d&2))indices.insert(p::PlaneIndex(d));

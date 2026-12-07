@@ -22,12 +22,30 @@ DEEPEP_PLANE8_INLINE constexpr uint32_t PlaneIndex(uint32_t rank) {
 DEEPEP_PLANE8_INLINE constexpr bool SamePlane(uint32_t a, uint32_t b) {
     return ((a ^ b) & kPlaneBit) == 0U;
 }
+// Candidate masks contain at most eight bits. Keep population count portable
+// across host C++ and the device Scalar compiler without compiler intrinsics.
+DEEPEP_PLANE8_INLINE uint32_t CountRanks(uint32_t mask) {
+    mask -= (mask >> 1U) & 0x55U;
+    mask = (mask & 0x33U) + ((mask >> 2U) & 0x33U);
+    return (mask + (mask >> 4U)) & 15U;
+}
+// Select the ordinal-th set bit in ascending index order (mask is nonzero).
+DEEPEP_PLANE8_INLINE uint32_t SelectRank(uint32_t mask, uint32_t ordinal) {
+    uint32_t index = 0U;
+    uint32_t lower = CountRanks(mask & 15U);
+    if (ordinal >= lower) { ordinal -= lower; mask >>= 4U; index = 4U; }
+    lower = CountRanks(mask & 3U);
+    if (ordinal >= lower) { ordinal -= lower; mask >>= 2U; index += 2U; }
+    if ((mask & 1U) == 0U || ordinal != 0U) ++index;
+    return index;
+}
 // expert[k] is an unsigned global expert id; values >=384 are invalid.
 // Elect among unique actual ranks, preferring ranks outside source's 4P group.
 DEEPEP_PLANE8_INLINE TokenPlan BuildTokenPlan(
     uint32_t source, uint32_t token, const uint32_t* expert) {
     TokenPlan p;
     uint32_t candidates = 0U, fast = 0U, count = 0U;
+    uint32_t firstSlots = 0U;
     for (uint32_t k = 0U; k < 8U; ++k) {
         if (expert[k] >= 384U) continue;
         const uint32_t rank = expert[k] / 24U;
@@ -35,26 +53,17 @@ DEEPEP_PLANE8_INLINE TokenPlan BuildTokenPlan(
         if (SamePlane(source, rank)) continue;
         p.opposite_mask |= 1U << k;
         ++count;
-        candidates |= 1U << rank;
-        if (source / 4U != rank / 4U) fast |= 1U << rank;
+        const uint32_t index = PlaneIndex(rank), bit = 1U << index;
+        if ((candidates & bit) == 0U) firstSlots |= k << (index * 4U);
+        candidates |= bit;
+        if (source / 4U != rank / 4U) fast |= bit;
     }
     p.expected_mask = p.valid_mask;
     if (count < 2U) return p;
     if (fast != 0U) candidates = fast;
-    uint32_t ranks = 0U;
-    for (uint32_t rank = 0U; rank < 16U; ++rank) ranks += (candidates >> rank) & 1U;
-    uint32_t select = token % ranks;
-    for (uint32_t rank = 0U; rank < 16U; ++rank) {
-        if ((candidates & (1U << rank)) == 0U) continue;
-        if (select == 0U) { p.reducer_rank = rank; break; }
-        --select;
-    }
-    for (uint32_t k = 0U; k < 8U; ++k) {
-        if (expert[k] < 384U && expert[k] / 24U == p.reducer_rank) {
-            p.owner_k = k;
-            break;
-        }
-    }
+    const uint32_t index = SelectRank(candidates, token % CountRanks(candidates));
+    p.reducer_rank = ((index & 6U) << 1U) | (index & 1U) | ((source ^ kPlaneBit) & kPlaneBit);
+    p.owner_k = (firstSlots >> (index * 4U)) & 7U;
     p.expected_mask = (p.valid_mask & ~p.opposite_mask) | (1U << p.owner_k);
     return p;
 }
