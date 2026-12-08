@@ -3,7 +3,7 @@
 import math
 import statistics as st
 
-from .scenarios import WINDOWS, CONTROLS, modes_for_suite, layer_metrics, layer_scope
+from .scenarios import DIAGNOSTICS, WINDOWS, CONTROLS, LAYER_MODES, LAYER_METRICS, layer_scope
 from .reference import comparison
 
 
@@ -132,15 +132,14 @@ def summarize(reports, margin=0):
             if policy["requested"] != requested or policy["effective"] != expected or expected != limits:
                 raise ValueError("Compute stream limits differ from configuration or between ranks")
         common["compute_stream_limit"] = dict(requested=requested, effective=limits)
-    if first.get("case") in WINDOWS:
+    if first.get("case") in DIAGNOSTICS:
         case = first["case"]
         return dict(
             scope=f"real_NPU_EP{ep}_MoE_window_" + case,
             **common,
             window_summary={case: window_summary(reports, case, cfg, margin, reference)},
         )
-    suite = cfg.get("layer_suite", "AD")
-    modes = modes_for_suite(suite)
+    modes = LAYER_MODES
     expected = {(mode, rep) for mode in modes for rep in range(cfg["repeats"])}
     maps = []
     for r in reports:
@@ -153,7 +152,7 @@ def summarize(reports, margin=0):
     rows = {}
     for mode in modes:
         rows[mode] = {}
-        for metric in layer_metrics(suite):
+        for metric in LAYER_METRICS:
             means, values = [], []
             for rep in range(cfg["repeats"]):
                 samples = [max(ix[(mode, rep)]["samples"][i][metric] for ix in maps) for i in range(cfg["iterations"])]
@@ -164,25 +163,25 @@ def summarize(reports, margin=0):
     benefits = {
         mode: {
             metric: paired(rows["serial"][metric]["repeat_means"], rows[mode][metric]["repeat_means"], margin)
-            for metric in layer_metrics(suite)
+            for metric in LAYER_METRICS
         }
         for mode in modes
         if mode != "serial"
     }
     cases = set(first["windows"])
-    if not cases <= set(WINDOWS):
+    if not cases <= set(DIAGNOSTICS):
         raise ValueError("Unknown window report")
     for r in reports:
         if set(r["windows"]) != cases or set(r.get("window_cases", cases)) != cases:
             raise ValueError("Incomplete window reports")
     return dict(
-        scope=layer_scope(suite, ep),
+        scope=layer_scope(ep),
         **common,
         modes=rows,
         overlap_benefit=benefits,
         benefit_kind="measured_layer_or_window_time_reduction_not_temporal_overlap",
         window_summary={
-            case: window_summary(reports, case, cfg, margin, reference) for case in WINDOWS if case in cases
+            case: window_summary(reports, case, cfg, margin, reference) for case in DIAGNOSTICS if case in cases
         },
     )
 
@@ -190,9 +189,7 @@ def summarize(reports, margin=0):
 def regression(baseline, candidate, margin=0):
     if margin < 0 or not math.isfinite(margin):
         raise ValueError("Invalid regression margin")
-    required_scope = layer_scope(
-        baseline.get("config", {}).get("layer_suite", "AD"), baseline.get("config", {}).get("ep", 4)
-    )
+    required_scope = layer_scope(baseline.get("config", {}).get("ep", 4))
     if baseline.get("scope") != required_scope or candidate.get("scope") != required_scope:
         return dict(status="invalid", reason="Only real NPU layer reports may establish performance baselines")
     # Sample counts may grow; workload, API/backend, hardware and framework must match.
@@ -219,10 +216,12 @@ def regression(baseline, candidate, margin=0):
         return dict(status="invalid", reason="Compute stream limits changed")
     if not baseline.get("precision_passed") or not candidate.get("precision_passed"):
         return dict(status="invalid", reason="Correctness did not pass")
+    if any(set(report.get("modes", {})) != set(LAYER_MODES) for report in (baseline, candidate)):
+        return dict(status="invalid", reason="Incompatible layer schedules")
     result = {}
-    for mode in modes_for_suite(baseline["config"].get("layer_suite", "AD")):
+    for mode in LAYER_MODES:
         result[mode] = {}
-        for metric in layer_metrics(baseline["config"].get("layer_suite", "AD")):
+        for metric in LAYER_METRICS:
             a = baseline["modes"][mode][metric]["repeat_means"]
             b = candidate["modes"][mode][metric]["repeat_means"]
             stats(a)

@@ -1,17 +1,20 @@
 """V1 public Global Clos / V2 public Elastic, with one canonical expert-row view."""
 
 from dataclasses import dataclass
+
 import torch
 
 
 @dataclass
 class Context:
     handle: object
-    counts: object = None
-    rows: object = None
-    slots: object = None
-    gates: object = None
+    expert_counts: object = None
+    token_rows: object = None
+    topk_slots: object = None
+    expert_gates: object = None
     received_rows: int = 0
+    recv_topk_idx: object = None
+    recv_topk_weights: object = None
 
 
 class LocalReference:
@@ -32,10 +35,10 @@ class LocalReference:
         pass
 
     def unpack(self, rx, ctx):
-        return rx, ctx.gates, ctx.counts
+        return rx, ctx.expert_gates, ctx.expert_counts
 
     def cached(self, dy, ctx):
-        return dy[ctx.rows], None
+        return dy[ctx.token_rows], None
 
     def pack_gradient(self, dy, ctx):
         return dy
@@ -45,7 +48,7 @@ class LocalReference:
 
     def combine(self, x, ctx):
         out = torch.zeros((ctx.received_rows, x.shape[-1]), device=x.device, dtype=x.dtype)
-        out.index_add_(0, ctx.rows, x)
+        out.index_add_(0, ctx.token_rows, x)
         return out, None
 
     def destroy(self):
@@ -53,26 +56,24 @@ class LocalReference:
 
 
 class DeepEP:
-    def __init__(self, c, group):
-        from deep_ep import Buffer, ElasticBuffer
-
+    def __init__(self, c, group, backend):
         self.c = c
         self.v1 = c.api == "v1_global_clos"
         self.buffer = None
         self.core_counts = None
         if self.v1:
             # Same public factory and workspace queries as PR 217; no transport override.
-            dc, cc = Buffer.get_dispatch_config(c.ep), Buffer.get_combine_config(c.ep)
+            dc, cc = backend.Buffer.get_dispatch_config(c.ep), backend.Buffer.get_combine_config(c.ep)
             hidden_bytes = c.hidden * 2
             nvl = max(x.get_nvl_buffer_size_hint(hidden_bytes, c.ep) for x in (dc, cc))
             rdma = max(x.get_rdma_buffer_size_hint(hidden_bytes, c.ep) for x in (dc, cc))
-            self.buffer = Buffer(group, nvl, rdma, machine_type="global_clos", explicitly_destroy=True)
+            self.buffer = backend.Buffer(group, nvl, rdma, machine_type="global_clos", explicitly_destroy=True)
             cls = type(self.buffer)
             cls.set_num_sms(c.num_sms)
             self.dc, self.cc = cls.get_dispatch_config(c.ep), cls.get_combine_config(c.ep)
         else:
             # Force HT even for small smoke inputs: LL has different training semantics.
-            self.buffer = ElasticBuffer(
+            self.buffer = backend.ElasticBuffer(
                 group=group,
                 num_max_tokens_per_rank=max(c.tokens, 257),
                 hidden=c.hidden,
@@ -105,7 +106,7 @@ class DeepEP:
                 async_finish=True,
                 allocate_on_comm_stream=True,
             )
-            return rx, Context(handle, counts, ri, rw), done
+            return rx, Context(handle, recv_topk_idx=ri, recv_topk_weights=rw), done
         rx, ri, rw, handle, done = self.buffer.dispatch(
             x,
             topk_idx=routes,
@@ -124,11 +125,11 @@ class DeepEP:
             combine=self.c.combine_num_sms or effective_dispatch,
             reduce=self.c.reduce_num_sms or effective_dispatch,
         )
-        return rx, Context(handle, rows=ri, slots=rw, gates=rw), done
+        return rx, Context(handle, recv_topk_idx=ri, recv_topk_weights=rw), done
 
     def unpack(self, rx, ctx):
         if self.v1 or not self.c.do_expand:
-            ri, rw = ctx.rows, ctx.slots
+            ri, rw = ctx.recv_topk_idx, ctx.recv_topk_weights
             # Compact transport has one row per received token, possibly routed
             # to several local experts. Preserve every valid slot, including
             # duplicates, and group rows for the existing expert GMM pipeline.
@@ -137,16 +138,17 @@ class DeepEP:
                 ids = ri[rows, slots].long()
                 order = torch.argsort(ids, stable=True)
                 rows, slots, ids = rows[order], slots[order], ids[order]
-                ctx.rows, ctx.slots = rows, slots
-                ctx.gates = rw[rows, slots]
+                ctx.token_rows, ctx.topk_slots = rows, slots
+                ctx.expert_gates = rw[rows, slots]
                 ctx.received_rows = rx.shape[0]
-                ctx.counts = torch.bincount(ids, minlength=self.c.experts // self.c.ep)
-                return rx[rows], ctx.gates, ctx.counts
+                ctx.expert_counts = torch.bincount(ids, minlength=self.c.experts // self.c.ep)
+                return rx[rows], ctx.expert_gates, ctx.expert_counts
+        ctx.expert_gates = ctx.recv_topk_weights
         counts = ctx.handle.num_recv_tokens_per_expert_list
-        ctx.counts = torch.tensor(counts, dtype=torch.int64, device=rx.device)
+        ctx.expert_counts = torch.tensor(counts, dtype=torch.int64, device=rx.device)
         if sum(counts) != rx.shape[0]:
             raise RuntimeError("Unexpected expanded expert layout")
-        return rx, ctx.gates, ctx.counts
+        return rx, ctx.expert_gates, ctx.expert_counts
 
     def cached(self, dy, ctx):
         ready = self.buffer.capture()
@@ -174,7 +176,7 @@ class DeepEP:
     def pack_gradient(self, dy, ctx):
         if self.v1 or not self.c.do_expand:
             with torch.profiler.record_function("moe/layout/gather_compact_gradient"):
-                return dy[ctx.rows]
+                return dy[ctx.token_rows]
         return dy
 
     def prepare_combine(self, x, ctx):
@@ -182,7 +184,7 @@ class DeepEP:
             return x.contiguous()
         with torch.profiler.record_function("moe/layout/aggregate_compact_outputs"):
             out = torch.zeros((ctx.received_rows, x.shape[-1]), device=x.device, dtype=torch.float32)
-            out.index_put_((ctx.rows,), x.float(), accumulate=True)
+            out.index_put_((ctx.token_rows,), x.float(), accumulate=True)
             return out.to(x.dtype)
 
     def combine(self, x, ctx):

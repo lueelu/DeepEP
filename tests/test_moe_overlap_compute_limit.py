@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from benchmarks.moe_overlap.config import Config
-from benchmarks.moe_overlap.runner import compute_stream_limit
+from benchmarks.moe_overlap.environment import compute_stream_limit
 
 
 @pytest.mark.parametrize("value", [-1, True, 1.5, "56"])

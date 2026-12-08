@@ -1,5 +1,7 @@
 """BF16 arithmetic boundaries and dtype-specific correctness reporting."""
 
+import importlib.util
+
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -8,9 +10,15 @@ import pytest
 from benchmarks.moe_overlap.config import Config
 
 
+if importlib.util.find_spec("torch"):
+    from benchmarks.moe_overlap.model import weight_expert_rows
+    from benchmarks.moe_overlap.model import activation, activation_backward
+    from benchmarks.moe_overlap.model import initialize
+    from benchmarks.moe_overlap.oracle import sampled_reference, reference_errors
+
+
 def test_expert_gates_keep_fp32_precision_until_the_output_cast():
     torch = pytest.importorskip("torch")
-    from benchmarks.moe_overlap.model import weight_expert_rows
 
     generator = torch.Generator().manual_seed(13)
     rows = torch.randn((19, 37), generator=generator).bfloat16()
@@ -22,7 +30,6 @@ def test_expert_gates_keep_fp32_precision_until_the_output_cast():
 
 def test_bf16_activation_backward_matches_autograd():
     torch = pytest.importorskip("torch")
-    from benchmarks.moe_overlap.model import activation, activation_backward
 
     generator = torch.Generator().manual_seed(37)
     for clamp in (0, 1.0):
@@ -37,8 +44,6 @@ def test_bf16_activation_backward_matches_autograd():
 @pytest.mark.parametrize("weight_std", [0.006, 0.02])
 def test_sampled_oracle_reconstructs_weights_and_honors_dtype(weight_std):
     torch = pytest.importorskip("torch")
-    from benchmarks.moe_overlap.model import initialize
-    from benchmarks.moe_overlap.oracle import sampled_reference, reference_errors
 
     c = Config(
         tokens=3,

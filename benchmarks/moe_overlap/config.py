@@ -1,9 +1,9 @@
 """Standard-library configuration and plan generation."""
 
 from dataclasses import asdict, dataclass
-from .scenarios import WINDOWS, modes_for_suite, layer_metrics
+import math
+from .scenarios import DIAGNOSTICS, WINDOWS, LAYER_MODES, LAYER_METRICS
 
-MODES = {"serial": (False, False), "d_only": (False, True), "a_only": (True, False), "ad": (True, True)}
 REFERENCE_DEEPEP_REVISION = "83252a54d2363734a706a7dd8368bebc3094af5a"
 
 
@@ -27,7 +27,6 @@ class Config:
     clamp: float = 0.0
     precision_rtol: float = 0.02
     precision_atol: float = 0.002
-    layer_suite: str = "AD"
     attention_tokens: int = 32
     attention_heads: int = 4
     attention_head_dim: int = 16
@@ -41,8 +40,6 @@ class Config:
     compute_vector_cores: int | None = None
 
     def validate(self):
-        import math
-
         for k in (
             "tokens",
             "hidden",
@@ -86,7 +83,6 @@ class Config:
                 raise ValueError(k)
         if self.api not in ("v1_global_clos", "v2_elastic"):
             raise ValueError("Unsupported communication API")
-        modes_for_suite(self.layer_suite)
         if self.wgrad_backend not in ("gmm_add", "pointer"):
             raise ValueError("Unsupported wgrad")
         if type(self.num_sms) is not int or self.num_sms < 0 or self.num_sms % 2:
@@ -115,13 +111,12 @@ def plan(c):
         scope="real single MoE layer, fixed routes/gates; not full training",
         configuration=c.dictionary(),
         reference_deepep_revision=REFERENCE_DEEPEP_REVISION,
-        cases=[*WINDOWS, "layer", "all"],
+        cases=[*DIAGNOSTICS, "layer", "all"],
         windows=WINDOWS,
         modes={
-            k: dict(overlap_a=a, overlap_c=cached, overlap_d=d)
-            for k, (a, cached, d) in modes_for_suite(c.layer_suite).items()
+            k: dict(overlap_a=parallel, overlap_c=parallel, overlap_d=parallel) for k, parallel in LAYER_MODES.items()
         },
-        metrics=list(layer_metrics(c.layer_suite)),
+        metrics=list(LAYER_METRICS),
         correctness=["Y", "dX", "expert_dW1", "expert_dW2", "shared_dW1", "shared_dW2"],
         gates="frozen; no router parameter gradient coverage",
         interfaces="V1/V2 separate runs and separate baselines",
