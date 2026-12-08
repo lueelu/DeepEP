@@ -8,7 +8,7 @@ import re
 
 from .cli import DEFAULT_WORKSPACE, output_path, load_json
 from .reference import load_reference, comparison
-from .scenarios import WINDOWS
+from .scenarios import WINDOWS, window_name
 from .trace_io import iter_trace
 
 
@@ -98,9 +98,9 @@ def analyze(events, *, category, pid, start, end, comm, compute):
 
 def aggregate(reports):
     """Sum per-window durations; never intersect clocks from different ranks."""
-    if not reports or len({row.get("case") for row in reports}) != 1:
+    if not reports or len({window_name(row.get("case")) for row in reports}) != 1:
         raise ValueError("Aggregate reports must have one common case")
-    case = reports[0].get("case")
+    case = window_name(reports[0].get("case"))
     if case not in WINDOWS:
         raise ValueError("Unknown aggregate case")
     identities = set()
@@ -154,7 +154,7 @@ def main(argv=None):
     mode.add_argument(
         "--aggregate", nargs="+", type=Path, help="Weight separate call/rank reports by communication time"
     )
-    parser.add_argument("--case", choices=WINDOWS)
+    parser.add_argument("--case", type=window_name, choices=WINDOWS)
     parser.add_argument("--rank", type=int, help="Global rank label, required for later aggregation")
     parser.add_argument("--device-pid", help="Reviewed device process for ONE rank, not a host process")
     parser.add_argument("--category", help="Exact device category; empty string is valid")

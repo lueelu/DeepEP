@@ -79,7 +79,7 @@ def test_cached_dispatch_wait_moves_across_only_independent_work(layer):
         )
 
 
-@pytest.mark.parametrize("case", ["R"])
+@pytest.mark.parametrize("case", ["recompute_dispatch"])
 def test_replay_serial_parallel_and_isolated_outputs(layer, case):
     with torch.no_grad():
         layer.step()
@@ -93,8 +93,7 @@ def test_replay_serial_parallel_and_isolated_outputs(layer, case):
         assert results["comm_only"]["compute_output"] is None
         assert results["compute_only"]["communication_output"] is None
         torch.testing.assert_close(results["serial"]["compute_output"], results["compute_only"]["compute_output"])
-        if case in ("A", "R"):
-            torch.testing.assert_close(results["serial"]["communication_output"], layer.data["x"])
+        torch.testing.assert_close(results["serial"]["communication_output"], layer.data["x"])
 
 
 def test_forward_combine_cannot_read_result_before_wait(layer):
@@ -128,13 +127,13 @@ def test_forward_combine_cannot_read_result_before_wait(layer):
 
 
 def test_attention_proxy_matches_independent_sdpa(layer):
-    layer.prepare_windows(["R"])
+    layer.prepare_windows(["recompute_dispatch"])
     x, wqkv, wo, heads = layer.attention_fixture
     q, k, v = (x @ wqkv).chunk(3, -1)
     q, k, v = [part.reshape(x.shape[0], heads, -1).transpose(0, 1) for part in (q, k, v)]
     expected = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
     expected = expected.transpose(0, 1).reshape(x.shape[0], -1) @ wo
-    out = layer.window("R", "compute_only", timed=False)["compute_output"]
+    out = layer.window("recompute_dispatch", "compute_only", timed=False)["compute_output"]
     torch.testing.assert_close(out, expected, rtol=1e-6, atol=1e-9)
 
 
@@ -165,7 +164,8 @@ def reports(ep=4):
             for rep in range(3)
         ]
         windows = {
-            case: {control: [[float(100 + rank)] * 2 for _ in range(3)] for control in CONTROLS} for case in ["R"]
+            case: {control: [[float(100 + rank)] * 2 for _ in range(3)] for control in CONTROLS}
+            for case in ["recompute_dispatch"]
         }
         result.append(
             dict(
@@ -176,7 +176,7 @@ def reports(ep=4):
                 destroyed=True,
                 trials=trials,
                 windows=windows,
-                window_cases=["R"],
+                window_cases=["recompute_dispatch"],
                 case="all",
                 environment=dict(torch="test", torch_npu="test", benchmark_sha256="test"),
             )
@@ -185,14 +185,14 @@ def reports(ep=4):
 
 
 @pytest.mark.parametrize("ep", [4, 16])
-def test_acd_rank_aggregation_and_regression(ep):
+def test_layer_rank_aggregation_and_regression(ep):
     data = reports(ep)
     out = summarize(data)
     assert out["scope"] == layer_scope(ep)
     assert len(out["modes"]) == 2
-    assert out["modes"]["serial"]["c_window_us"]["repeat_means"] == [99 + ep, 100 + ep, 101 + ep]
-    assert set(out["window_summary"]) == {"R"}
-    assert out["window_summary"]["R"]["temporal_overlap"] == dict(
+    assert out["modes"]["serial"]["backward_cached_dispatch_window_us"]["repeat_means"] == [99 + ep, 100 + ep, 101 + ep]
+    assert set(out["window_summary"]) == {"recompute_dispatch"}
+    assert out["window_summary"]["recompute_dispatch"]["temporal_overlap"] == dict(
         status="requires_device_trace", derived_from_timings=False
     )
     assert regression(out, out)["status"] == "compared"
@@ -206,6 +206,34 @@ def test_reference_workload_mismatch_preserves_measured_benefit():
     for report in data:
         report["reported_overlap_reference"] = reference
     out = summarize(data)
-    assert out["window_summary"]["R"]["reported_reference"]["status"] == "workload_mismatch"
-    assert out["window_summary"]["R"]["overlap_benefit"]["benefit_percent"] == 0
-    assert out["window_summary"]["R"]["reported_reference"]["reported_overlap_percent"] == reference["cases"]["R"]
+    assert out["window_summary"]["recompute_dispatch"]["reported_reference"]["status"] == "workload_mismatch"
+    assert out["window_summary"]["recompute_dispatch"]["overlap_benefit"]["benefit_percent"] == 0
+    assert (
+        out["window_summary"]["recompute_dispatch"]["reported_reference"]["reported_overlap_percent"]
+        == reference["cases"]["recompute_dispatch"]
+    )
+
+
+def test_previous_rank_and_summary_fields_remain_readable():
+    ranks = reports()
+    current = summarize(ranks)
+    old_names = {
+        "forward_dispatch_window_us": "a_window_us",
+        "backward_cached_dispatch_window_us": "c_window_us",
+        "backward_combine_window_us": "d_window_us",
+    }
+    for rank in ranks:
+        rank["windows"]["R"] = rank["windows"].pop("recompute_dispatch")
+        rank["window_cases"] = ["R"]
+        for trial in rank["trials"]:
+            for sample in trial["samples"]:
+                for name, previous in old_names.items():
+                    sample[previous] = sample.pop(name)
+    assert summarize(ranks) == current
+
+    previous_summary = copy.deepcopy(current)
+    previous_summary["scope"] += "_A_C_D"
+    for row in previous_summary["modes"].values():
+        for name, previous in old_names.items():
+            row[previous] = row.pop(name)
+    assert regression(previous_summary, current) == regression(current, current)

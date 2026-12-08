@@ -23,7 +23,7 @@ def test_plan_without_site_packages():
         check=True,
     )
     plan = json.loads(result.stdout)
-    assert plan["selected_case"] == "R"
+    assert plan["selected_case"] == "recompute_dispatch"
     assert plan["configuration"]["weight_init_std"] == 0.006
     assert set(plan["modes"]) == {"serial", "parallel"}
     assert "not full training" in plan["scope"]
@@ -89,7 +89,16 @@ def test_removed_standalone_windows(case):
 def test_presets_enable_all_three_parallel_windows(preset):
     result = plan(load_config(CONFIG_DIR / f"{preset}.json"))
     assert result["modes"] == {
-        "serial": dict(overlap_a=False, overlap_c=False, overlap_d=False),
-        "parallel": dict(overlap_a=True, overlap_c=True, overlap_d=True),
+        "serial": dict(
+            overlap_forward_dispatch=False, overlap_backward_cached_dispatch=False, overlap_backward_combine=False
+        ),
+        "parallel": dict(
+            overlap_forward_dispatch=True, overlap_backward_cached_dispatch=True, overlap_backward_combine=True
+        ),
     }
-    assert set(result["metrics"]) == {"a_window_us", "c_window_us", "d_window_us", "total_us"}
+    assert set(result["metrics"]) == {
+        "forward_dispatch_window_us",
+        "backward_cached_dispatch_window_us",
+        "backward_combine_window_us",
+        "total_us",
+    }

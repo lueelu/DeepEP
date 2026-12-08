@@ -98,7 +98,7 @@ def test_weighted_rank_aggregation_does_not_average_percentages():
     first = measured([event("comm", 0, 80), event("compute", 40, 40)])
     second = measured([event("comm", 0, 10), event("compute", 0, 10)])
     first.update(case="A", rank=0)
-    second.update(case="A", rank=8)
+    second.update(case="forward_dispatch", rank=8)
     result = aggregate([first, second])
     assert result["communication_coverage_percent"] == pytest.approx(100 * 50 / 90)
     assert result["communication_coverage_percent"] != 75
@@ -142,6 +142,7 @@ def test_trace_cli_writes_temporal_report_with_rank(tmp_path):
     result = json.loads((tmp_path / "analysis/temporal_overlap.json").read_text())
     assert result["communication_coverage_percent"] == 20
     assert result["rank"] == 0
+    assert result["case"] == "forward_dispatch"
     assert result["performance_benefit"] is None
 
 

@@ -114,7 +114,12 @@ def plan(c):
         cases=[*DIAGNOSTICS, "layer", "all"],
         windows=WINDOWS,
         modes={
-            k: dict(overlap_a=parallel, overlap_c=parallel, overlap_d=parallel) for k, parallel in LAYER_MODES.items()
+            k: dict(
+                overlap_forward_dispatch=parallel,
+                overlap_backward_cached_dispatch=parallel,
+                overlap_backward_combine=parallel,
+            )
+            for k, parallel in LAYER_MODES.items()
         },
         metrics=list(LAYER_METRICS),
         correctness=["Y", "dX", "expert_dW1", "expert_dW2", "shared_dW1", "shared_dW2"],

@@ -60,15 +60,15 @@ class Layer:
                 clock.mark(name)
 
         mark("start")
-        mark("a_start")
-        with torch.profiler.record_function("moe/A/dispatch_shared"):
+        mark("forward_dispatch_start")
+        with torch.profiler.record_function("moe/forward_dispatch/shared_expert_forward"):
             rx, ctx, done = adapter.dispatch(p["x"], p["routes"], p["gates"])
             if not parallel:
                 adapter.wait(done)
             ys, sctx = shared_forward(p["x"], p["sw1"], p["sw2"], c.clamp)
             if parallel:
                 adapter.wait(done)
-        mark("a_end")
+        mark("forward_dispatch_end")
         x, gates, counts = adapter.unpack(rx, ctx)
         with torch.profiler.record_function("moe/experts_forward"):
             z, ectx = expert_forward(self.math, x, p["w1"], p["w2"], counts, c.clamp)
@@ -77,8 +77,8 @@ class Layer:
         routed, done = adapter.combine(payload, ctx)
         adapter.wait(done)
         y = routed + ys
-        mark("c_start")
-        with torch.profiler.record_function("moe/C/backward_cached_dispatch"):
+        mark("backward_cached_dispatch_start")
+        with torch.profiler.record_function("moe/backward_cached_dispatch/shared_backward_optional_expert_recompute"):
             dy, done = adapter.cached(p["dy"], ctx)
             if not parallel:
                 adapter.wait(done)
@@ -87,22 +87,22 @@ class Layer:
                 _, ectx = expert_forward(self.math, x, p["w1"], p["w2"], counts, c.clamp)
             if parallel:
                 adapter.wait(done)
-        mark("c_end")
+        mark("backward_cached_dispatch_end")
         with torch.profiler.record_function("moe/pack_cached_gradient"):
             dy = adapter.pack_gradient(dy, ctx)
         with torch.profiler.record_function("moe/experts_dgrad"):
             dxpacked, wctx = expert_dgrad(self.math, dy, gates, p["w1t"], p["w2t"], counts, ectx)
             payload = adapter.prepare_combine(dxpacked, ctx)
         # Capture only after aggregate/casts have produced the final communication input.
-        mark("d_start")
-        with torch.profiler.record_function("moe/D/combine_wgrad"):
+        mark("backward_combine_start")
+        with torch.profiler.record_function("moe/backward_combine/expert_wgrad"):
             dx, done = adapter.combine(payload, ctx)
             if not parallel:
                 adapter.wait(done)
             expert_wgrad(self.math, wctx, counts, self.g1, self.g2)
             if parallel:
                 adapter.wait(done)
-        mark("d_end")
+        mark("backward_combine_end")
         dx = dx + dxshared
         mark("end")
         if check_wgrad is not None:
@@ -112,9 +112,13 @@ class Layer:
             clock.results(
                 [
                     ("total_us", "start", "end"),
-                    ("a_window_us", "a_start", "a_end"),
-                    ("c_window_us", "c_start", "c_end"),
-                    ("d_window_us", "d_start", "d_end"),
+                    ("forward_dispatch_window_us", "forward_dispatch_start", "forward_dispatch_end"),
+                    (
+                        "backward_cached_dispatch_window_us",
+                        "backward_cached_dispatch_start",
+                        "backward_cached_dispatch_end",
+                    ),
+                    ("backward_combine_window_us", "backward_combine_start", "backward_combine_end"),
                 ]
             )
             if clock
@@ -124,7 +128,7 @@ class Layer:
 
     def prepare_windows(self, cases):
         """Allocate attention proxy weights outside timed windows, only when needed."""
-        if "R" not in cases or self.attention_fixture is not None:
+        if "recompute_dispatch" not in cases or self.attention_fixture is not None:
             return
         c = self.c
         x = self.data["x"][: min(c.tokens, c.attention_tokens)]
@@ -141,7 +145,7 @@ class Layer:
         if case not in DIAGNOSTICS or control not in CONTROLS:
             raise ValueError("Unknown window/control")
         if self.attention_fixture is None:
-            raise RuntimeError("Prepare R attention fixture before timing")
+            raise RuntimeError("Prepare recompute dispatch attention fixture before timing")
         p = self.data
         adapter = self.adapter
         clock = Clock() if timed else None
