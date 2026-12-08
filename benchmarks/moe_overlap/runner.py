@@ -206,7 +206,7 @@ def run(c, out, margin=0, windows=True, baseline=None, case="layer", reference=N
                         raise RuntimeError("Nonfinite " + key)
             del precision_reference
             layer.prepare_windows(window_cases)
-            if "R" in window_cases:
+            if "recompute_dispatch" in window_cases:
                 report["attention_proxy"] = dict(
                     tokens=min(c.tokens, c.attention_tokens),
                     heads=c.attention_heads,

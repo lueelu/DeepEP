@@ -40,23 +40,25 @@ python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=16 \
 
 ## Windows and layer schedules
 
-| Case | Communication | Work on the compute stream |
+| Previous label | Window name | Work on the compute stream |
 | --- | --- | --- |
-| A | Forward dispatch | Shared expert forward |
-| B | Forward combine | Output addition that depends on combine completion |
-| R | Recompute dispatch | A small causal attention recomputation on saved inputs |
-| C | Backward cached dispatch | Shared expert backward and, when enabled, routed expert forward recomputation |
-| D | Backward combine | Deferred weight gradients for both routed expert projections |
+| A | `forward_dispatch` | Shared expert forward |
+| B | `forward_combine` | Output addition that depends on combine completion |
+| R | `recompute_dispatch` | A small causal attention recomputation on saved inputs |
+| C | `backward_cached_dispatch` | Shared expert backward and, when enabled, routed expert forward recomputation |
+| D | `backward_combine` | Deferred weight gradients for both routed expert projections |
 
-The default `--case layer` compares two schedules. In `serial`, each communication completes before its paired computation starts. In `parallel`, both EP4 and EP16 enable A, C and D together: each communication overlaps the computation in its own table row, at successive points in one forward/backward pass. Both schedules wait for forward combine before adding the shared output (B). Per-window timings remain available in the layer report.
+The default `--case layer` compares two schedules. In `serial`, each communication completes before its paired computation starts. In `parallel`, both EP4 and EP16 enable `forward_dispatch`, `backward_cached_dispatch` and `backward_combine` together: each communication overlaps the computation in its own table row, at successive points in one forward/backward pass. Both schedules wait for forward combine before adding the shared output. Per-window timings remain available in the layer report.
 
-Use `--case R` for the optional attention replay diagnostic, or `--case all` for the layer and R. R measures communication only, computation only, serial and overlapping execution.
+Use `--case recompute_dispatch` (legacy alias `--case R`) for the optional attention replay diagnostic, or `--case all` for the layer and the diagnostic. The diagnostic measures communication only, computation only, serial and overlapping execution.
+
+Older reports called the three window timings `a_window_us`, `c_window_us` and `d_window_us`. The new fields use the corresponding window name in the table plus `_window_us`. Each measures the entire communication and compute window. New Trace labels use `moe/<window name>/<paired computation>`. The comparison command still checks the benchmark source fingerprint when reading older summaries.
 
 ## Reading results
 
 The default output directory is `benchmark-runs/moe-overlap/<out>/`. Each rank writes `rank<N>/report.json` with its configuration, correctness checks, environment and timings. Rank zero writes `summary.json` after all rank reports pass correctness and resource-release checks.
 
-- For layer latency, use `modes.serial.total_us.mean` and the corresponding `modes.parallel.total_us.mean`. Both EP sizes also report `a_window_us`, `c_window_us` and `d_window_us` for each schedule. Times are in microseconds. Each sample uses the slowest rank.
+- For layer latency, use `modes.serial.total_us.mean` and the corresponding `modes.parallel.total_us.mean`. Both EP sizes also report `forward_dispatch_window_us`, `backward_cached_dispatch_window_us` and `backward_combine_window_us` for each schedule. Times are in microseconds. Each sample uses the slowest rank.
 - For the effect of changing the schedule, read `overlap_benefit.parallel.total_us`. A positive `benefit_percent` means a shorter runtime. The 95% interval uses paired round means. Isolated window results are under `window_summary`. Measuring overlap as a fraction of device execution time requires a device trace.
 - For a DeepEP revision comparison, run the same workload and schedule with both builds. Keep the benchmark source and runtime environment fixed. The comparator reads two layer summaries and writes a same-mode comparison to `regression.json`.
 

@@ -52,7 +52,12 @@ class PerformanceTests(unittest.TestCase):
                     samples = [
                         {
                             m: (100 + rank + rep) * scale
-                            for m in ["total_us", "a_window_us", "c_window_us", "d_window_us"]
+                            for m in [
+                                "total_us",
+                                "forward_dispatch_window_us",
+                                "backward_cached_dispatch_window_us",
+                                "backward_combine_window_us",
+                            ]
                         }
                         for _ in range(2)
                     ]
@@ -127,15 +132,15 @@ class PerformanceTests(unittest.TestCase):
                     control: [[100 + r["rank"] - (10 if control == "overlap" else 0)] * 2 for _ in range(3)]
                     for control in ["comm_only", "compute_only", "serial", "overlap"]
                 }
-                for case in ["R"]
+                for case in ["recompute_dispatch"]
             }
         s = summarize(reports)
-        self.assertEqual(s["window_summary"]["R"]["controls"]["serial"]["mean"], 103)
-        self.assertEqual(s["window_summary"]["R"]["overlap_benefit"]["conclusion"], "speedup")
+        self.assertEqual(s["window_summary"]["recompute_dispatch"]["controls"]["serial"]["mean"], 103)
+        self.assertEqual(s["window_summary"]["recompute_dispatch"]["overlap_benefit"]["conclusion"], "speedup")
         for r in reports:
-            r["case"] = "R"
+            r["case"] = "recompute_dispatch"
         partial = summarize(reports)
-        self.assertEqual(partial["scope"], "real_NPU_EP4_MoE_window_R")
+        self.assertEqual(partial["scope"], "real_NPU_EP4_MoE_window_recompute_dispatch")
         self.assertEqual(regression(partial, partial)["status"], "invalid")
         reports[2]["precision_passed"] = False
         with self.assertRaises(ValueError):

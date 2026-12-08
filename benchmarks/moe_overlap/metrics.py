@@ -3,7 +3,7 @@
 import math
 import statistics as st
 
-from .scenarios import DIAGNOSTICS, WINDOWS, CONTROLS, LAYER_MODES, LAYER_METRICS, layer_scope
+from .scenarios import DIAGNOSTICS, WINDOWS, CONTROLS, LAYER_MODES, LAYER_METRICS, layer_scope, window_name
 from .reference import comparison
 
 
@@ -93,9 +93,29 @@ def window_summary(reports, case, cfg, margin, reference):
     )
 
 
+def _normalize_rank_windows(report):
+    windows = report["windows"]
+    if "R" not in windows:
+        return report
+    if "recompute_dispatch" in windows:
+        raise ValueError("Duplicate recompute_dispatch window report")
+    normalized = dict(report, windows={window_name(key): value for key, value in windows.items()})
+    if "case" in report:
+        normalized["case"] = window_name(report["case"])
+    if "window_cases" in report:
+        normalized["window_cases"] = [window_name(key) for key in report["window_cases"]]
+    reference = report.get("reported_overlap_reference")
+    if reference:
+        normalized["reported_overlap_reference"] = dict(
+            reference, cases={window_name(key): value for key, value in reference["cases"].items()}
+        )
+    return normalized
+
+
 def summarize(reports, margin=0):
     if not reports:
         raise ValueError("Rank reports are required")
+    reports = [_normalize_rank_windows(report) for report in reports]
     first = reports[0]
     cfg = first["config"]
     ep = cfg["ep"]
@@ -155,7 +175,10 @@ def summarize(reports, margin=0):
         for metric in LAYER_METRICS:
             means, values = [], []
             for rep in range(cfg["repeats"]):
-                samples = [max(ix[(mode, rep)]["samples"][i][metric] for ix in maps) for i in range(cfg["iterations"])]
+                samples = [
+                    max(metric_value(ix[(mode, rep)]["samples"][i], metric) for ix in maps)
+                    for i in range(cfg["iterations"])
+                ]
                 stats(samples)
                 means.append(st.mean(samples))
                 values.extend(samples)
@@ -186,11 +209,23 @@ def summarize(reports, margin=0):
     )
 
 
+LEGACY_METRICS = {
+    "forward_dispatch_window_us": "a_window_us",
+    "backward_cached_dispatch_window_us": "c_window_us",
+    "backward_combine_window_us": "d_window_us",
+}
+
+
+def metric_value(row, metric):
+    return row[metric] if metric in row else row[LEGACY_METRICS[metric]]
+
+
 def regression(baseline, candidate, margin=0):
     if margin < 0 or not math.isfinite(margin):
         raise ValueError("Invalid regression margin")
     required_scope = layer_scope(baseline.get("config", {}).get("ep", 4))
-    if baseline.get("scope") != required_scope or candidate.get("scope") != required_scope:
+    accepted_scopes = (required_scope, required_scope + "_A_C_D")
+    if any(report.get("scope") not in accepted_scopes for report in (baseline, candidate)):
         return dict(status="invalid", reason="Only real NPU layer reports may establish performance baselines")
     # Sample counts may grow; workload, API/backend, hardware and framework must match.
     ignored = {"iterations", "repeats", "warmup", "profile_iterations"}
@@ -222,8 +257,8 @@ def regression(baseline, candidate, margin=0):
     for mode in LAYER_MODES:
         result[mode] = {}
         for metric in LAYER_METRICS:
-            a = baseline["modes"][mode][metric]["repeat_means"]
-            b = candidate["modes"][mode][metric]["repeat_means"]
+            a = metric_value(baseline["modes"][mode], metric)["repeat_means"]
+            b = metric_value(candidate["modes"][mode], metric)["repeat_means"]
             stats(a)
             stats(b)
             if min(len(a), len(b)) < 2:

@@ -12,7 +12,7 @@ from importlib import import_module
 from .config import Config, plan
 
 from .json_io import load_json
-from .scenarios import DIAGNOSTICS
+from .scenarios import DIAGNOSTICS, window_name
 from .reference import load_reference
 from .metrics import regression
 from .environment import probe
@@ -72,7 +72,7 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, help="New result directory, relative to --workspace or absolute within it")
     parser.add_argument("--margin-percent", type=float, default=0)
     parser.add_argument("--skip-windows", action="store_true")
-    parser.add_argument("--case", choices=[*DIAGNOSTICS, "layer", "all"], default="layer")
+    parser.add_argument("--case", type=window_name, choices=[*DIAGNOSTICS, "layer", "all"], default="layer")
     parser.add_argument(
         "--reference-overlap", type=Path, help="Reported observations; never used to tune work or timings"
     )

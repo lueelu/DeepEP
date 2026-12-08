@@ -98,7 +98,7 @@ def shared_backward(dy, w1, w2, ctx):
 
 
 def attention_replay(x, qkv_weight, out_weight, heads):
-    """Eager causal attention on saved input, used only by isolated R replay."""
+    """Eager causal attention on saved input, used only by isolated recompute dispatch replay."""
     tokens = x.shape[0]
     q, k, v = (x @ qkv_weight).chunk(3, dim=-1)
     head_dim = q.shape[-1] // heads
