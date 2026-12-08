@@ -49,11 +49,12 @@ namespace deep_ep {
 // The dedup resource layout is fixed for the lifetime of the binary. The
 // execution path is chosen at runtime from the per-rank capacity instead.
 constexpr uint32_t kEpServerDedupDedupThreshold = 32U;
-// Only the per-rank capacity and communicator size select the execution path;
-// the actual launch B no longer participates.
-constexpr __aicore__ __forceinline__ bool EpServerDedupEnabled(uint32_t numMaxTokensPerRank, uint32_t world = 16U)
+// RoCE EP16 always uses four-rank return groups. Other paths retain their
+// capacity policy; the actual launch B does not select the strategy.
+constexpr __aicore__ __forceinline__ bool EpServerDedupEnabled(uint32_t numMaxTokensPerRank, uint32_t world = 16U,
+                                                                   bool rdma = false)
 {
-    return world > 16U || numMaxTokensPerRank > kEpServerDedupDedupThreshold;
+    return (rdma && world == 16U) || world > 16U || numMaxTokensPerRank > kEpServerDedupDedupThreshold;
 }
 }  // namespace deep_ep
 

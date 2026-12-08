@@ -15,7 +15,7 @@ using namespace AscendC;
 // 修改输入等待、输出槽复用或clear flags时，需同时审计上层DrainSharedOutputs/DrainM6收尾。
 // M5 inherits M4 output slots and their completion events. Metadata/compute/input
 // are handed off after MTE2/Vector completion, while M4 MTE3 may still run.
-template <bool Group4 = false>
+template <bool LocalHierarchy, bool Group4>
 class ServerDedupSourceAggregate {
 public:
     __aicore__ inline void Init(LocalTensor<uint8_t> scratch, GM_ADDR result, GM_ADDR masks, GM_ADDR weights,
@@ -69,7 +69,7 @@ public:
         while (remaining != 0U) {
             const uint32_t task = pending_.GetValue(scan);
             const uint32_t token = task & 0xffffU;
-            const bool ready = (Group4 && (task >> 16U) == 0U) || Probe(token, task >> 16U);
+            const bool ready = (LocalHierarchy && (task >> 16U) == 0U) || Probe(token, task >> 16U);
             if (!ready) {
                 if (++scan == remaining) scan = 0U;
                 continue;
@@ -148,7 +148,7 @@ private:
                 for (uint32_t slot = 0U; slot < 8U; ++slot)
                     if (partial & (1U << slot)) weights_.SetValue(p * 8U + slot, 1.0f);
             }
-            if (enableDedup_ && ((!Group4 && mask == 0U) || (k_ < 32U && (mask >> k_) != 0U))) {
+            if (enableDedup_ && ((!LocalHierarchy && mask == 0U) || (k_ < 32U && (mask >> k_) != 0U))) {
                 Trap();
                 return;
             }
@@ -228,7 +228,7 @@ private:
     template <class T>
     __aicore__ inline void Aggregate(uint32_t token, uint32_t mask, uint32_t completed)
     {
-        if constexpr (Group4) {
+        if constexpr (LocalHierarchy) {
             // An empty source token has no incoming packet and no multiplicands.
             if (mask == 0U) {
                 PipeBarrier<PIPE_V>();

@@ -14,6 +14,7 @@ __aicore__ inline void CombinePut(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinat
 {
     const auto* args = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
     util_set_ffts_config(args->fftsVal);
+    static_assert(!Group4 || (LocalHierarchy && TopK == 8U));
     static_assert(!LocalHierarchy || (Group == 4U && !RemoteFirst));
     uint32_t magic = 0U;
     if constexpr (!LocalHierarchy) {
@@ -25,8 +26,7 @@ __aicore__ inline void CombinePut(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinat
         AscendC::Trap();
         return;
     }
-    static_assert(!Group4 || (LocalHierarchy && TopK == 8U));
-    const bool dedup = Group4 || deep_ep::EpServerDedupEnabled(td->numMaxTokensPerRank, args->rankSize);
+    const bool dedup = deep_ep::EpServerDedupEnabled(td->numMaxTokensPerRank, args->rankSize, true);
     if constexpr (LocalHierarchy) {
         // The session maps every peer for MTE before creating the EP16 handle.
         if (!dedup || args->rankSize != UbxDispatch::kLlPhysicalRanksPerHost ||

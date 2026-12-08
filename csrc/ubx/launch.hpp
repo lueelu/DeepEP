@@ -12,7 +12,7 @@ inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uin
                                void* output, void* tiling, bool group4 = false)
 {
     const auto group = LlGroupForWorld(world);
-    const bool localHierarchy = group4 || UbxCombine::CombineSplitLocal(group, world, EpServerDedupEnabled(capacity, world));
+    const bool localHierarchy = UbxCombine::CombineSplitLocal(group, world, EpServerDedupEnabled(capacity, world, true));
     const auto source = std::format(R"(
 #include <ubx/kernels/combine_entry.h>
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_put_jit(

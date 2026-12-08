@@ -36,7 +36,8 @@ def input_tensor(rank, tokens, hidden, dtype, seed, iteration):
     x = (torch.randn(tokens, hidden, generator=generator) / 4).to(dtype)
     ids = torch.arange(tokens)
     x[:, 0], x[:, 1] = (rank // 16) / 16, (rank % 16) / 16
-    x[:, 2], x[:, 3] = (ids // 16) / 16, (ids % 16) / 16
+    high = ids // 16
+    x[:, 2], x[:, 3] = torch.where(high < 16, high, high - 32) / 16, (ids % 16) / 16
     return x
 
 
@@ -195,11 +196,14 @@ def main(argv=None):
                     print(f"BS={bs} round={iteration + 1}/{args.repeat} Dispatch -> FFN -> Combine", flush=True)
                 routes = reference.make_routes(world, bs, args.topk, args.experts, args.seed + iteration * 1000003)
                 entries = reference.expert_entries(routes, args.experts, world, rank)
-                # LL Dispatch transports BF16. The FFN and Combine can independently use FP16.
                 cpu_inputs = [input_tensor(r, bs, args.hidden, torch.bfloat16, args.seed, iteration) for r in range(world)]
+                if world == 16:
+                    cpu_inputs = [x.to(torch.float8_e4m3fn).to(torch.bfloat16) for x in cpu_inputs]
                 weights = routing_weights(rank, bs, args.topk, args.seed, iteration)
                 with torch.npu.stream(compute):
                     x = cpu_inputs[rank].npu()
+                    if world == 16:
+                        x = (x.to(torch.float8_e4m3fn), reference.fp8_scales([rank] * bs, range(bs), args.hidden, "int32").npu())
                     indices = torch.tensor(routes[rank], dtype=torch.int64, device="npu")
                     recv, _, _, handle, dispatched = buffer.dispatch(
                         x,
@@ -212,6 +216,8 @@ def main(argv=None):
                     )
                     dispatched.current_stream_wait()
                     assert handle.is_low_latency
+                    if world == 16:
+                        recv = recv[0].to(torch.bfloat16)
                     # LL exposes no public expert-count list. The test reads the
                     # actual device prefix; CPU routing independently checks it.
                     prefix = handle.send_counts.cpu().tolist()
@@ -258,7 +264,7 @@ def main(argv=None):
                             continue
                         block = received[start:end]
                         ids = (block[:, :4].float() * 16).round().to(torch.int64)
-                        keys = (ids[:, 0] * 16 + ids[:, 1]) * bs + ids[:, 2] * 16 + ids[:, 3]
+                        keys = (ids[:, 0] * 16 + ids[:, 1]) * bs + (ids[:, 2] % 32) * 16 + ids[:, 3]
                         order = keys.argsort()
                         expected_input = torch.stack([cpu_inputs[source][token] for source, token in rows])
                         torch.testing.assert_close(block[order], expected_input, rtol=0, atol=0)

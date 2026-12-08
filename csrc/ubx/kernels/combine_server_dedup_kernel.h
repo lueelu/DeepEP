@@ -212,7 +212,7 @@ private:
 
     __aicore__ inline void AggregateSourceTokensM6()
     {
-        ServerDedupSourceAggregate<Group4> aggregate;
+        ServerDedupSourceAggregate<SplitLocal, Group4> aggregate;
         // Count DMA has retired. Direct mode uses the same final-stage scratch view as
         // M5, but owns its output events because M4 did not run on this launch.
         aggregate.InitDirectShared(
@@ -226,7 +226,7 @@ private:
     }
     __aicore__ inline uint32_t AggregateSourceTokens()
     {
-        ServerDedupSourceAggregate<Group4> aggregate;
+        ServerDedupSourceAggregate<SplitLocal, Group4> aggregate;
         const uint32_t participant = SplitLocal ? CombineLocalFinalIndex(core_, sendCores_, recvCores_)
                                                : core_ - sendCores_;
         const uint32_t participants = SplitLocal ? recvCores_ + sendCores_ / 4U : recvCores_;

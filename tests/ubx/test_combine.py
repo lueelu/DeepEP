@@ -28,7 +28,7 @@ def parser():
                         help="Repeat to run multiple shapes on one buffer, overriding --hidden and --experts")
     result.add_argument("--capacity", type=int, help="Fixed Dispatch capacity for every BS (default: max(256, BS) per call)")
     result.add_argument("--dtype", choices=["bf16", "fp16"], default="bf16")
-    result.add_argument("--handle-format", choices=("dispatch", "group4-dispatch"), default="dispatch")
+    result.add_argument("--handle-format", choices=("dispatch", "group4-dispatch", "put1-dispatch"), default="dispatch")
     result.add_argument("--seed", type=int, default=0)
     result.add_argument("--warmup", type=int, default=5)
     result.add_argument("--iters", type=int, default=100)
@@ -127,7 +127,7 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
         torch.npu.synchronize()
         dist.barrier()
 
-    tolerance = dict(rtol=0, atol=0) if args.handle_format.startswith("group4") else dict(rtol=0.01, atol=0.03125)
+    tolerance = dict(rtol=0, atol=0) if handle.world_size == 16 else dict(rtol=0.01, atol=0.03125)
 
     def invoke():
         return buffer.combine(expert, handle, allocate_on_comm_stream=True, async_with_compute_stream=True)
@@ -211,15 +211,15 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
         stream.synchronize()
 
     samples, windows = [], []
-    group4 = args.handle_format.startswith("group4")
+    local_hierarchy = handle.world_size == 16
     late = 0
 
     def read_samples():
         nonlocal late
         rows = records.tolist()
         evidence = reference.validate_wait_records(rows, iterations=args.iters, cores=cores, words=words,
-                       stride_words=stride, batch_tag=batch, table=None if group4 else deadlines, rank=rank, label="combine")
-        if group4:
+                       stride_words=stride, batch_tag=batch, table=None if local_hierarchy else deadlines, rank=rank, label="combine")
+        if local_hierarchy:
             for i, slots in enumerate(rows):
                 if any(slot[1] < deadlines[i] for slot in slots):
                     raise RuntimeError(f"Rank {rank} clock released early in iteration {i}")
@@ -233,7 +233,7 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
             lower = (reference.ll_clock_model.forward_reference(model, first_release)
                      - reference.ll_clock_model.error_budget(model, first_release)["total_ns"])
             windows.append((upper, lower))
-        checks = range(args.iters) if args.handle_format.startswith("group4") else (0, args.iters - 1)
+        checks = range(args.iters) if local_hierarchy else (0, args.iters - 1)
         for index in checks:
             torch.testing.assert_close(captured[index][0].cpu(), expected, **tolerance)
         samples.extend(graph_kernel_durations(reference, directory, args.iters))
@@ -241,7 +241,7 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
     reference.agree_check(read_samples, args, rank)
     peers = reference.host_gather(args, windows, "combine.clock.windows")
     args.clock_quality = "aligned"
-    if group4:
+    if local_hierarchy:
         late_count = sum(reference.host_gather(args, late, "combine.clock.late"))
         overlaps = [i for i, slots in enumerate(zip(*peers)) if max(s[0] for s in slots) >= min(s[1] for s in slots)]
         if late_count or overlaps:
@@ -256,7 +256,7 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
 def reference_output(torch, reference, tokens, rank, hidden, experts, w):
     # Independent of emitted words, inbox ordinals and the device owner table.
     bs = len(tokens)
-    x = reference.payload([rank] * bs, range(bs), hidden, torch.bfloat16).float()
+    x = reference.payload([rank] * bs, range(bs), hidden, torch.bfloat16).to(torch.float8_e4m3fn).float()
     out = torch.zeros_like(x)
     for t, choices in enumerate(tokens):
         groups = {}
@@ -318,8 +318,10 @@ def main(argv=None):
     session_capacity = args.capacity if args.capacity is not None else max(256, max(args.tokens))
     if min(args.tokens) < 1 or not max(args.tokens) <= session_capacity <= limit:
         raise ValueError(f"Require 1 <= tokens <= capacity <= {limit}")
-    if args.handle_format.startswith("group4") and (world != 16 or args.dtype != "bf16" or args.topk != 8):
-        raise ValueError("Group4 requires EP16 BF16 K8")
+    if args.handle_format != "dispatch" and world != 16:
+        raise ValueError("Explicit EP16 handle selection requires 16 ranks")
+    if world == 16 and (args.dtype != "bf16" or args.topk != 8):
+        raise ValueError("EP16 uses FP8 Dispatch and BF16 Combine with K8")
     cases = [(*case, args.route) for case in benchmark_cases(args, world)]
     if not os.environ.get("DEEPEP_SHMEM_ENDPOINT"):
         raise ValueError("Set DEEPEP_SHMEM_ENDPOINT to this job's bootstrap endpoint")
@@ -384,7 +386,7 @@ def main(argv=None):
             x = reference.payload([rank] * bs, range(bs), args.hidden, torch.bfloat16).npu()
             indices = torch.tensor(routes[rank], dtype=torch.int64, device="npu")
             weights = (torch.arange(1, args.topk + 1, dtype=torch.float32, device="npu") / 32).repeat(bs, 1)
-            if args.handle_format == "group4-dispatch":
+            if world == 16:
                 x = (x.to(torch.float8_e4m3fn),
                      reference.fp8_scales([rank] * bs, range(bs), args.hidden, "int32").npu())
             recv, _, _, handle, dispatched = buffer.dispatch(
@@ -406,18 +408,21 @@ def main(argv=None):
                 if args.exact_rows and recv.shape[0] != rows:
                     raise AssertionError(f"Expected {rows} expert rows, got {recv.shape[0]}")
                 # In direct-only mode Dispatch does not write token_type.
-                if args.check_only and args.handle_format == "dispatch" and (world > 16 or capacity > 32):
+                if args.check_only and world > 16:
                     check_put_destinations(entries, handle.token_type[:rows].tolist(),
                                            handle.destination_index[:rows].tolist(), rank, world,
                                            bs, capacity, args.topk)
 
             reference.agree_check(check_dispatch, args, rank)
             expert = reference.prepare_experts(recv, [len(rows) for rows in entries], rank, args.experts, world, dtype)
-            expected = reference.expected_combine(routes, rank, args.hidden, dtype)
-            if args.handle_format == "group4-dispatch":
-                if getattr(handle, "ubx_group4_source_plan", None) is None:
-                    raise ValueError("The installed Dispatch did not emit Group4 metadata")
+            if world == 16:
+                group4 = getattr(handle, "ubx_group4_source_plan", None) is not None
+                actual_format = "group4-dispatch" if group4 else "put1-dispatch"
+                if args.handle_format not in ("dispatch", actual_format):
+                    raise ValueError(f"Expected {args.handle_format}, received {actual_format}")
                 expected = reference_output(torch, reference, routes[rank], rank, args.hidden, args.experts, weights.cpu())
+            else:
+                expected = reference.expected_combine(routes, rank, args.hidden, dtype)
             torch.npu.synchronize()
 
             samples = benchmark_graph(buffer, expert, handle, expected, args, reference, rank,
