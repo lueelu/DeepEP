@@ -104,16 +104,6 @@ struct alignas(32) IdentityTrailer {
 };
 static_assert(sizeof(IdentityTrailer) == 32U, "IdentityTrailer must be 32 bytes");
 
-struct alignas(32) RowMeta {
-    uint32_t source_rank;
-    uint32_t token_id;
-    uint32_t topk_slot;
-    uint32_t weight_bits;
-    uint32_t expert_id;
-    uint32_t reserved[3];
-};
-static_assert(sizeof(RowMeta) == 32U, "RowMeta must be 32 bytes");
-
 }  // namespace wire
 
 constexpr uint64_t kWindowBytes = 4ULL << 30U;
@@ -209,7 +199,7 @@ static_assert((kIdentityTrailerPhysical / kLocalFragmentBytes) * kLocalFragmentP
 
 struct ReceiverMemory {
     uint64_t maxTasks, taskBytes, prefix, flags, flagStride, maskStride, mask, flagWords, flagMask, control, totals,
-        rowMeta, bytes;
+        tokenTypes, destIndex, relayStaging, bytes;
     EP16_LAYOUT_INLINE constexpr explicit ReceiverMemory(uint32_t hidden, uint32_t capacity = 128U)
         : maxTasks(capacity * 4ULL > 512U ? capacity * 4ULL : 512U),
           taskBytes(maxTasks * 4U),
@@ -222,8 +212,10 @@ struct ReceiverMemory {
           flagMask(flagWords + 256U),
           control(flagMask + 704U),
           totals(control + 1024U),
-          rowMeta(totals + 512U),
-          bytes(Align(rowMeta + maxTasks * 32U + 4096U, 4096U))
+          tokenTypes(totals + 512U),
+          destIndex(tokenTypes + Align(maxTasks * 4U, 32U)),
+          relayStaging(destIndex + Align(maxTasks * 12U, 32U)),
+          bytes(Align(relayStaging + 1024U + 4096U, 4096U))
     {
     }
 };
@@ -239,12 +231,14 @@ struct ReceiverWorkspace {
                               pending = taskSlots + memory.taskBytes, nextPending = pending + memory.taskBytes,
                               flags = memory.flags, flagStride = memory.flagStride, maskStride = memory.maskStride,
                               mask = memory.mask, flagWords = memory.flagWords, flagMask = memory.flagMask,
-                              control = memory.control, totals = memory.totals, rowMeta = memory.rowMeta,
+                              control = memory.control, totals = memory.totals, tokenTypes = memory.tokenTypes,
+                              destIndex = memory.destIndex, relayStaging = memory.relayStaging,
                               bytes = memory.bytes, maxTasks = memory.maxTasks;
 };
-static_assert(ReceiverWorkspace::totals + 24U * 8U <= ReceiverWorkspace::rowMeta);
-static_assert(ReceiverWorkspace::rowMeta % 32U == 0U);
-static_assert(ReceiverWorkspace::rowMeta + ReceiverWorkspace::maxTasks * 32U <= ReceiverWorkspace::bytes);
+static_assert(ReceiverWorkspace::totals + 24U * 8U <= ReceiverWorkspace::tokenTypes);
+static_assert(ReceiverWorkspace::tokenTypes % 32U == 0U && ReceiverWorkspace::destIndex % 32U == 0U);
+static_assert(ReceiverWorkspace::relayStaging % 32U == 0U);
+static_assert(ReceiverWorkspace::relayStaging + 1024U <= ReceiverWorkspace::bytes);
 
 }  // namespace deep_ep::ep16_dispatch
 #undef EP16_LAYOUT_INLINE

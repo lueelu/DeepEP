@@ -1,14 +1,17 @@
 // Adapted from LingquLab/TileXR f9efd4f05974ec3c86724f263d32ca4d1f979205 and 443c0696.
-// 接收规划、flags 扫描和输出；owner 权重复制后才归还输入槽。
+// 接收规划、flags 扫描和 PUT1 行表输出。
 #pragma once
 #include <deep_ep/impls/ep/ep16_dispatch/control.hpp>
 namespace deep_ep::ep16_dispatch {
+template <bool Dedup>
 struct ReceiverIo {
     AscendC::LocalTensor<uint8_t> workspace;
     AscendC::TPipe* pipe;
     DispatchContext* ctx;
     int32_t ids[kReceiverGroups] = {};
     uint32_t pending = 0U;
+    int32_t relayReuse[2] = {};
+    uint32_t relayPending = 0U, relayParity = 0U;
     int32_t loadReady[kReceiverLoadChannels] = {}, sampleReady = -1;
     __aicore__ inline void Init()
     {
@@ -17,6 +20,9 @@ struct ReceiverIo {
     }
     __aicore__ inline void BeginTokens()
     {
+        if constexpr (Dedup)
+            for (uint32_t p = 0U; p < 2U; ++p)
+                relayReuse[p] = pipe->AllocEventID<AscendC::HardEvent::MTE3_S>();
         sampleReady = pipe->AllocEventID<AscendC::HardEvent::MTE2_V>();
         for (uint32_t channel = 0U; channel < kReceiverLoadChannels; ++channel) {
             loadReady[channel] = pipe->AllocEventID<AscendC::HardEvent::MTE2_MTE3>();
@@ -82,6 +88,15 @@ struct ReceiverIo {
     }
     __aicore__ inline void Finish()
     {
+        if constexpr (Dedup) {
+            for (uint32_t p = 0U; p < 2U; ++p) {
+                if (relayPending & (1U << p))
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(relayReuse[p]);
+                pipe->ReleaseEventID<AscendC::HardEvent::MTE3_S>(relayReuse[p]);
+            }
+            relayPending = 0U;
+        }
+        // Release owned MTE3_S IDs before Flush uses FetchEventID in this direction.
         for (uint32_t group = 0U; group < kReceiverGroups; ++group)
             if (pending & (1U << group)) AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ids[group]);
         // 全部组完成经MTE2连接到MTE3_S；组DMA完成也保证其输入通知已被Vector消费。
@@ -219,15 +234,15 @@ struct ReceiverRange {
 };
 
 constexpr uint32_t kReceiverWorkspaceBytes = ReceiverWorkspace::bytes;
+template <bool Dedup>
 struct Receiver {
-    ReceiverIo& io;
+    ReceiverIo<Dedup>& io;
     AscendC::LocalTensor<uint8_t> w;
     VectorEpoch& epoch;
     uint64_t recv;
     uint32_t localRank = 0U, bs = 0U, beginRow = 0U;
     uint32_t pendingOffset = ReceiverWorkspace::pending, nextOffset = ReceiverWorkspace::nextPending;
     uint32_t slotTask[kReceiverSlots] = {};
-    __gm__ uint8_t* ownerWeights = nullptr;
     using L = ReceiverWorkspace;
     __aicore__ inline void InitPending(uint32_t tasks)
     {
@@ -313,6 +328,8 @@ struct Receiver {
     {
         // One wave MTE2_S wait for up to 8 disjoint UB slots, overlapped while MTE3 drains payload output to GM.
         Sync<AscendC::HardEvent::MTE2_S>();
+        uint32_t firstHopRows[8], firstHopCount = 0U;
+        const uint32_t parity = io.relayParity;
         for (uint32_t j = 0U; j < readyCount; ++j) {
             const uint32_t slot = readySlots[j], row = readyRows[j], taskSlot = readyTasks[j];
             const uint32_t bucket = taskSlot / bs;
@@ -344,30 +361,40 @@ struct Receiver {
                 }
             }
             EP_DEVICE_ASSERT(matchedK < wire::kTopKEp16);
-            // Read only the matched top-k weight word instead of all 8 weights.
-            const uint32_t weightBits = weightSrc.GetValue(matchedK);
+            const auto meta = metadata::BuildPutRowMeta(Dedup, localRank, bs, source, tokenId, matchedK, groupPlan);
             const uint32_t localIdx = row - beginRow;
-            const auto metaDst = w[L::rowMeta + localIdx * 32U].ReinterpretCast<uint32_t>();
-            metaDst.SetValue(0U, source);
-            metaDst.SetValue(1U, tokenId);
-            metaDst.SetValue(2U, matchedK);
-            metaDst.SetValue(3U, weightBits);
-            metaDst.SetValue(4U, expert);
-            if (metadata::SameGroup(source, localRank) || !(groupPlan.mask & (groupPlan.mask - 1U))) {
-                groupPlan.owner = 8U;
-                groupPlan.reducer = 16U;
+            w[L::tokenTypes].ReinterpretCast<uint32_t>().SetValue(localIdx, meta.type);
+            const auto dest = w[L::destIndex + localIdx * 12U].ReinterpretCast<uint32_t>();
+            dest.SetValue(0U, meta.d0);
+            dest.SetValue(1U, meta.d1);
+            dest.SetValue(2U, meta.d2);
+            if constexpr (Dedup) {
+                if (meta.isFirstHop) {
+                    if (firstHopCount == 0U && (io.relayPending & (1U << parity))) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(io.relayReuse[parity]);
+                        io.relayPending &= ~(1U << parity);
+                    }
+                    uint32_t weights[8], packed[16];
+                    for (uint32_t k = 0U; k < 8U; ++k) weights[k] = weightSrc.GetValue(k);
+                    metadata::PackRelayWeights(packed, groupPlan.mask, weights);
+                    const auto relay = w[L::relayStaging + parity * 512U + firstHopCount * 64U]
+                                           .ReinterpretCast<uint32_t>();
+                    for (uint32_t i = 0U; i < 16U; ++i) relay.SetValue(i, packed[i]);
+                    firstHopRows[firstHopCount++] = row;
+                }
             }
-            const bool isOwner = groupPlan.owner == matchedK;
-            metaDst.SetValue(5U, metadata::RowWord(groupPlan, matchedK));
-            if (isOwner) {
-                // MTE2->MTE3 dependency for this slot was already consumed by
-                // OutputRow. Record its reuse event only after this extra read.
-                CopyOutGm(uint64_t(ownerWeights) + uint64_t(row) * 32U, w[slot * kSlotBytes + wire::kWeightsUbOffset],
-                          32U);
-            }
-            metaDst.SetValue(6U, 0U);
-            metaDst.SetValue(7U, 0U);
             io.Record(slot);
+        }
+        if constexpr (Dedup) {
+            if (firstHopCount) {
+                Sync<AscendC::HardEvent::S_MTE3>();
+                for (uint32_t i = 0U; i < firstHopCount; ++i)
+                    CopyOutGm(uint64_t(io.ctx->relay_read_index) + uint64_t(firstHopRows[i]) * 64U,
+                              w[L::relayStaging + parity * 512U + i * 64U], 64U);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(io.relayReuse[parity]);
+                io.relayPending |= 1U << parity;
+                io.relayParity ^= 1U;
+            }
         }
         // Release UB read ownership before the next batch's MTE2 loads can reuse any of these slots.
         Sync<AscendC::HardEvent::S_MTE2>();
@@ -412,6 +439,7 @@ __aicore__ inline void ReceiveReadyPackets(IO& io, uint32_t begin, uint32_t task
         remaining = waiting;
     }
 }
+template <bool Dedup>
 __aicore__ inline void ReceivePackets(DispatchContext& ctx, uint32_t core, const BankLayout& mem,
                                       const AscendC::LocalTensor<uint8_t>& w, VectorEpoch& epoch)
 {
@@ -437,17 +465,15 @@ __aicore__ inline void ReceivePackets(DispatchContext& ctx, uint32_t core, const
     BuildReceiveSlots(w[L::prefix], w[L::taskSlots], range.begin, range.tasks, mem.bs);
     Sync<AscendC::HardEvent::V_S>();
     epoch.ReleaseInput();
-    ReceiverIo io{w, GetTPipePtr(), &ctx};
+    ReceiverIo<Dedup> io{w, GetTPipePtr(), &ctx};
     io.Init();
     io.BeginTokens();
-    Receiver payload{io, w, epoch, uint64_t(ctx.view.local_ptr()) + mem.recv, ctx.view.rank, mem.bs, range.begin};
-    payload.ownerWeights = ctx.ubx_group4_owner_weights;
+    Receiver<Dedup> payload{io, w, epoch, uint64_t(ctx.view.local_ptr()) + mem.recv, ctx.view.rank, mem.bs, range.begin};
     ReceiveReadyPackets(payload, range.begin, range.tasks);
-    {
-        if (range.tasks > 0U) {
-            Sync<AscendC::HardEvent::S_MTE3>();
-            CopyOutGm(uint64_t(ctx.ubx_row_meta) + uint64_t(range.begin) * 32U, w[L::rowMeta], range.tasks * 32U);
-        }
+    if (range.tasks > 0U) {
+        Sync<AscendC::HardEvent::S_MTE3>();
+        CopyOutGm(uint64_t(ctx.token_type) + uint64_t(range.begin) * 4U, w[L::tokenTypes], range.tasks * 4U);
+        CopyOutGm(uint64_t(ctx.destination_index) + uint64_t(range.begin) * 12U, w[L::destIndex], range.tasks * 12U);
     }
     io.Finish();
 }

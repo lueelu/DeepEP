@@ -92,8 +92,7 @@ static void launch_dispatch(void* x, void* expert_ids, void* expert_scales, void
                             const int& num_ranks, const int& num_max_tokens_per_rank, const int& num_hidden_bytes,
                             const int& num_topk, const int& num_experts, const int& num_vec_cores,
                             const int& num_ub_bytes, const int& num_ranks_per_group, const bool& prequantized,
-                            const bool& dedup, const bool& rdma, void* stream, void* ubx_row_meta = nullptr,
-                            void* ubx_group4_source_plan = nullptr, void* ubx_group4_owner_weights = nullptr)
+                            const bool& dedup, const bool& rdma, void* stream)
 {
     EP_HOST_ASSERT(num_vec_cores > 0 && num_max_tokens_per_rank > 0);
     EP_HOST_ASSERT(num_hidden_bytes > 0 && num_experts > 0 && num_topk > 0);
@@ -109,8 +108,7 @@ static void launch_dispatch(void* x, void* expert_ids, void* expert_scales, void
         "send_counts_out, token_type_out, destination_index_out, relay_read_index_out, source_mask_out, "
         "source_weights_out, input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out, "
         "rank_idx, num_tokens, physical_ranks_per_host, backend, stage_block_num, "
-        "peer_mem_bytes, ffts_val, OrdinaryCoreContext(), ubx_row_meta, "
-        "ubx_group4_source_plan, ubx_group4_owner_weights";
+        "peer_mem_bytes, ffts_val, OrdinaryCoreContext()";
     std::string source = std::format(R"(
 #include <deep_ep/impls/ep/dispatch.hpp>
 
@@ -126,8 +124,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void dispatch_jit
     __gm__ uint8_t* peer_ptrs, __gm__ uint8_t* rdma_remote_base, __gm__ uint8_t* rdma_stage_base,
     __gm__ uint8_t* profile_out,
     int32_t rank_idx, int32_t num_tokens, int32_t physical_ranks_per_host, int32_t backend,
-    int32_t stage_block_num, int64_t peer_mem_bytes, int64_t ffts_val,
-    __gm__ uint8_t* ubx_row_meta, __gm__ uint8_t* ubx_group4_source_plan, __gm__ uint8_t* ubx_group4_owner_weights)
+    int32_t stage_block_num, int64_t peer_mem_bytes, int64_t ffts_val)
 {{
     dispatch_body<{}>({});
 }}
@@ -147,8 +144,8 @@ static void __instantiate_kernel() {{
     source += "SK_BIND(dispatch_jit, 0, dispatch_jit_sk0, dispatch_jit_sk1, dispatch_jit_sk2, dispatch_jit_sk3);\n";
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags = dispatch_flags();
-    if (ubx_group4_source_plan) {
-        options.extra_bisheng_flags.emplace_back("-DDEEPEP_EP16_GROUP4_DISPATCH=1");
+    if (rdma && num_ranks == 16) {
+        options.extra_bisheng_flags.emplace_back("-DDEEPEP_EP16_DISPATCH=1");
         options.extra_bisheng_flags.push_back(std::format("-DDEEPEP_EP16_HIDDEN_BYTES={}", num_hidden_bytes));
         options.extra_bisheng_flags.push_back(std::format("-DDEEPEP_EP16_CAPACITY={}", num_max_tokens_per_rank));
     }
@@ -163,7 +160,7 @@ static void __instantiate_kernel() {{
                 expert_token_nums_out, send_counts_out, token_type_out, destination_index_out, relay_read_index_out,
                 source_mask_out, source_weights_out, input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base,
                 profile_out, rank_idx, num_tokens, physical_ranks_per_host, backend, stage_block_num, peer_mem_bytes,
-                ffts_val, ubx_row_meta, ubx_group4_source_plan, ubx_group4_owner_weights);
+                ffts_val);
 }
 
 }  // namespace deep_ep

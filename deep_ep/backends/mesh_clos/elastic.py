@@ -474,7 +474,6 @@ class ElasticBuffer:
         b, h = hidden.shape
         k = topk_idx.shape[1]
         dtype = str(hidden.dtype).removeprefix("torch.")
-        ep16_roce = runtime.ll_backend == "rdma" and runtime.world_size == 16
         with runtime.notify_lock:
             if runtime.notify_failed:
                 raise RuntimeError("A previous communication launch failed; restart the distributed job")
@@ -521,14 +520,6 @@ class ElasticBuffer:
                         "source_weights": torch.empty((capacity, k), dtype=torch.float32, device=hidden.device),
                         "comm_args": runtime.low_latency_comm_args,
                     }
-                    if ep16_roce:
-                        tensors["ubx_row_meta"] = torch.empty((c, 8), dtype=torch.int32, device=hidden.device)
-
-
-                        tensors["ubx_group4_source_plan"] = torch.empty((b,), dtype=torch.int32, device=hidden.device)
-                        tensors["ubx_group4_owner_weights"] = torch.empty((c, 8), dtype=torch.float32, device=hidden.device)
-                        # handle 独占快照：调用方复用 topk_weights 后 Combine 仍读取本轮数据。
-                        tensors["ubx_direct_weights"] = topk_weights.clone()
                     retained += tuple(value for value in tensors.values() if value is not None)
                     runtime.notify_inflight = retained
                     for value in retained:
@@ -558,21 +549,12 @@ class ElasticBuffer:
                     )
                     result.token_type = tensors["token_type"]
                     result.destination_index = tensors["destination_index"]
-                    if runtime.ll_backend == "rdma" and not ep16_roce:
+                    if runtime.ll_backend == "rdma":
                         result._put_route_tag = getattr(native, "low_latency_put_route_tag", None)
                     result.relay_read_index = tensors["relay_read_index"]
                     result.source_mask = tensors["source_mask"]
                     result.source_weights = tensors["source_weights"]
                     result.send_counts = tensors["send_counts"]
-                    if ep16_roce:
-                        result.ubx_dispatch_protocol = "group4_v1"
-                        result.ubx_combine_meta_version = 1
-                        result.ubx_group4_sameplane = 0
-                        result.ubx_capacity_rows = c
-                        for name in ("ubx_row_meta",
-                                     "ubx_group4_source_plan", "ubx_group4_owner_weights", "ubx_direct_weights"):
-                            setattr(result, name, tensors[name])
-
                     # Expert counts remain kernel scratch; handle count tensors stay None.
                     result.metadata_only = False
                     result._buffer_token = self._handle_token
