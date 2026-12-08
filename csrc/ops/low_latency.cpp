@@ -371,7 +371,7 @@ void bind_low_latency(py::module_& module)
             throw std::invalid_argument("Invalid LL token count, output capacity, workspace or stream");
         }
         auto get = [&](const char* name, Shape shape, const char* type) { return tensor(tensors[name], shape, type); };
-        const bool dedup = deep_ep::EpServerDedupEnabled(uint32_t(capacity), uint32_t(session.world()));
+        const bool dedup = deep_ep::EpServerDedupEnabled(uint32_t(capacity), uint32_t(session.world()), session.ll_rdma());
         // PUT Combine stores the FIRST_HOP inbox base in one 32-bit header word
         // and publishes base + member as an int32 destination_index row. Reject
         // launches whose largest slot cannot be represented.

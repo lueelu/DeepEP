@@ -11,7 +11,7 @@ __aicore__ inline void Run(DispatchContext& ctx)
     static_assert(kReceiverWorkspaceBytes + kVectorEpochBytes <= UbBytes, "EP16 receiver UB capacity");
     static_assert(kSenderWorkspaceBytes + kVectorEpochBytes <= UbBytes, "EP16 sender UB capacity");
     static_assert(kCapacity == Capacity, "EP16 workspace matches admitted capacity");
-    constexpr bool kDedup = deep_ep::EpServerDedupEnabled(Capacity, 16U);
+    constexpr bool kDedup = deep_ep::EpServerDedupEnabled(Capacity, 16U, true);
     const uint32_t core = ctx.core.index, rank = ctx.view.rank;
     const BankLayout mem(ctx.num_tokens, uint32_t(ctx.window_offset / kWindowBytes), Capacity);
     const uint32_t bytes = IsSender(core) ? kSenderWorkspaceBytes : kReceiverWorkspaceBytes;
