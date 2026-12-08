@@ -241,8 +241,7 @@ __aicore__ inline void PublishCounts(DispatchContext& ctx, uint32_t core, const 
                 experts[k] = routes.GetValue((first + i) * 8U + k);
                 weightBits[k] = weights.GetValue(i * 8U + k);
             }
-            const bool valid = metadata::BuildSourceTables(Dedup, rank, experts, weightBits, mask, weightBits);
-            EP_DEVICE_ASSERT(valid);
+            metadata::BuildSourceTables(Dedup, rank, experts, weightBits, mask, weightBits);
             out.SetValue(i, mask);
             for (uint32_t k = 0U; k < 8U; ++k) weights.SetValue(i * 8U + k, weightBits[k]);
         }

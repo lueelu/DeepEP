@@ -53,9 +53,9 @@ EP16_META_INLINE void PackRelayWeights(uint32_t* dst, uint32_t mask, const uint3
     for (uint32_t k = 0U; k < 8U; ++k)
         if (mask & (1U << k)) dst[2U * member++ + 1U] = weights[k];
 }
-// Returns false for routes the unmodified PUT1 consumer cannot receive.
+// Invalid slots have zero weight; an empty token has a zero source mask.
 // Input and output weight arrays may alias.
-EP16_META_INLINE bool BuildSourceTables(bool dedup, uint32_t source, const uint32_t* experts,
+EP16_META_INLINE void BuildSourceTables(bool dedup, uint32_t source, const uint32_t* experts,
                                         const uint32_t* weights, uint32_t& mask, uint32_t* outWeights)
 {
     uint32_t masks[4] = {}, owners[4] = {8U, 8U, 8U, 8U};
@@ -69,14 +69,12 @@ EP16_META_INLINE bool BuildSourceTables(bool dedup, uint32_t source, const uint3
         masks[group] |= 1U << k;
         if (owners[group] == 8U) owners[group] = k;
     }
-    if (!dedup) return mask == 255U;
-    if (!mask) return false;
+    if (!dedup) return;
     for (uint32_t group = 0U; group < 4U; ++group) {
         if (group == (source >> 2U) || !(masks[group] & (masks[group] - 1U))) continue;
         mask = (mask & ~masks[group]) | (1U << owners[group]);
         outWeights[owners[group]] = 0x3F800000U;
     }
-    return true;
 }
 
 }  // namespace metadata
