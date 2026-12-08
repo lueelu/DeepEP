@@ -25,13 +25,7 @@ def combine(
     runtime.ensure_alive()
     if handle._buffer_token is not buffer._handle_token or handle.metadata_only:
         raise ValueError("UBX Combine requires this buffer's successful LL Dispatch handle")
-    group4 = getattr(handle, "ubx_group4_source_plan", None) is not None
-    if group4:
-        if (runtime.world_size != 16 or handle.num_topk != 8 or not isinstance(x, torch.Tensor) or x.dtype != torch.bfloat16
-                or getattr(handle, "ubx_combine_meta_version", None) != 1
-                or getattr(handle, "ubx_group4_sameplane", None) != 0):
-            raise ValueError("Group4 Combine requires EP16 BF16 K8 first-hit Dispatch metadata v1")
-    elif getattr(handle, "ubx_combine_meta_version", 0) or getattr(handle, "_put_route_tag", None) != _PUT_ROUTE_TAG:
+    if getattr(handle, "_put_route_tag", None) != _PUT_ROUTE_TAG:
         raise ValueError("RoCE Combine requires a PUT1 Dispatch handle from a matching wheel")
     if not handle.do_expand or handle.expert_alignment != 1:
         raise NotImplementedError("UBX Combine requires expanded, unpadded LL rows")
@@ -99,24 +93,15 @@ def combine(
                 tensors = {
                     "input": x,
                     "output": output,
+                    "destination_index": handle.destination_index,
                     "send_counts": handle.send_counts,
+                    "source_weights": handle.source_weights,
+                    "token_type": handle.token_type,
+                    "relay_read_index": handle.relay_read_index,
+                    "source_mask": handle.source_mask,
                     "comm_args": runtime.low_latency_comm_args,
                     "tiling": cached[1],
                 }
-                if group4:
-                    rows = min(x.shape[0], runtime.world_size * b * min(k, e // runtime.world_size))
-                    stride = (rows + 7) // 8 * 8
-                    tensors.update(
-                        ubx_row_meta=handle.ubx_row_meta,
-                        ubx_group4_owner_weights=handle.ubx_group4_owner_weights,
-                        ubx_group4_source_plan=handle.ubx_group4_source_plan,
-                        ubx_direct_weights=handle.ubx_direct_weights,
-                        group4_scratch=torch.empty((max(8, stride * 20),), dtype=torch.int32, device=x.device),
-                    )
-                else:
-                    tensors.update(destination_index=handle.destination_index, source_weights=handle.source_weights,
-                                   token_type=handle.token_type, relay_read_index=handle.relay_read_index,
-                                   source_mask=handle.source_mask)
                 retained = (*tensors.values(), *biases, handle)
                 runtime.notify_inflight = retained
                 for value in (*tensors.values(), *biases):

@@ -2,7 +2,6 @@
 
 #include "ops/low_latency.hpp"
 #include <pybind11/stl.h>
-#include <algorithm>
 #include <climits>
 #include <stdexcept>
 #include <string>
@@ -16,7 +15,6 @@
 #include "runtime/session.hpp"
 #include "runtime/ll_core_config.hpp"
 #include "ubx/v2.hpp"
-#include "ubx/kernels/combine_group4_metadata.h"
 #include "ubx/launch.hpp"
 #include "host/mem/shmem_host_heap.h"
 #include "host/data_plane/shmem_host_rma.h"
@@ -481,39 +479,22 @@ void bind_low_latency(py::module_& module)
         // Python validates rows against the dispatch handle. The device selects
         // rows below the actual receive count; C_B sizes metadata, not expert storage.
         args.expertOut = get("input", input_shape, dtype.c_str());
+        args.destinationIndex = get("destination_index", {c, 3}, "int32");
         args.sendCounts = get("send_counts", {e}, "int32");
-        const bool group4 = tensors.contains("ubx_group4_source_plan");
-        if (group4) {
-            if (!session.ll_rdma() || world != 16 || k != 8 || dtype != "bfloat16")
-                throw std::invalid_argument("Group4 metadata requires EP16, K8 and BF16");
-            if (UbxCombine::Group4BankEnd(b, h) > deep_ep::kEpServerDedupWindowUsableBytes)
-                throw std::invalid_argument("Group4 Combine exceeds its symmetric bank");
-            const auto shape = tensors["ubx_row_meta"].attr("shape").cast<Shape>();
-            if (shape.size() != 2 || shape[0] < input_shape[0] || shape[1] != 8)
-                throw std::invalid_argument("Group4 metadata must cover expanded expert rows");
-            const int64_t stride = (int64_t(put_plan.capacityRows) + 7) / 8 * 8;
-            args.destinationIndex = get("group4_scratch", {std::max<int64_t>(8, 20 * stride)}, "int32");
-            args.tokenType = get("ubx_row_meta", shape, "int32");
-            args.relayReadIndex = get("ubx_group4_owner_weights", shape, "float32");
-            args.sourceMask = get("ubx_group4_source_plan", {b}, "int32");
-            args.expertScales = get("ubx_direct_weights", {b, k}, "float32");
-        } else {
-            args.destinationIndex = get("destination_index", {c, 3}, "int32");
-            args.expertScales = get("source_weights", {capacity, k}, "float32");
-            args.tokenType = get("token_type", {c}, "int32");
-            args.relayReadIndex = get("relay_read_index", {c, k, 2}, "int32");
-            args.sourceMask = get("source_mask", {capacity}, "int32");
-        }
+        args.expertScales = get("source_weights", {capacity, k}, "float32");
+        args.tokenType = get("token_type", {c}, "int32");
+        args.relayReadIndex = get("relay_read_index", {c, k, 2}, "int32");
+        args.sourceMask = get("source_mask", {capacity}, "int32");
         args.yOut = get("output", {b, h}, dtype.c_str());
         args.tilingData = get("tiling", {sizeof(CombineDedup::EpServerDedupCombineTilingData)}, "uint8");
         session.workspace();
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
         if (session.ll_rdma()) {
-            deep_ep::launch_combine_put(reinterpret_cast<void*>(stream_address), cores, session.world(), capacity,
-                                        ub_bytes, h, k, e, put_plan, args.commArgs, args.expertOut,
-                                        args.destinationIndex, args.sendCounts, args.expertScales, args.tokenType,
-                                        args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData, group4);
+            deep_ep::launch_combine_put(
+                reinterpret_cast<void*>(stream_address), cores, session.world(), capacity, ub_bytes, h, k, e,
+                put_plan, args.commArgs, args.expertOut, args.destinationIndex, args.sendCounts, args.expertScales,
+                args.tokenType, args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData);
         } else {
             combine_server_dedup_kernel_do(reinterpret_cast<void*>(stream_address), &args);
         }

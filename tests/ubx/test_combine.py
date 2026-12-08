@@ -28,7 +28,7 @@ def parser():
                         help="Repeat to run multiple shapes on one buffer, overriding --hidden and --experts")
     result.add_argument("--capacity", type=int, help="Fixed Dispatch capacity for every BS (default: max(256, BS) per call)")
     result.add_argument("--dtype", choices=["bf16", "fp16"], default="bf16")
-    result.add_argument("--handle-format", choices=("dispatch", "group4-dispatch", "put1-dispatch"), default="dispatch")
+    result.add_argument("--handle-format", choices=("dispatch", "put1-dispatch"), default="put1-dispatch")
     result.add_argument("--seed", type=int, default=0)
     result.add_argument("--warmup", type=int, default=5)
     result.add_argument("--iters", type=int, default=100)
@@ -318,8 +318,6 @@ def main(argv=None):
     session_capacity = args.capacity if args.capacity is not None else max(256, max(args.tokens))
     if min(args.tokens) < 1 or not max(args.tokens) <= session_capacity <= limit:
         raise ValueError(f"Require 1 <= tokens <= capacity <= {limit}")
-    if args.handle_format != "dispatch" and world != 16:
-        raise ValueError("Explicit EP16 handle selection requires 16 ranks")
     if world == 16 and (args.dtype != "bf16" or args.topk != 8):
         raise ValueError("EP16 uses FP8 Dispatch and BF16 Combine with K8")
     cases = [(*case, args.route) for case in benchmark_cases(args, world)]
@@ -341,6 +339,9 @@ def main(argv=None):
     reference = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(reference)
     deep_ep = runpy.run_path(str(elastic_dir / "test_dispatch.py"))["_import_installed_deep_ep"]()
+    from deep_ep._native import require_native
+    put_tag = require_native("PUT1 Combine benchmark").low_latency_put_route_tag
+    args.handle_format = "put1-dispatch"
     options = dict(vars(args), output=str(args.output), cases=[(h, e, bs, name) for h, e, _, bs, name in cases])
     peer_options = [None] * world
     dist.all_gather_object(peer_options, options)
@@ -403,11 +404,13 @@ def main(argv=None):
             rows = prefix[-1]
 
             def check_dispatch():
+                if getattr(handle, "_put_route_tag", None) != put_tag:
+                    raise ValueError("Expected a native PUT1 handle from the installed Dispatch")
                 if not handle.is_low_latency or prefix != reference.expected_send_counts(entries, world):
                     raise AssertionError("Dispatch receive prefix differs from the input routes")
-                if args.exact_rows and recv.shape[0] != rows:
-                    raise AssertionError(f"Expected {rows} expert rows, got {recv.shape[0]}")
-                # In direct-only mode Dispatch does not write token_type.
+                payload = recv[0] if isinstance(recv, tuple) else recv
+                if args.exact_rows and payload.shape[0] != rows:
+                    raise AssertionError(f"Expected {rows} expert rows, got {payload.shape[0]}")
                 if args.check_only and world > 16:
                     check_put_destinations(entries, handle.token_type[:rows].tolist(),
                                            handle.destination_index[:rows].tolist(), rank, world,
@@ -416,10 +419,6 @@ def main(argv=None):
             reference.agree_check(check_dispatch, args, rank)
             expert = reference.prepare_experts(recv, [len(rows) for rows in entries], rank, args.experts, world, dtype)
             if world == 16:
-                group4 = getattr(handle, "ubx_group4_source_plan", None) is not None
-                actual_format = "group4-dispatch" if group4 else "put1-dispatch"
-                if args.handle_format not in ("dispatch", actual_format):
-                    raise ValueError(f"Expected {args.handle_format}, received {actual_format}")
                 expected = reference_output(torch, reference, routes[rank], rank, args.hidden, args.experts, weights.cpu())
             else:
                 expected = reference.expected_combine(routes, rank, args.hidden, dtype)

@@ -16,13 +16,15 @@ def unpack(kind, data):
     return result
 
 
-@pytest.mark.parametrize("world,width", [(8, 4), (32, 16), (64, 16)])
+@pytest.mark.parametrize("world,width", [(8, 4), (16, 16), (32, 16), (64, 16)])
 @pytest.mark.parametrize("bs,capacity", [(1, 256), (4, 256), (32, 32)])
 def test_wire_routes_reconstruct_complete_output(world, width, bs, capacity):
     experts, topk, hidden = 384, 8, 3
     rng = random.Random(42)
     routes = array("i", (e for _ in range(world * bs) for e in rng.sample(range(experts), topk)))
     fixtures = [make_fixture(routes, world, rank, bs, hidden, topk, experts, width, capacity) for rank in range(world)]
+    if world == 16:
+        assert any(2 in unpack("i", f["types"]) for f in fixtures)
     stage, returns = {}, {}
     for rank, f in enumerate(fixtures):
         dest, types = unpack("i", f["destination"]), unpack("i", f["types"])
@@ -47,17 +49,28 @@ def test_wire_routes_reconstruct_complete_output(world, width, bs, capacity):
             if role == 2:
                 record = relay[row * topk * 2 : (row + 1) * topk * 2]
 
+                if world == 16:
+                    start = (source * bs + token) * topk
+                    token_ranks = [e // (experts // world) for e in routes[start : start + topk]]
+                    same_group = [r for r in token_ranks if r // 4 == rank // 4]
+                    assert same_group[0] == rank and len(same_group) == record[0] + 1
+
                 def weight(i):
                     return struct.unpack("<f", struct.pack("<I", record[2 * i + 1]))[0]
 
                 data = [v * weight(0) for v in data]
                 for member in range(1, record[0] + 1):
-                    expert, q = record[2 * member] & 65535, record[2 * member] >> 16
-                    target, local = divmod(expert, experts // world)
-                    physical = (((source + target) % world) * (experts // world) + local) * capacity + q
                     slot = (source * bs + token) * topk + member
                     actual_slot, sender, values = stage.pop((rank, slot))
-                    assert (actual_slot, sender) == (physical, target)
+                    if world == 16:
+                        assert rank // 4 != source // 4
+                        assert record[2 * member] == 0
+                        assert (actual_slot, sender) == (0, same_group[member])
+                    else:
+                        expert, q = record[2 * member] & 65535, record[2 * member] >> 16
+                        target, local = divmod(expert, experts // world)
+                        physical = (((source + target) % world) * (experts // world) + local) * capacity + q
+                        assert (actual_slot, sender) == (physical, target)
                     data = [a + b * weight(member) for a, b in zip(data, values)]
                 data = [decode(encode(v)) for v in data]
             assert (source, token, k) not in returns

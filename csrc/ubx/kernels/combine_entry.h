@@ -7,14 +7,13 @@
 #include <ubx/kernels/ep_memory_server_dedup_combine_tiling.h>
 
 template <uint32_t Group, uint32_t Hidden, uint32_t TopK, uint32_t Experts, uint32_t UbBytes, bool WholeTable,
-          bool RemoteFirst, bool LocalHierarchy, bool Group4 = false>
+          bool RemoteFirst, bool LocalHierarchy>
 __aicore__ inline void CombinePut(GM_ADDR comm, GM_ADDR expert, GM_ADDR destination, GM_ADDR counts, GM_ADDR weights,
                                   GM_ADDR types, GM_ADDR relay, GM_ADDR mask, GM_ADDR output, GM_ADDR tiling,
                                   uint32_t rowLimit)
 {
     const auto* args = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
     util_set_ffts_config(args->fftsVal);
-    static_assert(!Group4 || (LocalHierarchy && TopK == 8U));
     static_assert(!LocalHierarchy || (Group == 4U && !RemoteFirst));
     uint32_t magic = 0U;
     if constexpr (!LocalHierarchy) {
@@ -36,7 +35,7 @@ __aicore__ inline void CombinePut(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinat
             return;
         }
     }
-    UbxCombine::CombineMemoryServerDedupKernel<Group, UbBytes, WholeTable, RemoteFirst, LocalHierarchy, Group4> kernel;
+    UbxCombine::CombineMemoryServerDedupKernel<Group, UbBytes, WholeTable, RemoteFirst, LocalHierarchy> kernel;
     kernel.Init(comm, expert, destination, counts, weights, types, relay, mask, output,
                 td->bs, Hidden, TopK, Experts, td->dtype, magic, dedup, rowLimit);
     kernel.Process();

@@ -13,7 +13,6 @@
 #include <ubx/kernels/combine_server_dedup_partial.h>
 #include <ubx/kernels/combine_stage_wire.h>
 #include <ubx/kernels/combine_return_schedule.h>
-#include <ubx/kernels/combine_group4_decode.h>
 #include <ubx/kernels/combine_server_dedup_source_aggregate.h>
 #include <ubx/kernels/combine_server_dedup_select.h>
 
@@ -21,7 +20,7 @@ namespace UbxCombine {
 using namespace AscendC;
 
 // Member PUTs, DIRECT/partial returns and final per-source-token aggregation.
-template <uint32_t Group, uint32_t UbBytes, bool WholeTable, bool RemoteFirst, bool SplitLocal, bool Group4 = false>
+template <uint32_t Group, uint32_t UbBytes, bool WholeTable, bool RemoteFirst, bool SplitLocal>
 class CombineMemoryServerDedupKernel {
     static_assert(!SplitLocal || Group == 4U);
     static_assert(UbBytes > 0 && UbBytes <= kEpServerDedupCombineMaxUbBytes && UbBytes % 32U == 0,
@@ -78,25 +77,16 @@ public:
         laneBytes_ = blocks_ * 480U;
         resultStride_ = blocks_ * 512U;
         window_ = UbxDispatch::DispatchServerDedupWindowOffset(magic);
-        if constexpr (Group4) window_ += kGroup4DataOffset - COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET;
         stageBase_ = window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET + uint64_t(bs) * topK * resultStride_;
         if constexpr (SplitLocal) {
             // Retire the bank write before either role reuses its scratch.
             Sync<HardEvent::MTE3_S>();
-            if constexpr (Group4) {
-                const uint32_t stride = EpCombineAlign(rowLimit, 8U);
-                DecodeGroup4Rows(arena_.Get<uint32_t>(), tokenType, relayReadIndex, assistInfoForCombine,
-                                 stride, totalRows_, uint32_t(args_->rank), bs_);
-                typesAddr_ = assistInfoForCombine;
-                tableAddr_ = typesAddr_ + uint64_t(stride) * 4U;
-                relayAddr_ = typesAddr_ + uint64_t(stride) * 16U;
-            }
             if (core_ >= sendCores_) return;
         }
         // An exact-sized Dispatch may leave this rank with no expert storage.
         if (totalRows_ != 0U) expert_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertOut));
-        table_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(tableAddr_));
-        types_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(typesAddr_));
+        table_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(assistInfoForCombine));
+        types_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(tokenType));
         directUpperMask_ = Allocate<uint8_t>(256U);
         if constexpr (!SplitLocal) returnBatch_.SetWorkspace(Allocate<uint8_t>(EpCombineRdmaBytes(h_)));
         const uint32_t rowBytes = EpCombineAlign(tokens_ == 0U ? 4U : tokens_ * 4U, 256U);
@@ -175,7 +165,7 @@ private:
             auto state = arena_.Get<uint32_t>()[8U];
             GlobalTensor<uint32_t> bank;
             bank.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(
-                args_->peerMems[args_->rank] + (Group4 ? kGroup4StateOffset : 0U) + uint64_t(GetBlockIdx()) * UbxDispatch::kEpServerDedupMagicStride));
+                args_->peerMems[args_->rank] + uint64_t(GetBlockIdx()) * UbxDispatch::kEpServerDedupMagicStride));
             DataCopy(state, bank, 8U);
             const int32_t rows = ReadRowCount(counts, experts);  // One fence covers both reads.
             magic = state.GetValue(0U) == 0U ? 1U : 0U;
@@ -212,7 +202,7 @@ private:
 
     __aicore__ inline void AggregateSourceTokensM6()
     {
-        ServerDedupSourceAggregate<SplitLocal, Group4> aggregate;
+        ServerDedupSourceAggregate<SplitLocal> aggregate;
         // Count DMA has retired. Direct mode uses the same final-stage scratch view as
         // M5, but owns its output events because M4 did not run on this launch.
         aggregate.InitDirectShared(
@@ -226,7 +216,7 @@ private:
     }
     __aicore__ inline uint32_t AggregateSourceTokens()
     {
-        ServerDedupSourceAggregate<SplitLocal, Group4> aggregate;
+        ServerDedupSourceAggregate<SplitLocal> aggregate;
         const uint32_t participant = SplitLocal ? CombineLocalFinalIndex(core_, sendCores_, recvCores_)
                                                : core_ - sendCores_;
         const uint32_t participants = SplitLocal ? recvCores_ + sendCores_ / 4U : recvCores_;

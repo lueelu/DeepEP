@@ -15,7 +15,7 @@ using namespace AscendC;
 // 修改输入等待、输出槽复用或clear flags时，需同时审计上层DrainSharedOutputs/DrainM6收尾。
 // M5 inherits M4 output slots and their completion events. Metadata/compute/input
 // are handed off after MTE2/Vector completion, while M4 MTE3 may still run.
-template <bool LocalHierarchy, bool Group4>
+template <bool LocalHierarchy>
 class ServerDedupSourceAggregate {
 public:
     __aicore__ inline void Init(LocalTensor<uint8_t> scratch, GM_ADDR result, GM_ADDR masks, GM_ADDR weights,
@@ -139,15 +139,7 @@ private:
         Sync<HardEvent::MTE2_S>();
 
         for (uint32_t p = 0; p < count_; ++p) {
-            uint32_t mask = enableDedup_ ? masks_.GetValue(p) : 0U;
-            if constexpr (Group4) {
-                const uint32_t partial = mask >> 8U;
-                mask &= 255U;
-                if (partial & ~mask) { Trap(); return; }
-                masks_.SetValue(p, mask);
-                for (uint32_t slot = 0U; slot < 8U; ++slot)
-                    if (partial & (1U << slot)) weights_.SetValue(p * 8U + slot, 1.0f);
-            }
+            const uint32_t mask = enableDedup_ ? masks_.GetValue(p) : 0U;
             if (enableDedup_ && ((!LocalHierarchy && mask == 0U) || (k_ < 32U && (mask >> k_) != 0U))) {
                 Trap();
                 return;
