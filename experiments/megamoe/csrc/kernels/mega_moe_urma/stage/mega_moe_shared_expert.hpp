@@ -265,6 +265,8 @@ __aicore__ inline Arguments SharedView(const Arguments& a)
     v.activationScale = a.sharedActivationScale;
     v.gmm2Output = a.sharedOutput;
     v.gmm2Contiguous = a.sharedOutput;
+    v.activationRingGroups = 0U;
+    v.gmm2RingCvs = 0U;
     return v;
 }
 template <class S>

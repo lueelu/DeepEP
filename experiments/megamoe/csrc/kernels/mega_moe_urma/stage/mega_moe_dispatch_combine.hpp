@@ -7,9 +7,7 @@
 #include "kernels/mega_moe_urma/stage/mega_moe_shared_expert.hpp"
 #include "kernels/mega_moe_urma/stage/mega_moe_reorder.hpp"
 #include "kernels/mega_moe_urma/common/mega_moe_completion.hpp"
-#include "kernels/mega_moe_urma/common/mega_moe_completion.hpp"
 #include "kernels/mega_moe_urma/stage/mega_moe_gmm.hpp"
-#include "kernels/mega_moe_urma/stage/mega_moe_reorder.hpp"
 #include "kernels/mega_moe_urma/stage/mega_moe_pack.hpp"
 
 namespace MegaMoeUrma {
@@ -113,6 +111,18 @@ public:
           selfCounts_(TPosition::VECCALC, CooperativeUb::selfCounts, kMaxPeerChunks)
     {
         dispatchCount_ = active_ ? RuntimeSendCvCount<S>(a, peer_) : 0U;
+        useDirectUrma_ = active_ && a.directUrmaChannels != 0U;
+        if (useDirectUrma_) {
+            // 8 contiguous 128B slots per comm worker: [epoch, 0..0, epoch, 0..0, ...] for 1-WQE multi-CV publish.
+            epochSlot_ = a.directUrmaEpoch + static_cast<uint64_t>(core_) * 8ULL * kFlagBytes;
+            for (uint32_t k = 0U; k < 8U; ++k) {
+                AscendC::WriteGmByPassDCache(
+                    reinterpret_cast<__gm__ uint64_t*>(epochSlot_ + static_cast<uint64_t>(k) * kFlagBytes),
+                    a.config.epoch);
+            }
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+            lane_.Init(a.directUrmaChannels, peer_);
+        }
     }
     __aicore__ inline bool Active() const
     {
@@ -148,7 +158,7 @@ public:
                 ? RouteMin(8U, DispatchBatchLimit(dispatchSteps_, dispatchCount_ - nextDispatch_, unrestricted))
                 : 1U;
         uint32_t count = 1U, rows = c.rows;
-        while (count < target) {
+        while (count < target && (nextDispatch_ + count) < dispatchCount_) {
             const auto next = RuntimeSendChunk<S>(a_, peer_, nextDispatch_ + count);
             if (!AdjacentChunks(c, rows, count, next) || uint64_t(rows + next.rows) * S::kHidden > kMaxPutBytes ||
                 ReadGmByPassDCache(PackReadyFlag(a_, peer_, next.cv)) < static_cast<int32_t>(next.rows))
@@ -160,26 +170,48 @@ public:
         timer_.Begin(Phase::Dispatch);
         auto m = CooperativeChunkMeta(c, 0U, rows);
         m.bytes = uint64_t(rows) * S::kHidden;
-        auto start = timer_.TraceBegin();
-        Put(symmetric, a_.config.receiveXOffset + c.remoteRow * S::kHidden,
-            reinterpret_cast<__gm__ uint8_t*>(a_.expandedX + c.localRow * S::kHidden),
-            static_cast<uint32_t>(m.bytes), peer_);
-        timer_.TraceEnd(TraceEvent::DispatchPutX, start, m);
         const uint32_t scales = S::kDispatchScaleStride;
-        m.bytes = uint64_t(rows) * scales;
-        start = timer_.TraceBegin();
-        Put(symmetric, a_.config.receiveScaleOffset + c.remoteRow * scales,
-            reinterpret_cast<__gm__ uint8_t*>(a_.expandedScale + c.localRow * scales), static_cast<uint32_t>(m.bytes),
-            peer_);
-        timer_.TraceEnd(TraceEvent::DispatchPutScale, start, m);
-        m.bytes = 0;
-        start = timer_.TraceBegin();
-        for (uint32_t cv = c.cv; cv < c.cv + count; ++cv)
-            PublishOrdered(
-                symmetric,
-                a_.config.dispatchReadyOffset + (uint64_t(a_.config.rank) * a_.config.maxPeerChunks + cv) * kFlagBytes,
-                peer_, a_.config.epoch);
-        timer_.TraceEnd(TraceEvent::DispatchPublish, start, m);
+        if (useDirectUrma_) {
+            // 3 WQEs total: Put X + Put Scale + 1 contiguous multi-CV fenced+CQE Publish WQE.
+            lane_.EnsureSpace(3U, 1U);
+            auto start = timer_.TraceBegin();
+            lane_.WriteWqe(a_.config.receiveXOffset + c.remoteRow * S::kHidden,
+                           a_.expandedX + c.localRow * S::kHidden, static_cast<uint32_t>(m.bytes), false, false);
+            timer_.TraceEnd(TraceEvent::DispatchPutX, start, m);
+            m.bytes = uint64_t(rows) * scales;
+            start = timer_.TraceBegin();
+            lane_.WriteWqe(a_.config.receiveScaleOffset + c.remoteRow * scales,
+                           a_.expandedScale + c.localRow * scales, static_cast<uint32_t>(m.bytes), false, false);
+            timer_.TraceEnd(TraceEvent::DispatchPutScale, start, m);
+            m.bytes = 0;
+            start = timer_.TraceBegin();
+            const uint32_t flagBytes = static_cast<uint32_t>((count - 1U) * kFlagBytes + sizeof(uint64_t));
+            lane_.WriteWqe(a_.config.dispatchReadyOffset +
+                               (uint64_t(a_.config.rank) * a_.config.maxPeerChunks + c.cv) * kFlagBytes,
+                           epochSlot_, flagBytes, true, true);
+            lane_.Commit();
+            timer_.TraceEnd(TraceEvent::DispatchPublish, start, m);
+        } else {
+            auto start = timer_.TraceBegin();
+            Put(symmetric, a_.config.receiveXOffset + c.remoteRow * S::kHidden,
+                reinterpret_cast<__gm__ uint8_t*>(a_.expandedX + c.localRow * S::kHidden),
+                static_cast<uint32_t>(m.bytes), peer_);
+            timer_.TraceEnd(TraceEvent::DispatchPutX, start, m);
+            m.bytes = uint64_t(rows) * scales;
+            start = timer_.TraceBegin();
+            Put(symmetric, a_.config.receiveScaleOffset + c.remoteRow * scales,
+                reinterpret_cast<__gm__ uint8_t*>(a_.expandedScale + c.localRow * scales),
+                static_cast<uint32_t>(m.bytes), peer_);
+            timer_.TraceEnd(TraceEvent::DispatchPutScale, start, m);
+            m.bytes = 0;
+            start = timer_.TraceBegin();
+            for (uint32_t cv = c.cv; cv < c.cv + count; ++cv)
+                PublishOrdered(
+                    symmetric,
+                    a_.config.dispatchReadyOffset + (uint64_t(a_.config.rank) * a_.config.maxPeerChunks + cv) * kFlagBytes,
+                    peer_, a_.config.epoch);
+            timer_.TraceEnd(TraceEvent::DispatchPublish, start, m);
+        }
         timer_.End(Phase::Dispatch, uint64_t(rows) * (S::kHidden + scales), true);
         nextDispatch_ += count;
         ++dispatchSteps_;
@@ -187,18 +219,44 @@ public:
         return true;
     }
 
+    __aicore__ inline void PollSlotCompletions()
+    {
+        if (!useDirectUrma_ || a_.gmm2RingCvs == 0U || slotPendingMask_ == 0U) return;
+        while (lane_.PollOne()) {
+        }
+        uint32_t mask = slotPendingMask_;
+        while (mask != 0U) {
+            uint32_t slot = 0U;
+            while (((mask >> slot) & 1U) == 0U) ++slot;
+            mask &= ~(1U << slot);
+            if (static_cast<int32_t>(lane_.startHead - slotTargetHead_[slot]) >= 0) {
+                AscendC::WriteGmByPassDCache(ComputeFlag(a_.gmm2SlotFree, core_ * a_.gmm2RingCvs + slot),
+                                             static_cast<int32_t>(slotTargetCv_[slot] + 1U));
+                slotPendingMask_ &= ~(1U << slot);
+            }
+        }
+    }
+
     __aicore__ inline bool TryCombine(bool packDone)
     {
         // Even an empty outgoing Dispatch edge must observe the receiver's
         // reset/start before sending Combine or the empty finished marker.
-        if (!active_ || !packDone || !DispatchDone() || !TryStart()) return false;
+        if (!active_) return false;
+        PollSlotCompletions();
+        if (!packDone || !DispatchDone() || !TryStart()) return false;
         if (!initialized_) InitReceive();
         bool progress = TryRemote();
         progress = TrySelf() || progress;
         if (remaining_ == 0U && !finished_) {
             const uint64_t start = timer_.TraceBegin();
-            PublishOrdered(reinterpret_cast<__gm__ uint8_t*>(a_.symmetric), PeerPhaseSlot<S>(a_, 1U, a_.config.rank),
-                           peer_, a_.config.epoch);
+            if (useDirectUrma_) {
+                lane_.EnsureSpace(1U, 1U);
+                lane_.WriteWqe(PeerPhaseSlot<S>(a_, 1U, a_.config.rank), epochSlot_, sizeof(uint64_t), true, true);
+                lane_.Commit();
+            } else {
+                PublishOrdered(reinterpret_cast<__gm__ uint8_t*>(a_.symmetric),
+                               PeerPhaseSlot<S>(a_, 1U, a_.config.rank), peer_, a_.config.epoch);
+            }
             TraceMeta m;
             m.peer = peer_;
             timer_.TraceEnd(TraceEvent::CombinePublish, start, m);
@@ -268,24 +326,60 @@ private:
             auto m = CooperativeChunkMeta(c, sent, n);
             m.bytes = uint64_t(n) * S::kHidden * 2U;
             auto start = timer_.TraceBegin();
-            Put(reinterpret_cast<__gm__ uint8_t*>(a_.symmetric),
-                a_.config.returnYOffset + (c.remoteRow + sent) * S::kHidden * 2U,
-                reinterpret_cast<__gm__ uint8_t*>(a_.gmm2Output + (c.localRow + sent) * S::kHidden * 2U),
-                static_cast<uint32_t>(m.bytes), peer_);
-            timer_.TraceEnd(TraceEvent::CombinePut, start, m);
-            timer_.End(Phase::Combine, m.bytes, true);
-            sent += n;
-            submitted_.SetValue(j, sent);
-            if (sent == c.rows) {
-                start = timer_.TraceBegin();
-                m.bytes = 0U;
-                PublishOrdered(reinterpret_cast<__gm__ uint8_t*>(a_.symmetric),
-                               a_.config.combineReadyOffset +
-                                   (uint64_t(a_.config.rank) * a_.config.maxPeerChunks + c.cv) * kFlagBytes,
-                               peer_, a_.config.epoch);
-                timer_.TraceEnd(TraceEvent::CombinePublish, start, m);
-                submitted_.SetValue(j, kReorderCvSubmitted);
-                --remaining_;
+            const uint64_t srcRowBase =
+                (a_.gmm2RingCvs != 0U)
+                    ? ((static_cast<uint64_t>(core_) * a_.gmm2RingCvs + (c.cv & (a_.gmm2RingCvs - 1U))) *
+                       a_.config.cvRows)
+                    : c.localRow;
+            if (useDirectUrma_) {
+                const bool lastOfCv = (sent + n == c.rows);
+                const bool needDataCqe = !lastOfCv && (lane_.sinceCqe >= 32U);
+                lane_.EnsureSpace(lastOfCv ? 2U : 1U, (lastOfCv || needDataCqe) ? 1U : 0U);
+                lane_.WriteWqe(a_.config.returnYOffset + (c.remoteRow + sent) * S::kHidden * 2U,
+                               a_.gmm2Output + (srcRowBase + sent) * S::kHidden * 2U,
+                               static_cast<uint32_t>(m.bytes), false, needDataCqe);
+                timer_.TraceEnd(TraceEvent::CombinePut, start, m);
+                timer_.End(Phase::Combine, m.bytes, true);
+                sent += n;
+                submitted_.SetValue(j, sent);
+                if (lastOfCv) {
+                    start = timer_.TraceBegin();
+                    m.bytes = 0U;
+                    lane_.WriteWqe(a_.config.combineReadyOffset +
+                                       (uint64_t(a_.config.rank) * a_.config.maxPeerChunks + c.cv) * kFlagBytes,
+                                   epochSlot_, sizeof(uint64_t), true, true);
+                    timer_.TraceEnd(TraceEvent::CombinePublish, start, m);
+                    submitted_.SetValue(j, kReorderCvSubmitted);
+                    --remaining_;
+                    if (a_.gmm2RingCvs != 0U) {
+                        const uint32_t rSlot = c.cv & (a_.gmm2RingCvs - 1U);
+                        slotTargetCv_[rSlot] = c.cv;
+                        slotTargetHead_[rSlot] = lane_.head;
+                        slotPendingMask_ |= (1U << rSlot);
+                    }
+                }
+                lane_.Commit();
+                PollSlotCompletions();
+            } else {
+                Put(reinterpret_cast<__gm__ uint8_t*>(a_.symmetric),
+                    a_.config.returnYOffset + (c.remoteRow + sent) * S::kHidden * 2U,
+                    reinterpret_cast<__gm__ uint8_t*>(a_.gmm2Output + (c.localRow + sent) * S::kHidden * 2U),
+                    static_cast<uint32_t>(m.bytes), peer_);
+                timer_.TraceEnd(TraceEvent::CombinePut, start, m);
+                timer_.End(Phase::Combine, m.bytes, true);
+                sent += n;
+                submitted_.SetValue(j, sent);
+                if (sent == c.rows) {
+                    start = timer_.TraceBegin();
+                    m.bytes = 0U;
+                    PublishOrdered(reinterpret_cast<__gm__ uint8_t*>(a_.symmetric),
+                                   a_.config.combineReadyOffset +
+                                       (uint64_t(a_.config.rank) * a_.config.maxPeerChunks + c.cv) * kFlagBytes,
+                                   peer_, a_.config.epoch);
+                    timer_.TraceEnd(TraceEvent::CombinePublish, start, m);
+                    submitted_.SetValue(j, kReorderCvSubmitted);
+                    --remaining_;
+                }
             }
             return true;
         }
@@ -325,6 +419,12 @@ private:
              selfCount_ = 0U;
     uint32_t remaining_ = 0U, selfRemaining_ = 0U, nextRemote_ = 0U, nextSelf_ = 0U;
     LocalTensor<uint32_t> submitted_, selfCounts_;
+    bool useDirectUrma_ = false;
+    uint64_t epochSlot_ = 0U;
+    DirectUrmaLane lane_{};
+    uint32_t slotPendingMask_ = 0U;
+    uint32_t slotTargetCv_[16]{};
+    uint32_t slotTargetHead_[16]{};
 };
 
 template <class S>
@@ -375,7 +475,7 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
             progress = peer.TryDispatch(pack, packDone) || progress;
         else if (ready && nextGather < a.config.fragmentCount) {
             const auto f = LoadFragment<S>(a, nextGather);
-            if (AreGroupInputsReady<S>(a, f)) {
+            if (AreGroupInputsReady<S>(a, f) && IsGatherRingSlotFree<S>(a, nextGather)) {
                 pack.Close();
                 GatherInputScale<S>(a, f, nextGather, timer);
                 nextGather += helpers;

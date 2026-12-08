@@ -23,6 +23,7 @@
 namespace MegaMoeUrma {
 constexpr uint32_t kRouteMailboxBytes = 1024U;
 constexpr uint32_t kRouteHistogramBytes = kLocalWorkers * kExperts * sizeof(uint32_t);
+constexpr uint32_t kMaxExpertBatchGroups = 16U;
 struct DeviceRouteInfo {
     uint32_t outgoing[kExperts + 1U];  // local expert-exclusive prefix, final entry BS*K
     // Keep the early Pack-only prefix on separate cache lines from the late
@@ -46,6 +47,21 @@ URMA_ROUTE_INLINE uint32_t RouteMin(uint32_t a, uint32_t b)
 URMA_ROUTE_INLINE uint32_t RouteMax(uint32_t a, uint32_t b)
 {
     return a > b ? a : b;
+}
+URMA_ROUTE_INLINE uint32_t ExpertBatchLen(const URMA_ROUTE_UB DeviceRouteInfo& r, uint32_t e, uint32_t off)
+{
+    const uint32_t cnt = r.groupBase[e + 1U] - r.groupBase[e];
+    return cnt == 0U ? 0U : RouteMin(kMaxExpertBatchGroups, cnt - off);
+}
+URMA_ROUTE_INLINE void AdvanceExpertBatch(const URMA_ROUTE_UB DeviceRouteInfo& r, uint32_t& e, uint32_t& off)
+{
+    const uint32_t cnt = r.groupBase[e + 1U] - r.groupBase[e];
+    if (cnt == 0U || off + kMaxExpertBatchGroups >= cnt) {
+        ++e;
+        off = 0U;
+    } else {
+        off += kMaxExpertBatchGroups;
+    }
 }
 URMA_ROUTE_INLINE uint64_t RouteGroupCapacity(uint64_t rows, uint32_t experts)
 {
@@ -189,17 +205,28 @@ URMA_ROUTE_INLINE void CompileDeviceRoutes(Config& c, URMA_ROUTE_UB DeviceRouteI
             out.Task(c.computeTaskCount++, ComputeBatchTask{ComputeBatchStage::Gmm2, waves - 1U});
         }
     } else {
-        uint32_t g1 = 0U, pending = 0U;
-        for (uint32_t e = 0U; e < le; ++e)
-            out.Batch(e, ComputeBatch{r.groupBase[e], r.groupBase[e + 1U] - r.groupBase[e]});
-        for (uint32_t g2 = 0U; g2 < le; ++g2) {
-            while (g1 < le && (g1 < RouteMin(le, g2 + 2U) || pending < c.gmm1AheadMGroups)) {
+        uint32_t numBatches = 0U;
+        for (uint32_t e = 0U; e < le; ++e) {
+            const uint32_t first = r.groupBase[e], count = r.groupBase[e + 1U] - first;
+            if (count == 0U) {
+                out.Batch(numBatches++, ComputeBatch{first, 0U});
+            } else {
+                for (uint32_t off = 0U; off < count; off += kMaxExpertBatchGroups) {
+                    out.Batch(numBatches++, ComputeBatch{first + off, RouteMin(kMaxExpertBatchGroups, count - off)});
+                }
+            }
+        }
+        uint32_t g1 = 0U, e1 = 0U, off1 = 0U, e2 = 0U, off2 = 0U, pending = 0U;
+        for (uint32_t g2 = 0U; g2 < numBatches; ++g2) {
+            while (g1 < numBatches && (g1 < RouteMin(numBatches, g2 + 2U) || pending < c.gmm1AheadMGroups)) {
                 out.Task(c.computeTaskCount++, ComputeBatchTask{ComputeBatchStage::Gmm1, g1});
-                pending += r.groupBase[g1 + 1U] - r.groupBase[g1];
+                pending += ExpertBatchLen(r, e1, off1);
+                AdvanceExpertBatch(r, e1, off1);
                 ++g1;
             }
             out.Task(c.computeTaskCount++, ComputeBatchTask{ComputeBatchStage::Gmm2, g2});
-            pending -= r.groupBase[g2 + 1U] - r.groupBase[g2];
+            pending -= ExpertBatchLen(r, e2, off2);
+            AdvanceExpertBatch(r, e2, off2);
         }
     }
     c.routeSegmentCount = segmentCount;
@@ -292,7 +319,12 @@ URMA_ROUTE_INLINE void BuildRouteSummary(Config& c, URMA_ROUTE_UB DeviceRouteInf
     }
     c.sendChunkCount = r.sendCvBase[S::kEp];
     c.recvChunkCount = r.recvCvBase[S::kEp];
-    c.computeTaskCount = 2U * (wave12 ? (c.fragmentCount + 11U) / 12U : le);
+    uint32_t nonWaveBatches = 0U;
+    for (uint32_t e = 0U; e < le; ++e) {
+        const uint32_t cnt = r.groupBase[e + 1U] - r.groupBase[e];
+        nonWaveBatches += (cnt == 0U) ? 1U : ((cnt + kMaxExpertBatchGroups - 1U) / kMaxExpertBatchGroups);
+    }
+    c.computeTaskCount = 2U * (wave12 ? (c.fragmentCount + 11U) / 12U : nonWaveBatches);
     c.routeSegmentCount = c.routeLinkCount = 0U;
 }
 
@@ -448,18 +480,28 @@ URMA_ROUTE_INLINE void EmitRouteTasks(const Config& c, URMA_ROUTE_UB DeviceRoute
             out.Task(task++, ComputeBatchTask{ComputeBatchStage::Gmm2, waves - 1U});
         }
     } else {
-        for (uint32_t e = 0; e < S::kLocalExperts; ++e)
-            out.Batch(e, ComputeBatch{r.groupBase[e], r.groupBase[e + 1U] - r.groupBase[e]});
-        uint32_t g1 = 0U, pending = 0U;
-        for (uint32_t g2 = 0U; g2 < S::kLocalExperts; ++g2) {
-            while (g1 < S::kLocalExperts &&
-                   (g1 < RouteMin(S::kLocalExperts, g2 + 2U) || pending < c.gmm1AheadMGroups)) {
+        uint32_t numBatches = 0U;
+        for (uint32_t e = 0; e < S::kLocalExperts; ++e) {
+            const uint32_t first = r.groupBase[e], count = r.groupBase[e + 1U] - first;
+            if (count == 0U) {
+                out.Batch(numBatches++, ComputeBatch{first, 0U});
+            } else {
+                for (uint32_t off = 0U; off < count; off += kMaxExpertBatchGroups) {
+                    out.Batch(numBatches++, ComputeBatch{first + off, RouteMin(kMaxExpertBatchGroups, count - off)});
+                }
+            }
+        }
+        uint32_t g1 = 0U, e1 = 0U, off1 = 0U, e2 = 0U, off2 = 0U, pending = 0U;
+        for (uint32_t g2 = 0U; g2 < numBatches; ++g2) {
+            while (g1 < numBatches && (g1 < RouteMin(numBatches, g2 + 2U) || pending < c.gmm1AheadMGroups)) {
                 out.Task(task++, ComputeBatchTask{ComputeBatchStage::Gmm1, g1});
-                pending += r.groupBase[g1 + 1U] - r.groupBase[g1];
+                pending += ExpertBatchLen(r, e1, off1);
+                AdvanceExpertBatch(r, e1, off1);
                 ++g1;
             }
             out.Task(task++, ComputeBatchTask{ComputeBatchStage::Gmm2, g2});
-            pending -= r.groupBase[g2 + 1U] - r.groupBase[g2];
+            pending -= ExpertBatchLen(r, e2, off2);
+            AdvanceExpertBatch(r, e2, off2);
         }
     }
 }
@@ -513,7 +555,12 @@ URMA_ROUTE_INLINE void FinishRouteSummaryPrefix(Config& c, URMA_ROUTE_UB DeviceR
     }
     c.sendChunkCount = r.sendCvBase[S::kEp];
     c.recvChunkCount = r.recvCvBase[S::kEp];
-    c.computeTaskCount = 2U * (wave12 ? (c.fragmentCount + 11U) / 12U : le);
+    uint32_t nonWaveBatches = 0U;
+    for (uint32_t e = 0U; e < le; ++e) {
+        const uint32_t cnt = r.groupBase[e + 1U] - r.groupBase[e];
+        nonWaveBatches += (cnt == 0U) ? 1U : ((cnt + kMaxExpertBatchGroups - 1U) / kMaxExpertBatchGroups);
+    }
+    c.computeTaskCount = 2U * (wave12 ? (c.fragmentCount + 11U) / 12U : nonWaveBatches);
     c.routeSegmentCount = c.routeLinkCount = 0U;
 }
 }  // namespace MegaMoeUrma

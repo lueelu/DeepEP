@@ -311,13 +311,13 @@ class SymmBuffer:
                 del self._arena[self._plan_options["domain"]]
                 self._runtime._ep32_views -= 1
                 close = self._runtime._ep32_views == 0
+            self._plan = self._plan_bs = None
             if close and self._runtime is not None:
                 self._runtime.close()
             self._owners.clear()
             self._destroyed = True
             self._runtime = None
             self._base = None
-            self._plan = self._plan_bs = None
             self.x = self.x_sf = self.topk_idx = self.topk_weights = None
 
     def __del__(self):

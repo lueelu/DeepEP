@@ -58,6 +58,7 @@ private:
     int64_t symmetric_bytes_;
     int64_t last_generation_ = 0;
     int64_t shared_intermediate_ = 0;
+    uint64_t direct_urma_channels_ = 0;
 };
 
 torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend = "mte");
