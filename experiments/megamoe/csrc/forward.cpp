@@ -159,11 +159,11 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         TORCH_CHECK(shared_weight1->sizes() == torch::IntArrayRef({stored_shared, hidden, h / packing}) &&
                         shared_weight2->sizes() == torch::IntArrayRef({stored_shared, h, (hidden / 2) / packing}),
                     "shared weights must match routed H and hiddenDim with the selected packing");
-        TORCH_CHECK(shared_weight_scales1->sizes() ==
-                            torch::IntArrayRef({stored_shared, hidden, CeilDiv(h, int64_t{64}), 2}) &&
-                        shared_weight_scales2->sizes() ==
-                            torch::IntArrayRef({stored_shared, h, CeilDiv(hidden / 2, int64_t{64}), 2}),
-                    "shared scales must match [S, N, ceil(K/64), 2] for each shared weight");
+        TORCH_CHECK(
+            shared_weight_scales1->sizes() == torch::IntArrayRef({stored_shared, hidden, CeilDiv(h, int64_t{64}), 2}) &&
+                shared_weight_scales2->sizes() ==
+                    torch::IntArrayRef({stored_shared, h, CeilDiv(hidden / 2, int64_t{64}), 2}),
+            "shared scales must match [S, N, ceil(K/64), 2] for each shared weight");
     }
 
     TORCH_CHECK(shared_experts == tiling_.sharedExpertNum, "Shared experts differ from the prepared plan");

@@ -434,8 +434,8 @@ __simd_callee__ inline void StoreFp32PairAsBf16(__ubuf__ bfloat16_t*& out_ptr, v
 // Register-fused BF16->FP32->BF16 reduction VF: zero intermediate FP32 UB buffer,
 // in-place BF16 overwrite into row 0 of buf, allowing full H=4096 2-stage ping-pong.
 template <uint32_t TopK, bool FuseShared, bool ApplyWeight>
-__simd_vf__ inline void ReduceTokenVF(__ubuf__ bfloat16_t* buf, __ubuf__ const float* weights,
-                                      uint32_t cols, uint32_t stride)
+__simd_vf__ inline void ReduceTokenVF(__ubuf__ bfloat16_t* buf, __ubuf__ const float* weights, uint32_t cols,
+                                      uint32_t stride)
 {
     constexpr uint32_t kVec = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
@@ -443,14 +443,14 @@ __simd_vf__ inline void ReduceTokenVF(__ubuf__ bfloat16_t* buf, __ubuf__ const f
     asc_duplicate_scalar(zero_bf16, static_cast<bfloat16_t>(0.0f));
     float w[TopK];
     if constexpr (ApplyWeight) {
-        #pragma unroll
+#pragma unroll
         for (uint32_t r = 0U; r < TopK; ++r) w[r] = weights[r];
     }
     auto* out_ptr = buf;
     for (uint32_t c = 0U; c < cols; c += kVec) {
         vector_float sum0, sum1;
         auto* in_ptr = buf + c;
-        #pragma unroll
+#pragma unroll
         for (uint32_t r = 0U; r < TopK; ++r) {
             vector_bfloat16_t val;
             vector_float v0, v1;
@@ -494,7 +494,7 @@ __simd_vf__ inline void ReduceTokenMaskedVF(__ubuf__ bfloat16_t* buf, __ubuf__ c
     asc_duplicate_scalar(zero_bf16, static_cast<bfloat16_t>(0.0f));
     float w[TopK];
     if constexpr (ApplyWeight) {
-        #pragma unroll
+#pragma unroll
         for (uint32_t r = 0U; r < TopK; ++r) w[r] = weights[r];
     }
     auto* out_ptr = buf;
@@ -502,7 +502,7 @@ __simd_vf__ inline void ReduceTokenMaskedVF(__ubuf__ bfloat16_t* buf, __ubuf__ c
         vector_float sum0, sum1;
         asc_duplicate_scalar(sum0, 0.0f);
         asc_duplicate_scalar(sum1, 0.0f);
-        #pragma unroll
+#pragma unroll
         for (uint32_t r = 0U; r < TopK; ++r) {
             if ((activeMask & (1U << r)) == 0U) continue;
             vector_bfloat16_t val;
@@ -697,7 +697,7 @@ public:
             asc_vf_call<ReduceTokenVF<TopK, FuseShared, S::kWeightsType == 0U>>(bufPtr, wPtr, pendingCols_, kChunkCols);
         } else {
             asc_vf_call<ReduceTokenMaskedVF<TopK, FuseShared, S::kWeightsType == 0U>>(bufPtr, wPtr, pendingMask_,
-                                                                                     pendingCols_, kChunkCols);
+                                                                                      pendingCols_, kChunkCols);
         }
         SetFlag<HardEvent::V_MTE3>(ev);
         WaitFlag<HardEvent::V_MTE3>(ev);

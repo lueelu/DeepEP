@@ -35,11 +35,12 @@ message(STATUS "Locked DeepJIT header identity: ${DEEPEP_DEEPJIT_SIGNATURE}")
 
 # DeepJIT headers use std::format. The adaptation is selected from an actual
 # C++20 compile check, not from CMAKE_CXX_COMPILER_VERSION.
+# Use the try_compile standard so the project-wide C++17 default cannot override it.
 include(CheckCXXSourceCompiles)
-set(_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")
+set(_deepep_saved_cxx_standard "${CMAKE_CXX_STANDARD}")
+set(CMAKE_CXX_STANDARD 20)
 set(_saved_required_definitions "${CMAKE_REQUIRED_DEFINITIONS}")
 set(_saved_required_libraries "${CMAKE_REQUIRED_LIBRARIES}")
-set(CMAKE_REQUIRED_FLAGS "-std=c++20")
 check_cxx_source_compiles([=[
 #include <format>
 #include <string>
@@ -47,8 +48,7 @@ int main() {
     const std::string value = std::format("{:016x} {}", 7ull, "ok");
     return value.empty() ? 1 : 0;
 }
-]=] DEEPEP_DEEPJIT_HAS_STD_FORMAT)
-set(CMAKE_REQUIRED_FLAGS "${_saved_required_flags}")
+]=] DEEPEP_DEEPJIT_HAS_CXX20_FORMAT)
 
 set(DEEPEP_DEEPJIT_COMPAT_INCLUDE "" CACHE INTERNAL "Build-output DeepJIT compatibility headers")
 set(DEEPEP_DEEPJIT_FMT_INCLUDE "" CACHE INTERNAL "fmt headers used by the GCC 11 adaptation")
@@ -79,7 +79,7 @@ if(EXISTS "${_deepep_vendor_backend}")
     message(STATUS "DeepJIT Ascend adv_api include: ${_deepep_asc_adv_api_rel}")
 endif()
 
-if(NOT DEEPEP_DEEPJIT_HAS_STD_FORMAT)
+if(NOT DEEPEP_DEEPJIT_HAS_CXX20_FORMAT)
     # GCC 11's libstdc++ has no <format>. Provide a generated <format> header
     # that forwards the used surface to fmt, then compile-check the shim.
     set(DEEPEP_DEEPJIT_FMT_ROOT "" CACHE PATH
@@ -131,7 +131,6 @@ using fmt::format_error;
     set(DEEPEP_DEEPJIT_COMPAT_MODE "fmt")
     set(CMAKE_REQUIRED_INCLUDES "${_deepep_compat_dir}" "${DEEPEP_FMT_INCLUDE_DIR}")
     set(CMAKE_REQUIRED_DEFINITIONS "-DFMT_HEADER_ONLY")
-    set(CMAKE_REQUIRED_FLAGS "-std=c++20")
     check_cxx_source_compiles([=[
 #include <format>
 #include <string>
@@ -139,17 +138,17 @@ int main() {
     const std::string value = std::format("{:016x} {:.2f} {}", 7ull, 1.5, "ok");
     return value.empty() ? 1 : 0;
 }
-]=] DEEPEP_DEEPJIT_FORMAT_SHIM_COMPILES)
+]=] DEEPEP_DEEPJIT_CXX20_FORMAT_SHIM_COMPILES)
     unset(CMAKE_REQUIRED_INCLUDES)
     set(CMAKE_REQUIRED_DEFINITIONS "${_saved_required_definitions}")
-    set(CMAKE_REQUIRED_FLAGS "${_saved_required_flags}")
-    if(NOT DEEPEP_DEEPJIT_FORMAT_SHIM_COMPILES)
+    if(NOT DEEPEP_DEEPJIT_CXX20_FORMAT_SHIM_COMPILES)
         message(FATAL_ERROR
             "The generated fmt adaptation for <format> does not compile/link with FMT_HEADER_ONLY; "
             "check DEEPEP_DEEPJIT_FMT_ROOT (a C++20-compatible fmt release is required)")
     endif()
     message(STATUS "DeepJIT formatting adapted to fmt at ${DEEPEP_FMT_INCLUDE_DIR}")
 else()
+    file(REMOVE "${_deepep_compat_dir}/format")
     message(STATUS "DeepJIT formatting uses the standard library <format>")
 endif()
 
@@ -164,7 +163,6 @@ if(NOT DEEPEP_DEEPJIT_FMT_INCLUDE STREQUAL "")
     set(CMAKE_REQUIRED_DEFINITIONS "-DFMT_HEADER_ONLY")
 endif()
 set(CMAKE_REQUIRED_LIBRARIES "pthread")
-set(CMAKE_REQUIRED_FLAGS "-std=c++20")
 check_cxx_source_compiles([=[
 #include <deep_jit/utils/hash.hpp>
 #include <deep_jit/utils/uuid.hpp>
@@ -173,12 +171,12 @@ int main() {
     const auto uuid = deep_jit::get_uuid();
     return digest.empty() || uuid.empty();
 }
-]=] DEEPEP_DEEPJIT_ACTUAL_FORMAT_COMPILES)
+]=] DEEPEP_DEEPJIT_CXX20_ACTUAL_FORMAT_COMPILES)
 unset(CMAKE_REQUIRED_INCLUDES)
 set(CMAKE_REQUIRED_DEFINITIONS "${_saved_required_definitions}")
 set(CMAKE_REQUIRED_LIBRARIES "${_saved_required_libraries}")
-set(CMAKE_REQUIRED_FLAGS "${_saved_required_flags}")
-if(NOT DEEPEP_DEEPJIT_ACTUAL_FORMAT_COMPILES)
+set(CMAKE_CXX_STANDARD "${_deepep_saved_cxx_standard}")
+if(NOT DEEPEP_DEEPJIT_CXX20_ACTUAL_FORMAT_COMPILES)
     message(FATAL_ERROR
         "The locked DeepJIT headers do not compile/link their actual std::format expressions; "
         "check the <format> adaptation and FMT_HEADER_ONLY configuration")

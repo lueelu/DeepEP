@@ -202,7 +202,7 @@ def main():
         parser.error("EP roundtrip output must be outside the source tree")
     output.mkdir(parents=True, exist_ok=False)
     env = dict(os.environ, PYTHONNOUSERSITE="1", PYTHONUNBUFFERED="1")
-    # sdist 不包含子模块源码；两次构建必须使用原 checkout 的同一份依赖。
+    # SHMEM 和 CATLASS 不随 sdist 分发；两次构建使用同一份外部依赖。
     env.setdefault("SHMEM_ROOT", str(source / "third-party/shmem/install/shmem"))
     env.setdefault("CATLASS_ROOT", str(source / "third-party/catlass"))
     env.pop("PYTHONPATH", None)
@@ -231,6 +231,15 @@ def main():
             or len(set(devices)) != len(devices)
         ):
             parser.error("Runtime tests require an explicit, distinct device per rank and DEEPEP_SHMEM_ENDPOINT")
+    # Include the locked JIT headers in the sdist as well as the checkout build.
+    if env.get("DEEPEP_BUILD_MEGAMOE") == "ON" and (source / ".git").exists():
+        git_env = {key: value for key, value in env.items() if key not in {"LD_LIBRARY_PATH", "LD_PRELOAD"}}
+        run(
+            ["git", "submodule", "update", "--init", "--checkout", "--", "third-party/deep_jit", "third-party/fmt"],
+            source,
+            dict(git_env, GIT_TERMINAL_PROMPT="0"),
+            timeout=300,
+        )
     virtual = output / "venv"
     venv.EnvBuilder(with_pip=True, system_site_packages=args.system_site_packages).create(virtual)
     python = virtual / "bin/python"

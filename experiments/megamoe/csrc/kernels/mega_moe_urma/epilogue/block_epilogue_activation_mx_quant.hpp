@@ -224,8 +224,11 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
 
     // weight UB: 放在 VECIN 区之后的安全区域，仅 mode=1 分配
     if constexpr (TopkWeightsPrefetch) {
-        weightUb_ = LocalTensor<float>(TPosition::VECCALC, ubBase + (params.topkWeightUbOffsetBytes == UINT32_MAX ? ubOffsets.topkWeightOffsetBytes : params.topkWeightUbOffsetBytes),
-                                       ubOffsets.topkWeightElementCapacity);
+        weightUb_ =
+            LocalTensor<float>(TPosition::VECCALC,
+                               ubBase + (params.topkWeightUbOffsetBytes == UINT32_MAX ? ubOffsets.topkWeightOffsetBytes
+                                                                                      : params.topkWeightUbOffsetBytes),
+                               ubOffsets.topkWeightElementCapacity);
     }
 }
 

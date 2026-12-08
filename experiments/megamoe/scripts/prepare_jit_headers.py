@@ -44,7 +44,7 @@ def normalize_file(text, source, csrc, backend, external_roots):
                 target = name
             else:
                 raise RuntimeError(f"unresolved device include in {source}: {name}")
-        normalized.append(f'{match.group("lead")}<{target}>{match.group("tail")}')
+        normalized.append(f"{match.group('lead')}<{target}>{match.group('tail')}")
     return "".join(normalized)
 
 
@@ -119,7 +119,7 @@ def verify(view_root):
         for line in path.read_text(encoding="utf-8").splitlines():
             if INCLUDE.match(line):
                 raise RuntimeError(f"quoted include survived normalization in {path}: {line.strip()}")
-            name = re.match(r'\s*#\s*include\s+<(?P<name>[^>\n]+)>', line)
+            name = re.match(r"\s*#\s*include\s+<(?P<name>[^>\n]+)>", line)
             if name and name.group("name").startswith("kernels/"):
                 if not (view_root.parent / name.group("name")).is_file():
                     raise RuntimeError(f"missing normalized include in {path}: {name.group('name')}")

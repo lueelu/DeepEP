@@ -53,7 +53,8 @@ struct DirectReorderWork {
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID2);
         else
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID3);
-        auto* done = reinterpret_cast<__gm__ int32_t*>(a.gmm2Done + static_cast<uint64_t>(pendingFragment) * kFlagBytes);
+        auto* done =
+            reinterpret_cast<__gm__ int32_t*>(a.gmm2Done + static_cast<uint64_t>(pendingFragment) * kFlagBytes);
         AscendC::AtomicAdd(done, 1);
         hasPending = false;
     }
@@ -132,8 +133,8 @@ public:
         if (!active_ || !TryStart() || DispatchDone()) return false;
         auto* symmetric = reinterpret_cast<__gm__ uint8_t*>(a_.symmetric);
         if (a_.sharedExperts && a_.config.bs < 4096U && !sharedHeadReady_) {
-            sharedHeadReady_ =
-                ReadGmByPassDCache(LocalCompletionFlag(a_, kLocalFlagSharedGmm1Done)) == static_cast<int32_t>(S::kCubeCores);
+            sharedHeadReady_ = ReadGmByPassDCache(LocalCompletionFlag(a_, kLocalFlagSharedGmm1Done)) ==
+                               static_cast<int32_t>(S::kCubeCores);
             const uint32_t startup = RouteMax(1U, a_.config.bs / 1024U);
             if (!sharedHeadReady_ && dispatchSteps_ >= startup) return false;
         }
@@ -162,8 +163,8 @@ public:
         m.bytes = uint64_t(rows) * S::kHidden;
         auto start = timer_.TraceBegin();
         Put(symmetric, a_.config.receiveXOffset + c.remoteRow * S::kHidden,
-            reinterpret_cast<__gm__ uint8_t*>(a_.expandedX + c.localRow * S::kHidden),
-            static_cast<uint32_t>(m.bytes), peer_);
+            reinterpret_cast<__gm__ uint8_t*>(a_.expandedX + c.localRow * S::kHidden), static_cast<uint32_t>(m.bytes),
+            peer_);
         timer_.TraceEnd(TraceEvent::DispatchPutX, start, m);
         const uint32_t scales = S::kDispatchScaleStride;
         m.bytes = uint64_t(rows) * scales;

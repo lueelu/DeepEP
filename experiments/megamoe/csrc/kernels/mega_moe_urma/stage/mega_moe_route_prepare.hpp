@@ -645,8 +645,7 @@ __aicore__ inline void FinishParallelRouteSummary(Arguments& a)
     const bool wave12 = S::kEp == 4U && (!MEGAMOE_URMA_ROUTE_REORDER || a.sharedExperts != 0U);
     FinishRouteSummaryPrefix<S>(a.config, *r, wave12);
     LocalTensor<int32_t> exported(TPosition::VECCALC, 0U, kMaxLocalExperts);
-    for (uint32_t e = 0; e < S::kLocalExperts; ++e)
-        exported.SetValue(e, static_cast<int32_t>(r->sources[e][S::kEp]));
+    for (uint32_t e = 0; e < S::kLocalExperts; ++e) exported.SetValue(e, static_cast<int32_t>(r->sources[e][S::kEp]));
     RouteSave(a.expertCountsOutput, 0U, S::kLocalExperts * sizeof(int32_t));
     constexpr uint32_t receiveOffset = offsetof(DeviceRouteInfo, incoming);
     RouteSave(a.routeInfo + receiveOffset, kRouteInfoUb + receiveOffset, sizeof(DeviceRouteInfo) - receiveOffset);
