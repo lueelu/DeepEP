@@ -1,5 +1,5 @@
 // Adapted from LingquLab/TileXR f9efd4f05974ec3c86724f263d32ca4d1f979205 and 443c0696.
-// Group4 v1 编码：连续四卡分组，最小有效 TopK 槽选主。
+// PUT1 metadata: continuous four-rank groups, lowest TopK slot owns the partial.
 #pragma once
 #include <cstdint>
 #if defined(__CCE_AICORE__) || defined(__CCE__) || defined(__NPU_ARCH__)
@@ -25,32 +25,58 @@ EP16_META_INLINE void IncludeRow(RowPlan& p, uint32_t k, uint32_t rank)
         p.reducer = rank;
     }
 }
-EP16_META_INLINE uint32_t RowWord(const RowPlan& p, uint32_t k)
+// PUT1 types are consumed directly by the existing Combine kernel.
+struct PutRowMeta {
+    uint32_t type, d0, d1, d2;
+    bool isFirstHop;
+};
+EP16_META_INLINE uint32_t PopCount8(uint32_t mask)
 {
-    return p.owner == 8U ? p.mask : p.mask | (p.owner << 8U) | (p.reducer << 11U) | (uint32_t(k == p.owner) << 15U);
+    uint32_t count = 0U;
+    for (; mask; mask &= mask - 1U) ++count;
+    return count;
 }
-EP16_META_INLINE uint32_t SourceWord(uint32_t source, const uint32_t* expert)
+EP16_META_INLINE PutRowMeta BuildPutRowMeta(bool dedup, uint32_t localRank, uint32_t bs,
+                                           uint32_t source, uint32_t token, uint32_t k, const RowPlan& plan)
 {
-    uint32_t masks[4] = {}, owners[4] = {8U, 8U, 8U, 8U}, valid = 0U;
-    for (uint32_t k = 0; k < 8U; ++k) {
-        if (expert[k] >= 384U) continue;
-        const uint32_t group = expert[k] / 24U >> 2U;
-        valid |= 1U << k;
+    if (!dedup || SameGroup(source, localRank) || !(plan.mask & (plan.mask - 1U)))
+        return {1U, source, token, k, false};
+    if (k == plan.owner) return {2U, source, token, k, true};
+    const uint32_t ordinal = PopCount8(plan.mask & ((1U << k) - 1U));
+    return {3U, 0U, plan.reducer, (source * bs + token) * 8U + ordinal, false};
+}
+EP16_META_INLINE void PackRelayWeights(uint32_t* dst, uint32_t mask, const uint32_t* weights)
+{
+    for (uint32_t i = 0U; i < 16U; ++i) dst[i] = 0U;
+    dst[0] = PopCount8(mask) - 1U;
+    uint32_t member = 0U;
+    for (uint32_t k = 0U; k < 8U; ++k)
+        if (mask & (1U << k)) dst[2U * member++ + 1U] = weights[k];
+}
+// Invalid slots have zero weight; an empty token has a zero source mask.
+// Input and output weight arrays may alias.
+EP16_META_INLINE void BuildSourceTables(bool dedup, uint32_t source, const uint32_t* experts,
+                                        const uint32_t* weights, uint32_t& mask, uint32_t* outWeights)
+{
+    uint32_t masks[4] = {}, owners[4] = {8U, 8U, 8U, 8U};
+    mask = 0U;
+    for (uint32_t k = 0U; k < 8U; ++k) {
+        const bool valid = experts[k] < 384U;
+        outWeights[k] = valid ? weights[k] : 0U;
+        if (!valid) continue;
+        const uint32_t group = experts[k] / 96U;
+        mask |= 1U << k;
         masks[group] |= 1U << k;
         if (owners[group] == 8U) owners[group] = k;
     }
-    uint32_t expected = valid, partial = 0U;
-    for (uint32_t group = 0; group < 4U; ++group) {
+    if (!dedup) return;
+    for (uint32_t group = 0U; group < 4U; ++group) {
         if (group == (source >> 2U) || !(masks[group] & (masks[group] - 1U))) continue;
-        const uint32_t owner = 1U << owners[group];
-        expected = (expected & ~masks[group]) | owner;
-        partial |= owner;
+        mask = (mask & ~masks[group]) | (1U << owners[group]);
+        outWeights[owners[group]] = 0x3F800000U;
     }
-    return expected | (partial << 8U);
 }
 
 }  // namespace metadata
-
 }  // namespace deep_ep::ep16_dispatch
-
 #undef EP16_META_INLINE

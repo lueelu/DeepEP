@@ -201,12 +201,14 @@ __aicore__ inline void WaitCounts(uint64_t address, const AscendC::LocalTensor<u
     ReadGm(address, snapshot, 8192U);
     Sync<AscendC::HardEvent::S_V>();
 }
+template <bool Dedup>
 __aicore__ inline void PublishCounts(DispatchContext& ctx, uint32_t core, const BankLayout& mem,
                                      const AscendC::LocalTensor<uint8_t>& w, VectorEpoch& epoch)
 {
     const uint32_t rank = ctx.view.rank, target = core - 24U, paired = rank ^ 2U;
     constexpr uint32_t frameOffset = kSenderMemory.counts;
-    constexpr uint32_t sourcePlanOffset = frameOffset + 512U;
+    constexpr uint32_t maskOffset = frameOffset + 512U, weightOffset = maskOffset + 32U;
+    static_assert(weightOffset + 256U <= ReceiverWorkspace::bytes);
     const auto frame = w[frameOffset];
     ReadRoutes(uint64_t(ctx.expert_ids), w, mem.bs);
     Sync<AscendC::HardEvent::S_V>();
@@ -229,15 +231,24 @@ __aicore__ inline void PublishCounts(DispatchContext& ctx, uint32_t core, const 
     for (uint32_t first = target * 8U; first < mem.bs; first += 16U * 8U) {
         Sync<AscendC::HardEvent::V_S>();
         const auto routes = w.ReinterpretCast<uint32_t>();
-        const auto out = w[sourcePlanOffset].ReinterpretCast<uint32_t>();
+        const auto out = w[maskOffset].ReinterpretCast<uint32_t>();
+        const auto weights = w[weightOffset].ReinterpretCast<uint32_t>();
         const uint32_t count = mem.bs - first < 8U ? mem.bs - first : 8U;
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t token = first + i;
-            uint32_t experts[8];
-            for (uint32_t k = 0; k < 8U; ++k) experts[k] = routes.GetValue(token * 8U + k);
-            out.SetValue(i, metadata::SourceWord(rank, experts));
+        ReadGm(uint64_t(ctx.expert_scales) + uint64_t(first) * 32U, w[weightOffset], count * 32U);
+        for (uint32_t i = 0U; i < count; ++i) {
+            uint32_t experts[8], weightBits[8], mask;
+            for (uint32_t k = 0U; k < 8U; ++k) {
+                experts[k] = routes.GetValue((first + i) * 8U + k);
+                weightBits[k] = weights.GetValue(i * 8U + k);
+            }
+            metadata::BuildSourceTables(Dedup, rank, experts, weightBits, mask, weightBits);
+            out.SetValue(i, mask);
+            for (uint32_t k = 0U; k < 8U; ++k) weights.SetValue(i * 8U + k, weightBits[k]);
         }
-        WriteGm(uint64_t(ctx.ubx_group4_source_plan) + uint64_t(first) * 4U, w[sourcePlanOffset], count * 4U);
+        Sync<AscendC::HardEvent::S_MTE3>();
+        CopyOutGm(uint64_t(ctx.source_mask) + uint64_t(first) * 4U, w[maskOffset], count * 4U);
+        CopyOutGm(uint64_t(ctx.source_weights) + uint64_t(first) * 32U, w[weightOffset], count * 32U);
+        Sync<AscendC::HardEvent::MTE3_S>();
     }
 }
 __aicore__ inline void ForwardCounts(DispatchContext& ctx, uint32_t core, const BankLayout& mem,

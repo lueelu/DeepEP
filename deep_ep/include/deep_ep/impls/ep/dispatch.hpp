@@ -732,10 +732,6 @@ struct DispatchContext {
     __gm__ uint8_t* source_mask = nullptr;
     __gm__ uint8_t* source_weights = nullptr;
     __gm__ uint8_t* input_scales = nullptr;
-    // EP16 Group4 v1 outputs are owned by the Dispatch handle.
-    __gm__ uint8_t* ubx_row_meta = nullptr;
-    __gm__ uint8_t* ubx_group4_source_plan = nullptr;
-    __gm__ uint8_t* ubx_group4_owner_weights = nullptr;
     profile::DeviceProfile* profile = nullptr;
     comm::CountRetirement retirement;
     uint32_t rank_idx = 0U, num_tokens = 0U;
@@ -744,7 +740,7 @@ struct DispatchContext {
 };
 
 // EP16 协议实现复用上方 DispatchContext；仅该特化编译专用的设备依赖。
-#ifdef DEEPEP_EP16_GROUP4_DISPATCH
+#ifdef DEEPEP_EP16_DISPATCH
 } // namespace deep_ep
 #include <deep_ep/impls/ep/ep16_dispatch/kernel.hpp>
 namespace deep_ep {
@@ -2299,17 +2295,13 @@ struct DispatchArgs {
     int32_t stage_block_num;
     int64_t peer_mem_bytes;
     int64_t ffts_val;
-    __gm__ uint8_t* ubx_row_meta;
-    __gm__ uint8_t* ubx_group4_source_plan;
-    __gm__ uint8_t* ubx_group4_owner_weights;
 };
-EP_STATIC_ASSERT(sizeof(DispatchArgs) == 200U, "SuperKernel argument view must match the JIT ABI");
+EP_STATIC_ASSERT(sizeof(DispatchArgs) == 176U, "SuperKernel argument view must match the JIT ABI");
 EP_STATIC_ASSERT(offsetof(DispatchArgs, rank_idx) == 136U, "rank slot offset");
 EP_STATIC_ASSERT(offsetof(DispatchArgs, num_tokens) == 140U, "token count slot offset");
 EP_STATIC_ASSERT(offsetof(DispatchArgs, physical_ranks_per_host) == 144U, "ranks-per-host slot offset");
 EP_STATIC_ASSERT(offsetof(DispatchArgs, peer_mem_bytes) == 160U, "peer memory slot offset");
 EP_STATIC_ASSERT(offsetof(DispatchArgs, ffts_val) == 168U, "ffts slot offset");
-EP_STATIC_ASSERT(offsetof(DispatchArgs, ubx_row_meta) == 176U, "metadata starts after the original argument prefix");
 
 // The static UB maps (DispatchUBLayout / DispatchUBLayoutWithBuffer) are
 // defined next to the phase classes above; dispatch_body only instantiates them.
@@ -2327,10 +2319,7 @@ __aicore__ inline void dispatch_body(
     __gm__ uint8_t* profile_out,
     const int32_t rank_idx, const int32_t num_tokens, const int32_t physical_ranks_per_host,
     const int32_t backend, const int32_t stage_block_num, const int64_t peer_mem_bytes,
-    const int64_t ffts_val, CoreContext core,
-    __gm__ uint8_t* ubx_row_meta = nullptr,
-    __gm__ uint8_t* ubx_group4_source_plan = nullptr,
-    __gm__ uint8_t* ubx_group4_owner_weights = nullptr)
+    const int64_t ffts_val, CoreContext core)
 {
     (void)rdma_stage_base;
     TransportView view{};
@@ -2360,7 +2349,7 @@ __aicore__ inline void dispatch_body(
     // carries the byte count, matching DeepEP-Ascend's kNumHiddenBytes.
     constexpr uint32_t kNumHiddenElems = kPrequantized ? kNumHiddenBytes
                                                        : kNumHiddenBytes / sizeof(XType);
-#ifndef DEEPEP_EP16_GROUP4_DISPATCH
+#ifndef DEEPEP_EP16_DISPATCH
     using ub_layout_t = DispatchUBLayoutWithBuffer<kNumRanks, kNumMaxTokensPerRank, kNumHiddenElems, kNumTopk,
                                                    kNumExperts, kNumVecCores, kNumUbBytes, kNumRanksPerGroup,
                                                    kPrequantized, kDedup, kRdma>;
@@ -2403,14 +2392,10 @@ __aicore__ inline void dispatch_body(
     context.num_tokens = uint32_t(num_tokens);
     context.window_offset = DispatchServerDedupWindowOffset(int64_t(magic));
     context.core = core;
-#ifdef DEEPEP_EP16_GROUP4_DISPATCH
+#ifdef DEEPEP_EP16_DISPATCH
     static_assert(kNumRanks == 16U && kNumVecCores == 56U && kPrequantized,
-                  "Group4 Dispatch requires the qualified EP16 specialization");
-    context.ubx_row_meta = ubx_row_meta;
-
-    context.ubx_group4_source_plan = ubx_group4_source_plan;
-    context.ubx_group4_owner_weights = ubx_group4_owner_weights;
-    static_assert(ep16_dispatch::kHiddenBytes == kNumHiddenBytes, "Group4 packet matches JIT shape");
+                  "EP16 Dispatch requires the qualified specialization");
+    static_assert(ep16_dispatch::kHiddenBytes == kNumHiddenBytes, "EP16 packet matches JIT shape");
     ep16_dispatch::Run<kNumMaxTokensPerRank, kNumUbBytes>(context);
 #else
 
@@ -2508,8 +2493,7 @@ __aicore__ inline void dispatch_impl_sk(const DispatchArgs* args, sk::SkSystemAr
         args->relay_read_index_out, args->source_mask_out, args->source_weights_out, args->input_scales,
         args->peer_ptrs, args->rdma_remote_base, args->rdma_stage_base, args->profile_out,
         args->rank_idx, args->num_tokens, args->physical_ranks_per_host, args->backend, args->stage_block_num,
-        args->peer_mem_bytes, args->ffts_val, core,
-        args->ubx_row_meta, args->ubx_group4_source_plan, args->ubx_group4_owner_weights);
+        args->peer_mem_bytes, args->ffts_val, core);
 }
 
 }  // namespace deep_ep
