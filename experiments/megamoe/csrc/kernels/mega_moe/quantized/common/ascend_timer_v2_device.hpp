@@ -60,8 +60,7 @@ public:
 
     __aicore__ inline bool DynamicEnabled() const
     {
-        return Enabled() && coreId_ < DynamicTraceGroups * 3 &&
-               (TraceAiv0 || coreId_ % 3 != 1);
+        return Enabled() && coreId_ < DynamicTraceGroups * 3 && (TraceAiv0 || coreId_ % 3 != 1);
     }
 
     // 由调度层指定实际服务的 Wave，不能从本核任务序号反推。

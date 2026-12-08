@@ -51,8 +51,7 @@ constexpr size_t MAX_AIV_CORE_NUM = 72U;
 struct MegaMoeExceptionDumpPolicy {
     using TilingDataT = MegaMoeOptimizedTilingData;
     using StageEnumT = Stage;
-    static constexpr MC2ExceptionDump::OpType OP_TYPE =
-        MC2ExceptionDump::OpType::OP_TYPE_MEGA_MOE;
+    static constexpr MC2ExceptionDump::OpType OP_TYPE = MC2ExceptionDump::OpType::OP_TYPE_MEGA_MOE;
 };
 
 using ExceptionDumpEngine = MC2ExceptionDump::ExceptionDump<MegaMoeExceptionDumpPolicy>;

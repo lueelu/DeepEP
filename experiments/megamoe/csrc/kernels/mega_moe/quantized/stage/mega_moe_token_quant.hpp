@@ -182,8 +182,9 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
             Quant::ComputeFp4Data<bfloat16_t, QuantOutType, AscendC::RoundMode::CAST_TRUNC,
                                   AscendC::RoundMode::CAST_RINT>(srcAddr, halfScaleAddr, outDataAddr, hiddenDim);
         } else {
-            MegaMoeImpl::Mxfp8::ComputeFp8Token<bfloat16_t, QuantOutType>(
-                srcAddr, maxExpAddr, mxScaleAddr, halfScaleAddr, outDataAddr, hiddenDim, config.quantScaleNumAlignPerToken);
+            MegaMoeImpl::Mxfp8::ComputeFp8Token<bfloat16_t, QuantOutType>(srcAddr, maxExpAddr, mxScaleAddr,
+                                                                          halfScaleAddr, outDataAddr, hiddenDim,
+                                                                          config.quantScaleNumAlignPerToken);
         }
         SetFlag<AscendC::HardEvent::V_MTE3>(event);
         WaitFlag<AscendC::HardEvent::V_MTE3>(event);

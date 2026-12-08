@@ -19,6 +19,13 @@ import pytest
 from tests.runtime.test_build import ROOT, load
 
 
+@pytest.fixture(autouse=True)
+def isolate_optional_components(monkeypatch):
+    # Exercise EpGmmFused and core packaging independently of the caller's MegaMoE build.
+    monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "OFF")
+    monkeypatch.setenv("DEEPEP_MEGAMOE_TIMER", "OFF")
+
+
 @pytest.fixture
 def build(monkeypatch):
     module = load(ROOT / "build_support.py")

@@ -35,7 +35,7 @@ def test_pod_operations_are_inherited_without_per_call_routing(public, backend, 
 def test_all_backend_packages_are_in_distribution():
     from setuptools import find_packages
 
-    root = Path(__file__).resolve().parents[2]
+    root = Path(deep_ep.__file__).resolve().parents[1]
     packages = set(find_packages(where=root))
     assert {
         "deep_ep.backends",
