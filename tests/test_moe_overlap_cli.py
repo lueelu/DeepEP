@@ -8,23 +8,24 @@ import sys
 
 import pytest
 
-from benchmarks.moe_overlap.cli import load_config, output_path
+from benchmarks.moe_overlap.cli import CONFIG_DIR, load_config, main, output_path
+from benchmarks.moe_overlap.config import plan
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_plan_without_site_packages():
     result = subprocess.run(
-        [sys.executable, "-S", "-m", "benchmarks.moe_overlap", "--case", "D"],
+        [sys.executable, "-S", "-m", "benchmarks.moe_overlap", "--case", "R"],
         cwd=ROOT,
         text=True,
         capture_output=True,
         check=True,
     )
     plan = json.loads(result.stdout)
-    assert plan["selected_case"] == "D"
+    assert plan["selected_case"] == "R"
     assert plan["configuration"]["weight_init_std"] == 0.006
-    assert set(plan["modes"]) == {"serial", "d_only", "a_only", "ad"}
+    assert set(plan["modes"]) == {"serial", "parallel"}
     assert "not full training" in plan["scope"]
 
 
@@ -75,3 +76,20 @@ def test_compare_rejects_cpu_as_performance_baseline(tmp_path):
     )
     assert result.returncode == 2
     assert json.loads((tmp_path / "comparison/regression.json").read_text())["status"] == "invalid"
+
+
+@pytest.mark.parametrize("case", ["A", "B", "C", "D"])
+def test_removed_standalone_windows(case):
+    with pytest.raises(SystemExit) as error:
+        main(["--case", case])
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("preset", ["v1_ep4_smoke", "v2_ep4_smoke", "v2_ep16_compact_smoke", "v2_ep16_compact_perf"])
+def test_presets_enable_all_three_parallel_windows(preset):
+    result = plan(load_config(CONFIG_DIR / f"{preset}.json"))
+    assert result["modes"] == {
+        "serial": dict(overlap_a=False, overlap_c=False, overlap_d=False),
+        "parallel": dict(overlap_a=True, overlap_c=True, overlap_d=True),
+    }
+    assert set(result["metrics"]) == {"a_window_us", "c_window_us", "d_window_us", "total_us"}

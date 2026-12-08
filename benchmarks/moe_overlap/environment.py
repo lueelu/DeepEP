@@ -1,5 +1,6 @@
 """Software import and API checks. Does not select a device or allocate NPU tensors."""
 
+from contextlib import ExitStack, contextmanager
 import importlib
 import importlib.metadata as md
 import importlib.util
@@ -100,3 +101,35 @@ def probe(c):
     )
     result["NPU_validation"] = "NOT_RUN; visible device nodes alone would not prove usability"
     return result
+
+
+@contextmanager
+def compute_stream_limit(torch_npu, requested):
+    """Isolate an optional vector-core experiment on its own compute stream."""
+    if requested is None:
+        yield None
+        return
+
+    npu = torch_npu.npu
+    # The eager stream-limit API requires public tensor formats. Restore the
+    # process setting after both the capped run and its uncapped control.
+    initial_format = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT")
+    if initial_format not in (b"enable", b"disable"):
+        raise RuntimeError(f"Unknown ALLOW_INTERNAL_FORMAT setting: {initial_format!r}")
+    with ExitStack() as scope:
+        if initial_format == b"enable":
+            npu.config.allow_internal_format = False
+            scope.callback(setattr, npu.config, "allow_internal_format", True)
+        stream = npu.Stream()
+        scope.enter_context(npu.stream(stream))
+        initial = npu.get_stream_limit(stream)
+        if requested > initial["vector_core_num"]:
+            raise ValueError(f"Requested {requested} vector cores; available: {initial}")
+        effective = initial
+        if requested:
+            scope.callback(npu.reset_stream_limit, stream)
+            npu.set_stream_limit(stream, vector_num=requested)
+            effective = npu.get_stream_limit(stream)
+            if effective != {**initial, "vector_core_num": requested}:
+                raise RuntimeError(f"Unexpected compute stream limits after requesting {requested}: {effective}")
+        yield dict(requested=requested, initial=initial, effective=effective, stream_id=stream.stream_id)

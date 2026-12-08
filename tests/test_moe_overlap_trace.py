@@ -9,6 +9,10 @@ from benchmarks.moe_overlap.trace import analyze
 from benchmarks.moe_overlap.trace_io import iter_trace
 
 
+from benchmarks.moe_overlap.trace import aggregate
+from benchmarks.moe_overlap.trace import main
+
+
 def event(name, start, duration, **kwargs):
     return dict(name=name, ts=start, dur=duration, pid=10, tid=1, ph="X", cat="", **kwargs)
 
@@ -91,8 +95,6 @@ def test_truncated_or_invalid_trace_is_rejected(tmp_path, text):
 
 
 def test_weighted_rank_aggregation_does_not_average_percentages():
-    from benchmarks.moe_overlap.trace import aggregate
-
     first = measured([event("comm", 0, 80), event("compute", 40, 40)])
     second = measured([event("comm", 0, 10), event("compute", 0, 10)])
     first.update(case="A", rank=0)
@@ -109,8 +111,6 @@ def test_weighted_rank_aggregation_does_not_average_percentages():
 
 
 def test_trace_cli_writes_temporal_report_with_rank(tmp_path):
-    from benchmarks.moe_overlap.trace import main
-
     trace = tmp_path / "trace.json"
     trace.write_text(json.dumps([event("comm", 0, 100), event("compute", 0, 20)]))
     main(

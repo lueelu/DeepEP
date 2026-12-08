@@ -3,14 +3,13 @@
 import math
 from pathlib import Path
 
+from .json_io import load_json
 from .scenarios import WINDOWS
 
 DEFINITIONS = {"unspecified", "communication_time", "computation_time", "window_time"}
 
 
 def load_reference(path):
-    from .cli import load_json
-
     data = load_json(Path(path))
     if not {"ratio_definition", "cases"} <= set(data) or set(data) - {
         "ratio_definition",
@@ -21,8 +20,8 @@ def load_reference(path):
         raise ValueError("Unknown or missing reference fields")
     if data["ratio_definition"] not in DEFINITIONS:
         raise ValueError("Reference requires ratio_definition and cases")
-    if not isinstance(data["cases"], dict) or set(data["cases"]) != set(WINDOWS):
-        raise ValueError("Reference must contain exactly A, B, R, C and D")
+    if not isinstance(data["cases"], dict) or not data["cases"] or not set(data["cases"]) <= set(WINDOWS):
+        raise ValueError("Reference must contain at least one known window")
     for case, value in data["cases"].items():
         if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 100:
             raise ValueError("Invalid reported overlap percentage: " + case)
@@ -38,7 +37,7 @@ def load_reference(path):
 
 
 def comparison(reference, case, measurement=None, configuration=None):
-    if reference is None:
+    if reference is None or case not in reference["cases"]:
         return None
     result = dict(
         reported_overlap_percent=reference["cases"][case],

@@ -13,7 +13,7 @@ import torch
 import torch.distributed as dist
 from benchmarks.moe_overlap.adapters import Context
 from benchmarks.moe_overlap.config import Config
-from benchmarks.moe_overlap.scenarios import modes_for_suite
+from benchmarks.moe_overlap.scenarios import LAYER_MODES
 from benchmarks.moe_overlap.layer import Layer, autograd_reference
 from benchmarks.moe_overlap.model import initialize
 
@@ -42,10 +42,10 @@ class GlooReference:
         pass
 
     def unpack(self, rx, ctx):
-        return rx, ctx.gates, ctx.counts
+        return rx, ctx.expert_gates, ctx.expert_counts
 
     def cached(self, dy, ctx):
-        return self.gather(dy)[ctx.rows], None
+        return self.gather(dy)[ctx.token_rows], None
 
     def pack_gradient(self, dy, ctx):
         return dy
@@ -55,7 +55,7 @@ class GlooReference:
 
     def combine(self, x, ctx):
         total = torch.zeros((ctx.received_rows, x.shape[1]), dtype=x.dtype)
-        total.index_add_(0, ctx.rows, x)
+        total.index_add_(0, ctx.token_rows, x)
         dist.all_reduce(total)
         return total[self.rank * self.c.tokens : (self.rank + 1) * self.c.tokens].clone(), None
 
@@ -63,7 +63,6 @@ class GlooReference:
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", required=True, type=Path)
-    p.add_argument("--layer-suite", choices=["AD", "ACD"], default="AD")
     p.add_argument("--recompute-experts", action="store_true")
     a = p.parse_args()
     torch.set_num_threads(1)
@@ -79,7 +78,6 @@ def main():
             topk=2,
             width=3,
             shared_width=3,
-            layer_suite=a.layer_suite,
             recompute_experts=a.recompute_experts,
         )
         data = []
@@ -108,9 +106,9 @@ def main():
         source["expert_dW2"] = global_gold["expert_dW2"][rank * g : (rank + 1) * g]
         checked = []
         with torch.no_grad():
-            for mode, (overlap_a, overlap_c, overlap_d) in modes_for_suite(c.layer_suite).items():
+            for mode, parallel in LAYER_MODES.items():
                 layer.reset()
-                actual, _ = layer.step(overlap_a, overlap_d, overlap_c=overlap_c)
+                actual, _ = layer.step(parallel=parallel)
                 for key in source:
                     torch.testing.assert_close(actual[key], source[key], rtol=1e-10, atol=1e-12)
                 checked.append(mode)

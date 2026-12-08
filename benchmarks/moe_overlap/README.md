@@ -21,7 +21,7 @@ Run commands from the repository root. The first command prints a plan using onl
 
 ```bash
 python -m benchmarks.moe_overlap --config benchmarks/moe_overlap/configs/v2_ep16_compact_perf.json
-python -m benchmarks.moe_overlap --cpu-check --layer-suite ACD --out cpu-check
+python -m benchmarks.moe_overlap --cpu-check --out cpu-check
 ```
 
 For an NPU run, load a compatible CANN environment, install matching DeepEP and torch_npu builds, and make the configured number of NPUs visible. The examples below each run one process per device on a single node. Choose a new `--out` name for each launch.
@@ -48,14 +48,16 @@ python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=16 \
 | C | Backward cached dispatch | Shared expert backward and, when enabled, routed expert forward recomputation |
 | D | Backward combine | Deferred weight gradients for both routed expert projections |
 
-Use `--case D` to isolate one window or `--case all` to include all five alongside the layer. Each isolated window measures communication alone, computation alone, serial execution and overlapping execution. In B the addition must wait for the combined output. R is an isolated attention workload. In `--case layer`, the four-rank smoke configurations toggle A and D (four schedules). Both sixteen-rank configurations toggle A, C and D (eight schedules).
+The default `--case layer` compares two schedules. In `serial`, each communication completes before its paired computation starts. In `parallel`, both EP4 and EP16 enable A, C and D together: each communication overlaps the computation in its own table row, at successive points in one forward/backward pass. Both schedules wait for forward combine before adding the shared output (B). Per-window timings remain available in the layer report.
+
+Use `--case R` for the optional attention replay diagnostic, or `--case all` for the layer and R. R measures communication only, computation only, serial and overlapping execution.
 
 ## Reading results
 
 The default output directory is `benchmark-runs/moe-overlap/<out>/`. Each rank writes `rank<N>/report.json` with its configuration, correctness checks, environment and timings. Rank zero writes `summary.json` after all rank reports pass correctness and resource-release checks.
 
-- For layer latency, use `modes.serial.total_us.mean` and the corresponding `modes.acd.total_us.mean` (or `modes.ad.total_us.mean` for the four-rank presets). Times are in microseconds. Each sample uses the slowest rank.
-- For the effect of changing the schedule, read `overlap_benefit.acd.total_us` or `overlap_benefit.ad.total_us`. A positive `benefit_percent` means a shorter runtime. The 95% interval uses paired round means. Isolated window results are under `window_summary`. Measuring overlap as a fraction of device execution time requires a device trace.
+- For layer latency, use `modes.serial.total_us.mean` and the corresponding `modes.parallel.total_us.mean`. Both EP sizes also report `a_window_us`, `c_window_us` and `d_window_us` for each schedule. Times are in microseconds. Each sample uses the slowest rank.
+- For the effect of changing the schedule, read `overlap_benefit.parallel.total_us`. A positive `benefit_percent` means a shorter runtime. The 95% interval uses paired round means. Isolated window results are under `window_summary`. Measuring overlap as a fraction of device execution time requires a device trace.
 - For a DeepEP revision comparison, run the same workload and schedule with both builds. Keep the benchmark source and runtime environment fixed. The comparator reads two layer summaries and writes a same-mode comparison to `regression.json`.
 
 ```bash
@@ -64,5 +66,7 @@ python -m benchmarks.moe_overlap --compare \
   benchmark-runs/moe-overlap/candidate/summary.json \
   --out revision-comparison
 ```
+
+Create a fresh baseline after migrating to the two-schedule benchmark.
 
 Use `--margin-percent` to supply a regression margin calibrated for the workload and hardware. Use unprofiled runs for latency comparisons and separate profiled runs to inspect kernel overlap.

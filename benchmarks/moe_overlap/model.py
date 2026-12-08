@@ -4,24 +4,12 @@ import torch
 
 
 class Math:
-    def __init__(self, npu=False, wgrad_backend="gmm_add"):
-        self.npu = npu
-        self.pointer = None
-        if npu:
-            import torch_npu
-
-            self.ops = torch_npu
-        if wgrad_backend == "pointer":
-            if not npu:
-                raise ValueError("pointer requires NPU")
-            try:
-                from pointer_gmm import npu_grouped_matmul_add_ptr_
-            except ImportError as exc:
-                raise RuntimeError("pointer was explicitly selected but pointer_gmm is unavailable") from exc
-            self.pointer = npu_grouped_matmul_add_ptr_
+    def __init__(self, ops=None, pointer=None):
+        self.ops = ops
+        self.pointer = pointer
 
     def grouped(self, x, w, counts):
-        if self.npu:
+        if self.ops is not None:
             return self.ops.npu_grouped_matmul(
                 [x], [w], group_list=counts, group_type=0, group_list_type=1, split_item=3
             )[0]
@@ -35,7 +23,7 @@ class Math:
     def wgrad(self, x, output_grad, counts, target):
         if self.pointer is not None:
             self.pointer(x.contiguous(), output_grad.contiguous(), counts, tuple(target.unbind()))
-        elif self.npu:
+        elif self.ops is not None:
             dw = self.ops.npu_grouped_matmul(
                 [x.t()], [output_grad], group_list=counts, group_type=2, group_list_type=1, split_item=3
             )[0]

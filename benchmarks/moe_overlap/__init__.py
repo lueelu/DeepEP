@@ -1,1 +1,1 @@
-"""Real-dataflow A/D MoE benchmark. CPU checks never report NPU performance."""
+"""Single-layer MoE scheduling benchmark. CPU checks never report NPU performance."""

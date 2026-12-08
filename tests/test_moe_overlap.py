@@ -1,18 +1,26 @@
 import copy
 import importlib.util
-import sys
 import types
 import unittest
 from unittest.mock import patch
 
-from benchmarks.moe_overlap.config import Config, MODES, plan
+from benchmarks.moe_overlap.config import Config, plan
+from benchmarks.moe_overlap.scenarios import LAYER_MODES
 from benchmarks.moe_overlap.metrics import paired, regression, summarize
+
+
+if importlib.util.find_spec("torch"):
+    import torch
+    from benchmarks.moe_overlap.adapters import LocalReference
+    from benchmarks.moe_overlap.layer import Layer, autograd_reference
+    import benchmarks.moe_overlap.layer as mod
+    from benchmarks.moe_overlap.adapters import DeepEP
 
 
 class ConfigurationTests(unittest.TestCase):
     def test_default_is_gmm_and_separate_api_contracts(self):
         self.assertEqual(plan(Config())["configuration"]["wgrad_backend"], "gmm_add")
-        self.assertEqual(len(plan(Config())["modes"]), 4)
+        self.assertEqual(len(plan(Config())["modes"]), 2)
         with self.assertRaises(ValueError):
             Config(api="v2_elastic").validate()
         Config(api="v2_elastic", num_sms=0).validate()
@@ -38,11 +46,14 @@ class PerformanceTests(unittest.TestCase):
         result = []
         for rank in range(4):
             trials = []
-            for mode in MODES:
+            for mode in LAYER_MODES:
                 for rep in range(3):
                     scale = 1 if mode == "serial" else 0.8
                     samples = [
-                        {m: (100 + rank + rep) * scale for m in ["total_us", "a_window_us", "d_window_us"]}
+                        {
+                            m: (100 + rank + rep) * scale
+                            for m in ["total_us", "a_window_us", "c_window_us", "d_window_us"]
+                        }
                         for _ in range(2)
                     ]
                     trials.append(dict(mode=mode, repeat=rep, samples=samples))
@@ -62,8 +73,8 @@ class PerformanceTests(unittest.TestCase):
     def test_slowest_rank_and_same_backend_overlap(self):
         s = summarize(self.reports())
         self.assertEqual(s["modes"]["serial"]["total_us"]["repeat_means"], [103, 104, 105])
-        self.assertAlmostEqual(s["overlap_benefit"]["ad"]["total_us"]["benefit_percent"], 20)
-        self.assertEqual(s["overlap_benefit"]["ad"]["total_us"]["conclusion"], "speedup")
+        self.assertAlmostEqual(s["overlap_benefit"]["parallel"]["total_us"]["benefit_percent"], 20)
+        self.assertEqual(s["overlap_benefit"]["parallel"]["total_us"]["conclusion"], "speedup")
         r = self.reports()
         r[3]["trials"].pop()
         with self.assertRaises(ValueError):
@@ -82,7 +93,7 @@ class PerformanceTests(unittest.TestCase):
         for row in b["modes"].values():
             for item in row.values():
                 item["repeat_means"] = [v * 1.5 for v in item["repeat_means"]]
-        self.assertEqual(regression(a, b)["results"]["ad"]["total_us"]["conclusion"], "regression")
+        self.assertEqual(regression(a, b)["results"]["parallel"]["total_us"]["conclusion"], "regression")
 
     def test_compute_limit_readbacks_and_version_comparison(self):
         reports = self.reports()
@@ -116,15 +127,15 @@ class PerformanceTests(unittest.TestCase):
                     control: [[100 + r["rank"] - (10 if control == "overlap" else 0)] * 2 for _ in range(3)]
                     for control in ["comm_only", "compute_only", "serial", "overlap"]
                 }
-                for case in ["A", "D"]
+                for case in ["R"]
             }
         s = summarize(reports)
-        self.assertEqual(s["window_summary"]["D"]["controls"]["serial"]["mean"], 103)
-        self.assertEqual(s["window_summary"]["D"]["overlap_benefit"]["conclusion"], "speedup")
+        self.assertEqual(s["window_summary"]["R"]["controls"]["serial"]["mean"], 103)
+        self.assertEqual(s["window_summary"]["R"]["overlap_benefit"]["conclusion"], "speedup")
         for r in reports:
-            r["case"] = "D"
+            r["case"] = "R"
         partial = summarize(reports)
-        self.assertEqual(partial["scope"], "real_NPU_EP4_MoE_window_D")
+        self.assertEqual(partial["scope"], "real_NPU_EP4_MoE_window_R")
         self.assertEqual(regression(partial, partial)["status"], "invalid")
         reports[2]["precision_passed"] = False
         with self.assertRaises(ValueError):
@@ -141,10 +152,6 @@ class PerformanceTests(unittest.TestCase):
 class RealDataflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        import torch
-        from benchmarks.moe_overlap.adapters import LocalReference
-        from benchmarks.moe_overlap.layer import Layer, autograd_reference
-
         cls.torch = torch
         cls.LocalReference = LocalReference
         cls.Layer = Layer
@@ -157,9 +164,9 @@ class RealDataflowTests(unittest.TestCase):
     def assert_reference(self, layer):
         reference = self.oracle(layer.data, layer.c.clamp)
         with self.torch.no_grad():
-            for mode, (a, d) in MODES.items():
+            for mode, parallel in LAYER_MODES.items():
                 layer.reset()
-                out, _ = layer.step(a, d)
+                out, _ = layer.step(parallel=parallel)
                 for key in reference:
                     self.torch.testing.assert_close(
                         out[key], reference[key], rtol=1e-10, atol=1e-12, msg=lambda msg: f"{mode}/{key}: " + msg
@@ -177,10 +184,10 @@ class RealDataflowTests(unittest.TestCase):
         self.assert_reference(layer)
         layer.reset()
         with self.torch.no_grad():
-            out, _ = layer.step(True, True)
+            out, _ = layer.step(parallel=True)
             g1 = out["expert_dW1"].clone()
             g2 = out["expert_dW2"].clone()
-            out, _ = layer.step(True, True)
+            out, _ = layer.step(parallel=True)
         self.torch.testing.assert_close(out["expert_dW1"], 2 * g1)
         self.torch.testing.assert_close(out["expert_dW2"], 2 * g2)
         self.assertEqual(self.torch.count_nonzero(g1[1:]).item(), 0)
@@ -200,9 +207,7 @@ class RealDataflowTests(unittest.TestCase):
         self.assertFalse(self.torch.allclose(y, b["Y"], atol=0))
         self.assertFalse(self.torch.allclose(dx, b["dX"], atol=0))
 
-    def test_individual_switches_only_move_waits(self):
-        import benchmarks.moe_overlap.layer as mod
-
+    def test_parallel_moves_dispatch_and_combine_waits(self):
         log = []
 
         class Logging(self.LocalReference):
@@ -231,7 +236,7 @@ class RealDataflowTests(unittest.TestCase):
             log.append("wgrad")
             return original_w(*args)
 
-        for mode, (a, d) in MODES.items():
+        for mode, parallel in LAYER_MODES.items():
             log.clear()
             layer.reset()
             with (
@@ -239,14 +244,14 @@ class RealDataflowTests(unittest.TestCase):
                 patch.object(mod, "shared_forward", shared),
                 patch.object(mod, "expert_wgrad", wgrad),
             ):
-                layer.step(a, d)
-            self.assertEqual(log[:3], ["dispatch", "shared", "wait"] if a else ["dispatch", "wait", "shared"])
+                layer.step(parallel=parallel)
+            self.assertEqual(log[:3], ["dispatch", "shared", "wait"] if parallel else ["dispatch", "wait", "shared"])
             last = len(log) - 1 - log[::-1].index("combine")
-            self.assertEqual(log[last : last + 3], ["combine", "wgrad", "wait"] if d else ["combine", "wait", "wgrad"])
+            self.assertEqual(
+                log[last : last + 3], ["combine", "wgrad", "wait"] if parallel else ["combine", "wait", "wgrad"]
+            )
 
     def test_v1_factory_and_layout_do_not_require_pointer(self):
-        from benchmarks.moe_overlap.adapters import DeepEP
-
         torch = self.torch
         calls = []
 
@@ -298,24 +303,21 @@ class RealDataflowTests(unittest.TestCase):
                 calls.append("destroy")
 
         module = types.SimpleNamespace(Buffer=Buffer, ElasticBuffer=object)
-        with patch.dict(sys.modules, {"deep_ep": module}):
-            adapter = DeepEP(Config(tokens=2, hidden=4, experts=8, topk=2), object())
-            x = torch.arange(8, dtype=torch.float64).reshape(2, 4)
-            ids = torch.tensor([[0, 1], [1, 0]])
-            gates = torch.full((2, 2), 0.5)
-            rx, ctx, event = adapter.dispatch(x, ids, gates)
-            adapter.wait(event)
-            packed, g, c = adapter.unpack(rx, ctx)
-            self.assertEqual(c.tolist(), [2, 2])
-            y, event = adapter.combine(adapter.prepare_combine(packed * g[:, None], ctx), ctx)
-            torch.testing.assert_close(y, x)
-            adapter.destroy()
+        adapter = DeepEP(Config(tokens=2, hidden=4, experts=8, topk=2), object(), module)
+        x = torch.arange(8, dtype=torch.float64).reshape(2, 4)
+        ids = torch.tensor([[0, 1], [1, 0]])
+        gates = torch.full((2, 2), 0.5)
+        rx, ctx, event = adapter.dispatch(x, ids, gates)
+        adapter.wait(event)
+        packed, g, c = adapter.unpack(rx, ctx)
+        self.assertEqual(c.tolist(), [2, 2])
+        y, event = adapter.combine(adapter.prepare_combine(packed * g[:, None], ctx), ctx)
+        torch.testing.assert_close(y, x)
+        adapter.destroy()
         self.assertEqual(calls[0]["machine_type"], "global_clos")
         self.assertNotIn("transport", calls[0])
 
     def test_v2_expanded_layout_cached_dispatch_and_ht_capacity(self):
-        from benchmarks.moe_overlap.adapters import DeepEP
-
         torch = self.torch
         calls = []
 
@@ -355,14 +357,17 @@ class RealDataflowTests(unittest.TestCase):
             def destroy(self):
                 pass
 
-        with patch.dict(sys.modules, {"deep_ep": types.SimpleNamespace(Buffer=object, ElasticBuffer=Elastic)}):
-            a = DeepEP(Config(tokens=2, hidden=4, experts=8, topk=2, api="v2_elastic", num_sms=0), object())
-            x = torch.arange(8, dtype=torch.float64).reshape(2, 4)
-            rx, ctx, event = a.dispatch(x, torch.tensor([[0, 1], [1, 0]]), torch.full((2, 2), 0.5))
-            packed, g, counts = a.unpack(rx, ctx)
-            y, _ = a.combine(a.prepare_combine(packed * g[:, None], ctx), ctx)
-            torch.testing.assert_close(y, x)
-            grad, _ = a.cached(x, ctx)
-            torch.testing.assert_close(a.pack_gradient(grad, ctx), x[ctx.handle.rows])
-            self.assertFalse(a.buffer.test_cached["do_cpu_sync"])
+        a = DeepEP(
+            Config(tokens=2, hidden=4, experts=8, topk=2, api="v2_elastic", num_sms=0),
+            object(),
+            types.SimpleNamespace(Buffer=object, ElasticBuffer=Elastic),
+        )
+        x = torch.arange(8, dtype=torch.float64).reshape(2, 4)
+        rx, ctx, event = a.dispatch(x, torch.tensor([[0, 1], [1, 0]]), torch.full((2, 2), 0.5))
+        packed, g, counts = a.unpack(rx, ctx)
+        y, _ = a.combine(a.prepare_combine(packed * g[:, None], ctx), ctx)
+        torch.testing.assert_close(y, x)
+        grad, _ = a.cached(x, ctx)
+        torch.testing.assert_close(a.pack_gradient(grad, ctx), x[ctx.handle.rows])
+        self.assertFalse(a.buffer.test_cached["do_cpu_sync"])
         self.assertGreater(calls[0]["num_max_tokens_per_rank"], 256)

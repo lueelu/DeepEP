@@ -10,7 +10,6 @@
   "num_sms": 0,
   "do_expand": false,
   "recompute_experts": true,
-  "layer_suite": "ACD",
   "warmup": 1,
   "iterations": 2,
   "repeats": 2

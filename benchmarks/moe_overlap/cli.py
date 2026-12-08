@@ -1,40 +1,31 @@
 """Plan, validate, execute and compare an EP4/EP16 MoE overlap benchmark."""
 
 import argparse
-from dataclasses import fields, replace
+from dataclasses import fields
 import json
 import os
 from pathlib import Path
 import sys
 
+from importlib import import_module
+
 from .config import Config, plan
-from .scenarios import WINDOWS
+
+from .json_io import load_json
+from .scenarios import DIAGNOSTICS
+from .reference import load_reference
+from .metrics import regression
+from .environment import probe
 
 CONFIG_DIR = Path(__file__).parent / "configs"
 DEFAULT_WORKSPACE = Path(__file__).resolve().parents[2] / "benchmark-runs" / "moe-overlap"
 
 
-def load_json(path):
-    """Reject ambiguous or misspelled configuration before loading Torch."""
-
-    def unique_keys(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f"Duplicate configuration field: {key}")
-            result[key] = value
-        return result
-
-    if path.stat().st_size > 65536:
-        raise ValueError("Configuration exceeds 64 KiB")
-    raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
-    if not isinstance(raw, dict):
-        raise ValueError("Configuration must be a JSON object")
-    return raw
-
-
 def load_config(path):
     raw = load_json(path)
+    # Older presets used layer_suite to select independently switchable windows.
+    if raw.get("layer_suite") in ("AD", "ACD"):
+        del raw["layer_suite"]
     unknown = set(raw) - {field.name for field in fields(Config)}
     if unknown:
         raise ValueError("Unknown configuration fields: " + ", ".join(sorted(unknown)))
@@ -81,21 +72,17 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, help="New result directory, relative to --workspace or absolute within it")
     parser.add_argument("--margin-percent", type=float, default=0)
     parser.add_argument("--skip-windows", action="store_true")
-    parser.add_argument("--case", choices=[*WINDOWS, "layer", "all"], default="all")
-    parser.add_argument("--layer-suite", choices=["AD", "ACD"], help="Four legacy modes or eight A/C/D combinations")
+    parser.add_argument("--case", choices=[*DIAGNOSTICS, "layer", "all"], default="layer")
     parser.add_argument(
         "--reference-overlap", type=Path, help="Reported observations; never used to tune work or timings"
     )
     args = parser.parse_args(argv)
     if not 0 <= args.margin_percent < 100:
         parser.error("margin must be in [0, 100)")
-    if args.skip_windows and args.case in WINDOWS:
+    if args.skip_windows and args.case in DIAGNOSTICS:
         parser.error("Selected window cannot be skipped")
     try:
         config = None if args.compare else load_config(args.config)
-        if config is not None and args.layer_suite:
-            config = replace(config, layer_suite=args.layer_suite).validate()
-        from .reference import load_reference
 
         reference = load_reference(args.reference_overlap) if args.reference_overlap else None
         workspace = args.workspace.resolve()
@@ -115,7 +102,6 @@ def main(argv=None):
     runtime_environment(workspace)
     if args.check_env:
         os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-        from .environment import probe
 
         result = probe(config)
         write_result(out, "environment.json", result)
@@ -123,16 +109,14 @@ def main(argv=None):
             raise SystemExit(2)
     elif args.cpu_check:
         os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-        from .layer import cpu_check
+        cpu_check = import_module(".layer", __package__).cpu_check
 
         write_result(out, "cpu_check.json", cpu_check(config))
     elif args.execute:
-        from .runner import run
+        run = import_module(".runner", __package__).run
 
         run(config, out, args.margin_percent, not args.skip_windows, case=args.case, reference=reference)
     else:
-        from .metrics import regression
-
         result = regression(*(json.loads(path.read_text()) for path in args.compare), args.margin_percent)
         write_result(out, "regression.json", result)
         if result["status"] == "invalid":

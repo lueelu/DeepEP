@@ -22,39 +22,13 @@ WINDOWS = {
     ),
     "D": dict(communication="backward_combine", computation="deferred_expert_wgrad", relation="independent"),
 }
+DIAGNOSTICS = ("R",)
 CONTROLS = ("comm_only", "compute_only", "serial", "overlap")
 
 
-def modes_for_suite(suite="AD"):
-    """Return (A, C, D) flags without changing the legacy four-mode default."""
-    if suite == "AD":
-        return {
-            "serial": (False, False, False),
-            "d_only": (False, False, True),
-            "a_only": (True, False, False),
-            "ad": (True, False, True),
-        }
-    if suite != "ACD":
-        raise ValueError("layer_suite must be AD or ACD")
-    return {
-        "serial": (False, False, False),
-        "a_only": (True, False, False),
-        "c_only": (False, True, False),
-        "d_only": (False, False, True),
-        "ac": (True, True, False),
-        "ad": (True, False, True),
-        "cd": (False, True, True),
-        "acd": (True, True, True),
-    }
+LAYER_MODES = {"serial": False, "parallel": True}
+LAYER_METRICS = ("a_window_us", "c_window_us", "d_window_us", "total_us")
 
 
-def layer_metrics(suite="AD"):
-    return (
-        ("a_window_us", "c_window_us", "d_window_us", "total_us")
-        if suite == "ACD"
-        else ("a_window_us", "d_window_us", "total_us")
-    )
-
-
-def layer_scope(suite="AD", ep=4):
-    return f"real_NPU_EP{ep}_single_MoE_layer_" + ("A_C_D" if suite == "ACD" else "A_D")
+def layer_scope(ep):
+    return f"real_NPU_EP{ep}_single_MoE_layer_A_C_D"
