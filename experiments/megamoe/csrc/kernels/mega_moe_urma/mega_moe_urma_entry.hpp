@@ -56,10 +56,9 @@ __aicore__ inline void SharedBody(MegaMoeUrma::Arguments& args)
     MegaMoeUrma::ProcessShared<Spec>(args);
 }
 
-template <bool kShared, uint32_t kSkSlot, uint32_t kCapacity, uint32_t kHidden, uint32_t kIntermediate,
-          uint32_t kTopK, uint32_t kLocalExperts, uint32_t kEp, uint32_t kWeightsType,
-          uint32_t kCubeCores = MegaMoeUrma::kAic, uint32_t kVectorCores = 2U * MegaMoeUrma::kAic,
-          uint32_t kSharedBf16 = 0U>
+template <bool kShared, uint32_t kSkSlot, uint32_t kCapacity, uint32_t kHidden, uint32_t kIntermediate, uint32_t kTopK,
+          uint32_t kLocalExperts, uint32_t kEp, uint32_t kWeightsType, uint32_t kCubeCores = MegaMoeUrma::kAic,
+          uint32_t kVectorCores = 2U * MegaMoeUrma::kAic, uint32_t kSharedBf16 = 0U>
 __aicore__ inline void MegaMoeUrmaSk(const MegaMoeUrma::Arguments* args, sk::SkSystemArgs* system_args)
 {
     system_args->SkInit();
@@ -67,11 +66,11 @@ __aicore__ inline void MegaMoeUrmaSk(const MegaMoeUrma::Arguments* args, sk::SkS
     // parameter view is read-only.
     MegaMoeUrma::Arguments block = *args;
     if constexpr (kShared)
-        SharedBody<kCapacity, kHidden, kIntermediate, kTopK, kLocalExperts, kEp, kWeightsType, kCubeCores,
-                   kVectorCores, kSharedBf16>(block);
+        SharedBody<kCapacity, kHidden, kIntermediate, kTopK, kLocalExperts, kEp, kWeightsType, kCubeCores, kVectorCores,
+                   kSharedBf16>(block);
     else
-        RoutedBody<kCapacity, kHidden, kIntermediate, kTopK, kLocalExperts, kEp, kWeightsType, kCubeCores,
-                   kVectorCores, kSharedBf16>(block);
+        RoutedBody<kCapacity, kHidden, kIntermediate, kTopK, kLocalExperts, kEp, kWeightsType, kCubeCores, kVectorCores,
+                   kSharedBf16>(block);
 }
 #endif
 

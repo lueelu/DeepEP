@@ -227,8 +227,8 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block,
     }
     const Phase phase = gmm1 ? Phase::Gmm1 : Phase::Gmm2;
     timer.Begin(phase);
-    const auto addresses = gmm1 ? Gmm1Addresses<S>(args, fragment, S::kIntermediate)
-                                : Gmm2Addresses<S>(args, fragment, S::kIntermediate);
+    const auto addresses =
+        gmm1 ? Gmm1Addresses<S>(args, fragment, S::kIntermediate) : Gmm2Addresses<S>(args, fragment, S::kIntermediate);
     pipeline.UpdateProblem(config, addresses, gmm1);
     ContinuousComputeRows rowIO;
     static_cast<UrmaInputRows&>(rowIO) = FragmentRowIO<S, UrmaInputRows>(args, fragment);
@@ -300,9 +300,8 @@ __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block,
         // resonance so full M=256 and tail M<256 groups balance across all AICs.
         for (uint32_t group = range.begin; group < range.end; ++group) {
             const uint64_t groupTileBegin = tileBegin + static_cast<uint64_t>(group - range.begin) * tilesPerGroup;
-            const uint32_t firstTile =
-                FirstOwnedGroupTile(groupTileBegin, group, isGmm1, block, S::kCubeCores, CommunicationWorkers<S>(),
-                                    tilesPerGroup);
+            const uint32_t firstTile = FirstOwnedGroupTile(groupTileBegin, group, isGmm1, block, S::kCubeCores,
+                                                           CommunicationWorkers<S>(), tilesPerGroup);
             if (firstTile >= tilesPerGroup) continue;
             RunComputeFragment<S>(args, block, group, firstTile, isGmm1, pipeline, completion, timer);
             hasWork = true;
@@ -369,10 +368,9 @@ __aicore__ inline void GatherInputScaleImpl(const Arguments& args, const Fragmen
         auto weightCursor = RuntimeSegments<S>(args, fragment).MakeCursor();
         RowSegment part{};
         while (weightCursor.Next(part)) {
-            DataCopyPad(weightScratch[part.tileRow * 32U],
-                        source[part.receiveRow * S::kDispatchScaleStride + scaleStride],
-                        {static_cast<uint16_t>(part.rows), 4U, S::kDispatchScaleStride - 4U, 0U, 0U},
-                        {false, 0U, 0U, 0U});
+            DataCopyPad(
+                weightScratch[part.tileRow * 32U], source[part.receiveRow * S::kDispatchScaleStride + scaleStride],
+                {static_cast<uint16_t>(part.rows), 4U, S::kDispatchScaleStride - 4U, 0U, 0U}, {false, 0U, 0U, 0U});
         }
     }
     SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
@@ -380,8 +378,7 @@ __aicore__ inline void GatherInputScaleImpl(const Arguments& args, const Fragmen
     DataCopyPad(destination[fragment.rowBegin * scaleBytes], scratch,
                 {static_cast<uint16_t>(fragment.rows), scaleBytes, 0U, 0U, 0U});
     if (S::kWeightsType) {
-        DataCopyPad(weights[fragment.rowBegin * 32U], weightScratch,
-                    {1U, fragment.rows * 32U, 0U, 0U, 0U});
+        DataCopyPad(weights[fragment.rowBegin * 32U], weightScratch, {1U, fragment.rows * 32U, 0U, 0U, 0U});
     }
     SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
@@ -570,7 +567,8 @@ namespace MegaMoeUrma {
 // until Run() returns (its final activation/scale MTE3 stores are complete).
 class UbRoutedActivation {
     using Op = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 256U, 256U, false, true, true>;
-    using WeightedOp = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 256U, 256U, true, true, true>;
+    using WeightedOp =
+        UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 256U, 256U, true, true, true>;
     static_assert(128U * 1024U + 256U * 32U <= kAiv1PersistentUbBase);
     static constexpr auto offsets =
         UrmaMegaMoeImpl::Detail::BuildActivationMxQuantUbOffsets<bfloat16_t, 256U, 256U, true>();
@@ -585,8 +583,10 @@ public:
         if (S::kWeightsType) {
             weighted_.Init({.yGmAddr = reinterpret_cast<GM_ADDR>(a.activation),
                             .yScaleGmAddr = reinterpret_cast<GM_ADDR>(a.activationScale),
-                            .clampLimit = a.activationClamp, .ubOffsetBytes = 0U,
-                            .topkWeightUbOffsetBytes = 128U * 1024U, .topkWeightIndex = 0U});
+                            .clampLimit = a.activationClamp,
+                            .ubOffsetBytes = 0U,
+                            .topkWeightUbOffsetBytes = 128U * 1024U,
+                            .topkWeightIndex = 0U});
             weighted_.UpdateNextProblem({0, S::kIntermediate, 0, 0});
             return;
         }
@@ -600,20 +600,22 @@ public:
     template <class S, class TimerT>
     __aicore__ inline void Run(const Arguments& a, const Fragment& f, uint32_t group, uint32_t tile, TimerT& timer)
     {
-        if (S::kWeightsType) RunImpl<S, true>(a, f, group, tile, timer, weighted_);
-        else RunImpl<S, false>(a, f, group, tile, timer, op_);
+        if (S::kWeightsType)
+            RunImpl<S, true>(a, f, group, tile, timer, weighted_);
+        else
+            RunImpl<S, false>(a, f, group, tile, timer, op_);
     }
 
 private:
     template <class S, bool Early, class TimerT, class ActivationOp>
-    __aicore__ inline void RunImpl(const Arguments& a, const Fragment& f, uint32_t group,
-                                    uint32_t tile, TimerT& timer, ActivationOp& op)
+    __aicore__ inline void RunImpl(const Arguments& a, const Fragment& f, uint32_t group, uint32_t tile, TimerT& timer,
+                                   ActivationOp& op)
     {
         const uint32_t n = tile * kColumns;
         // I is256-aligned, so fused N128 task columns have no partial tail.
         // Only the M tail changes; each UB input row remains256 BF16 elements.
         op.UpdateGlobalAddr({static_cast<int64_t>(f.rowBegin * S::kIntermediate),
-                              static_cast<int64_t>(f.rowBegin * (S::kIntermediate / 32U)), 0, 0, 0, 0});
+                             static_cast<int64_t>(f.rowBegin * (S::kIntermediate / 32U)), 0, 0, 0, 0});
         auto meta = ComputeTileTraceMeta(FragmentTraceMeta(f, group), 0U, n, f.rows, kColumns);
         timer.Begin(Phase::Activation);
         const auto start = timer.TraceBegin();

@@ -31,6 +31,54 @@ class GateTests(unittest.TestCase):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 runner["configuration"](good | {key: value})
 
+    def test_discovers_idle_healthy_pair_in_configured_cpu_locality(self):
+        topology = """\
+     NPU0 NPU1 NPU2 NPU3 NPU4 NPU5 CPU Affinity
+NPU0 X    PHB  PHB  PHB  SYS  SYS  0-63,128-191
+NPU1 PHB  X    PHB  PHB  SYS  SYS  0-63,128-191
+NPU2 PHB  PHB  X    PHB  SYS  SYS  0-63,128-191
+NPU3 PHB  PHB  PHB  X    SYS  SYS  0-63,128-191
+NPU4 SYS  SYS  SYS  SYS  X    PHB  64-127,192-255
+NPU5 SYS  SYS  SYS  SYS  PHB  X    64-127,192-255
+"""
+        snapshot = """\
+| 0 | Ascend950PR | Alarm | 415.0 101 0 / 0 |
+| 1 | Ascend950PR | OK    | 270.0  65 0 / 0 |
+| 2 | Ascend950PR | OK    | 215.0  60 0 / 0 |
+| 3 | Ascend950PR | OK    | 216.0  61 0 / 0 |
+| 4 | Ascend950PR | OK    | 217.0  55 0 / 0 |
+| 5 | Ascend950PR | OK    | 218.0  56 0 / 0 |
+| No running processes found in NPU 0 |
+| 1 | 4567 | python | 128 |
+| No running processes found in NPU 2 |
+| No running processes found in NPU 3 |
+| No running processes found in NPU 4 |
+| No running processes found in NPU 5 |
+"""
+        select = runner["select_idle_pair"]
+        commands = select.__globals__["subprocess"]
+        with mock.patch.object(commands, "check_output", side_effect=[topology, snapshot]) as command:
+            self.assertEqual(select((0, 1)), (2, 3))
+            self.assertEqual(
+                command.call_args_list,
+                [
+                    mock.call(["npu-smi", "info", "-t", "topo"], text=True, timeout=15),
+                    mock.call(["npu-smi", "info"], text=True, timeout=15),
+                ],
+            )
+        with (
+            mock.patch.object(
+                commands,
+                "check_output",
+                side_effect=[topology, snapshot.replace("No running processes found in NPU 3", "")],
+            ),
+            self.assertRaisesRegex(RuntimeError, "No idle and healthy NPU pair"),
+        ):
+            select((0, 1))
+        cooled = snapshot.replace("Alarm | 415.0 101", "OK    | 216.0  70")
+        with mock.patch.object(commands, "check_output", side_effect=[topology, cooled]):
+            self.assertEqual(select((0, 1)), (2, 3))
+
     def test_matrix_runs_independent_dispatch_and_combine_checks(self):
         for world in (2, 4, 8):
             for mode, tokens in (("quick", 32), ("full", 257)):

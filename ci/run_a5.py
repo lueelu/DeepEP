@@ -4,6 +4,7 @@
 import argparse
 import ctypes
 import hashlib
+from itertools import combinations
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,52 @@ def configuration(env):
     if env.get("CI_MODE") not in ("quick", "full", "auto"):
         raise ValueError("CI_MODE must be quick, full or auto")
     return len(devices), ports
+
+
+def select_idle_pair(configured_devices):
+    topology = subprocess.check_output(["npu-smi", "info", "-t", "topo"], text=True, timeout=15)
+    affinity = {
+        int(device): cpus
+        for device, cpus in re.findall(
+            r"^NPU([0-9]+)[ \t]+(?:[A-Z]+[ \t]+)+([0-9]+(?:[-,][0-9]+)*)[ \t]*$",
+            topology,
+            re.MULTILINE,
+        )
+    }
+    if any(device not in affinity for device in configured_devices):
+        raise RuntimeError("npu-smi topology is missing the configured EP2 device IDs")
+    localities = {affinity[device] for device in configured_devices}
+    candidates = sorted(device for device, cpus in affinity.items() if cpus in localities)
+
+    snapshot = subprocess.check_output(["npu-smi", "info"], text=True, timeout=15)
+    health = {}
+    temperatures = {}
+    for device, status, temp in re.findall(
+        r"^\|[ \t]*([0-9]+)[ \t]*\|[ \t]*Ascend[^|\r\n]*\|([^|\r\n]+)\|[ \t]*[^|\s]+[ \t]+([^|\s]+)",
+        snapshot,
+        re.MULTILINE,
+    ):
+        health[int(device)] = status.strip()
+        temperatures[int(device)] = int(temp) if temp.isdecimal() else float("inf")
+    idle = {
+        int(device)
+        for device in re.findall(
+            r"^\|[ \t]*No running processes found in NPU[ \t]+([0-9]+)[ \t]*\|",
+            snapshot,
+            re.MULTILINE,
+        )
+    }
+    available = [device for device in candidates if health.get(device) == "OK" and device in idle]
+    pairs = [(left, right) for left, right in combinations(available, 2) if affinity[left] == affinity[right]]
+    if pairs:
+        return min(pairs, key=lambda pair: (max(temperatures[d] for d in pair), sum(temperatures[d] for d in pair)))
+
+    details = ", ".join(
+        f"NPU {device}: {health.get(device, 'health unknown')}, "
+        f"{'idle' if device in idle else 'busy or no idle status'}"
+        for device in candidates
+    )
+    raise RuntimeError(f"No idle and healthy NPU pair in the configured CPU locality ({details})")
 
 
 def cases(world, mode):
@@ -286,6 +333,15 @@ def main():
             report["source_sha256"] = validation["build_info"]["source_sha256"]
 
         stage("package", check_package)
+
+        # The runner holds the machine lock through selection and all device tests.
+        devices = tuple(map(int, env["DEEPEP_CI_DEVICES"].split(",")))
+        if world == 2 and mode != "auto":
+            devices = select_idle_pair(devices)
+        report["devices"] = list(devices)
+        env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, devices))
+        print(f"Using NPU devices {env['ASCEND_RT_VISIBLE_DEVICES']}", flush=True)
+
         python = package / "venv/bin/python"
         if mode == "auto":
             for name, script, flags in auto_cases(world):

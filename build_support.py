@@ -318,6 +318,8 @@ def build_configuration(environment=None):
         if not manifest.is_file():
             raise RuntimeError("SHMEM SDK has no deepep-sdk.json")
         sdk = json.loads(manifest.read_text(encoding="utf-8"))
+        if not isinstance(sdk, dict):
+            raise ValueError("Invalid SHMEM SDK manifest")
         expected_shmem = (
             lock["shmem_urma"]
             if "shmem_urma" in lock and sdk.get("revision") == lock["shmem_urma"]["revision"]

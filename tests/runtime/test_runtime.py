@@ -566,7 +566,10 @@ class Block(importlib.abc.MetaPathFinder):
             raise AssertionError(name)
 sys.meta_path.insert(0, Block())
 import deep_ep
-assert len(deep_ep.__all__) == 6
+assert {'Buffer', 'ElasticBuffer', 'EPHandle', 'Config', 'EventHandle', 'EventOverlap',
+        'permute', 'unpermute'} <= set(deep_ep.__all__)
+assert 'deep_ep.token_layout' not in sys.modules
+assert callable(deep_ep.permute) and callable(deep_ep.unpermute)
 """
     result = subprocess.run(
         [sys.executable, "-S", "-c", code],

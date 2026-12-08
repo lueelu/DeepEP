@@ -125,9 +125,14 @@ URMA_ROUTE_INLINE void CompileDeviceRoutes(Config& c, URMA_ROUTE_UB DeviceRouteI
         uint32_t e = 0U;
         for (uint32_t first = 0U, cv = 0U; first < recvRows; first += c.cvRows, ++cv) {
             const uint32_t end = RouteMin(first + c.cvRows, recvRows);
-            Chunk chunk{
-                peer, cv, uint64_t(peer) * S::kSourceRowCapacity + first, r.returnBase[peer] + first, end - first, links,
-                0U,   0U};
+            Chunk chunk{peer,
+                        cv,
+                        uint64_t(peer) * S::kSourceRowCapacity + first,
+                        r.returnBase[peer] + first,
+                        end - first,
+                        links,
+                        0U,
+                        0U};
             uint32_t row = first;
             while (row < end) {
                 while (r.incoming[peer][e + 1U] <= row) ++e;
@@ -138,10 +143,10 @@ URMA_ROUTE_INLINE void CompileDeviceRoutes(Config& c, URMA_ROUTE_UB DeviceRouteI
                 out.Link(links, group);
                 // Sorted by destination row, including a partial first/last M-group.
                 if (reorder)
-                    out.ReorderSpan(links, uint64_t(r.compactBase[e]) + expertRow,
-                                    peer == c.rank ? r.returnBase[peer] + row
-                                                   : uint64_t(peer) * S::kSourceRowCapacity + row,
-                                    group, n);
+                    out.ReorderSpan(
+                        links, uint64_t(r.compactBase[e]) + expertRow,
+                        peer == c.rank ? r.returnBase[peer] + row : uint64_t(peer) * S::kSourceRowCapacity + row, group,
+                        n);
                 ++links;
                 row += n;
             }
@@ -379,10 +384,9 @@ URMA_ROUTE_INLINE void EmitRouteReceives(const Config& c, URMA_ROUTE_UB DeviceRo
             const uint32_t n = RouteMin(RouteMin(last - row, r.incoming[peer][e + 1U] - row), 256U - er % 256U);
             out.Link(link, g);
             if (reorder)
-                out.ReorderSpan(link, uint64_t(r.compactBase[e]) + er,
-                                peer == c.rank ? r.returnBase[peer] + row
-                                               : uint64_t(peer) * S::kSourceRowCapacity + row,
-                                g, n);
+                out.ReorderSpan(
+                    link, uint64_t(r.compactBase[e]) + er,
+                    peer == c.rank ? r.returnBase[peer] + row : uint64_t(peer) * S::kSourceRowCapacity + row, g, n);
             ++link;
             row += n;
         }

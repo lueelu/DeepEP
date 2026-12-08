@@ -40,9 +40,7 @@ def _extension():
         from pathlib import Path
         import deep_ep
 
-        extension.init_megamoe_jit(
-            str(Path(deep_ep.__file__).resolve().parent), os.environ.get("ASCEND_HOME_PATH", "")
-        )
+        extension.init_megamoe_jit(str(Path(deep_ep.__file__).resolve().parent), os.environ.get("ASCEND_HOME_PATH", ""))
     return extension
 
 
@@ -157,12 +155,25 @@ class SymmBuffer:
 
                 ext_probe = _extension()
                 mte_capable = mte_config_supported(
-                    size, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden, mma_type,
-                    num_shared_experts
+                    size,
+                    num_experts,
+                    num_max_tokens_per_rank,
+                    num_topk,
+                    hidden,
+                    intermediate_hidden,
+                    mma_type,
+                    num_shared_experts,
                 )
                 urma_ok = urma_config_supported(
-                    ext_probe, size, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
-                    mma_type, num_shared_experts
+                    ext_probe,
+                    size,
+                    num_experts,
+                    num_max_tokens_per_rank,
+                    num_topk,
+                    hidden,
+                    intermediate_hidden,
+                    mma_type,
+                    num_shared_experts,
                 )
                 if hidden % 64 or intermediate_hidden % 128:
                     raise ValueError("hidden must be divisible by 64; intermediate_hidden by 128")
@@ -170,8 +181,15 @@ class SymmBuffer:
                     if hidden < 1024 or intermediate_hidden > 4096:
                         raise ValueError("Shape outside MTE bounds [H>=1024, I<=4096] and unsupported by URMA")
                 session_backend = select_session_backend(
-                    ext_probe, size, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
-                    mma_type, num_shared_experts
+                    ext_probe,
+                    size,
+                    num_experts,
+                    num_max_tokens_per_rank,
+                    num_topk,
+                    hidden,
+                    intermediate_hidden,
+                    mma_type,
+                    num_shared_experts,
                 )
                 urma_capable = session_backend == "urma"
             if mma_type != "fp8xfp4" and num_shared_experts:
@@ -403,7 +421,9 @@ class SymmBuffer:
                 if default_key:
                     self._graph_plans[bs] = self._plan
             if call_backend == "urma" and not capturing and hasattr(self._plan, "warmup_jit"):
-                modes = (shared_mode,) if shared_mode is not None else ((0, 1, 2) if self.num_shared_experts > 0 else (0,))
+                modes = (
+                    (shared_mode,) if shared_mode is not None else ((0, 1, 2) if self.num_shared_experts > 0 else (0,))
+                )
                 for m in modes:
                     self._plan.warmup_jit(m)
             return
@@ -564,7 +584,9 @@ class SymmBuffer:
         if hasattr(ext, "allocate_timer"):
             from .backend import select_call_backend
 
-            target_bs = bs if bs is not None else (self._plan_bs if self._plan_bs is not None else self.num_max_tokens_per_rank)
+            target_bs = (
+                bs if bs is not None else (self._plan_bs if self._plan_bs is not None else self.num_max_tokens_per_rank)
+            )
             backend = select_call_backend(self, target_bs)
             return ext.allocate_timer(self.x, backend=backend)
         return torch.zeros(ext.timer_numel, dtype=torch.int64, device=self._device)
@@ -846,6 +868,7 @@ def transform_weights_for_mega_moe(
 
     real_torch = hasattr(torch, "Tensor") and isinstance(getattr(torch, "Tensor", None), type)
     if real_torch:
+
         def _maybe_bf16(v):
             if isinstance(v, torch.Tensor):
                 return v, None
@@ -1051,7 +1074,9 @@ def _run(
         and scales.dtype == torch.int16
         and tuple(scales.shape) == (data.shape[0], b.hidden // 64)
     ):
-        scales = scales.contiguous().view(torch.uint8).view(torch.float8_e8m0fnu).reshape((data.shape[0], b.hidden // 32))
+        scales = (
+            scales.contiguous().view(torch.uint8).view(torch.float8_e8m0fnu).reshape((data.shape[0], b.hidden // 32))
+        )
     if data.ndim != 2 or not 0 < data.shape[0] <= b.num_max_tokens_per_rank or data.shape[1] != b.hidden:
         raise ValueError("x must be nonempty [BS,H] within the buffer capacity")
     if data.device != b._device:
@@ -1110,9 +1135,7 @@ def _run(
         shared_probe_dtype = _unpack_shared(shared_l1_weights, "shared_l1_weights")[0].dtype
 
     replay_active = bool(b._plan is not None and getattr(b._plan, "compute_replay_enabled", False))
-    call_backend = select_call_backend(
-        b, data.shape[0], shared_dtype=shared_probe_dtype, compute_replay=replay_active
-    )
+    call_backend = select_call_backend(b, data.shape[0], shared_dtype=shared_probe_dtype, compute_replay=replay_active)
     urma = call_backend == "urma"
     fused = urma or data.shape[0] <= _extension().small_batch_max_tokens
 
@@ -1292,8 +1315,12 @@ def _run(
                 optimized = getattr(b._plan, "optimized_available", False)
                 if activation_clamp is not None and not optimized:
                     raise ValueError("Activation clamp requires an optimized MegaMoE plan")
-                if tiled and routed_owner is None and (
-                    not optimized or (shared[0] is not None and not force_s0_mte and shared[0].dtype == torch.uint8)
+                if (
+                    tiled
+                    and routed_owner is None
+                    and (
+                        not optimized or (shared[0] is not None and not force_s0_mte and shared[0].dtype == torch.uint8)
+                    )
                 ):
                     w1, s1 = l1_weights.select_legacy(fused, runtime.stream, capturing=capturing)
                     w2, s2 = l2_weights.select_legacy(True, runtime.stream, capturing=capturing)
@@ -1303,8 +1330,12 @@ def _run(
                     if cumulative_stats is not None and cumulative_stats.untyped_storage().data_ptr() in legacy_storage:
                         raise ValueError("Cumulative stats must not alias inputs, output or timer")
                     tiled = False
-                elif tiled and routed_owner is not None and (
-                    not optimized or (shared[0] is not None and not force_s0_mte and shared[0].dtype == torch.uint8)
+                elif (
+                    tiled
+                    and routed_owner is not None
+                    and (
+                        not optimized or (shared[0] is not None and not force_s0_mte and shared[0].dtype == torch.uint8)
+                    )
                 ):
                     (w1, s1), (w2, s2), routed_table = routed_owner.select_for_call("fused" if fused else "planar")
                     tiled = False

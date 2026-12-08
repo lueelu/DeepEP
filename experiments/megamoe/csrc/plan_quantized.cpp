@@ -198,10 +198,10 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     CheckTensor(example, 2, "plan input");
     if (backend == "urma") {
         TORCH_CHECK(local_rank == -1, "URMA does not support local compute replay");
-        urma_plan_ = std::make_unique<UrmaPlan>(example, example.size(0), intermediate, topk, experts, world,
-                                                max_tokens, shared_experts, shared_intermediate, ffts,
-                                                symmetric_address, symmetric_bytes, route_weight_before_quant,
-                                                variable_token_counts, workspace_hint);
+        urma_plan_ =
+            std::make_unique<UrmaPlan>(example, example.size(0), intermediate, topk, experts, world, max_tokens,
+                                       shared_experts, shared_intermediate, ffts, symmetric_address, symmetric_bytes,
+                                       route_weight_before_quant, variable_token_counts, workspace_hint);
         workspace_ = urma_plan_->workspace_tensor();
         return;
     }
@@ -322,18 +322,17 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
         const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling);
         int64_t mte_ws = info.workspaceSize;
         if (!is_a8w4 || hidden % 256 == 0) {
-            auto optimized = MakeOptimizedPlan(tiling.bs, tiling.h, tiling.hiddenDim, tiling.topK,
-                                               tiling.moeExpertPerRank, tiling.epWorldSize, tiling.numMaxTokensPerRank,
-                                               tiling.maxOutputSize, is_a8w4, tiling.sharedExpertNum,
-                                               tiling.dispatchRanksPerNode, platform, route_weight_before_quant,
-                                               variable_token_counts);
+            auto optimized = MakeOptimizedPlan(
+                tiling.bs, tiling.h, tiling.hiddenDim, tiling.topK, tiling.moeExpertPerRank, tiling.epWorldSize,
+                tiling.numMaxTokensPerRank, tiling.maxOutputSize, is_a8w4, tiling.sharedExpertNum,
+                tiling.dispatchRanksPerNode, platform, route_weight_before_quant, variable_token_counts);
             mte_ws = std::max(mte_ws, optimized.workspace_bytes);
         }
         const int64_t reserve = static_cast<int64_t>(platform.system_workspace) + kReservedWorkspaceBytes;
         max_bytes = std::max(max_bytes, mte_ws + reserve);
     }
-    if (include_urma && urma_shape_supported(world, experts, max_tokens, topk, hidden, intermediate, is_a8w4,
-                                             shared_experts)) {
+    if (include_urma &&
+        urma_shape_supported(world, experts, max_tokens, topk, hidden, intermediate, is_a8w4, shared_experts)) {
         max_bytes = std::max(max_bytes,
                              urma_workspace_bytes(world, intermediate, topk, max_tokens, hidden, shared_experts,
                                                   shared_intermediate, experts, route_weight_before_quant, platform));

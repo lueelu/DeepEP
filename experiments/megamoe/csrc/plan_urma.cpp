@@ -57,9 +57,8 @@ Config UrmaLayout(int64_t world, int64_t max_tokens, int64_t topk, int64_t hidde
     config.topk = static_cast<uint32_t>(topk);
     config.cvRows = static_cast<uint32_t>(cv_rows);
     config.topkWeightsType = topk_weights_type;
-    config.dispatchScaleStride =
-        topk_weights_type ? AlignUp<uint32_t>(static_cast<uint32_t>(hidden / 32), 32U) + 32U
-                          : static_cast<uint32_t>(hidden / 32);
+    config.dispatchScaleStride = topk_weights_type ? AlignUp<uint32_t>(static_cast<uint32_t>(hidden / 32), 32U) + 32U
+                                                   : static_cast<uint32_t>(hidden / 32);
     config.maxPeerChunks = static_cast<uint32_t>((max_tokens * topk + cv_rows - 1) / cv_rows);
     config.sourceRowCapacity = static_cast<uint64_t>(max_tokens) * topk;
     config.receiveXOffset = 0;
@@ -250,10 +249,11 @@ UrmaPlan::UrmaPlan(torch::Tensor example, int64_t bs, int64_t intermediate, int6
 {
     CheckTensor(example, 2, "plan input");
     TORCH_CHECK(bs > 0 && bs <= max_tokens, "URMA BS outside allocated capacity");
-    TORCH_CHECK(urma_shape_supported(world, local_experts, max_tokens, topk, hidden_, intermediate, true,
-                                     shared_experts),
-                "Unsupported URMA plan configuration");
-    const int64_t required = urma_buffer_size(world, local_experts, max_tokens, topk, hidden_, route_weight_before_quant);
+    TORCH_CHECK(
+        urma_shape_supported(world, local_experts, max_tokens, topk, hidden_, intermediate, true, shared_experts),
+        "Unsupported URMA plan configuration");
+    const int64_t required =
+        urma_buffer_size(world, local_experts, max_tokens, topk, hidden_, route_weight_before_quant);
     TORCH_CHECK(symmetric_address != 0 && symmetric_bytes >= required, "URMA symmetric buffer needs ", required,
                 " bytes, got ", symmetric_bytes);
 
@@ -269,9 +269,9 @@ UrmaPlan::UrmaPlan(torch::Tensor example, int64_t bs, int64_t intermediate, int6
     rank_ = aclshmem_my_pe();
     TORCH_CHECK(rank_ >= 0 && rank_ < world, "Invalid SHMEM rank: ", rank_);
 
-    const int64_t needed_bytes = urma_workspace_bytes(world, intermediate, topk, max_tokens, hidden_, shared_experts,
-                                                      reserved_shared_intermediate_, local_experts,
-                                                      route_weight_before_quant, platform_);
+    const int64_t needed_bytes =
+        urma_workspace_bytes(world, intermediate, topk, max_tokens, hidden_, shared_experts,
+                             reserved_shared_intermediate_, local_experts, route_weight_before_quant, platform_);
     if (workspace_hint.has_value()) {
         CheckTensor(*workspace_hint, 1, "workspace_hint");
         TORCH_CHECK(workspace_hint->device() == example.device() && workspace_hint->scalar_type() == torch::kUInt8,
@@ -286,13 +286,11 @@ UrmaPlan::UrmaPlan(torch::Tensor example, int64_t bs, int64_t intermediate, int6
 
 void UrmaPlan::bind_workspace_regions(int64_t shared_intermediate)
 {
-    TORCH_CHECK(shared_intermediate <= reserved_shared_intermediate_,
-                "Shared intermediate hidden ", shared_intermediate, " exceeds reserved workspace capacity ",
-                reserved_shared_intermediate_);
+    TORCH_CHECK(shared_intermediate <= reserved_shared_intermediate_, "Shared intermediate hidden ",
+                shared_intermediate, " exceeds reserved workspace capacity ", reserved_shared_intermediate_);
     BuildUrmaWorkspaceLayout(base_args_, shared_bf16_x_addr_, Address(workspace_), world_, intermediate_, topk_,
-                             max_tokens_, hidden_, shared_experts_,
-                             shared_experts_ > 0 ? shared_intermediate : 0, local_experts_, topk_weights_type_,
-                             platform_);
+                             max_tokens_, hidden_, shared_experts_, shared_experts_ > 0 ? shared_intermediate : 0,
+                             local_experts_, topk_weights_type_, platform_);
     // Select CV from (world_, max_tokens_) and keep maxPeerChunks anchored to
     // max_tokens_ (from UrmaLayout) so cross-rank dispatchReady/combineReady flag
     // strides and cvRows always match when ranks run with different active BS values.
@@ -371,11 +369,12 @@ std::tuple<torch::Tensor, torch::Tensor> UrmaPlan::forward(
                     topk_weights.sizes() == torch::IntArrayRef({bs, topk_}),
                 "Input/routing shapes differ from the prepared URMA plan");
     const int64_t stored_experts = routed_table.has_value() ? 1 : local_experts_;
-    TORCH_CHECK(weight1.sizes() == torch::IntArrayRef({stored_experts, intermediate_ * 2, hidden_ / 2}) &&
-                    weight2.sizes() == torch::IntArrayRef({stored_experts, hidden_, intermediate_ / 2}) &&
-                    weight_scales1.sizes() == torch::IntArrayRef({stored_experts, intermediate_ * 2, hidden_ / 64, 2}) &&
-                    weight_scales2.sizes() == torch::IntArrayRef({stored_experts, hidden_, intermediate_ / 64, 2}),
-                "Invalid URMA routed weight or scale shapes");
+    TORCH_CHECK(
+        weight1.sizes() == torch::IntArrayRef({stored_experts, intermediate_ * 2, hidden_ / 2}) &&
+            weight2.sizes() == torch::IntArrayRef({stored_experts, hidden_, intermediate_ / 2}) &&
+            weight_scales1.sizes() == torch::IntArrayRef({stored_experts, intermediate_ * 2, hidden_ / 64, 2}) &&
+            weight_scales2.sizes() == torch::IntArrayRef({stored_experts, hidden_, intermediate_ / 64, 2}),
+        "Invalid URMA routed weight or scale shapes");
 
     const bool has_shared = shared_weight1.has_value();
     TORCH_CHECK(shared_weight2.has_value() == has_shared, "Supply both shared weight tensors or neither");
@@ -408,14 +407,14 @@ std::tuple<torch::Tensor, torch::Tensor> UrmaPlan::forward(
                         "URMA FP8 shared weights require E8M0 scale tensors");
             CheckTensor(*shared_weight_scales1, 4, "shared_weight_scales1");
             CheckTensor(*shared_weight_scales2, 4, "shared_weight_scales2");
-            TORCH_CHECK(shared_weight_scales1->device() == x.device() && shared_weight_scales2->device() == x.device() &&
-                            shared_weight_scales1->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
-                            shared_weight_scales2->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
-                            shared_weight_scales1->sizes() ==
-                                torch::IntArrayRef({stored_shared, shared_i * 2, hidden_ / 64, 2}) &&
-                            shared_weight_scales2->sizes() ==
-                                torch::IntArrayRef({stored_shared, hidden_, shared_i / 64, 2}),
-                        "Invalid URMA shared weight scales");
+            TORCH_CHECK(
+                shared_weight_scales1->device() == x.device() && shared_weight_scales2->device() == x.device() &&
+                    shared_weight_scales1->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
+                    shared_weight_scales2->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
+                    shared_weight_scales1->sizes() ==
+                        torch::IntArrayRef({stored_shared, shared_i * 2, hidden_ / 64, 2}) &&
+                    shared_weight_scales2->sizes() == torch::IntArrayRef({stored_shared, hidden_, shared_i / 64, 2}),
+                "Invalid URMA shared weight scales");
         }
         if (shared_i != static_cast<int64_t>(base_args_.sharedIntermediate)) {
             bind_workspace_regions(shared_i);
@@ -433,8 +432,7 @@ std::tuple<torch::Tensor, torch::Tensor> UrmaPlan::forward(
         TORCH_CHECK(timer->scalar_type() == torch::kInt64, "timer must be int64");
         const int64_t row_elements =
             int64_t{MegaMoeUrma::TimerCores(platform_.aic)} * MegaMoeUrma::kTraceRecordElements;
-        const int64_t trace_elements =
-            timer->numel() - static_cast<int64_t>(MegaMoeUrma::TimerElements(platform_.aic));
+        const int64_t trace_elements = timer->numel() - static_cast<int64_t>(MegaMoeUrma::TimerElements(platform_.aic));
         TORCH_CHECK(Address(*timer) % 128U == 0 && trace_elements % row_elements == 0 &&
                         trace_elements >= 2 * row_elements &&
                         trace_elements <= (int64_t{MegaMoeUrma::kTraceMaxCapacity} + 1) * row_elements,
@@ -459,8 +457,8 @@ std::tuple<torch::Tensor, torch::Tensor> UrmaPlan::forward(
     args.config.sharedMode = has_shared ? (shared_is_bf16 ? 1U : (shared_is_nz ? 2U : 0U)) : 0U;
     args.config.isPerExpertWeightTensor = routed_table.has_value() ? 1U : 0U;
     args.config.sharedWeightList = shared_table.has_value() ? 1U : 0U;
-    args.activationClamp = activation_clamp.has_value() ? static_cast<float>(*activation_clamp)
-                                                        : std::numeric_limits<float>::max();
+    args.activationClamp =
+        activation_clamp.has_value() ? static_cast<float>(*activation_clamp) : std::numeric_limits<float>::max();
 
     if (prequantized) {
         args.x = Address(x);
@@ -516,9 +514,7 @@ std::tuple<torch::Tensor, torch::Tensor> UrmaPlan::forward(
     }
 
     args.timer = timer.has_value() ? Address(*timer) : 0;
-    args.trace = timer.has_value()
-                     ? args.timer + MegaMoeUrma::TimerElements(platform_.aic) * sizeof(uint64_t)
-                     : 0;
+    args.trace = timer.has_value() ? args.timer + MegaMoeUrma::TimerElements(platform_.aic) * sizeof(uint64_t) : 0;
     args.traceCapacity = trace_capacity;
     args.coarseTrace = 0;
 
@@ -527,9 +523,8 @@ std::tuple<torch::Tensor, torch::Tensor> UrmaPlan::forward(
     auto record = [&](const torch::Tensor& t) {
         if (t.defined()) c10_npu::NPUCachingAllocator::recordStream(t.storage().data_ptr(), stream);
     };
-    for (const auto* t :
-         {&x, &topk_ids, &topk_weights, &weight1, &weight2, &weight_scales1, &weight_scales2, &y, &expert_tokens,
-          &workspace_}) {
+    for (const auto* t : {&x, &topk_ids, &topk_weights, &weight1, &weight2, &weight_scales1, &weight_scales2, &y,
+                          &expert_tokens, &workspace_}) {
         record(*t);
     }
     for (const auto* t : {&x_scales, &timer, &shared_weight1, &shared_weight2, &shared_weight_scales1,

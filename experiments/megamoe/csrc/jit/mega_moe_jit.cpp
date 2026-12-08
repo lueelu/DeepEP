@@ -110,9 +110,9 @@ std::vector<fs::path> UrmaIncludeDirs(const std::string& package_root, const std
     for (const char* required :
          {"urma/kernels/mega_moe_urma/mega_moe_urma_entry.hpp", "catlass/include", "catlass/examples/common"}) {
         if (!fs::exists(mega_src / required)) {
-            throw std::runtime_error("MegaMoE URMA JIT is missing bundled kernel sources: " +
-                                     (mega_src / required).string() +
-                                     "; reinstall the wheel built with DEEPEP_BUILD_MEGAMOE=ON");
+            throw std::runtime_error(
+                "MegaMoE URMA JIT is missing bundled kernel sources: " + (mega_src / required).string() +
+                "; reinstall the wheel built with DEEPEP_BUILD_MEGAMOE=ON");
         }
     }
     const fs::path home = AscendHome(ascend_home);
@@ -169,7 +169,8 @@ std::string UrmaSource(bool shared, const std::string& spec)
         "MegaMoeUrma::Arguments args)\n{\n"
         "    // Copy by-value kernel arguments out of shared GM PARA_BASE onto each core's private stack.\n"
         "    MegaMoeUrma::Arguments local = args;\n"
-        "    MegaMoeUrmaEntry::" + std::string(shared ? "SharedBody" : "RoutedBody") + "<" + spec + ">(local);\n}\n";
+        "    MegaMoeUrmaEntry::" +
+        std::string(shared ? "SharedBody" : "RoutedBody") + "<" + spec + ">(local);\n}\n";
     for (uint32_t slot = 0; slot < 4U; ++slot) {
         source += "extern \"C\" __sk__ __mix__(1, 2) void mega_moe_urma_jit_sk" + std::to_string(slot) +
                   "(const MegaMoeUrma::Arguments* args, sk::SkSystemArgs* system_args)\n{\n"
@@ -210,7 +211,7 @@ void init_mega_moe_jit(const std::string& package_root, const std::string& ascen
     if (mega_jit_ready) return;
     const fs::path root = fs::absolute(package_root).lexically_normal();
     const deep_jit::Config urma_config(root, "MEGAMOE_URMA", DEEPEP_MEGAMOE_JIT_SIGNATURE,
-                                        UrmaIncludeDirs(package_root, ascend_home), {"kernels/"});
+                                       UrmaIncludeDirs(package_root, ascend_home), {"kernels/"});
     urma_jit = deep_jit::LazyInit<deep_jit::Runtime<deep_jit::Ascend>>(
         [urma_config] { return std::make_shared<deep_jit::Runtime<deep_jit::Ascend>>(urma_config); });
     mega_jit_ready = true;
@@ -221,8 +222,7 @@ void warmup_mega_moe_urma_jit(const MegaMoeUrma::Config& config, bool shared)
     (void)CompileUrma(config, shared);
 }
 
-void launch_mega_moe_urma_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
-                              const MegaMoeUrma::Arguments* args)
+void launch_mega_moe_urma_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MegaMoeUrma::Arguments* args)
 {
     if (args == nullptr) throw std::invalid_argument("Missing URMA device arguments");
     const bool shared = args->sharedExperts != 0U;

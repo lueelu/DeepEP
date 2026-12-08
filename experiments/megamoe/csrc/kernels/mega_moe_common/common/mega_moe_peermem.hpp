@@ -170,10 +170,8 @@ HOST_DEVICE uint32_t HierarchicalCombineOwnerCount(const MegaMoeTilingData* t)
 
 HOST_DEVICE bool IsDsvSharedCombineShape(const MegaMoeTilingData* t)
 {
-    return t->h == 5120U && t->hiddenDim == 4608U &&
-           (t->moeExpertPerRank == 12U || t->moeExpertPerRank == 13U) &&
-           t->topK == 6U && t->sharedExpertNum == 1U &&
-           t->dispatchRanksPerNode == HIERARCHICAL_RANKS_PER_HOST &&
+    return t->h == 5120U && t->hiddenDim == 4608U && (t->moeExpertPerRank == 12U || t->moeExpertPerRank == 13U) &&
+           t->topK == 6U && t->sharedExpertNum == 1U && t->dispatchRanksPerNode == HIERARCHICAL_RANKS_PER_HOST &&
            t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && t->combineQuantMode == COMBINE_NO_QUANT &&
            t->topkWeightsPrefetch == 0 && t->epWorldSize == 32U && t->aicNum >= 16U && t->aicNum <= 32U &&
            t->blockAivNum == 2U * t->aicNum;
@@ -187,8 +185,7 @@ HOST_DEVICE bool UseAiv0CombineOwners(const MegaMoeTilingData* t)
 
 HOST_DEVICE bool SupportsBf16Decode(const MegaMoeTilingData* t)
 {
-    const bool batch = t->bs == 24U || t->bs == 48U || t->bs == 96U || t->bs == 120U ||
-                       t->bs == BF16_DECODE_MAX_TOKENS;
+    const bool batch = t->bs == 24U || t->bs == 48U || t->bs == 96U || t->bs == 120U || t->bs == BF16_DECODE_MAX_TOKENS;
     return batch && UseHierarchicalRoce(t) && IsDsvSharedCombineShape(t) && t->aicNum == BF16_DECODE_AICS;
 }
 

@@ -110,11 +110,11 @@ def _worker(rank: int, world: int, port: int):
     group = dist.group.WORLD
     device = f"npu:{rank}"
 
-    BS, H, I, E, K = 64, 1024, 256, 16, 4
+    BS, H, intermediate, E, K = 64, 1024, 256, 16, 4
     local_e = E // world
     seed = 20261202
 
-    all_raw = [make_weights(local_e, H, I, seed + r) for r in range(world)]
+    all_raw = [make_weights(local_e, H, intermediate, seed + r) for r in range(world)]
     raw = all_raw[rank]
 
     def to_dev_pair(pair, fp8=False):
@@ -135,7 +135,7 @@ def _worker(rank: int, world: int, port: int):
             num_max_tokens_per_rank=BS,
             num_topk=K,
             hidden=H,
-            intermediate_hidden=I,
+            intermediate_hidden=intermediate,
             num_shared_experts=num_shared,
         )
         shared_raw = None
@@ -149,7 +149,7 @@ def _worker(rank: int, world: int, port: int):
         x_deq = dequantize_input(xq, xs)
 
         if shared_mode in ("fp8_nz", "fp8_nd"):
-            shared_raw = make_weights(1, H, I, seed + 100000)
+            shared_raw = make_weights(1, H, intermediate, seed + 100000)
             sp = tuple(to_dev_pair(p, True) for p in shared_raw)
             if shared_mode == "fp8_nz":
                 sl1, sl2 = transform_weights_for_mega_moe(*sp, shared=True)
@@ -160,8 +160,8 @@ def _worker(rank: int, world: int, port: int):
             buf.x_sf[:BS].copy_(torch.from_numpy(xs).view(torch.float8_e8m0fnu))
         elif shared_mode == "bf16":
             rng_s = np.random.default_rng(seed + 200000)
-            sw1_f = rng_s.standard_normal((2 * I, H)).astype(np.float32) * (1.0 / np.sqrt(H))
-            sw2_f = rng_s.standard_normal((H, I)).astype(np.float32) * (1.0 / np.sqrt(I))
+            sw1_f = rng_s.standard_normal((2 * intermediate, H)).astype(np.float32) * (1.0 / np.sqrt(H))
+            sw2_f = rng_s.standard_normal((H, intermediate)).astype(np.float32) * (1.0 / np.sqrt(intermediate))
             sw1_t = _np_bf16(sw1_f).to(device).contiguous()
             sw2_t = _np_bf16(sw2_f).to(device).contiguous()
             shared_bf16_np = (sw1_t.float().cpu().numpy(), sw2_t.float().cpu().numpy())
@@ -220,15 +220,15 @@ def _worker(rank: int, world: int, port: int):
 
         # Check CPU golden on every rank via unified reference entry
         shared_bf16_input = (
-            (x_bf16_arg.float().cpu().numpy(), shared_bf16_np[0], shared_bf16_np[1])
-            if shared_mode == "bf16"
-            else None
+            (x_bf16_arg.float().cpu().numpy(), shared_bf16_np[0], shared_bf16_np[1]) if shared_mode == "bf16" else None
         )
         ref = _cpu_golden_rank(x_deq, routes, wts, all_raw, shared_raw=shared_raw, shared_bf16=shared_bf16_input)
 
         metrics = error_metrics(got, ref)
         if float(np.abs(ref).max()) == 0.0:
-            assert metrics["max_abs"] == 0.0, f"[{name}] rank {rank}: expected exact 0, got max_abs={metrics['max_abs']}"
+            assert metrics["max_abs"] == 0.0, (
+                f"[{name}] rank {rank}: expected exact 0, got max_abs={metrics['max_abs']}"
+            )
             rel_rmse = 0.0
         else:
             rel_rmse = metrics["relative_rmse"]

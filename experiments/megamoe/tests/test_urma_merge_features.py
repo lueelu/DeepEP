@@ -275,7 +275,7 @@ def _live_worker(rank: int, world: int, port: int):
     group = dist.group.WORLD
     device = f"npu:{rank}"
 
-    H, I, E, K = 1024, 256, 16, 4
+    H, intermediate, E, K = 1024, 256, 16, 4
     local_e = E // world
     seed = 20261205
 
@@ -301,26 +301,26 @@ def _live_worker(rank: int, world: int, port: int):
         wts = np.where(row_sum > 0, wts / np.maximum(row_sum, 1e-12), 0.0).astype(np.float32)
         return x_f32, xq, xs, x_deq, ids, wts
 
-    all_routed_raw = [make_weights(local_e, H, I, seed + r) for r in range(world)]
+    all_routed_raw = [make_weights(local_e, H, intermediate, seed + r) for r in range(world)]
     raw_local = all_routed_raw[rank]
     l1_cont, l2_cont = transform_weights_for_mega_moe(*map(to_dev_pair, raw_local))
 
-    shared_fp8_raw = make_weights(1, H, I, seed + 5000, weight_bits=8)
+    shared_fp8_raw = make_weights(1, H, intermediate, seed + 5000, weight_bits=8)
     sl1_fp8_nz, sl2_fp8_nz = transform_weights_for_mega_moe(
         *(to_dev_pair(p, fp8=True) for p in shared_fp8_raw), shared=True
     )
     sl1_fp8_nd, sl2_fp8_nd = (to_dev_pair(p, fp8=True) for p in shared_fp8_raw)
 
-    shared_fp4_raw = make_weights(1, H, I, seed + 6000, weight_bits=4)
+    shared_fp4_raw = make_weights(1, H, intermediate, seed + 6000, weight_bits=4)
     sl1_fp4_nz, sl2_fp4_nz = transform_weights_for_mega_moe(*map(to_dev_pair, shared_fp4_raw), shared=True)
 
     rng_bf = np.random.default_rng(seed + 7000)
-    sw1_bf_t = torch.from_numpy(bf16((rng_bf.standard_normal((2 * I, H)) / np.sqrt(H)).astype(np.float32))).to(
-        device=device, dtype=torch.bfloat16
-    )
-    sw2_bf_t = torch.from_numpy(bf16((rng_bf.standard_normal((H, I)) / np.sqrt(I)).astype(np.float32))).to(
-        device=device, dtype=torch.bfloat16
-    )
+    sw1_bf_t = torch.from_numpy(
+        bf16((rng_bf.standard_normal((2 * intermediate, H)) / np.sqrt(H)).astype(np.float32))
+    ).to(device=device, dtype=torch.bfloat16)
+    sw2_bf_t = torch.from_numpy(
+        bf16((rng_bf.standard_normal((H, intermediate)) / np.sqrt(intermediate)).astype(np.float32))
+    ).to(device=device, dtype=torch.bfloat16)
     shared_bf16_np = (sw1_bf_t.float().cpu().numpy(), sw2_bf_t.float().cpu().numpy())
 
     # -------------------------------------------------------------------------
@@ -333,7 +333,7 @@ def _live_worker(rank: int, world: int, port: int):
         num_max_tokens_per_rank=1024,
         num_topk=K,
         hidden=H,
-        intermediate_hidden=I,
+        intermediate_hidden=intermediate,
         num_shared_experts=1,
     )
     ws_ptrs = set()
@@ -382,7 +382,9 @@ def _live_worker(rank: int, world: int, port: int):
             ids,
             wts,
             all_routed_raw,
-            shared_raw=shared_fp8_raw if sh_kind.startswith("fp8") else (shared_fp4_raw if sh_kind == "fp4_fallback" else None),
+            shared_raw=shared_fp8_raw
+            if sh_kind.startswith("fp8")
+            else (shared_fp4_raw if sh_kind == "fp4_fallback" else None),
             shared_bits=4 if sh_kind == "fp4_fallback" else 8,
             shared_bf16=shared_bf16_np if sh_kind == "bf16" else None,
             x_bf16_for_shared=x_f32 if sh_kind == "bf16" else None,
@@ -393,13 +395,16 @@ def _live_worker(rank: int, world: int, port: int):
     assert len(ws_ptrs) == 1, f"Expected 1 shared workspace across MTE/URMA BS switches, got {len(ws_ptrs)}"
     buf.destroy()
     if rank == 0:
-        print("[MERGE_TEST 1/5] BS dispatch, MTE<->URMA switching, shared workspace, shared formats & clamp PASS", flush=True)
+        print(
+            "[MERGE_TEST 1/5] BS dispatch, MTE<->URMA switching, shared workspace, shared formats & clamp PASS",
+            flush=True,
+        )
 
     # -------------------------------------------------------------------------
     # 2b. Session-level Fallbacks (S=2, A8W8 fp8xfp8) + route_weight_before_quant
     # -------------------------------------------------------------------------
-    buf_s2 = SymmBuffer(group, E, 512, K, H, I, num_shared_experts=2)
-    sh2_raw = make_weights(2, H, I, seed + 8000, weight_bits=8)
+    buf_s2 = SymmBuffer(group, E, 512, K, H, intermediate, num_shared_experts=2)
+    sh2_raw = make_weights(2, H, intermediate, seed + 8000, weight_bits=8)
     sh2 = transform_weights_for_mega_moe(*(to_dev_pair(p, fp8=True) for p in sh2_raw), shared=True)
     _, xq, xs, x_deq, ids, wts = make_inputs(512, 2200)
     buf_s2.x[:512].copy_(torch.from_numpy(xq).view(torch.float8_e4m3fn))
@@ -414,9 +419,9 @@ def _live_worker(rank: int, world: int, port: int):
     assert error_metrics(y_s2.float().cpu().numpy(), ref_s2)["relative_rmse"] < 0.02
     buf_s2.destroy()
 
-    all_w8_raw = [make_weights(local_e, H, I, seed + 300 + r, weight_bits=8) for r in range(world)]
+    all_w8_raw = [make_weights(local_e, H, intermediate, seed + 300 + r, weight_bits=8) for r in range(world)]
     w8_l1, w8_l2 = transform_weights_for_mega_moe(*(to_dev_pair(p, fp8=True) for p in all_w8_raw[rank]))
-    buf_w8 = SymmBuffer(group, E, 512, K, H, I, mma_type="fp8xfp8")
+    buf_w8 = SymmBuffer(group, E, 512, K, H, intermediate, mma_type="fp8xfp8")
     buf_w8.x[:512].copy_(torch.from_numpy(xq).view(torch.float8_e4m3fn))
     buf_w8.x_sf[:512].copy_(torch.from_numpy(xs).view(torch.float8_e8m0fnu))
     buf_w8.topk_idx[:512].copy_(torch.from_numpy(ids))
@@ -429,7 +434,7 @@ def _live_worker(rank: int, world: int, port: int):
     assert error_metrics(y_w8.float().cpu().numpy(), ref_w8)["relative_rmse"] < 0.02
     buf_w8.destroy()
 
-    buf_pre = SymmBuffer(group, E, 512, K, H, I, route_weight_before_quant=True)
+    buf_pre = SymmBuffer(group, E, 512, K, H, intermediate, route_weight_before_quant=True)
     for bs_pre, exp_b in ((128, "mte_optimized"), (512, "urma")):
         _, xq_p, xs_p, x_deq_p, ids_p, wts_p = make_inputs(bs_pre, 2600 + bs_pre)
         buf_pre.x[:bs_pre].copy_(torch.from_numpy(xq_p).view(torch.float8_e4m3fn))
@@ -460,7 +465,7 @@ def _live_worker(rank: int, world: int, port: int):
     # -------------------------------------------------------------------------
     rank_bs_list = [64, 320, 512, 768]
     my_bs = rank_bs_list[rank]
-    buf_var = SymmBuffer(group, E, 1024, K, H, I, num_shared_experts=1, variable_token_counts=True)
+    buf_var = SymmBuffer(group, E, 1024, K, H, intermediate, num_shared_experts=1, variable_token_counts=True)
     _, xq_v, xs_v, x_deq_v, ids_v, wts_v = make_inputs(my_bs, 3300, allow_mask=True)
     buf_var.x[:my_bs].copy_(torch.from_numpy(xq_v).view(torch.float8_e4m3fn))
     buf_var.x_sf[:my_bs].copy_(torch.from_numpy(xs_v).view(torch.float8_e8m0fnu))
@@ -515,7 +520,7 @@ def _live_worker(rank: int, world: int, port: int):
     sh_l2_list = [(to_dev_pair(shared_fp8_raw[1], fp8=True)[0][0], to_dev_pair(shared_fp8_raw[1], fp8=True)[1][0])]
     shared_tl = prepare_weights_for_mega_moe(sh_l1_list, sh_l2_list, shared=True)
 
-    buf_g = SymmBuffer(group, E, 1024, K, H, I, num_shared_experts=1)
+    buf_g = SymmBuffer(group, E, 1024, K, H, intermediate, num_shared_experts=1)
 
     # Eager TensorList check against contiguous weights on MTE_optimized (128), MTE_legacy (128+fp4 shared), and URMA (512, 768)
     for bs_tl, exp_b, sh_pair_cont, sh_pair_tl in [
@@ -591,9 +596,7 @@ def _live_worker(rank: int, world: int, port: int):
 
         ref_r = _cpu_moe_reference(x_deq_r, ids_r, wts_r, all_routed_raw, shared_raw=shared_fp8_raw, shared_bits=8)
         m_rep = error_metrics(graph_outs[bs_rep].float().cpu().numpy(), ref_r)
-        assert m_rep["relative_rmse"] < 0.02, (
-            f"NPUGraph replay round={round_idx} BS={bs_rep} failed accuracy: {m_rep}"
-        )
+        assert m_rep["relative_rmse"] < 0.02, f"NPUGraph replay round={round_idx} BS={bs_rep} failed accuracy: {m_rep}"
 
     del graphs, graph_outs
     buf_g.destroy()

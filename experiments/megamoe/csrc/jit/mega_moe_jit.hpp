@@ -20,7 +20,6 @@ void init_mega_moe_jit(const std::string& package_root, const std::string& ascen
 
 void warmup_mega_moe_urma_jit(const MegaMoeUrma::Config& config, bool shared);
 
-void launch_mega_moe_urma_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
-                              const MegaMoeUrma::Arguments* args);
+void launch_mega_moe_urma_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MegaMoeUrma::Arguments* args);
 
 }  // namespace deepep::megamoe

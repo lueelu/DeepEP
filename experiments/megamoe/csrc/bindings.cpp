@@ -26,13 +26,13 @@ PYBIND11_MODULE(_C, module)
                py::arg("local_experts"), py::arg("max_tokens"), py::arg("topk"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("is_a8w4"), py::arg("shared_experts"));
     module.def("buffer_size", &deepep::megamoe::buffer_size, py::arg("world"), py::arg("experts"), py::arg("tokens"),
-               py::arg("topk"), py::arg("hidden"), py::arg("require_optimized") = false,
-               py::arg("backend") = "mte", py::arg("route_weight_before_quant") = false);
-    module.def("max_workspace_bytes", &deepep::megamoe::max_workspace_bytes, py::arg("hidden"),
-               py::arg("intermediate"), py::arg("topk"), py::arg("experts"), py::arg("world"), py::arg("max_tokens"),
-               py::arg("is_a8w4"), py::arg("shared_experts"), py::arg("ranks_per_node"),
-               py::arg("route_weight_before_quant") = false, py::arg("variable_token_counts") = false,
-               py::arg("include_urma") = false, py::arg("shared_intermediate") = 0);
+               py::arg("topk"), py::arg("hidden"), py::arg("require_optimized") = false, py::arg("backend") = "mte",
+               py::arg("route_weight_before_quant") = false);
+    module.def("max_workspace_bytes", &deepep::megamoe::max_workspace_bytes, py::arg("hidden"), py::arg("intermediate"),
+               py::arg("topk"), py::arg("experts"), py::arg("world"), py::arg("max_tokens"), py::arg("is_a8w4"),
+               py::arg("shared_experts"), py::arg("ranks_per_node"), py::arg("route_weight_before_quant") = false,
+               py::arg("variable_token_counts") = false, py::arg("include_urma") = false,
+               py::arg("shared_intermediate") = 0);
     module.def("allocate_timer", &deepep::megamoe::allocate_timer, py::arg("example"), py::arg("backend") = "mte");
     module.def("_inference_max_recv_tokens", &deepep::megamoe::InferenceMaxRecvTokens);
     py::class_<Plan>(module, "Plan")
