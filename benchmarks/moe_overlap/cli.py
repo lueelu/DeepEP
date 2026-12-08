@@ -12,7 +12,7 @@ from importlib import import_module
 from .config import Config, plan
 
 from .json_io import load_json
-from .scenarios import DIAGNOSTICS, window_name
+from .scenarios import DIAGNOSTICS
 from .reference import load_reference
 from .metrics import regression
 from .environment import probe
@@ -23,9 +23,6 @@ DEFAULT_WORKSPACE = Path(__file__).resolve().parents[2] / "benchmark-runs" / "mo
 
 def load_config(path):
     raw = load_json(path)
-    # Older presets used layer_suite to select independently switchable windows.
-    if raw.get("layer_suite") in ("AD", "ACD"):
-        del raw["layer_suite"]
     unknown = set(raw) - {field.name for field in fields(Config)}
     if unknown:
         raise ValueError("Unknown configuration fields: " + ", ".join(sorted(unknown)))
@@ -71,16 +68,13 @@ def main(argv=None):
     parser.add_argument("--workspace", type=Path, default=DEFAULT_WORKSPACE)
     parser.add_argument("--out", type=Path, help="New result directory, relative to --workspace or absolute within it")
     parser.add_argument("--margin-percent", type=float, default=0)
-    parser.add_argument("--skip-windows", action="store_true")
-    parser.add_argument("--case", type=window_name, choices=[*DIAGNOSTICS, "layer", "all"], default="layer")
+    parser.add_argument("--case", choices=[*DIAGNOSTICS, "layer", "all"], default="layer")
     parser.add_argument(
         "--reference-overlap", type=Path, help="Reported observations; never used to tune work or timings"
     )
     args = parser.parse_args(argv)
     if not 0 <= args.margin_percent < 100:
         parser.error("margin must be in [0, 100)")
-    if args.skip_windows and args.case in DIAGNOSTICS:
-        parser.error("Selected window cannot be skipped")
     try:
         config = None if args.compare else load_config(args.config)
 
@@ -90,7 +84,7 @@ def main(argv=None):
         if not active:
             result = plan(config)
             result["selected_case"] = args.case
-            result["isolated_windows_enabled"] = not args.skip_windows and args.case != "layer"
+            result["isolated_windows_enabled"] = args.case != "layer"
             result["reported_overlap_reference"] = reference
             print(json.dumps(result, indent=2))
             return
@@ -115,7 +109,7 @@ def main(argv=None):
     elif args.execute:
         run = import_module(".runner", __package__).run
 
-        run(config, out, args.margin_percent, not args.skip_windows, case=args.case, reference=reference)
+        run(config, out, args.margin_percent, case=args.case, reference=reference)
     else:
         result = regression(*(json.loads(path.read_text()) for path in args.compare), args.margin_percent)
         write_result(out, "regression.json", result)

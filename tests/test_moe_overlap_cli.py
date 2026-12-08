@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_plan_without_site_packages():
     result = subprocess.run(
-        [sys.executable, "-S", "-m", "benchmarks.moe_overlap", "--case", "R"],
+        [sys.executable, "-S", "-m", "benchmarks.moe_overlap", "--case", "recompute_dispatch"],
         cwd=ROOT,
         text=True,
         capture_output=True,
@@ -78,8 +78,10 @@ def test_compare_rejects_cpu_as_performance_baseline(tmp_path):
     assert json.loads((tmp_path / "comparison/regression.json").read_text())["status"] == "invalid"
 
 
-@pytest.mark.parametrize("case", ["A", "B", "C", "D"])
-def test_removed_standalone_windows(case):
+@pytest.mark.parametrize(
+    "case", ["forward_dispatch", "forward_combine", "backward_cached_dispatch", "backward_combine"]
+)
+def test_layer_windows_are_not_standalone_cases(case):
     with pytest.raises(SystemExit) as error:
         main(["--case", case])
     assert error.value.code == 2

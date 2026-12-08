@@ -1,18 +1,5 @@
 """Window identities and scheduling contracts; reported overlap never drives work."""
 
-LEGACY_WINDOW_NAMES = {
-    "A": "forward_dispatch",
-    "B": "forward_combine",
-    "R": "recompute_dispatch",
-    "C": "backward_cached_dispatch",
-    "D": "backward_combine",
-}
-
-
-def window_name(value):
-    return LEGACY_WINDOW_NAMES.get(value, value)
-
-
 WINDOWS = {
     "forward_dispatch": dict(
         communication="forward_dispatch", computation="shared_expert_forward", relation="independent"

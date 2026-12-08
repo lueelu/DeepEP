@@ -40,19 +40,17 @@ python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=16 \
 
 ## Windows and layer schedules
 
-| Previous label | Window name | Work on the compute stream |
-| --- | --- | --- |
-| A | `forward_dispatch` | Shared expert forward |
-| B | `forward_combine` | Output addition that depends on combine completion |
-| R | `recompute_dispatch` | A small causal attention recomputation on saved inputs |
-| C | `backward_cached_dispatch` | Shared expert backward and, when enabled, routed expert forward recomputation |
-| D | `backward_combine` | Deferred weight gradients for both routed expert projections |
+The default `--case layer` runs the full forward and backward passes under both schedules in every measurement round. EP4 and EP16 use the same schedules. In `serial`, each communication finishes before its paired computation starts. In `parallel`, the layer schedules the following pairs at successive stages of the pass.
 
-The default `--case layer` compares two schedules. In `serial`, each communication completes before its paired computation starts. In `parallel`, both EP4 and EP16 enable `forward_dispatch`, `backward_cached_dispatch` and `backward_combine` together: each communication overlaps the computation in its own table row, at successive points in one forward/backward pass. Both schedules wait for forward combine before adding the shared output. Per-window timings remain available in the layer report.
+| Communication window | Work on the compute stream |
+| --- | --- |
+| `forward_dispatch` | Shared expert forward |
+| `backward_cached_dispatch` | Shared expert backward and, when enabled, routed expert forward recomputation |
+| `backward_combine` | Deferred weight gradients for both routed expert projections |
 
-Use `--case recompute_dispatch` (legacy alias `--case R`) for the optional attention replay diagnostic, or `--case all` for the layer and the diagnostic. The diagnostic measures communication only, computation only, serial and overlapping execution.
+Both schedules wait for `forward_combine` to finish before adding the shared expert output. Each window timing covers its communication, computation and waits. Profiler ranges use `moe/<window name>/<paired computation>`.
 
-Older reports called the three window timings `a_window_us`, `c_window_us` and `d_window_us`. The new fields use the corresponding window name in the table plus `_window_us`. Each measures the entire communication and compute window. New Trace labels use `moe/<window name>/<paired computation>`. The comparison command still checks the benchmark source fingerprint when reading older summaries.
+Use `--case recompute_dispatch` to measure dispatch paired with causal attention replay. This diagnostic runs four controls: communication only, computation only, serial and overlap. Use `--case all` to run both the full layer and the diagnostic.
 
 ## Reading results
 
@@ -68,7 +66,5 @@ python -m benchmarks.moe_overlap --compare \
   benchmark-runs/moe-overlap/candidate/summary.json \
   --out revision-comparison
 ```
-
-Create a fresh baseline after migrating to the two-schedule benchmark.
 
 Use `--margin-percent` to supply a regression margin calibrated for the workload and hardware. Use unprofiled runs for latency comparisons and separate profiled runs to inspect kernel overlap.
