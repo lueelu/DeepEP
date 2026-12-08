@@ -97,6 +97,24 @@ std::vector<uint64_t> dispatch() {
 #include "ubx/kernels/ep_memory_server_dedup_combine_tiling.h"
 std::vector<uint64_t> dispatch();
 std::vector<uint64_t> combine();
+template<unsigned Ub>
+void checkLocalPlanner() {
+    using namespace UbxCombine;
+    for (unsigned h : {3584U, 3840U, 4096U})
+        for (unsigned bs : {1U, 32U, 128U, 256U, 512U})
+            for (unsigned receivers : {8U, 28U})
+                for (unsigned rows : {0U, 1U, 2048U, 4095U, 4096U, 4097U, 16384U, 65536U}) {
+                    const auto expected = PlanPutRows(rows, bs, h, 8U, receivers, Ub);
+                    const auto actual = PlanKernelRows<true, false, Ub>(rows, bs, h, 8U, receivers);
+                    assert(actual.rows == expected.rows && actual.lanes == expected.lanes);
+                    assert(std::memcmp(&actual.receive, &expected.receive, sizeof(actual.receive)) == 0);
+                    if (expected.rows == rows) {
+                        const auto whole = PlanKernelRows<true, true, Ub>(rows, bs, h, 8U, receivers);
+                        assert(whole.rows == actual.rows && whole.lanes == actual.lanes);
+                        assert(std::memcmp(&whole.receive, &expected.receive, sizeof(whole.receive)) == 0);
+                    }
+                }
+}
 int main() {
     assert(dispatch() == combine());
     const unsigned maxUb = UbxCombine::kEpServerDedupCombineMaxUbBytes;
@@ -203,6 +221,16 @@ int main() {
         }
     }
     using namespace UbxCombine;
+    checkLocalPlanner<192U * 1024U>();
+    checkLocalPlanner<216U * 1024U>();
+    checkLocalPlanner<240U * 1024U>();
+    for (unsigned lanes = 1; lanes <= 8; ++lanes)
+        for (unsigned owned = 0; owned <= 2 * lanes; ++owned) {
+            const unsigned active = std::min(owned, lanes);
+            assert(CombineMemberRing(active, owned, false) == active);
+            const unsigned ring = CombineMemberRing(active, owned, true);
+            assert(ring == (owned >= 3 && owned <= lanes ? 2U : active));
+        }
     static_assert(CombineSplitLocal(4, 16, true));
     static_assert(!CombineSplitLocal(4, 16, false) && !CombineSplitLocal(4, 8, true));
     static_assert(!CombineSplitLocal(16, 32, true) && !CombineSplitLocal(4, 32, true));

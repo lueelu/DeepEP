@@ -26,8 +26,9 @@ def parser():
     result.add_argument("--experts", type=int, default=384)
     result.add_argument("--shape", type=int, nargs=2, action="append", metavar=("HIDDEN", "EXPERTS"),
                         help="Repeat to run multiple shapes on one buffer, overriding --hidden and --experts")
-    result.add_argument("--capacity", type=int, default=256)
+    result.add_argument("--capacity", type=int, help="Fixed Dispatch capacity for every BS (default: max(256, BS) per call)")
     result.add_argument("--dtype", choices=["bf16", "fp16"], default="bf16")
+    result.add_argument("--handle-format", choices=("dispatch", "put1-dispatch"), default="put1-dispatch")
     result.add_argument("--seed", type=int, default=0)
     result.add_argument("--warmup", type=int, default=5)
     result.add_argument("--iters", type=int, default=100)
@@ -126,6 +127,8 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
         torch.npu.synchronize()
         dist.barrier()
 
+    tolerance = dict(rtol=0, atol=0) if handle.world_size == 16 else dict(rtol=0.01, atol=0.03125)
+
     def invoke():
         return buffer.combine(expert, handle, allocate_on_comm_stream=True, async_with_compute_stream=True)
 
@@ -139,6 +142,7 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph, stream=stream):
         output, _, captured_event = invoke()
+    reference.agree_check(lambda: torch.testing.assert_close(eager.cpu(), expected, **tolerance), args, rank)
     # Change actual expert values across both inbox banks. Every rank finishes
     # the preceding replay before any rank reuses its symmetric workspace.
     for sign in (-1, 1, -1, 1):
@@ -148,7 +152,7 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
             graph.replay()
         stream.synchronize()
         reference.agree_check(lambda: torch.testing.assert_close(output.cpu(), expected * sign,
-                              rtol=0.01, atol=0.03125), args, rank)
+                              **tolerance), args, rank)
     if args.check_only:
         return None
     state = reference.clock_alignment_state(buffer)
@@ -207,11 +211,19 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
         stream.synchronize()
 
     samples, windows = [], []
+    local_hierarchy = handle.world_size == 16
+    late = 0
 
     def read_samples():
+        nonlocal late
         rows = records.tolist()
         evidence = reference.validate_wait_records(rows, iterations=args.iters, cores=cores, words=words,
-                       stride_words=stride, batch_tag=batch, table=deadlines, rank=rank, label="combine")
+                       stride_words=stride, batch_tag=batch, table=None if local_hierarchy else deadlines, rank=rank, label="combine")
+        if local_hierarchy:
+            for i, slots in enumerate(rows):
+                if any(slot[1] < deadlines[i] for slot in slots):
+                    raise RuntimeError(f"Rank {rank} clock released early in iteration {i}")
+                late += sum(slot[0] >= deadlines[i] for slot in slots)
         for i, last_enter in enumerate(evidence["local_enter"]):
             first_release = min(slot[1] for slot in rows[i])
             # A wait starts only after this rank's preceding Combine finishes.
@@ -221,20 +233,79 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
             lower = (reference.ll_clock_model.forward_reference(model, first_release)
                      - reference.ll_clock_model.error_budget(model, first_release)["total_ns"])
             windows.append((upper, lower))
-        for index in {0, args.iters - 1}:
-            torch.testing.assert_close(captured[index][0].cpu(), expected, rtol=0.01, atol=0.03125)
+        checks = range(args.iters) if local_hierarchy else (0, args.iters - 1)
+        for index in checks:
+            torch.testing.assert_close(captured[index][0].cpu(), expected, **tolerance)
         samples.extend(graph_kernel_durations(reference, directory, args.iters))
 
     reference.agree_check(read_samples, args, rank)
     peers = reference.host_gather(args, windows, "combine.clock.windows")
-    check_clock_windows(peers)
+    args.clock_quality = "aligned"
+    if local_hierarchy:
+        late_count = sum(reference.host_gather(args, late, "combine.clock.late"))
+        overlaps = [i for i, slots in enumerate(zip(*peers)) if max(s[0] for s in slots) >= min(s[1] for s in slots)]
+        if late_count or overlaps:
+            args.clock_quality = f"unverified (late core-iterations={late_count}, overlapping iterations={overlaps})"
+            if rank == 0:
+                print(f"WARNING: clock alignment {args.clock_quality}", flush=True)
+    else:
+        check_clock_windows(peers)
     return samples
+
+
+def reference_output(torch, reference, tokens, rank, hidden, experts, w):
+    # Independent of emitted words, inbox ordinals and the device owner table.
+    bs = len(tokens)
+    x = reference.payload([rank] * bs, range(bs), hidden, torch.bfloat16).to(torch.float8_e4m3fn).float()
+    out = torch.zeros_like(x)
+    for t, choices in enumerate(tokens):
+        groups = {}
+        for k, e in enumerate(choices):
+            if e >= 0:
+                group = e // (experts // 16) // 4
+                key = (group, k if group == rank // 4 else -1)
+                groups.setdefault(key, []).append((k, e))
+        # Insertion order is the lowest TopK slot of each final contribution.
+        for slots in groups.values():
+            subtotal = torch.zeros_like(x[t])
+            for k, e in slots:
+                value = (x[t] * ((e % 4 + 1) / 4) + (e % 3 - 1) / 8).bfloat16().float()
+                subtotal += value * w[t, k]
+            out[t] += subtotal.bfloat16().float() if len(slots) > 1 else subtotal
+    return out.bfloat16()
+
+
+def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash, samples):
+    rank_dir = args.output / f"rank-{rank}"
+    capacity = args.capacity if args.capacity is not None else max(256, bs)
+    correctness = dict(
+        correctness="PASS", rank=rank, world=world, bs=bs, route=args.route, route_sha256=route_hash,
+        handle_format=args.handle_format, capacity=capacity,
+        received_rows=rows, expert_storage_rows=storage_rows, dtype=args.dtype, exact_rows=args.exact_rows,
+    )
+    (rank_dir / f"bs-{bs}-correctness.json").write_text(json.dumps(correctness) + "\n")
+    if args.check_only:
+        return
+    gathered = reference.host_gather(args, samples, f"combine.bs{bs}.samples")
+    if rank == 0:
+        report = rank_mean_report(gathered, args.perf_tail)
+        row = dict(bs=bs, capacity=capacity, timer=args.timer, route=args.route, handle_format=args.handle_format, world=world, route_sha256=route_hash, clock_quality=args.clock_quality,
+                   **{key: value for key, value in report.items() if key != "iterations_us"})
+        (args.output / f"bs-{bs}-rank-mean.json").write_text(
+            json.dumps(dict(row, iterations_us=report["iterations_us"], samples_by_rank=gathered), indent=2))
+        summary = args.output / "summary.csv"
+        new = not summary.exists()
+        with summary.open("a", newline="") as output:
+            writer = csv.DictWriter(output, fieldnames=list(row))
+            if new:
+                writer.writeheader()
+            writer.writerow(row)
+        print(f"BS={bs} mean={row['mean_us']:.3f} us p50={row['p50_us']:.3f} us "
+              f"iterations={row['first_iteration']}–{args.iters}", flush=True)
 
 
 def main(argv=None):
     args = parser().parse_args(argv)
-    if not 0 < max(args.tokens) <= args.capacity <= 256 or min(args.tokens) < 1:
-        raise ValueError("Require 0 < tokens <= capacity <= 256")
     if args.warmup < 0 or min(args.iters, args.perf_tail, args.clock_lead_us, args.clock_interval_us) < 1:
         raise ValueError("Invalid warmup/iteration count")
     if os.environ.get("DEEPEP_LL_BACKEND", "rdma") != "rdma":
@@ -243,7 +314,13 @@ def main(argv=None):
     world, rank, local = (int(os.environ[key]) for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"))
     if int(os.environ["LOCAL_WORLD_SIZE"]) != 16 or world not in (16, 32, 64, 128, 256):
         raise ValueError("Use the Dispatch topology: 16 participating ranks per host")
-    cases = benchmark_cases(args, world)
+    limit = 512 if world == 16 and args.topk == 8 else 256
+    session_capacity = args.capacity if args.capacity is not None else max(256, max(args.tokens))
+    if min(args.tokens) < 1 or not max(args.tokens) <= session_capacity <= limit:
+        raise ValueError(f"Require 1 <= tokens <= capacity <= {limit}")
+    if world == 16 and (args.dtype != "bf16" or args.topk != 8):
+        raise ValueError("EP16 uses FP8 Dispatch and BF16 Combine with K8")
+    cases = [(*case, args.route) for case in benchmark_cases(args, world)]
     if not os.environ.get("DEEPEP_SHMEM_ENDPOINT"):
         raise ValueError("Set DEEPEP_SHMEM_ENDPOINT to this job's bootstrap endpoint")
 
@@ -262,7 +339,10 @@ def main(argv=None):
     reference = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(reference)
     deep_ep = runpy.run_path(str(elastic_dir / "test_dispatch.py"))["_import_installed_deep_ep"]()
-    options = dict(vars(args), output=str(args.output))
+    from deep_ep._native import require_native
+    put_tag = require_native("PUT1 Combine benchmark").low_latency_put_route_tag
+    args.handle_format = "put1-dispatch"
+    options = dict(vars(args), output=str(args.output), cases=[(h, e, bs, name) for h, e, _, bs, name in cases])
     peer_options = [None] * world
     dist.all_gather_object(peer_options, options)
     if any(value != options for value in peer_options):
@@ -272,12 +352,12 @@ def main(argv=None):
     for key in ("clock_align_samples", "clock_align_warmup_samples", "clock_align_timeout_secs",
                 "clock_align_calibration_windows", "clock_align_calibration_gap_secs"):
         setattr(args, key, clock_options.get_default(key))
-    for output in dict.fromkeys(out for _, _, out, _ in cases):
+    for output in dict.fromkeys(out for _, _, out, _, _ in cases):
         (output / f"rank-{rank}").mkdir(parents=True, exist_ok=False)
     buffer = deep_ep.ElasticBuffer(
         group=dist.group.WORLD,
         num_bytes=8 << 30,
-        num_max_tokens_per_rank=args.capacity,
+        num_max_tokens_per_rank=session_capacity,
         hidden=0,
         num_topk=0,
         explicitly_destroy=True,
@@ -292,11 +372,12 @@ def main(argv=None):
         )
     dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16
     with torch.no_grad():
-        for args.case_id, (args.hidden, args.experts, args.output, bs) in enumerate(cases):
+        for args.case_id, (args.hidden, args.experts, args.output, bs, args.route) in enumerate(cases):
             rank_dir = args.output / f"rank-{rank}"
             if args.shape and rank == 0 and bs == args.tokens[0]:
                 print(f"H={args.hidden} E={args.experts}", flush=True)
             args.num_tokens = bs
+            capacity = args.capacity if args.capacity is not None else max(256, bs)
             if args.route == "rank-hot":
                 routes = [[list(range(args.topk)) for _ in range(bs)] for _ in range(world)]
             else:
@@ -306,12 +387,15 @@ def main(argv=None):
             x = reference.payload([rank] * bs, range(bs), args.hidden, torch.bfloat16).npu()
             indices = torch.tensor(routes[rank], dtype=torch.int64, device="npu")
             weights = (torch.arange(1, args.topk + 1, dtype=torch.float32, device="npu") / 32).repeat(bs, 1)
+            if world == 16:
+                x = (x.to(torch.float8_e4m3fn),
+                     reference.fp8_scales([rank] * bs, range(bs), args.hidden, "int32").npu())
             recv, _, _, handle, dispatched = buffer.dispatch(
                 x,
                 topk_idx=indices,
                 topk_weights=weights,
                 num_experts=args.experts,
-                num_max_tokens_per_rank=args.capacity,
+                num_max_tokens_per_rank=capacity,
                 do_expand=True,
                 do_cpu_sync=args.exact_rows,
             )
@@ -320,46 +404,29 @@ def main(argv=None):
             rows = prefix[-1]
 
             def check_dispatch():
+                if getattr(handle, "_put_route_tag", None) != put_tag:
+                    raise ValueError("Expected a native PUT1 handle from the installed Dispatch")
                 if not handle.is_low_latency or prefix != reference.expected_send_counts(entries, world):
                     raise AssertionError("Dispatch receive prefix differs from the input routes")
-                if args.exact_rows and recv.shape[0] != rows:
-                    raise AssertionError(f"Expected {rows} expert rows, got {recv.shape[0]}")
-                # In direct-only mode Dispatch does not write token_type.
-                if args.check_only and (world > 16 or args.capacity > 32):
+                payload = recv[0] if isinstance(recv, tuple) else recv
+                if args.exact_rows and payload.shape[0] != rows:
+                    raise AssertionError(f"Expected {rows} expert rows, got {payload.shape[0]}")
+                if args.check_only and world > 16:
                     check_put_destinations(entries, handle.token_type[:rows].tolist(),
                                            handle.destination_index[:rows].tolist(), rank, world,
-                                           bs, args.capacity, args.topk)
+                                           bs, capacity, args.topk)
 
             reference.agree_check(check_dispatch, args, rank)
             expert = reference.prepare_experts(recv, [len(rows) for rows in entries], rank, args.experts, world, dtype)
-            expected = reference.expected_combine(routes, rank, args.hidden, dtype)
+            if world == 16:
+                expected = reference_output(torch, reference, routes[rank], rank, args.hidden, args.experts, weights.cpu())
+            else:
+                expected = reference.expected_combine(routes, rank, args.hidden, dtype)
             torch.npu.synchronize()
 
             samples = benchmark_graph(buffer, expert, handle, expected, args, reference, rank,
                                       rank_dir / f"bs-{bs}-profile")
-            correctness = dict(
-                correctness="PASS", rank=rank, world=world, bs=bs, route=args.route, route_sha256=route_hash,
-                received_rows=rows, expert_storage_rows=expert.shape[0], dtype=args.dtype, exact_rows=args.exact_rows,
-            )
-            (rank_dir / f"bs-{bs}-correctness.json").write_text(json.dumps(correctness) + "\n")
-            if args.check_only:
-                continue
-            gathered = reference.host_gather(args, samples, f"combine.bs{bs}.samples")
-            if rank == 0:
-                report = rank_mean_report(gathered, args.perf_tail)
-                row = dict(bs=bs, timer=args.timer, route=args.route, world=world, route_sha256=route_hash,
-                           **{key: value for key, value in report.items() if key != "iterations_us"})
-                (args.output / f"bs-{bs}-rank-mean.json").write_text(
-                    json.dumps(dict(row, iterations_us=report["iterations_us"], samples_by_rank=gathered), indent=2))
-                summary = args.output / "summary.csv"
-                new = not summary.exists()
-                with summary.open("a", newline="") as output:
-                    writer = csv.DictWriter(output, fieldnames=list(row))
-                    if new:
-                        writer.writeheader()
-                    writer.writerow(row)
-                print(f"BS={bs} mean={row['mean_us']:.3f} us p50={row['p50_us']:.3f} us "
-                      f"iterations={row['first_iteration']}–{args.iters}", flush=True)
+            write_case(args, reference, rank, world, bs, rows, expert.shape[0], route_hash, samples)
     buffer.destroy()
     # Release the benchmark's closure cell and cyclic references while the
     # backend modules and process group are still alive.

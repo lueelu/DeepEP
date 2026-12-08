@@ -20,8 +20,9 @@ namespace UbxCombine {
 using namespace AscendC;
 
 // Member PUTs, DIRECT/partial returns and final per-source-token aggregation.
-template <uint32_t Group, uint32_t UbBytes, bool WholeTable, bool RemoteFirst>
+template <uint32_t Group, uint32_t UbBytes, bool WholeTable, bool RemoteFirst, bool SplitLocal>
 class CombineMemoryServerDedupKernel {
+    static_assert(!SplitLocal || Group == 4U);
     static_assert(UbBytes > 0 && UbBytes <= kEpServerDedupCombineMaxUbBytes && UbBytes % 32U == 0,
                   "invalid Combine UB arena size");
 
@@ -42,7 +43,7 @@ public:
         core_ = CombineLogicalCore(GetBlockIdx(), cores);
         sendCores_ = cores - recvCores_;
         args_ = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(commArgs);
-        enableDedup_ = enableDedup;
+        enableDedup_ = SplitLocal || enableDedup;
         h_ = h;
         topK_ = topK;
         bs_ = bs;
@@ -57,21 +58,13 @@ public:
         // Load the device-produced prefix through MTE2 rather than caching a
         // mutable GM scalar across launches.
         pipe_.InitBuffer(arena_, UbBytes);
-        auto tokenCount = Allocate<int32_t>(32U);
-        GlobalTensor<int32_t> prefix;
-        prefix.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(sendCounts));
-
-        DataCopyPad(tokenCount, prefix[experts - 1U], {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
-        Sync<HardEvent::MTE2_S>();
-
-        const int32_t tokens = tokenCount.GetValue(0U);
+        const int32_t tokens = ReadEntryInputs(sendCounts, experts, magic);
         if (tokens < 0 || uint32_t(tokens) > rowLimit) {
             Trap();  // Invalid device data must not become a truncated successful launch.
             return;
         }
         totalRows_ = uint32_t(tokens);
-        const auto plan = WholeTable ? FitPutRows(totalRows_, bs_, h_, topK_, recvCores_, UbBytes)
-                                     : PlanPutRows(totalRows_, bs_, h_, topK_, recvCores_, UbBytes);
+        const auto plan = PlanKernelRows<SplitLocal, WholeTable, UbBytes>(totalRows_, bs_, h_, topK_, recvCores_);
         tokens_ = plan.rows;
         lanes_ = plan.lanes;
         workspace_ = plan.receive;
@@ -85,12 +78,17 @@ public:
         resultStride_ = blocks_ * 512U;
         window_ = UbxDispatch::DispatchServerDedupWindowOffset(magic);
         stageBase_ = window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET + uint64_t(bs) * topK * resultStride_;
+        if constexpr (SplitLocal) {
+            // Retire the bank write before either role reuses its scratch.
+            Sync<HardEvent::MTE3_S>();
+            if (core_ >= sendCores_) return;
+        }
         // An exact-sized Dispatch may leave this rank with no expert storage.
         if (totalRows_ != 0U) expert_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertOut));
         table_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(assistInfoForCombine));
         types_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(tokenType));
         directUpperMask_ = Allocate<uint8_t>(256U);
-        returnBatch_.SetWorkspace(Allocate<uint8_t>(EpCombineRdmaBytes(h_)));
+        if constexpr (!SplitLocal) returnBatch_.SetWorkspace(Allocate<uint8_t>(EpCombineRdmaBytes(h_)));
         const uint32_t rowBytes = EpCombineAlign(tokens_ == 0U ? 4U : tokens_ * 4U, 256U);
         typeUb_ = Allocate<int32_t>(rowBytes);
         indexUb_ = Allocate<int32_t>(rowBytes);
@@ -103,34 +101,22 @@ public:
 
     __aicore__ inline void Process()
     {
-        if constexpr (Group == 4U) {
-            if (CombineSplitLocal(Group, uint32_t(args_->rankSize), enableDedup_)) {
-                ProcessRows<true>();
-                return;
-            }
-        }
-        ProcessRows<false>();
-    }
-
-private:
-    enum class RowPhase { Member, Direct, Partial };
-
-    template <bool SplitLocal>
-    __aicore__ inline void ProcessRows()
-    {
-        static_assert(!SplitLocal || Group == 4U);
         const uint32_t tile = tokens_;
         const uint32_t memberSenders = SplitLocal ? CombineFmCores(sendCores_) : sendCores_;
         bool prepared = false;
         if (enableDedup_ && core_ < memberSenders) {
-            if (WholeTable || tile == totalRows_) prepared = PushMembers<SplitLocal>(true);
-            else ForEachTile<RowPhase::Member, SplitLocal>(tile);
+            if (WholeTable || tile == totalRows_)
+                prepared = PushMembers(true);
+            else
+                ForEachTile<RowPhase::Member>(tile);
         }
         // Keep NIC staging slots live across tiles until retirement.
-        returnBatch_.Init(args_, resultStride_);
+        if constexpr (!SplitLocal) returnBatch_.Init(args_, resultStride_);
         if (core_ < sendCores_) {
-            if (WholeTable || tile == totalRows_) ReturnDirectTokens<SplitLocal>(prepared);
-            else ForEachTile<RowPhase::Direct, SplitLocal>(tile);
+            if (WholeTable || tile == totalRows_)
+                ReturnDirectTokens(prepared);
+            else
+                ForEachTile<RowPhase::Direct>(tile);
             if constexpr (SplitLocal) {
                 if (core_ >= memberSenders && CombineLocalFinalIndex(core_, sendCores_, recvCores_) < bs_) {
                     // DIRECT retired its lanes. Seed independent M5 output events
@@ -138,14 +124,16 @@ private:
                     PipeBarrier<PIPE_ALL>();
                     for (uint32_t lane = 0; lane < workspace_.outputLanes; ++lane)
                         SetFlag<HardEvent::MTE3_V>(lane);
-                    DrainSharedOutputs(AggregateSourceTokens<true>());
+                    DrainSharedOutputs(AggregateSourceTokens());
                 }
             }
         } else if (enableDedup_) {
             bool deferred = false;
-            if (WholeTable || tile == totalRows_) deferred = ReturnPartialTokens<SplitLocal>(0U);
-            else ForEachTile<RowPhase::Partial, SplitLocal>(tile);
-            DrainSharedOutputs(AggregateSourceTokens<SplitLocal>());
+            if (WholeTable || tile == totalRows_)
+                deferred = ReturnPartialTokens(0U);
+            else
+                ForEachTile<RowPhase::Partial>(tile);
+            DrainSharedOutputs(AggregateSourceTokens());
             if constexpr (SplitLocal) {
                 if (deferred) WaitFlag<HardEvent::MTE3_S>(7U);
             }
@@ -153,24 +141,60 @@ private:
             AggregateSourceTokensM6();
         }
         PipeBarrier<PIPE_ALL>();
-        returnBatch_.Flush();
+        if constexpr (!SplitLocal) returnBatch_.Flush();
     }
 
-    template <RowPhase Phase, bool SplitLocal>
+private:
+    enum class RowPhase { Member, Direct, Partial };
+
+    __aicore__ inline int32_t ReadRowCount(GM_ADDR counts, uint32_t experts)
+    {
+        auto rows = Allocate<int32_t>(32U);
+        GlobalTensor<int32_t> prefix;
+        prefix.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(counts));
+        DataCopyPad(rows, prefix[experts - 1U], {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
+        Sync<HardEvent::MTE2_S>();
+        return rows.GetValue(0U);
+    }
+
+    __aicore__ inline int32_t ReadEntryInputs(GM_ADDR counts, uint32_t experts, int64_t& magic)
+    {
+        if constexpr (SplitLocal) {
+            // Offset 0 holds the row count. Borrow the next line from the
+            // idle DIRECT mask until Init retires this core's bank write.
+            auto state = arena_.Get<uint32_t>()[8U];
+            GlobalTensor<uint32_t> bank;
+            bank.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(
+                args_->peerMems[args_->rank] + uint64_t(GetBlockIdx()) * UbxDispatch::kEpServerDedupMagicStride));
+            DataCopy(state, bank, 8U);
+            const int32_t rows = ReadRowCount(counts, experts);  // One fence covers both reads.
+            magic = state.GetValue(0U) == 0U ? 1U : 0U;
+            state.SetValue(0U, uint32_t(magic));
+            Sync<HardEvent::S_MTE3>();
+            DataCopy(bank, state, 8U);
+            return rows;
+        } else {
+            return ReadRowCount(counts, experts);
+        }
+    }
+
+    template <RowPhase Phase>
     __aicore__ inline void ForEachTile(uint32_t tile)
     {
         for (uint32_t first = 0U; first < totalRows_;) {
             tokens_ = totalRows_ - first < tile ? totalRows_ - first : tile;
             const uint64_t row = first;
             if constexpr (Phase == RowPhase::Partial) {
-                ReturnPartialTokens<SplitLocal>(first);
+                ReturnPartialTokens(first);
                 if (first + tokens_ < totalRows_) DrainSharedOutputs();
             } else {
                 expert_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr_) + row * h_);
                 table_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(tableAddr_) + row * 3U);
                 types_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(typesAddr_) + row);
-                if constexpr (Phase == RowPhase::Member) PushMembers<SplitLocal>(false);
-                else ReturnDirectTokens<SplitLocal>(false);
+                if constexpr (Phase == RowPhase::Member)
+                    PushMembers(false);
+                else
+                    ReturnDirectTokens(false);
             }
             first += tokens_;
         }
@@ -178,7 +202,7 @@ private:
 
     __aicore__ inline void AggregateSourceTokensM6()
     {
-        ServerDedupSourceAggregate aggregate;
+        ServerDedupSourceAggregate<SplitLocal> aggregate;
         // Count DMA has retired. Direct mode uses the same final-stage scratch view as
         // M5, but owns its output events because M4 did not run on this launch.
         aggregate.InitDirectShared(
@@ -190,10 +214,9 @@ private:
 
         aggregate.DrainM6();
     }
-    template <bool SplitLocal>
     __aicore__ inline uint32_t AggregateSourceTokens()
     {
-        ServerDedupSourceAggregate aggregate;
+        ServerDedupSourceAggregate<SplitLocal> aggregate;
         const uint32_t participant = SplitLocal ? CombineLocalFinalIndex(core_, sendCores_, recvCores_)
                                                : core_ - sendCores_;
         const uint32_t participants = SplitLocal ? recvCores_ + sendCores_ / 4U : recvCores_;
@@ -240,7 +263,6 @@ private:
             Sync<HardEvent::V_S>();
         }
     }
-    template <bool SplitLocal>
     __aicore__ inline bool PushMembers(bool singleTile)
     {
         auto rows = packedUb_;
@@ -263,13 +285,14 @@ private:
         if constexpr (SplitLocal) {
             if (!active) return false;
         }
+        const uint32_t ring = SplitLocal ? CombineMemberRing(active, owned.count, singleTile) : active;
         uint64_t mask[2] = {0xffU, 0U};
-        for (uint32_t lane = 0; lane < active; ++lane)
+        for (uint32_t lane = 0; lane < ring; ++lane)
             Duplicate<float>(resultUb_[lane * resultStride_].ReinterpretCast<float>()[120U],
                              1.0f, mask, uint8_t(blocks_), 1U, 16U);
         Sync<HardEvent::V_MTE2>();
         Sync<HardEvent::V_MTE3>();
-        for (uint32_t lane = 0; lane < active; ++lane) SetFlag<HardEvent::MTE3_MTE2>(lane);
+        for (uint32_t lane = 0; lane < ring; ++lane) SetFlag<HardEvent::MTE3_MTE2>(lane);
         uint32_t cacheBegin = 0U, cacheEnd = 0U;
         for (uint32_t task = 0; task < owned.count; ++task) {
             const uint32_t row = uint32_t(rows.GetValue(owned.start + task));
@@ -279,13 +302,13 @@ private:
             const uint32_t slot = uint32_t(cache.GetValue(index + 2U));
             if (owner >= uint32_t(args_->rankSize) || owner / Group != uint32_t(args_->rank) / Group ||
                 slot >= uint64_t(args_->rankSize) * bs_ * topK_ || slot % topK_ == 0U ||
-                !UbxTransport::SameHost(args_, owner) || !args_->peerMems[owner]) {
+                (!SplitLocal && !UbxTransport::SameHost(args_, owner)) || !args_->peerMems[owner]) {
                 Trap();
                 return false;
             }
             const uint64_t offset = stageBase_ + uint64_t(slot) * resultStride_;
             UbxTransport::Check(args_, owner, offset, resultStride_);
-            const uint32_t lane = task % lanes_;
+            const uint32_t lane = task % ring;
             WaitFlag<HardEvent::MTE3_MTE2>(lane);
             auto packet = resultUb_[lane * resultStride_];
             LoadDirectWire(packet.ReinterpretCast<uint16_t>(), expert_[uint64_t(row) * h_], h_ * 2U);
@@ -296,7 +319,7 @@ private:
                 if (overlap && task + 1U == active) PrepareDirectRows();
             }
         }
-        for (uint32_t lane = 0; lane < active; ++lane) WaitFlag<HardEvent::MTE3_MTE2>(lane);
+        for (uint32_t lane = 0; lane < ring; ++lane) WaitFlag<HardEvent::MTE3_MTE2>(lane);
         return overlap;
     }
     __aicore__ inline void CacheTableRows(LocalTensor<int32_t> rows, LocalTensor<int32_t> cache,
@@ -440,7 +463,6 @@ private:
         PipeBarrier<PIPE_V>();
     }
 
-    template <bool SplitLocal>
     __aicore__ inline void ReturnDirectTokens(bool prepared)
     {
         if (!SplitLocal || !prepared) PrepareDirectRows();
@@ -518,7 +540,7 @@ private:
                 const uint64_t offset = window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET +
                                         (uint64_t(token) * topK_ + topk) * resultStride_;
 
-                SendReturnPacket(returnBatch_, args_, source, offset, output, resultStride_);
+                SendReturnPacket<SplitLocal>(returnBatch_, args_, source, offset, output, resultStride_);
 
                 SetFlag<HardEvent::MTE3_V>(lane);
             }
@@ -533,7 +555,6 @@ private:
     }
     // M4→M5交接需保留尚未完成的MTE3输出槽；只等待当前要复用的输入/向量资源。
     // 修改此处同步必须联查Partial与SourceAggregate的槽位生命周期，避免提前覆盖发送数据。
-    template <bool SplitLocal>
     __aicore__ inline bool ReturnPartialTokens(uint32_t first)
     {
         // Retire local pipeline work before reusing the reduction scratch for this tile.

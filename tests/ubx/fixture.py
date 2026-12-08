@@ -36,7 +36,7 @@ def make_fixture(routes, world, rank, bs, hidden, topk, experts, ranks_per_host,
     if group > ranks_per_host:
         raise ValueError("Dedup groups must fit within one host")
     local_experts = experts // world
-    dedup = world > 16 or capacity > 32
+    dedup = world >= 16 or capacity > 32
     deliveries = []
     masks = array("I", [0]) * bs
     weights = array("f", [1 / topk]) * (bs * topk)
@@ -74,7 +74,9 @@ def make_fixture(routes, world, rank, bs, hidden, topk, experts, ranks_per_host,
                     roles[first] = 2
                     for member, position in enumerate(ordered[1:], 1):
                         inboxes[position] = (ids[first] // local_experts, (source * bs + token) * topk + member)
-                    members[first] = [(ids[k] | (q[k] << 16), 1 / topk) for k in ordered[1:]]
+                    # Native EP16 PUT1 stores member weights and derives inboxes from the
+                    # slot ordinal. Other topologies also pack the old expert/occurrence word.
+                    members[first] = [(0 if world == 16 else ids[k] | (q[k] << 16), 1 / topk) for k in ordered[1:]]
                 if source == rank:
                     masks[token] |= 1 << first
                     if len(ks) > 1:
@@ -83,7 +85,8 @@ def make_fixture(routes, world, rank, bs, hidden, topk, experts, ranks_per_host,
                 reference_groups.append(sorted(token_groups))
             for k, expert in enumerate(ids):
                 if expert // local_experts == rank:
-                    slot = (((source + rank) % world) * local_experts + expert % local_experts) * capacity + q[k]
+                    region = ((source + rank) % world) * local_experts + expert % local_experts
+                    slot = 0 if world == 16 else region * capacity + q[k]
                     destination = (slot, *inboxes[k]) if roles[k] == 3 else (source, token, k)
                     deliveries.append(
                         (expert % local_experts, source, q[k], token, expert, roles[k], destination, members.get(k, []))

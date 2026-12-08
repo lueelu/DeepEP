@@ -492,7 +492,7 @@ void bind_low_latency(py::module_& module)
         session.invalidate_dispatch_controls();
         if (session.ll_rdma()) {
             deep_ep::launch_combine_put(
-                reinterpret_cast<void*>(stream_address), cores, deep_ep::LlGroupForWorld(world), ub_bytes, h, k, e,
+                reinterpret_cast<void*>(stream_address), cores, session.world(), capacity, ub_bytes, h, k, e,
                 put_plan, args.commArgs, args.expertOut, args.destinationIndex, args.sendCounts, args.expertScales,
                 args.tokenType, args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData);
         } else {
