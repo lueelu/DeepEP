@@ -51,7 +51,7 @@ export SHMEM_ROOT="$HOME/deepep-ci/shmem-sdk"
 
 # 示例使用 runner 账号管理的 deepep-ci Conda 环境。
 export DEEPEP_CI_PYTHON="$HOME/deepep-ci/conda/envs/deepep-ci/bin/python"
-# 必须明确预留 2、4 或 8 张卡；没有默认设备，不能空置。
+# 预留 2、4 或 8 张卡。quick/full 的两卡作业以这对卡定位可用设备范围。
 export DEEPEP_CI_DEVICES=0,1
 export DEEPEP_CI_MASTER_PORT=19090
 export DEEPEP_CI_SHMEM_PORT=19091
@@ -61,8 +61,11 @@ export DEEPEP_CI_LOCK="$HOME/deepep-ci/machine.lock"
 # export DEEPEP_CI_WHEELHOUSE="$HOME/deepep-ci/wheelhouse"
 ```
 
-机器锁覆盖 SHMEM 构建、SDK 更新和后续设备验证。设备数从列表推导，支持 EP2/4/8。设备和端口同时要从日常训练、调试任务中预留；
-文件锁只约束遵守该锁的进程。配置变化后重新运行，报告会记录本次实际 EP。
+机器锁覆盖 SHMEM 构建、SDK 更新和后续设备验证。设备数从 `DEEPEP_CI_DEVICES` 推导，支持 EP2/4/8。
+quick 和 full 的 EP2 作业在打包检查完成后，通过 `npu-smi` 查找与配置卡处于同一 CPU Affinity 的设备，
+选择两张健康状态为 `OK` 且无运行进程的卡。优先选择卡对中最高温度更低的组合。该范围内的卡需预留给 CI。
+同一次作业的设备测试共用这一组卡，报告记录实际设备 ID 和 EP 规模。没有符合条件的卡对时，作业报错并列出候选卡状态。
+EP4/8 和自动机型检查（auto）使用固定卡列表。端口也需预留给 CI，文件锁只约束遵守该锁的进程。
 同一 required context 允许这三种规模，必须由管理员维护固定覆盖策略；若要求 EP8，固定预留八卡并保护此配置。
 
 自托管 runner 会以服务账号执行待检 PR 代码，该账号也能修改家目录里的配置。
