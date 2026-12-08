@@ -60,18 +60,18 @@ def test_fail_closed_for_ambiguous_missing_or_invalid_intervals(events):
 
 def test_percentages_are_reference_annotations_not_speedup(tmp_path):
     path = tmp_path / "reference.json"
-    data = dict(ratio_definition="unspecified", cases=dict(A=25, B=10, R=50, C=75, D=100))
+    data = dict(ratio_definition="unspecified", cases=dict(forward_dispatch=25, backward_cached_dispatch=75))
     path.write_text(json.dumps(data))
     ref = load_reference(path)
     out = measured([event("comm", 0, 100), event("compute", 0, 50)])
-    assert comparison(ref, "A", out)["status"] == "definition_unconfirmed"
+    assert comparison(ref, "forward_dispatch", out)["status"] == "definition_unconfirmed"
     data["ratio_definition"] = "communication_time"
     path.write_text(json.dumps(data))
     ref = load_reference(path)
-    compared = comparison(ref, "A", out)
+    compared = comparison(ref, "forward_dispatch", out)
     assert compared["difference_percentage_points"] == 25
     assert "benefit_percent" not in compared
-    data["cases"]["C"] = float("nan")
+    data["cases"]["backward_cached_dispatch"] = float("nan")
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError):
         load_reference(path)
@@ -97,7 +97,7 @@ def test_truncated_or_invalid_trace_is_rejected(tmp_path, text):
 def test_weighted_rank_aggregation_does_not_average_percentages():
     first = measured([event("comm", 0, 80), event("compute", 40, 40)])
     second = measured([event("comm", 0, 10), event("compute", 0, 10)])
-    first.update(case="A", rank=0)
+    first.update(case="forward_dispatch", rank=0)
     second.update(case="forward_dispatch", rank=8)
     result = aggregate([first, second])
     assert result["communication_coverage_percent"] == pytest.approx(100 * 50 / 90)
@@ -118,7 +118,7 @@ def test_trace_cli_writes_temporal_report_with_rank(tmp_path):
             "--trace",
             str(trace),
             "--case",
-            "A",
+            "forward_dispatch",
             "--rank",
             "0",
             "--device-pid",

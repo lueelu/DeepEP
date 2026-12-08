@@ -212,28 +212,3 @@ def test_reference_workload_mismatch_preserves_measured_benefit():
         out["window_summary"]["recompute_dispatch"]["reported_reference"]["reported_overlap_percent"]
         == reference["cases"]["recompute_dispatch"]
     )
-
-
-def test_previous_rank_and_summary_fields_remain_readable():
-    ranks = reports()
-    current = summarize(ranks)
-    old_names = {
-        "forward_dispatch_window_us": "a_window_us",
-        "backward_cached_dispatch_window_us": "c_window_us",
-        "backward_combine_window_us": "d_window_us",
-    }
-    for rank in ranks:
-        rank["windows"]["R"] = rank["windows"].pop("recompute_dispatch")
-        rank["window_cases"] = ["R"]
-        for trial in rank["trials"]:
-            for sample in trial["samples"]:
-                for name, previous in old_names.items():
-                    sample[previous] = sample.pop(name)
-    assert summarize(ranks) == current
-
-    previous_summary = copy.deepcopy(current)
-    previous_summary["scope"] += "_A_C_D"
-    for row in previous_summary["modes"].values():
-        for name, previous in old_names.items():
-            row[previous] = row.pop(name)
-    assert regression(previous_summary, current) == regression(current, current)

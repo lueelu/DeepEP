@@ -111,11 +111,9 @@ def fingerprint():
     )
 
 
-def run(c, out, margin=0, windows=True, baseline=None, case="layer", reference=None):
+def run(c, out, margin=0, *, baseline=None, case="layer", reference=None):
     c.validate()
     window_cases = list(DIAGNOSTICS) if case == "all" else [case] if case in DIAGNOSTICS else []
-    if not windows or case == "layer":
-        window_cases = []
     rank = int(os.environ.get("RANK", "-1"))
     local = int(os.environ.get("LOCAL_RANK", "-1"))
     local_world = int(os.environ.get("LOCAL_WORLD_SIZE", c.ep))
