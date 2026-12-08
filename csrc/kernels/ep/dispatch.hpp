@@ -38,12 +38,13 @@ inline EpMemoryServerDedupLayout get_dispatch_buffer_size(uint32_t num_ranks, ui
     layout.capacityRows = layout.globalBs * std::min<uint64_t>(num_topk, layout.localExpertNum);
     layout.data = DispatchServerDedupDataLayout(num_max_tokens_per_rank, num_hidden_elems, num_topk, num_experts, mode);
     const bool prequantized = mode == EpServerDedupInputMode::PrequantizedFp8Packs;
-    const bool wire_fp8 = mode != EpServerDedupInputMode::Plain16;
+    const bool smooth_int8 = mode == EpServerDedupInputMode::SmoothInt8;
+    const bool wire_int8 = prequantized || smooth_int8;
     layout.xBytes = uint64_t(num_max_tokens_per_rank) * num_hidden_elems * (prequantized ? 1U : 2U);
     layout.inputScalesBytes = prequantized ? uint64_t(num_max_tokens_per_rank) * layout.data.scaleBytes : 0U;
     layout.expertIdsBytes = uint64_t(num_max_tokens_per_rank) * num_topk * sizeof(int32_t);
     layout.weightBytes = uint64_t(num_max_tokens_per_rank) * num_topk * sizeof(float);
-    layout.expandXBytes = layout.capacityRows * (wire_fp8 ? num_hidden_elems : num_hidden_elems * 2U);
+    layout.expandXBytes = layout.capacityRows * (wire_int8 ? num_hidden_elems : num_hidden_elems * 2U);
     layout.dynamicScalesBytes = layout.capacityRows * layout.data.scaleBytes;
     layout.expertTokenNumsBytes = layout.localExpertNum * sizeof(int64_t);
     layout.sendCountsBytes = uint64_t(num_experts) * sizeof(int32_t);
@@ -92,17 +93,19 @@ static void launch_dispatch(void* x, void* expert_ids, void* expert_scales, void
                             const int& num_ranks, const int& num_max_tokens_per_rank, const int& num_hidden_bytes,
                             const int& num_topk, const int& num_experts, const int& num_vec_cores,
                             const int& num_ub_bytes, const int& num_ranks_per_group, const bool& prequantized,
-                            const bool& dedup, const bool& rdma, void* stream)
+                            const bool& smooth_int8, const bool& dedup, const bool& rdma,
+                            void* stream)
 {
     EP_HOST_ASSERT(num_vec_cores > 0 && num_max_tokens_per_rank > 0);
     EP_HOST_ASSERT(num_hidden_bytes > 0 && num_experts > 0 && num_topk > 0);
     EP_HOST_ASSERT(num_ranks > 0 && num_ranks_per_group > 0 && num_ub_bytes > 0);
     EP_HOST_ASSERT(x != nullptr && peer_ptrs != nullptr);
 
-    // Compile. The template list mirrors the device dispatch_impl axes.
+    // Shape specialization selects FP8 or shared INT8 on the same Group4 path.
     const std::string shape =
-        std::format("{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}", num_ranks, num_max_tokens_per_rank, num_hidden_bytes,
-                    num_topk, num_experts, num_vec_cores, num_ub_bytes, num_ranks_per_group, prequantized, dedup, rdma);
+        std::format("{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}", num_ranks, num_max_tokens_per_rank,
+                    num_hidden_bytes, num_topk, num_experts, num_vec_cores, num_ub_bytes, num_ranks_per_group,
+                    prequantized, smooth_int8, dedup, rdma);
     const std::string call_args =
         "x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out, expert_token_nums_out, "
         "send_counts_out, token_type_out, destination_index_out, relay_read_index_out, source_mask_out, "
@@ -145,9 +148,8 @@ static void __instantiate_kernel() {{
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags = dispatch_flags();
     if (rdma && num_ranks == 16) {
+        // 仅设备特化解析单文件 EP16 实现；hidden/capacity 由模板实参传入。
         options.extra_bisheng_flags.emplace_back("-DDEEPEP_EP16_DISPATCH=1");
-        options.extra_bisheng_flags.push_back(std::format("-DDEEPEP_EP16_HIDDEN_BYTES={}", num_hidden_bytes));
-        options.extra_bisheng_flags.push_back(std::format("-DDEEPEP_EP16_CAPACITY={}", num_max_tokens_per_rank));
     }
     const auto kernel = jit->compile("dispatch", source, options);
 

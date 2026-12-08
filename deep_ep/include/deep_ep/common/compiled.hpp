@@ -131,6 +131,7 @@ namespace deep_ep {
 // Wire FP8 does not imply internal quantization. Values also form the tiling ABI.
 enum class EpServerDedupInputMode : uint8_t {
     Plain16 = 0,
+    SmoothInt8 = 1,
     PrequantizedFp8Packs = 2,
 };
 }  // namespace deep_ep
