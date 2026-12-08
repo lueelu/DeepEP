@@ -59,6 +59,44 @@ def dequantize_input(codes, scales):
     return fp8_decode(codes) * np.repeat(scale, 32, axis=-1)
 
 
+# E2M1 magnitudes indexed by the low 3 bits of an FP4 code.
+E2M1_GRID = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=np.float32)
+
+
+def _e2m1_encode(x):
+    """Round-to-nearest-even onto the E2M1 grid; saturate at +-6."""
+    magnitude = np.abs(x)
+    upper = np.searchsorted(E2M1_GRID, magnitude, side="left").clip(0, len(E2M1_GRID) - 1)
+    lower = np.maximum(upper - 1, 0)
+    dist_low = magnitude - E2M1_GRID[lower]
+    dist_high = E2M1_GRID[upper] - magnitude
+    choose_low = (dist_low < dist_high) | ((dist_low == dist_high) & ((lower % 2) == 0))
+    code = np.where(choose_low, lower, upper).astype(np.uint8)
+    return code | (np.signbit(x).astype(np.uint8) << 3)
+
+
+def quantize_input_fp4(x):
+    """ComputeMaxExp/ComputeScale/ComputeFp4Data for MXFP4 E2M1, block size 32.
+
+    The kernel clamps the block exponent to >= 2 and stores the E8M0 byte
+    ``floor(log2(block_amax)) + 125``; zero blocks therefore publish byte 0.
+    """
+    x = bf16(x)
+    if x.shape[-1] % 32 or not np.isfinite(x).all():
+        raise ValueError("Finite inputs and K divisible by 32 are required")
+    blocks = x.reshape(*x.shape[:-1], x.shape[-1] // 32, 32)
+    maximum = np.abs(blocks).max(axis=-1)
+    exponent = np.maximum(np.floor(np.log2(np.maximum(maximum, 2.0**-125))) - 2, -127)
+    scale = np.exp2(exponent).astype(np.float32)
+    codes = _e2m1_encode((blocks / scale[..., None]).reshape(x.shape))
+    return codes, (exponent + 127).astype(np.uint8)
+
+
+def dequantize_input_fp4(codes, scales):
+    scale = np.exp2(np.asarray(scales, dtype=np.int16) - 127).astype(np.float32)
+    return FP4[np.asarray(codes, dtype=np.uint8)] * np.repeat(scale, 32, axis=-1)
+
+
 def unpack_weight(pair, *, weight_bits=4):
     packed, scales = pair
     packed = np.asarray(packed, dtype=np.uint8)
@@ -92,11 +130,15 @@ def make_weights(experts, hidden, intermediate, seed, *, weight_bits=4):
     return tuple(result)
 
 
-def expert_forward(x, w1, w2):
+def expert_forward(x, w1, w2, fp4_activation=False):
+    """One expert's forward; fp4_activation mirrors A4W4, whose GMM2 A operand is also FP4."""
     first = bf16(x @ w1.T)
     gate, up = np.split(first, 2, axis=-1)
     activated = bf16(gate / (1 + np.exp(np.clip(-gate, -80, 80))) * up)
-    quantized = dequantize_input(*quantize_input(activated))
+    if fp4_activation:
+        quantized = dequantize_input_fp4(*quantize_input_fp4(activated))
+    else:
+        quantized = dequantize_input(*quantize_input(activated))
     return bf16(quantized @ w2.T)
 
 

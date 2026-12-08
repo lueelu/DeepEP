@@ -24,7 +24,7 @@ def token_indices(bs, check_tokens):
     return np.arange(bs) if check_tokens == 0 else np.unique(np.linspace(0, bs - 1, min(bs, check_tokens)).astype(int))
 
 
-def contract(config, world, bs, input_kind, routing, check_tokens):
+def contract(config, world, bs, input_kind, routing, check_tokens, *, mma_type="fp8xfp4"):
     from . import reference
     from .benchmark import inputs
 
@@ -32,6 +32,10 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         raise ValueError("Global experts must divide positive EP size")
     if input_kind not in ("bf16", "fp8") or routing not in ("balanced", "random", "skewed"):
         raise ValueError("Invalid Golden input/routing")
+    if mma_type not in ("fp8xfp4", "fp8xfp8", "fp4xfp4"):
+        raise ValueError("Invalid Golden mma_type")
+    if mma_type == "fp4xfp4" and input_kind != "bf16":
+        raise ValueError("fp4xfp4 Golden currently requires bf16 input")
     token_indices(bs, check_tokens)
     # 权重/输入或参考算法变化自动失效；编译参数、性能轮数不影响 Golden。
     source = inspect.getsource(reference) + inspect.getsource(inputs) + Path(__file__).read_text(encoding="utf-8")
@@ -45,6 +49,7 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         input=input_kind,
         routing=routing,
         check_tokens=check_tokens,
+        mma_type=mma_type,
         numerical_contract="ascend_post_gmm2_route_weight_v1",
         weight_storage=dict(
             routed="FP4_E2M1", shared="FP8_E4M3" if config.get("shared_weight_bits", 8) == 8 else "FP4_E2M1"
@@ -125,7 +130,16 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     """Compute a node's source ranks together; bound dense weights by worker count."""
     import numpy as np
     from .benchmark import inputs
-    from .reference import bf16, dequantize_input, expert_forward, make_weights, quantize_input, unpack_weight
+    from .reference import (
+        bf16,
+        dequantize_input,
+        dequantize_input_fp4,
+        expert_forward,
+        make_weights,
+        quantize_input,
+        quantize_input_fp4,
+        unpack_weight,
+    )
 
     if workers < 1 or chunk_tokens < 1 or not ranks or len(set(ranks)) != len(ranks):
         raise ValueError("Need positive workers/chunk_tokens and distinct source ranks")
@@ -140,7 +154,11 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
         x, ids, weights = inputs(config, source, bs, spec["routing"], world=world)
         counts += np.bincount(ids.ravel(), minlength=len(counts))
         if source in ranks:
-            sources[source] = (dequantize_input(*quantize_input(x[selected])), ids[selected], weights[selected])
+            if spec.get("mma_type") == "fp4xfp4":
+                source_x = dequantize_input_fp4(*quantize_input_fp4(x[selected]))
+            else:
+                source_x = dequantize_input(*quantize_input(x[selected]))
+            sources[source] = (source_x, ids[selected], weights[selected])
         if source == 0 or (source + 1) % 8 == 0:
             print(f"[GOLDEN] BS={bs} input/counts source={source + 1}/{world}", flush=True)
     x = np.concatenate([sources[rank][0] for rank in ranks])
@@ -148,6 +166,8 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     weights = np.concatenate([sources[rank][2] for rank in ranks])
     del sources
     output = np.zeros_like(x)
+    # A4W4 的 GMM2 A 操作数也是 FP4，中间激活必须与内核一样按 MXFP4 量化。
+    fp4_activation = spec.get("mma_type") == "fp4xfp4"
 
     def jobs():
         for owner in range(world):
@@ -179,7 +199,7 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
         result = np.empty((len(token), model["hidden"]), dtype=np.float32)
         for start in range(0, len(token), chunk_tokens):
             stop = start + chunk_tokens
-            result[start:stop] = expert_forward(x[token[start:stop]], w1, w2)
+            result[start:stop] = expert_forward(x[token[start:stop]], w1, w2, fp4_activation)
         if route_weight is not None:
             result *= route_weight[:, None]
         return token, result
@@ -223,8 +243,11 @@ def prepare(
     check_tokens=0,
     workers=DEFAULT_WORKERS,
     chunk_tokens=256,
+    mma_type="fp8xfp4",
 ):
-    spec = contract(config, world, bs, input_kind, routing, check_tokens)
+    if mma_type == "fp4xfp4":
+        config = {**config, "shared_weight_bits": 4}
+    spec = contract(config, world, bs, input_kind, routing, check_tokens, mma_type=mma_type)
     missing = []
     for rank in ranks:
         if cache_path(directory, spec, rank).exists():
@@ -282,6 +305,7 @@ def main():
     parser.add_argument("--golden-dir", type=Path, default=Path("benchmark-golden"))
     parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
+    parser.add_argument("--mma-type", choices=("fp8xfp8", "fp8xfp4", "fp4xfp4"), default="fp8xfp4")
     parser.add_argument("--check-tokens", type=int, default=0)
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     parser.add_argument("--chunk-tokens", type=int, default=256)
@@ -312,6 +336,7 @@ def main():
             check_tokens=args.check_tokens,
             workers=args.workers,
             chunk_tokens=args.chunk_tokens,
+            mma_type=args.mma_type,
         )
 
 

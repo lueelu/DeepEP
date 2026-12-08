@@ -25,6 +25,7 @@
 #endif
 #include "../common/mega_moe_constants.hpp"
 #include "../common/mega_moe_utils.hpp"
+#include "../common/ascend_timer_v2_device.hpp"
 #include "activation/activation_common.hpp"
 #include "activation/situglu_activation.hpp"
 #include "activation/swiglu_activation.hpp"
@@ -87,6 +88,21 @@ public:
     __aicore__ inline void UpdateGlobalAddr(const BlockCoord& baseOffset);
     __aicore__ inline void UpdateNextProblem(const ProblemShape& problemShape);
 
+    // A4W4 计时钩子： WAIT 段由调用方（Gmm1Aiv0EpilogueGeneric）打点，此处负责 SwiGLU/量化/搬出三段。
+    __aicore__ inline void SetTimingHooks(AscendTimerDevice* timer, int waitType, int swigluType, int quantType,
+                                          int storeType)
+    {
+        timer_ = timer;
+        waitTimingType_ = waitType;
+        swigluTimingType_ = swigluType;
+        quantTimingType_ = quantType;
+        storeTimingType_ = storeType;
+    }
+    __aicore__ inline int WaitTimingType() const
+    {
+        return waitTimingType_;
+    }
+
 private:
     using UbPointers = Detail::ActivationMxQuantUbPointers<DataTypeIn>;
 
@@ -134,6 +150,13 @@ private:
     uint8_t actSubMode_{static_cast<uint8_t>(ActSubMode::DEFAULT)};
     float activationAlpha_{1.0f};
     float activationBeta_{1.0f};
+
+    // 计时钩子（默认关闭）。typeId < 0 时 StartTile 直接返回，不写 GM。
+    AscendTimerDevice* timer_{nullptr};
+    int waitTimingType_{-1};
+    int swigluTimingType_{-1};
+    int quantTimingType_{-1};
+    int storeTimingType_{-1};
 };
 
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
@@ -404,37 +427,64 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
         (__ubuf__ uint16_t*)maxExp_.GetPhyAddr(), (__ubuf__ uint16_t*)halfScale_.GetPhyAddr(), tileColumnCount,
         pingpongIdx);
     uint32_t outputRowStrideElements = Ops::Base::CeilAlign(tileColumnCount, static_cast<uint32_t>(ONE_BLK_SIZE));
-    RunGatedActivationTile(ubPointers.firstInput, ubPointers.secondInput, ubPointers.activationOutput,
-                           static_cast<uint16_t>(tileRowCount), static_cast<uint16_t>(tileColumnCount),
-                           outputRowStrideElements);
-    RunMxQuantTile(ubPointers, static_cast<uint16_t>(tileRowCount), outputRowStrideElements);
-    SetFlag<HardEvent::V_MTE3>(0);
-    WaitFlag<HardEvent::V_MTE3>(0);
-    // scale已按compact布局生成，直接copy到GM，省掉原先TransMxScaleLayout重排scale。
-    if constexpr (IsInterleaved_) {
-        if (pingpongIdx == 1U) {
-            LocalTensor<int8_t> quantOutputPong = quantOutput_[ubPointers.selectedInt8BufferOffsetElements];
-            LocalTensor<int8_t> quantScalePong = quantScaleOutput_[ubPointers.selectedInt8BufferOffsetElements];
-            StoreQuantOutput(quantOutputGlobal_, quantOutputPong, tileRowCount, yOffset, intermediateHiddenSize_,
-                             tileColumnCount);
-            StoreQuantScaleCompact(quantScaleGlobal_, quantScalePong, tileRowCount, yScaleOffset,
-                                   intermediateHiddenScaleElements_, tileColumnCount);
+    AscendTimerDevice* const swigluTimerAddr =
+        (timer_ != nullptr && swigluTimingType_ >= 0) ? timer_ : nullptr;
+    AscendTimerDevice* const quantTimerAddr = (timer_ != nullptr && quantTimingType_ >= 0) ? timer_ : nullptr;
+    AscendTimerDevice* const storeTimerAddr = (timer_ != nullptr && storeTimingType_ >= 0) ? timer_ : nullptr;
+    {
+        AscendTimerTileScope swigluTimer(swigluTimerAddr, swigluTimingType_, 0U, tileColumnCount, tileRowCount,
+                                         tileColumnCount);
+        RunGatedActivationTile(ubPointers.firstInput, ubPointers.secondInput, ubPointers.activationOutput,
+                               static_cast<uint16_t>(tileRowCount), static_cast<uint16_t>(tileColumnCount),
+                               outputRowStrideElements);
+        if (swigluTimerAddr != nullptr) {
+            // V_MTE3 只约束 MTE3 流水，标量流不会阻塞，无法用于计量 V 的耗时；
+            // 这里用 V→S 事件让标量真正等到 SwiGLU 的向量指令完成（仅计时路径付费）。
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        }
+    }
+    // 量化段只含向量计算；搬出段单独计时，用于区分 V 计算受限还是 MTE3 写回受限。
+    {
+        AscendTimerTileScope quantTimer(quantTimerAddr, quantTimingType_, 0U, tileColumnCount, tileRowCount,
+                                        tileColumnCount);
+        RunMxQuantTile(ubPointers, static_cast<uint16_t>(tileRowCount), outputRowStrideElements);
+        if (quantTimerAddr != nullptr) {
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        }
+        SetFlag<HardEvent::V_MTE3>(0);
+        WaitFlag<HardEvent::V_MTE3>(0);
+    }
+    {
+        AscendTimerTileScope storeTimer(storeTimerAddr, storeTimingType_, 0U, tileColumnCount, tileRowCount,
+                                        tileColumnCount);
+        // scale已按compact布局生成，直接copy到GM，省掉原先TransMxScaleLayout重排scale。
+        if constexpr (IsInterleaved_) {
+            if (pingpongIdx == 1U) {
+                LocalTensor<int8_t> quantOutputPong = quantOutput_[ubPointers.selectedInt8BufferOffsetElements];
+                LocalTensor<int8_t> quantScalePong = quantScaleOutput_[ubPointers.selectedInt8BufferOffsetElements];
+                StoreQuantOutput(quantOutputGlobal_, quantOutputPong, tileRowCount, yOffset, intermediateHiddenSize_,
+                                 tileColumnCount);
+                StoreQuantScaleCompact(quantScaleGlobal_, quantScalePong, tileRowCount, yScaleOffset,
+                                       intermediateHiddenScaleElements_, tileColumnCount);
+            } else {
+                StoreQuantOutput(quantOutputGlobal_, quantOutput_, tileRowCount, yOffset, intermediateHiddenSize_,
+                                 tileColumnCount);
+                StoreQuantScaleCompact(quantScaleGlobal_, quantScaleOutput_, tileRowCount, yScaleOffset,
+                                       intermediateHiddenScaleElements_, tileColumnCount);
+            }
         } else {
             StoreQuantOutput(quantOutputGlobal_, quantOutput_, tileRowCount, yOffset, intermediateHiddenSize_,
                              tileColumnCount);
             StoreQuantScaleCompact(quantScaleGlobal_, quantScaleOutput_, tileRowCount, yScaleOffset,
                                    intermediateHiddenScaleElements_, tileColumnCount);
         }
-    } else {
-        StoreQuantOutput(quantOutputGlobal_, quantOutput_, tileRowCount, yOffset, intermediateHiddenSize_,
-                         tileColumnCount);
-        StoreQuantScaleCompact(quantScaleGlobal_, quantScaleOutput_, tileRowCount, yScaleOffset,
-                               intermediateHiddenScaleElements_, tileColumnCount);
+        SetFlag<HardEvent::MTE3_V>(0);
+        WaitFlag<HardEvent::MTE3_V>(0);
+        SetFlag<HardEvent::MTE3_S>(0);
+        WaitFlag<HardEvent::MTE3_S>(0);
     }
-    SetFlag<HardEvent::MTE3_V>(0);
-    WaitFlag<HardEvent::MTE3_V>(0);
-    SetFlag<HardEvent::MTE3_S>(0);
-    WaitFlag<HardEvent::MTE3_S>(0);
 }
 
 }  // namespace MegaMoeImpl

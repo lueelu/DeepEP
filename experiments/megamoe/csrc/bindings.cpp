@@ -14,7 +14,7 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
-    module.attr("api_protocol") = 9;
+    module.attr("api_protocol") = 10;
     module.attr("quantized_enabled") = true;
     module.attr("jit_enabled") = true;
     module.def("init_megamoe_jit", &deepep::megamoe::init_mega_moe_jit, py::arg("package_root"),
@@ -30,17 +30,17 @@ PYBIND11_MODULE(_C, module)
                py::arg("backend") = "mte", py::arg("route_weight_before_quant") = false);
     module.def("max_workspace_bytes", &deepep::megamoe::max_workspace_bytes, py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("experts"), py::arg("world"), py::arg("max_tokens"),
-               py::arg("is_a8w4"), py::arg("shared_experts"), py::arg("ranks_per_node"),
+               py::arg("mma_mode"), py::arg("shared_experts"), py::arg("ranks_per_node"),
                py::arg("route_weight_before_quant") = false, py::arg("variable_token_counts") = false,
                py::arg("include_urma") = false, py::arg("shared_intermediate") = 0);
     module.def("allocate_timer", &deepep::megamoe::allocate_timer, py::arg("example"), py::arg("backend") = "mte");
     module.def("_inference_max_recv_tokens", &deepep::megamoe::InferenceMaxRecvTokens);
     py::class_<Plan>(module, "Plan")
-        .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
+        .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint64_t,
                       uint64_t, int64_t, int64_t, bool, bool, c10::optional<torch::Tensor>, const std::string&,
                       c10::optional<torch::Tensor>, int64_t>(),
              py::arg("example"), py::arg("intermediate"), py::arg("topk"), py::arg("experts"), py::arg("world"),
-             py::arg("max_tokens"), py::arg("is_a8w4"), py::arg("shared_experts"), py::arg("ranks_per_node"),
+             py::arg("max_tokens"), py::arg("mma_mode"), py::arg("shared_experts"), py::arg("ranks_per_node"),
              py::arg("ffts"), py::arg("symmetric_address"), py::arg("symmetric_bytes"), py::arg("local_rank") = -1,
              py::arg("route_weight_before_quant") = false, py::arg("variable_token_counts") = false,
              py::arg("workspace_hint") = py::none(), py::arg("backend") = "mte", py::arg("context_hint") = py::none(),

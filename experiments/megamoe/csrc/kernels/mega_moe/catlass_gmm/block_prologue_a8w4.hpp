@@ -341,8 +341,9 @@ public:
     static constexpr uint32_t SHIFT_LEFT_SIZE = 0x4;
 
     static constexpr int32_t SYNC_MODE = 4;
-    constexpr static uint16_t AIV_SYNC_AIC_FLAG = 6;
-    constexpr static uint16_t AIC_SYNC_AIV_FLAG = 8;
+    // a8w4 保持一致
+    constexpr static uint16_t AIV_SYNC_AIC_FLAG = 10;
+    constexpr static uint16_t AIC_SYNC_AIV_FLAG = 12;
 
     static constexpr int64_t UB_STAGES = 4;
 

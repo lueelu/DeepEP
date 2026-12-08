@@ -64,7 +64,9 @@ class A8W4MatmulPipeline {
         {
             this->Activate();
             for (uint16_t i = 0; i < 2; ++i) {
-                AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(8 + i);
+                // 必须与 block_prologue_a8w4.hpp 的 AIC_SYNC_AIV_FLAG(12) 一致，
+                // 并与 mega_moe_utils.hpp 的通用 GMM1 握手 flag 错开。
+                AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(12 + i);
             }
         }
         __aicore__ inline void End(bool outputDrained)
@@ -92,7 +94,7 @@ class A8W4MatmulPipeline {
         {
             // Consume the final free-buffer tokens before another slice reuses the flags/L1.
             for (uint16_t i = 0; i < 2; ++i) {
-                AscendC::CrossCoreWaitFlag<4, PIPE_MTE3>(8 + i);
+                AscendC::CrossCoreWaitFlag<4, PIPE_MTE3>(12 + i);
             }
             op.Deactivate();
         }

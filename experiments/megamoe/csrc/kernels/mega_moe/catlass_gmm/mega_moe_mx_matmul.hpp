@@ -10,6 +10,30 @@
 
 namespace MegaMoeImpl::GmmKernel {
 
+// W4A4：在 stage 2,2 下用 A/B tile 占满后剩余的 L1 空间反推最大 F；
+template <class A, class B, class SA, class SB>
+constexpr uint32_t MxL1ScaleFactorK(uint32_t l1TileK)
+{
+    constexpr bool isW4A4 = Catlass::SizeOfBits<A>::value == 4 && Catlass::SizeOfBits<B>::value == 4;
+    if constexpr (!isW4A4) {
+        return 2U;
+    } else {
+        // 与 CatlassMxMatmul 的 L1 Shape<256,256,K> 及 Policy 的 stage 2,2 保持一致。
+        constexpr uint32_t tileM = 256U;
+        constexpr uint32_t tileN = 256U;
+        constexpr uint32_t stages = 2U;
+        constexpr uint32_t l1Size = Catlass::Arch::Ascend950::L1_SIZE;
+        // A/B tile 固定占用：对应 block_mmad_mx.hpp 的 L1A/L1B_TILE_SIZE * stages
+        const uint32_t abBytes = (tileM * l1TileK * Catlass::SizeOfBits<A>::value / 8 +
+                                  tileN * l1TileK * Catlass::SizeOfBits<B>::value / 8) * stages;
+        // F 每增加 1 新增的 scale 字节：对应 L1SCALEA/L1SCALEB_TILE_SIZE * stages
+        const uint32_t scaleBytesPerF = (tileM * l1TileK / Catlass::MX_SCALE_GROUP_NUM * sizeof(SA) +
+                                         tileN * l1TileK / Catlass::MX_SCALE_GROUP_NUM * sizeof(SB)) * stages;
+        const uint32_t factorK = (l1Size - abBytes) / scaleBytesPerF;
+        return factorK >= 1U ? factorK : 1U;
+    }
+}
+
 // The stage supplies either GM or AIV0 UB output. Select the CATLASS Fixpipe
 // primitive by destination; UB must explicitly target AIV0, without splitting.
 template <class Base>
@@ -51,9 +75,18 @@ class CatlassMxMatmul {
     using SBLayout = decltype(tla::MakeMxScaleLayout<SB, Col, true>(uint32_t{}, uint32_t{}));
     using TileCopy = MxStageTileCopy<
         Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, A, Row, B, BLayout, SA, SALayout, SB, SBLayout, C, Row, void>>;
-    using Policy = Catlass::Gemm::MmadMx<Arch, true, 2, 1, false, 2, 2, 2, 2>;
-    using L1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<256>>;
-    using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
+    // W4A4（A/B 均为 4bit）把 L1 K 条带从 256 加深到 512
+    static constexpr bool IS_MX_W4A4 =
+        Catlass::SizeOfBits<A>::value == 4 && Catlass::SizeOfBits<B>::value == 4;
+    static constexpr uint32_t L1_TILE_K = IS_MX_W4A4 ? 512U : 256U;
+    static constexpr uint32_t L1_STAGES = 2U;
+    // W4A4： 剩余 L1 空间算得的 F
+    static constexpr uint32_t L1_SCALE_FACTOR_K = MxL1ScaleFactorK<A, B, SA, SB>(L1_TILE_K);
+    using Policy = Catlass::Gemm::MmadMx<Arch, !IS_MX_W4A4, L1_SCALE_FACTOR_K, 1, false, L1_STAGES, L1_STAGES, 2, 2>;
+    using L1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<L1_TILE_K>>;
+    // L0K 256 only fits W4A4 (4bit A/B); the 8bit MX path has no L0 budget for it.
+    static constexpr uint32_t L0_TILE_K = IS_MX_W4A4 ? 256U : 128U;
+    using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<L0_TILE_K>>;
     using Block = Catlass::Gemm::Block::MegaMoeBlockMmadMx<Policy, L1, L0, A, B, C, void, TileCopy>;
     Catlass::Gemm::Block::MegaMoeResource resource_;
     Block block_;
@@ -83,8 +116,11 @@ public:
     __aicore__ inline CatlassMxMatmul() : block_(resource_) {}
     __aicore__ inline ~CatlassMxMatmul()
     {
-        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        //  W4A4 关闭FIX_S 同步
+        if constexpr (!IS_MX_W4A4) {
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        }
     }
     __aicore__ inline void Init(const ProblemShape& shape, const BlockShape&, const L1Params&, bool, bool)
     {

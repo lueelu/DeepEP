@@ -89,12 +89,13 @@ def accuracy(
     group,
     golden_dir,
     input_kind,
+    mma_type="fp8xfp4",
 ):
     import numpy as np
     from .golden import cache_path, compare, contract, load
     from .reference import error_metrics
 
-    spec = contract(config, world, bs, input_kind, routing, check_tokens)
+    spec = contract(config, world, bs, input_kind, routing, check_tokens, mma_type=mma_type)
     expected, expected_local, selected = load(golden_dir, spec, rank)
     actual = output.float().cpu().numpy()[selected]
     report = compare(actual, expected)
@@ -123,6 +124,7 @@ def main():
     parser.add_argument("--bs-values", help="Only model config override, e.g. 96,4096")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
     parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument("--mma-type", choices=("fp8xfp8", "fp8xfp4", "fp4xfp4"), default="fp8xfp4")
     parser.add_argument(
         "--routing",
         choices=("balanced", "random", "skewed"),
@@ -163,6 +165,9 @@ def run(args, config, group):
     from .reference import make_weights, quantize_input
     from .validation import collective_check
 
+    if args.mma_type == "fp4xfp4":
+        # A4W4 共享专家只支持 packed FP4 权重；FP8 共享是 A8W4 特性。
+        config["shared_weight_bits"] = 4
     rank, world = group.rank(), group.size()
     collective_check(
         group,
@@ -172,6 +177,7 @@ def run(args, config, group):
             config,
             args.mode,
             args.input,
+            args.mma_type,
             args.routing,
             args.timer,
             args.timer_ranks,
@@ -190,7 +196,8 @@ def run(args, config, group):
         error = None
         try:
             for bs in config["bs_values"]:
-                load(args.golden_dir, contract(config, world, bs, args.input, args.routing, args.check_tokens), rank)
+                load(args.golden_dir, contract(config, world, bs, args.input, args.routing, args.check_tokens,
+                                               mma_type=args.mma_type), rank)
         except Exception as failure:
             error = f"rank={rank} Golden validation: {failure}"
         collective_check(group, "accuracy Golden cache", error)
@@ -207,6 +214,7 @@ def run(args, config, group):
     manifest = dict(
         config=config,
         input=args.input,
+        mma_type=args.mma_type,
         mode=args.mode,
         routing=args.routing,
         ep_size=world,
@@ -228,6 +236,7 @@ def run(args, config, group):
         group,
         num_max_tokens_per_rank=max(config["bs_values"]),
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
+        mma_type=args.mma_type,
         **model,
     )
 
@@ -243,7 +252,7 @@ def run(args, config, group):
     raw = make_weights(
         model["num_experts"] // world, model["hidden"], model["intermediate_hidden"], config["seed"] + rank
     )
-    prepared = transform_weights_for_mega_moe(*map(device_pair, raw))
+    prepared = transform_weights_for_mega_moe(*map(device_pair, raw), mma_type=args.mma_type)
     shared_raw, shared_kwargs = None, {}
     if model["num_shared_experts"]:
         shared_raw = make_weights(
@@ -254,7 +263,9 @@ def run(args, config, group):
             weight_bits=config["shared_weight_bits"],
         )
         shared = transform_weights_for_mega_moe(
-            *(device_pair(pair, fp8=config["shared_weight_bits"] == 8) for pair in shared_raw), shared=True
+            *(device_pair(pair, fp8=config["shared_weight_bits"] == 8) for pair in shared_raw),
+            shared=True,
+            mma_type=args.mma_type,
         )
         shared_kwargs = dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1])
     for bs in config["bs_values"]:
@@ -337,6 +348,7 @@ def run(args, config, group):
                 group=group,
                 golden_dir=args.golden_dir,
                 input_kind=args.input,
+                mma_type=args.mma_type,
             )
             (case / "accuracy.json").write_text(json.dumps(reports, indent=2), encoding="utf-8")
             if not all(item["passed"] for item in reports):

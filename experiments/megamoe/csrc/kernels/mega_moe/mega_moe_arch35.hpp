@@ -156,8 +156,7 @@ protected:
     // ENABLE_A8W4: A8W8 路径（fp8 act + fp4 w1），GMM1 使用 A8W4 prologue（W4→W8 + MMAD）。
     static constexpr bool ENABLE_A8W4 =
         Std::IsSame<Weight1Type, fp4x2_e2m1_t>::value && Std::IsSame<QuantOutType, fp8_e4m3fn_t>::value;
-    // ENABLE_A4W4: A4W4 路径（fp4 act + fp4 weight），GMM2 复用 A8W4 prologue。
-    //             a4w4 场景下 GMM1 走 generic a4w4、GMM2 走 a8w4，避免两段都用 a4w4 导致精度损失过大。
+    // ENABLE_A4W4: A4W4 路径（fp4 act + fp4 weight），GMM1/GMM2 都走通用 MX 路径。
     static constexpr bool ENABLE_A4W4 =
         Std::IsSame<Weight1Type, fp4x2_e2m1_t>::value && Std::IsSame<QuantOutType, fp4x2_e2m1_t>::value;
     static constexpr uint32_t GMM1_TILE_M = L1_TILE_M_256;
@@ -167,11 +166,11 @@ protected:
     SendMaskScratch sendMaskScratch_;
     LocalTensor<int32_t> resetTensor_;
 
-    // GMM2 走 A8W4 且 QuantMode 为 a4w4（E2M1）时，ActivationQuant 输出需提升为 fp8_e4m3fn_t。
-    // 同时当 Weight2 非 fp4 但 QuantMode==E2M1 时（generic GMM2 路径），也需 promotion，
-    // 否则会出现 A=QuantOutType(fp4) vs B=Weight1Type(fp8) 的类型不匹配。
+    // GMM1 的 SwiGLU 量化输出类型，同时也是 GMM2 的 A 操作数：
+    // - A8W4：GMM2 走 A8W4 prologue，只接受 fp8 激活 → E2M1 时提升为 fp8_e4m3fn_t。
+    // - A4W4：GMM2 走通用 MX 路径，A 与 weight2 同为 fp4 → 保持 QuantOutType，不做提升。
     using ActivationQuantOutType =
-        typename std::conditional<(QuantMode == E2M1_QUANT), fp8_e4m3fn_t, QuantOutType>::type;
+        typename std::conditional<(QuantMode == E2M1_QUANT) && !ENABLE_A4W4, fp8_e4m3fn_t, QuantOutType>::type;
 
     // ActivationQuant 输出的元素字节密度：fp4 时为 2elem/B，fp8 时为 1elem/B。
     static constexpr uint32_t C_ELEMS_PER_BYTE = PackedElementTraits<ActivationQuantOutType>::ELEMENTS_PER_BYTE;
@@ -512,11 +511,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm1
                                            ENABLE_A8W4>(commonConfig_, gmmExecutionConfig_, params_.workspaceInfo,
                                                         sharedWeightTensorListAddrs_, sharedEpilogueOp_, gmmAddrInfo,
                                                         sharedExpertIdx);
+        // A8W4/A4W4 共用：共享专家使用独立 wave/slice，事件计入 AIC_SHARED_GMM1 而非 routed AIC_GMM1。
+        timer_.SetWave(AscendTimer::NO_WAVE);
+        timer_.SetSlice(sharedExpertIdx, 0U, commonConfig_.tokenNum);
+        gmmAddrInfo.timer = timer_.Enabled() ? &timer_ : nullptr;
         if constexpr (ENABLE_A8W4) {
-            // Keep shared metadata and event counts separate from routed expert tiles.
-            timer_.SetWave(AscendTimer::NO_WAVE);
-            timer_.SetSlice(sharedExpertIdx, 0U, commonConfig_.tokenNum);
-            gmmAddrInfo.timer = timer_.Enabled() ? &timer_ : nullptr;
             // Shared activation uses its own completion protocol, never the routed tile sequence.
             gmmAddrInfo.gmmToEpilogueFlag = nullptr;
         }
@@ -524,9 +523,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm1
                                            ENABLE_A8W4, GMM1_TILE_M>(
             commonConfig_, gmmExecutionConfig_, params_, sharedEpilogueOp_, gmmAddrInfo, problemShape, runtimeState,
             sharedExpertIdx, &gmm1TileReadySequence);
-        if constexpr (ENABLE_A8W4) {
-            timer_.ClearSlice();
-        }
+        timer_.ClearSlice();
     }
     EndSync(runtimeState.vecSetSyncCom, runtimeState.pingpongIdx);
     if constexpr (ENABLE_A8W4 && CombineQuantMode == COMBINE_NO_QUANT && g_coreType == AIC) {
@@ -700,17 +697,14 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm2
         UpdateSharedExpertGmm2GlobalBuffer<ActivationQuantOutType, SharedWeightType, QuantScaleOutType, GMM1_TILE_M>(
             commonConfig_, gmmExecutionConfig_, params_.workspaceInfo, sharedWeightTensorListAddrs_, gmmAddrInfo,
             sharedExpertIdx);
-        if constexpr (ENABLE_A8W4) {
-            timer_.SetWave(AscendTimer::NO_WAVE);
-            timer_.SetSlice(sharedExpertIdx, 0U, commonConfig_.tokenNum);
-            gmmAddrInfo.timer = timer_.Enabled() ? &timer_ : nullptr;
-        }
+        // A8W4/A4W4 共用：共享专家使用独立 wave/slice，事件计入 AIC_SHARED_GMM2 而非 routed AIC_GMM2。
+        timer_.SetWave(AscendTimer::NO_WAVE);
+        timer_.SetSlice(sharedExpertIdx, 0U, commonConfig_.tokenNum);
+        gmmAddrInfo.timer = timer_.Enabled() ? &timer_ : nullptr;
         RunGmm2ByMode<COMBINE_NO_QUANT, QuantOutType, ActivationQuantOutType, SharedWeightType, QuantScaleOutType,
                       ENABLE_A8W4, ENABLE_A4W4, GMM1_TILE_M, false, true, false, false>(
             gmmExecutionConfig_, gmmAddrInfo, problemShape, runtimeState);
-        if constexpr (ENABLE_A8W4) {
-            timer_.ClearSlice();
-        }
+        timer_.ClearSlice();
     }
 }
 
@@ -723,7 +717,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::RunGmm2CombineForExpert
     uint32_t sliceTokenCount, WaveCombineBufferConfig& combineBufferConfig, uint32_t& combineRowSequence,
     int32_t& pairwiseTileSequence, bool isFinalCombine, bool reverseBlocks, int32_t* submittedSequence)
 {
-    constexpr bool tokenCombine = ENABLE_A8W4 && CombineQuantMode == COMBINE_NO_QUANT;
+    // A8W4 与 A4W4 的非量化 Combine 共用同一条 token 级发送链路
+    constexpr bool tokenCombine = (ENABLE_A8W4 || ENABLE_A4W4) && CombineQuantMode == COMBINE_NO_QUANT;
     constexpr bool pairwiseCombine = !tokenCombine && CombineQuantMode == COMBINE_NO_QUANT;
     uint32_t expertTokenCount = static_cast<uint32_t>(Get<M_VALUE>(state.problemShape));
     const uint32_t problemTileCount =
@@ -750,19 +745,29 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::RunGmm2CombineForExpert
         if constexpr (g_coreType == AIC && CombineQuantMode != COMBINE_NO_QUANT) {
             timer_.StartSpan(AscendTimer::AIC_GMM2);
         }
-        if constexpr (g_coreType == AIV) {
+        // A4W4 的 GMM2 在 AIV 上没有阶段（RunGmm2Generic 立即返回），不产生 prologue 记录。
+        if constexpr (g_coreType == AIV && !ENABLE_A4W4) {
             if (GetSubBlockIdx() == 0U) {
                 timer_.StartSpan(AscendTimer::AIV_GMM2_PROLOGUE);
             }
         }
-        RunGmm2A8W4<ActivationQuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType, QuantScaleOutType, GMM1_TILE_M,
-                    TopkWeightsPrefetch, false, false, true, pairwiseCombine, tokenCombine, SourceGmm1Fused>(
-            sliceProblemShape, gmmAddrInfo, startBlockIdx, gmmExecutionConfig_.blockJob, expertTokenCount,
-            tokenStartIndexInExpert, &params_, gmm2TileSequence, reverseBlocks);
+        if constexpr (ENABLE_A4W4) {
+            // A4W4 的 GMM2 与 GMM1 同走通用 MX 路径：A=fp4 激活 × B=fp4 weight2（ND 布局）
+            RunGmm2Generic<CombineQuantMode, QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
+                           QuantScaleOutType, false, false, GMM1_TILE_M, TopkWeightsPrefetch, false, false, true,
+                           false>(sliceProblemShape, gmmAddrInfo, startBlockIdx, gmmExecutionConfig_.blockJob, nullptr,
+                                   false, tokenStartIndexInExpert, &params_, nullptr, reverseBlocks);
+        } else {
+            RunGmm2A8W4<ActivationQuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType, QuantScaleOutType,
+                        GMM1_TILE_M, TopkWeightsPrefetch, false, false, true, pairwiseCombine, tokenCombine,
+                        SourceGmm1Fused>(sliceProblemShape, gmmAddrInfo, startBlockIdx, gmmExecutionConfig_.blockJob,
+                                         expertTokenCount, tokenStartIndexInExpert, &params_, gmm2TileSequence,
+                                         reverseBlocks);
+        }
         if constexpr (g_coreType == AIC && CombineQuantMode != COMBINE_NO_QUANT) {
             timer_.EndSpan(AscendTimer::AIC_GMM2);
         }
-        if constexpr (g_coreType == AIV) {
+        if constexpr (g_coreType == AIV && !ENABLE_A4W4) {
             if (GetSubBlockIdx() == 0U) {
                 timer_.EndSpan(AscendTimer::AIV_GMM2_PROLOGUE);
             }
@@ -968,7 +973,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
         }
     }
     // 阶段 3：由派生类编排 MoE 专家的 Dispatch、GMM1/Activation 和 GMM2/Combine。
-    if constexpr (ENABLE_A8W4) {
+    if constexpr (ENABLE_A8W4 || ENABLE_A4W4) {
         derived.ProcessMoeExpertStages(gmm1TileReadySequence);
     } else {
         derived.ProcessMoeExpertStages();
@@ -986,6 +991,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
     }
     if (sharedExpertNum_ > 0U && !ENABLE_A8W4) {
         // 阶段 4：可选的共享专家 GMM2，其结果由输出聚合阶段合并。
+        if constexpr (ENABLE_A4W4) {
+            // A4W4 的 shared GMM2 tile 会读到其它核 shared GMM1 写出的激活列（M tile 归属与 GMM1 不同），
+            // 进入前做一次全核同步，确保所有核的激活写回均已完成。
+            SyncAll<false>();
+        }
         exceptionDump_.UpdateStage(MegaMoeImpl::Stage::SHARED_EXPERT_GMM2);
         ProcessSharedExpertGmm2();
     }

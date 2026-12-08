@@ -31,11 +31,19 @@ class UrmaPlan;
 uint32_t InferenceMaxRecvTokens(uint32_t max_tokens, uint32_t world, uint32_t topk, uint32_t local_experts);
 void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world);
 
+// Plan mma_mode values. Kept separate from groupedMatmulMode so the public API
+// stays stable if a new backend is inserted between existing modes.
+enum MmaMode : int64_t {
+    kMmaModeGeneral = 0,  // FP8xFP8
+    kMmaModeA8W4 = 1,     // FP8 activation x FP4 weight
+    kMmaModeA4W4 = 2,     // FP4 activation x FP4 weight (GMM2 still uses A8W4)
+};
+
 // 一个 BS 对应一个准备好的计划；Python owner 保证同流串行复用及销毁顺序。
 class Plan {
 public:
     Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world, int64_t max_tokens,
-         bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts, uint64_t symmetric_address,
+         int64_t mma_mode, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts, uint64_t symmetric_address,
          int64_t symmetric_bytes, int64_t local_rank = -1, bool route_weight_before_quant = false,
          bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
          const std::string& backend = "mte", c10::optional<torch::Tensor> context_hint = c10::nullopt,
@@ -105,6 +113,7 @@ private:
     std::string backend_name_ = "mte";
     std::string last_launched_backend_;
     uint64_t ffts_;
+    int64_t mma_mode_ = 0;
     int64_t local_rows_ = 0;
     bool requires_optimized_ = false;
     bool compute_replay_ = false;
@@ -115,7 +124,7 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
                     bool route_weight_before_quant = false);
 
 int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
-                            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
+                            int64_t max_tokens, int64_t mma_mode, int64_t shared_experts, int64_t ranks_per_node,
                             bool route_weight_before_quant = false, bool variable_token_counts = false,
                             bool include_urma = false, int64_t shared_intermediate = 0);
 
