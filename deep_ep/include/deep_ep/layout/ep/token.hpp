@@ -97,7 +97,7 @@ constexpr __aicore__ __forceinline__ EpServerDedupDataLayout DispatchServerDedup
     layout.quantCount = DispatchDedupAlign(h, 256U);
     layout.scaleBytes = mode == EpServerDedupInputMode::PrequantizedFp8Packs
                             ? ((uint64_t(h) + 127U) / 128U) * 4U
-                            : (wireFp8 ? DispatchDedupAlign((uint64_t(h) + 31U) / 32U, 2U) : 0);
+                            : (mode == EpServerDedupInputMode::SmoothInt8 ? 4U : 0U);
     layout.headerPayloadOffset =
         DispatchDedupAlign(wireFp8 ? layout.quantCount + layout.scaleBytes : uint64_t(h) * 2U, 32U);
     layout.readIndexPayloadOffset = layout.headerPayloadOffset + 32U;

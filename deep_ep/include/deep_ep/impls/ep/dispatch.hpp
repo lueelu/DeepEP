@@ -22,11 +22,6 @@
 #include <kernels/common/core_context.h>
 #include <kernels/common/ep_server_order.h>
 
-namespace deep_ep {
-// Shared packet layout still lives in the common header for combine.
-namespace PacketReceiveLayout = DispatchDedup::PacketReceiveLayout;
-}
-
 // Public SHMEM headers: MTE performs UB -> peer symmetric GM on PIPE_MTE3.
 // Completion is tracked by the caller's existing MTE3 events before UB reuse.
 // No SHMEM global barrier is inserted into per-rank, uneven packet loops.
@@ -34,6 +29,7 @@ namespace PacketReceiveLayout = DispatchDedup::PacketReceiveLayout;
 #include <device/ub2gm/engine/shmem_device_mte.h>
 
 namespace deep_ep {
+namespace PacketReceiveLayout = DispatchDedup::PacketReceiveLayout;
 using comm::TransportView;
 // Each core owns one local 512B magic slot. Retire its 32B scratch before Counts uses UB0.
 __aicore__ inline uint32_t RotateDispatchServerDedupMagic(const TransportView& view, uint32_t core)
@@ -52,9 +48,7 @@ __aicore__ inline uint32_t RotateDispatchServerDedupMagic(const TransportView& v
     asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
     return magic;
 }
-}  // namespace DispatchDedup
 
-namespace deep_ep {
 __aicore__ inline uint32_t ServerDedupWireOffset(uint32_t logical)
 {
     return logical + logical / 480U * 32U;
@@ -130,9 +124,7 @@ __aicore__ inline void PrepareServerDedupForward(ServerDedupPacketTail tail)
 }
 
 // Static UB maps live in the layout structs below; no runtime bump allocator.
-}  // namespace DispatchDedup
 
-namespace deep_ep {
 
 // R05-01/R05-02: stable physical slot positions and a compact pending list.
 // The caller supplies the complete, ready prefix in localExpert/source order.
@@ -218,9 +210,7 @@ private:
     uint32_t begin_ = 0U, stride_ = 1U, count_ = 0U, pendingCount_ = 0U;
     __ubuf__ uint32_t *tokenPos_ = nullptr, *pendingIdx_ = nullptr;
 };
-}  // namespace DispatchDedup
 
-namespace deep_ep {
 
 /**
  *  for (int i = 0; i < num_i32_elems; ++ i)
@@ -250,9 +240,7 @@ __simd_vf__ void histogram_accumulate_u16(__ubuf__ int32_t* data, __ubuf__ uint1
     asc_storealign(acc, count_vec, mask_b16);
 }
 
-}  // namespace DispatchDedup
 
-namespace deep_ep {
 // At most ceil(1024 / 8)=128 logical records per receiver and world>=32.
 // Direct counts can change layout at each 16-source host boundary. A
 // 128-record partition starting mid-host needs at most nine contiguous runs.
@@ -291,9 +279,7 @@ __aicore__ __forceinline__ bool BuildCountReadPlan(uint32_t experts, uint32_t wo
     }
     return true;
 }
-}
 
-namespace deep_ep {
 // Issue only; caller retains its existing MTE2->Vector->Scalar wait chain.
 // Source-major frames are strided across source ranks. Each expert row becomes
 // one DMA while the UB snapshot remains in the original expert-major order.
@@ -308,9 +294,7 @@ __aicore__ inline void ReadCountFrames(__ubuf__ uint32_t* snapshot,
                        run.records, uint64_t(plan.sourceStrideBlocks) * 32U);
     }
 }
-}
 
-namespace deep_ep {
 struct LlCountAssignment {
     uint32_t first, end, remoteRank, alignedRecords, remoteRecords;
 };
@@ -345,9 +329,7 @@ __aicore__ __forceinline__ LlCountAssignment CountAssignment(uint32_t rank, uint
     const uint32_t remoteRecords = remote < world ? (experts / world + 1U + 7U) / 8U * 8U : 0U;
     return {first, end, remote, (records + 7U) / 8U * 8U, remoteRecords};
 }
-}
 
-namespace deep_ep {
 // A non-dedup core can own flat routes without owning a token-weight slice.
 // If total routes are fewer than sender cores, only the first routeCount cores
 // own routes; otherwise every sender owns at least one.
@@ -416,9 +398,7 @@ __aicore__ __forceinline__ void LlBuildRouteQ(Ids ids, uint32_t routeCount, uint
         table.SetValue(slot, key | ((previous + 1U) << 16U));
     }
 }
-}
 
-namespace deep_ep {
 // Cache one token in the existing input queue (plain or prequantized).
 // Packet tails are mutable, so a cache hit must retire the prior Vector pack
 // read before Scalar changes that tail. A miss retains the original queue
@@ -446,9 +426,7 @@ public:
 };
 
 // Prequantized padding plan moved to layout/ep/token.hpp.
-}
 
-namespace deep_ep {
 // Rotate an existing permutation; never change route ownership or destination.
 // For a scheduled entry ordinal<count. count==0 has no entries; handle it
 // defensively as well. Only one modulo is needed because ordinal+offset<2*count.
@@ -489,9 +467,7 @@ __aicore__ __forceinline__ uint32_t LlDirectGroupOrder(uint32_t groups, uint32_t
     return EpServerOrder::ServerDedupDispatchDirectOrder(
         groups, ownGroup, LlSendStaggerOrdinal(groups, rankInGroup + core, ordinal));
 }
-}  // namespace DispatchDedup
 
-namespace deep_ep {
 // Each target physical host contains four consecutive
 // full-mesh groups of four ranks. Count actual expert deliveries, not distinct
 // cards: each relay carries one equal-sized token for its target expert.
@@ -527,10 +503,7 @@ public:
 __aicore__ __forceinline__ uint32_t LlRelayMemberMask(uint32_t mask, uint32_t firstK) {
     return mask & ~(1U << firstK);
 }
-}
 
-
-namespace deep_ep {
 using namespace count_ub;
 
 // -------------------------------------------------------------------------------
@@ -742,7 +715,7 @@ struct DispatchContext {
 // EP16 协议实现复用上方 DispatchContext；仅该特化编译专用的设备依赖。
 #ifdef DEEPEP_EP16_DISPATCH
 } // namespace deep_ep
-#include <deep_ep/impls/ep/ep16_dispatch/kernel.hpp>
+#include <deep_ep/impls/ep/dispatch_ep16.hpp>
 namespace deep_ep {
 #endif
 
@@ -2263,9 +2236,7 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
     }
 #endif
 }
-}  // namespace DispatchDedup
 
-namespace deep_ep {
 
 // Runtime argument block of the SuperKernel sub-entry. One field per explicit
 // kernel parameter and in the same order, so the bind record and the ordinary
@@ -2309,7 +2280,7 @@ EP_STATIC_ASSERT(offsetof(DispatchArgs, ffts_val) == 168U, "ffts slot offset");
 template <uint32_t kNumRanks, uint32_t kNumMaxTokensPerRank, uint32_t kNumHiddenBytes, uint32_t kNumTopk,
           uint32_t kNumExperts, uint32_t kNumVecCores, uint32_t kNumUbBytes,
           uint32_t kNumRanksPerGroup,
-          bool kPrequantized, bool kDedup, bool kRdma>
+          bool kPrequantized, bool kSmoothInt8, bool kDedup, bool kRdma>
 __aicore__ inline void dispatch_body(
     __gm__ uint8_t* x, __gm__ uint8_t* expert_ids, __gm__ uint8_t* expert_scales,
     __gm__ uint8_t* expand_x_out, __gm__ uint8_t* dynamic_scales_out, __gm__ uint8_t* expert_token_nums_out,
@@ -2350,6 +2321,7 @@ __aicore__ inline void dispatch_body(
     constexpr uint32_t kNumHiddenElems = kPrequantized ? kNumHiddenBytes
                                                        : kNumHiddenBytes / sizeof(XType);
 #ifndef DEEPEP_EP16_DISPATCH
+    static_assert(!kSmoothInt8, "Shared Smooth INT8 requires EP16 Group4");
     using ub_layout_t = DispatchUBLayoutWithBuffer<kNumRanks, kNumMaxTokensPerRank, kNumHiddenElems, kNumTopk,
                                                    kNumExperts, kNumVecCores, kNumUbBytes, kNumRanksPerGroup,
                                                    kPrequantized, kDedup, kRdma>;
@@ -2393,10 +2365,11 @@ __aicore__ inline void dispatch_body(
     context.window_offset = DispatchServerDedupWindowOffset(int64_t(magic));
     context.core = core;
 #ifdef DEEPEP_EP16_DISPATCH
-    static_assert(kNumRanks == 16U && kNumVecCores == 56U && kPrequantized,
-                  "EP16 Dispatch requires the qualified specialization");
-    static_assert(ep16_dispatch::kHiddenBytes == kNumHiddenBytes, "EP16 packet matches JIT shape");
-    ep16_dispatch::Run<kNumMaxTokensPerRank, kNumUbBytes>(context);
+    static_assert(kNumRanks == 16U && kNumVecCores == 56U && (kPrequantized || kSmoothInt8),
+                  "EP16 Group4 requires FP8 or shared Smooth INT8");
+    static_assert(!(kPrequantized && kSmoothInt8), "Smooth INT8 requires BF16 input");
+    RunEp16Dispatch<kNumMaxTokensPerRank, kNumUbBytes, kNumHiddenElems, kNumTopk, kNumExperts,
+                      kSmoothInt8 ? Ep16InputMode::SharedSmoothInt8 : Ep16InputMode::Fp8>(context);
 #else
 
     CountPhaseState count_state;
@@ -2454,7 +2427,7 @@ __aicore__ inline void dispatch_body(
 template <uint32_t kNumRanks, uint32_t kNumMaxTokensPerRank, uint32_t kNumHiddenBytes, uint32_t kNumTopk,
           uint32_t kNumExperts, uint32_t kNumVecCores, uint32_t kNumUbBytes,
           uint32_t kNumRanksPerGroup,
-          bool kPrequantized, bool kDedup, bool kRdma>
+          bool kPrequantized, bool kSmoothInt8, bool kDedup, bool kRdma>
 __global__ __aicore__ void dispatch_impl(
     __gm__ uint8_t* x, __gm__ uint8_t* expert_ids, __gm__ uint8_t* expert_scales,
     __gm__ uint8_t* expand_x_out, __gm__ uint8_t* dynamic_scales_out, __gm__ uint8_t* expert_token_nums_out,
@@ -2468,7 +2441,7 @@ __global__ __aicore__ void dispatch_impl(
 {
     EP_STATIC_ASSERT(kNumVecCores > 0 && kNumMaxTokensPerRank > 0 && kNumHiddenBytes > 0);
     dispatch_body<kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts, kNumVecCores,
-                  kNumUbBytes, kNumRanksPerGroup, kPrequantized, kDedup, kRdma>(
+                  kNumUbBytes, kNumRanksPerGroup, kPrequantized, kSmoothInt8, kDedup, kRdma>(
         x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out, expert_token_nums_out, send_counts_out,
         token_type_out, destination_index_out, relay_read_index_out, source_mask_out, source_weights_out,
         input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out, rank_idx,
@@ -2481,13 +2454,13 @@ __global__ __aicore__ void dispatch_impl(
 template <uint32_t kNumRanks, uint32_t kNumMaxTokensPerRank, uint32_t kNumHiddenBytes, uint32_t kNumTopk,
           uint32_t kNumExperts, uint32_t kNumVecCores, uint32_t kNumUbBytes,
           uint32_t kNumRanksPerGroup,
-          bool kPrequantized, bool kDedup, bool kRdma, uint32_t kSkSlot>
+          bool kPrequantized, bool kSmoothInt8, bool kDedup, bool kRdma, uint32_t kSkSlot>
 __aicore__ inline void dispatch_impl_sk(const DispatchArgs* args, sk::SkSystemArgs* system_args)
 {
     system_args->SkInit();
     const CoreContext core{uint32_t(system_args->SkGetBlockIdx()), uint32_t(system_args->SkGetNumBlocks())};
     dispatch_body<kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts, kNumVecCores,
-                  kNumUbBytes, kNumRanksPerGroup, kPrequantized, kDedup, kRdma>(
+                  kNumUbBytes, kNumRanksPerGroup, kPrequantized, kSmoothInt8, kDedup, kRdma>(
         args->x, args->expert_ids, args->expert_scales, args->expand_x_out, args->dynamic_scales_out,
         args->expert_token_nums_out, args->send_counts_out, args->token_type_out, args->destination_index_out,
         args->relay_read_index_out, args->source_mask_out, args->source_weights_out, args->input_scales,

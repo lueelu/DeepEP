@@ -45,6 +45,13 @@
       "upstream_default": false,
       "project_default": null,
       "reason": "Fresh dispatch defaults to expanded layout; cached dispatch inherits the handle layout. Unexpanded dispatch is unsupported."
+    },
+    {
+      "symbol": "ElasticBuffer.__init__",
+      "parameter": "use_1g_huge_pages",
+      "upstream_default": true,
+      "project_default": null,
+      "reason": "The backend selects huge-page admission when the caller leaves the option unspecified."
     }
   ],
   "deferred_exports": {
@@ -1127,6 +1134,11 @@
               "name": "use_tma_aligned_col_major_sf",
               "kind": "POSITIONAL_OR_KEYWORD",
               "default": false
+            },
+            {
+              "name": "smooth",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "default": null
             }
           ]
         },
