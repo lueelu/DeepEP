@@ -15,7 +15,7 @@ struct ShmemGroupConfig {
     int32_t device;
     uint32_t rank;
     uint32_t worldSize;
-    uint32_t ranksPerNode;
+    uint32_t ranksPerNode;  // Consecutive rank-group size; independent of host placement.
     uint32_t lanes;
     uint64_t heapBytes;
     uint64_t fftsAddress;
@@ -26,7 +26,7 @@ public:
     static ShmemGroup& Instance();
     static uint32_t MaxWorldSize();
     void Initialize(int32_t device, int64_t rank, int64_t worldSize, int64_t lanes, int64_t heapBytes,
-                    const std::string& endpoint, const std::vector<int64_t>& uid);
+                    const std::string& endpoint, const std::vector<int64_t>& uid, int64_t groupSize);
     void Destroy(int32_t device);
 
     // Operators hold this lock across config access, cleanup registration, and enqueue.

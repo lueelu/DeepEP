@@ -8,7 +8,7 @@ PROJECT_DIR=$(cd -- "${SCRIPT_DIR}/.." && pwd)
 REPO_ROOT=${PROJECT_DIR}
 PYTHON=${PYTHON:-python3}
 CATCCOS_REPOSITORY=https://gitcode.com/cann/catccos.git
-CATCCOS_COMMIT=766b9e2a0d41b3a302a5e97a81d8493bc2f91acf
+CATCCOS_COMMIT=6331f052b5dcce22080cafc7b82e207fadd23440
 CATCCOS_DIR=${CATCCOS_SOURCE_PATH:-"${REPO_ROOT}/third-party/catccos"}
 SHMEM_REPOSITORY=https://gitcode.com/cann/shmem.git
 SHMEM_COMMIT=$("${PYTHON}" -c 'import json, sys; print(json.load(open(sys.argv[1]))["shmem"]["revision"])' "${REPO_ROOT}/dependencies.lock.json")
@@ -30,8 +30,8 @@ else
     fi
 fi
 
-# Only CATLASS is needed from CatCCOS submodules; SHMEM follows the main lock.
-git -C "${CATCCOS_DIR}" submodule update --init --recursive 3rdparty/catlass
+# All EP_GMM_FUSED operators share this pinned CatCCOS/CATLASS tree.
+git -C "${CATCCOS_DIR}" submodule update --init 3rdparty/catlass
 
 if [[ ! -e "${SHMEM_DIR}/.git" ]]; then
     if [[ -e "${SHMEM_DIR}" ]]; then

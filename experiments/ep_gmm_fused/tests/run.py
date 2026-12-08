@@ -231,7 +231,7 @@ def main(argv=None):
     return run_cases(args, parser, cases, baseline=args.baseline)
 
 
-def run_cases(args, parser, cases, *, baseline=None):
+def run_cases(args, parser, cases, *, baseline=None, worker_args=None):
     from .framework.catalog import category, counts
 
     run_id = args.run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
@@ -282,7 +282,9 @@ def run_cases(args, parser, cases, *, baseline=None):
             "--max_restarts=0",
             "-m",
         ]
-        if case.operator == QMMA:
+        if worker_args is not None:
+            command += worker_args(args, case_file, directory)
+        elif case.operator == QMMA:
             command += qmma_run.worker_args(args, case_file, directory)
         else:
             command += [

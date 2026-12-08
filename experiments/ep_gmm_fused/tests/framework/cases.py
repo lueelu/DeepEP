@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import random
 
+from .alltoall_matmul_cases import ALLTOALL_MATMUL, AllToAllMatmulCase
 from .qmma_cases import QMMA, QmmaCase
 
 ROUTES = ("balanced", "random", "hot_expert", "hot_rank", "local", "remote", "ring", "empty_experts")
@@ -66,7 +67,7 @@ class CaseSpec:
 
 
 def case_from_record(item):
-    kind = QmmaCase if item.get("operator") == QMMA else CaseSpec
+    kind = {QMMA: QmmaCase, ALLTOALL_MATMUL: AllToAllMatmulCase}.get(item.get("operator"), CaseSpec)
     return kind(**{k: v for k, v in item.items() if k != "case_id"})
 
 

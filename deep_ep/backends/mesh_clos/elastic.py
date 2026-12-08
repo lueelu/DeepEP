@@ -419,19 +419,18 @@ class ElasticBuffer:
         if not isinstance(hidden, torch.Tensor) or hidden.ndim != 2:
             return None
         b, h = hidden.shape
-        if not isinstance(topk_idx, torch.Tensor) or topk_idx.ndim != 2:
-            return None
-        k = topk_idx.shape[1]
-        capacity_limit = 512 if runtime.world_size == 16 and runtime.ll_backend == "rdma" and k == 8 else 256
         if (
             type(capacity) is not int
-            or not b <= capacity <= capacity_limit
+            or not b <= capacity <= (512 if runtime.ll_backend == "rdma" and runtime.world_size == 16 else 256)
             or runtime.world_size not in (16, 32, 64, 128, 256)
             or topk_weights is None
         ):
             return None
         if hidden.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
             return None
+        if not isinstance(topk_idx, torch.Tensor) or topk_idx.ndim != 2:
+            return None
+        k = topk_idx.shape[1]
         if type(num_experts) is not int or num_experts < runtime.world_size or num_experts % runtime.world_size:
             return None
         if (self.hidden and h != self.hidden) or (self.num_topk and k != self.num_topk):
@@ -475,6 +474,7 @@ class ElasticBuffer:
         b, h = hidden.shape
         k = topk_idx.shape[1]
         dtype = str(hidden.dtype).removeprefix("torch.")
+        ep16_roce = runtime.ll_backend == "rdma" and runtime.world_size == 16
         with runtime.notify_lock:
             if runtime.notify_failed:
                 raise RuntimeError("A previous communication launch failed; restart the distributed job")
@@ -521,6 +521,14 @@ class ElasticBuffer:
                         "source_weights": torch.empty((capacity, k), dtype=torch.float32, device=hidden.device),
                         "comm_args": runtime.low_latency_comm_args,
                     }
+                    if ep16_roce:
+                        tensors["ubx_row_meta"] = torch.empty((c, 8), dtype=torch.int32, device=hidden.device)
+
+
+                        tensors["ubx_group4_source_plan"] = torch.empty((b,), dtype=torch.int32, device=hidden.device)
+                        tensors["ubx_group4_owner_weights"] = torch.empty((c, 8), dtype=torch.float32, device=hidden.device)
+                        # handle 独占快照：调用方复用 topk_weights 后 Combine 仍读取本轮数据。
+                        tensors["ubx_direct_weights"] = topk_weights.clone()
                     retained += tuple(value for value in tensors.values() if value is not None)
                     runtime.notify_inflight = retained
                     for value in retained:
@@ -550,12 +558,21 @@ class ElasticBuffer:
                     )
                     result.token_type = tensors["token_type"]
                     result.destination_index = tensors["destination_index"]
-                    if runtime.ll_backend == "rdma":
+                    if runtime.ll_backend == "rdma" and not ep16_roce:
                         result._put_route_tag = getattr(native, "low_latency_put_route_tag", None)
                     result.relay_read_index = tensors["relay_read_index"]
                     result.source_mask = tensors["source_mask"]
                     result.source_weights = tensors["source_weights"]
                     result.send_counts = tensors["send_counts"]
+                    if ep16_roce:
+                        result.ubx_dispatch_protocol = "group4_v1"
+                        result.ubx_combine_meta_version = 1
+                        result.ubx_group4_sameplane = 0
+                        result.ubx_capacity_rows = c
+                        for name in ("ubx_row_meta",
+                                     "ubx_group4_source_plan", "ubx_group4_owner_weights", "ubx_direct_weights"):
+                            setattr(result, name, tensors[name])
+
                     # Expert counts remain kernel scratch; handle count tensors stay None.
                     result.metadata_only = False
                     result._buffer_token = self._handle_token
@@ -705,10 +722,13 @@ class ElasticBuffer:
     ]:
         """Return (expanded_x, None, expanded_weights, handle, event).
 
-        Supports H <= 7168: BF16 (H divisible by 16) or FP8 E4M3FN (H divisible by 128,
-        with FP32 [T,H/128] scales),
-        Fresh calls prefer LL up to capacity 256, or 512 for EP16 RDMA with
-        TopK 8. Unsupported LL options use HT only before payload launch. HT supports
+        EP16 RoCE uses Group4 Dispatch only: FP8 E4M3FN, E384/K8 and
+        B1..512 on 56 AIV. Hidden sizes are bounded by actual UB/SHMEM capacity.
+        Unsupported EP16 RoCE configurations raise instead of changing protocol.
+        Other backends retain H <= 7168: BF16 (H divisible by 16) or FP8
+        (H divisible by 128, with FP32 [T,H/128] scales).
+        Fresh calls with resolved num_max_tokens_per_rank <= 256 prefer LL;
+        unsupported LL options use HT only before payload launch. HT supports
         fresh/cached expanded routing with expert_alignment=1, num_qps=0/2,
         and num_compute_units=0/32 for BF16 or 0/64 for FP8. These hints do
         not change the peer-table rear-core schedule.
@@ -778,6 +798,8 @@ class ElasticBuffer:
                     return self._dispatch_low_latency(
                         x, topk_idx, topk_weights, num_experts, capacity, do_handle_copy, do_cpu_sync, plan
                     )
+        if runtime.ll_backend == "rdma" and runtime.world_size == 16:
+            raise NotImplementedError("EP16 RoCE Dispatch requires a supported Group4 configuration")
         with runtime.notify_lock:
             error, signature = None, []
             try:

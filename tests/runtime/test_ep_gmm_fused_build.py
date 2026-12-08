@@ -102,7 +102,7 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
         "build_type": "RelWithDebInfo",
         "python_executable": "/private/python",
         "build_environment": {"CXXFLAGS": "-I/private/include"},
-        "ep_gmm_fused": {"enabled": ep_gmm_fused, "lineinfo": False},
+        "ep_gmm_fused": {"enabled": ep_gmm_fused, "lineinfo": False, "alltoall_group_size": 8},
     }
     if ep_gmm_fused:
         configuration["ep_gmm_fused_paths"] = {"SHMEM_SOURCE_PATH": "/private/shmem"}
@@ -160,6 +160,9 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     assert f"-DDEEPEP_DEVICE_JOBS={expected_jobs}" in calls[0]
     assert f"-Dpybind11_DIR={pybind11_cmake_dir}" in calls[0]
     assert f"-DDEEPEP_BUILD_EP_GMM_FUSED={'ON' if ep_gmm_fused else 'OFF'}" in calls[0]
+    if ep_gmm_fused:
+        assert "-DEP_GMM_FUSED_ALLTOALL_GROUP_SIZE=8" in calls[0]
+
     assert ("-DCATCCOS_HIERARCHICAL_GROUP_SIZE=8" in calls[0]) is ep_gmm_fused
     assert ("-DENABLE_TIMER=ON" in calls[0]) is ep_gmm_fused
     assert calls[1][-2:] == ["--parallel", expected_jobs]
@@ -426,6 +429,32 @@ def test_lineinfo_only_affects_component_builds(build, sdk_environment, ep_gmm_f
         assert configuration["build_type"] == expected
         assert configuration["ep_gmm_fused"]["lineinfo"] is (ep_gmm_fused and lineinfo == "ON")
 
+
+def test_alltoall_group_size_isolates_compiled_kernel_cache(build, sdk_environment):
+    env = {**sdk_environment, "DEEPEP_BUILD_EP_GMM_FUSED": "ON"}
+    default = build.build_configuration(env)
+    group8 = build.build_configuration({**env, "EP_GMM_FUSED_ALLTOALL_GROUP_SIZE": "8"})
+    assert default["ep_gmm_fused"]["alltoall_group_size"] == 16
+    assert group8["ep_gmm_fused"]["alltoall_group_size"] == 8
+    assert build.build_cache_key(default) != build.build_cache_key(group8)
+    for value in ("0", "3", "32", "8;16"):
+        with pytest.raises(RuntimeError, match="GROUP_SIZE"):
+            build.build_configuration({**env, "EP_GMM_FUSED_ALLTOALL_GROUP_SIZE": value})
+
+
+def test_shared_catccos_source_is_preserved_for_sdist(build, sdk_environment, tmp_path):
+    catccos = tmp_path / "catccos"
+    env = {
+        **sdk_environment,
+        "DEEPEP_BUILD_EP_GMM_FUSED": "ON",
+        "CATCCOS_SOURCE_PATH": str(catccos),
+    }
+    validator = load(ROOT / "scripts/validate_package.py")
+    validator.resolve_component_paths(env, ROOT)
+    paths = build.build_configuration(env)["ep_gmm_fused_paths"]
+    assert paths["CATCCOS_SOURCE_PATH"] == str(catccos.resolve())
+    validator.resolve_component_paths(env, tmp_path / "unpacked-sdist")
+    assert env["CATCCOS_SOURCE_PATH"] == paths["CATCCOS_SOURCE_PATH"]
 
 @pytest.mark.parametrize(
     "overrides,expected",

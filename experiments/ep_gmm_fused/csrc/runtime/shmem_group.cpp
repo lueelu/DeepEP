@@ -16,8 +16,8 @@
 namespace deepep::ep_gmm_fused {
 namespace {
 
-constexpr uint32_t kRanksPerNode = CATCCOS_HIERARCHICAL_GROUP_SIZE;
-constexpr uint32_t kMaxWorldSize = std::min(32U, 2U * kRanksPerNode);
+constexpr uint32_t kDefaultGroupSize = CATCCOS_HIERARCHICAL_GROUP_SIZE;
+constexpr uint32_t kMaxWorldSize = 32;
 constexpr uint64_t kHeapAlignment = 2ULL * 1024 * 1024;
 constexpr uint64_t kHeapReserve = 16ULL * 1024 * 1024;
 constexpr uint32_t kTimeout = 60;
@@ -41,10 +41,12 @@ void Bootstrap(const ShmemGroupConfig& config, const std::string& endpoint, cons
     auto mode = ACLSHMEMX_INIT_WITH_DEFAULT;
     const auto heapBytes = static_cast<int64_t>(config.heapBytes);
     if (uid.empty()) {
-        TORCH_CHECK(!endpoint.empty() && endpoint.size() < sizeof(attributes.ip_port) &&
+        // The pinned SDK's DEFAULT bootstrap parses a tcp:// URI.
+        const auto address = endpoint.rfind("tcp://", 0) == 0 ? endpoint : "tcp://" + endpoint;
+        TORCH_CHECK(!endpoint.empty() && address.size() < sizeof(attributes.ip_port) &&
                         endpoint.find('\0') == std::string::npos,
                     "invalid SHMEM bootstrap endpoint");
-        TORCH_CHECK(set_attr(config.rank, config.worldSize, heapBytes, endpoint.c_str(), &attributes, &uniqueId) ==
+        TORCH_CHECK(set_attr(config.rank, config.worldSize, heapBytes, address.c_str(), &attributes, &uniqueId) ==
                         ACLSHMEM_SUCCESS,
                     "failed to configure the SHMEM bootstrap endpoint");
     } else {
@@ -62,16 +64,16 @@ void Bootstrap(const ShmemGroupConfig& config, const std::string& endpoint, cons
 
     TORCH_CHECK(aclshmemx_init_status() == ACLSHMEM_STATUS_NOT_INITIALIZED,
                 "another SHMEM runtime exists in this process");
-    const bool crossNode = config.worldSize > config.ranksPerNode;
+    const bool crossGroup = config.worldSize > config.ranksPerNode;
     TORCH_CHECK(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, config.lanes) == ACLSHMEM_SUCCESS,
                 "failed to configure SHMEM UDMA QPs");
-    if (crossNode) {
+    if (crossGroup) {
         TORCH_CHECK(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, config.lanes) == ACLSHMEM_SUCCESS,
                     "failed to configure SHMEM RoCE QPs");
     }
     attributes.option_attr.data_op_engine_type =
-        crossNode ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_UDMA | ACLSHMEM_DATA_OP_ROCE)
-                  : ACLSHMEM_DATA_OP_UDMA;
+        crossGroup ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_UDMA | ACLSHMEM_DATA_OP_ROCE)
+                   : ACLSHMEM_DATA_OP_UDMA;
     attributes.option_attr.shm_init_timeout = kTimeout;
     attributes.option_attr.shm_create_timeout = kTimeout;
     attributes.option_attr.control_operation_timeout = kTimeout;
@@ -102,11 +104,11 @@ c10::Device AnchorDevice(const at::Tensor& anchor)
 }
 
 void InitializeShmemGroup(const at::Tensor& anchor, int64_t rank, int64_t worldSize, int64_t lanes, int64_t heapBytes,
-                          const std::string& endpoint, const std::vector<int64_t>& uid)
+                          const std::string& endpoint, const std::vector<int64_t>& uid, int64_t groupSize)
 {
     const auto device = AnchorDevice(anchor);
     const c10::OptionalDeviceGuard guard(device);
-    ShmemGroup::Instance().Initialize(device.index(), rank, worldSize, lanes, heapBytes, endpoint, uid);
+    ShmemGroup::Instance().Initialize(device.index(), rank, worldSize, lanes, heapBytes, endpoint, uid, groupSize);
 }
 
 void DestroyShmemGroup(const at::Tensor& anchor)
@@ -126,17 +128,19 @@ ShmemGroup& ShmemGroup::Instance()
 
 uint32_t ShmemGroup::MaxWorldSize()
 {
-    return kMaxWorldSize;
+    return std::min(kMaxWorldSize, 2U * kDefaultGroupSize);
 }
 
 void ShmemGroup::Initialize(int32_t device, int64_t rank, int64_t worldSize, int64_t lanes, int64_t heapBytes,
-                            const std::string& endpoint, const std::vector<int64_t>& uid)
+                            const std::string& endpoint, const std::vector<int64_t>& uid, int64_t groupSize)
 {
     auto lock = Lock();
     TORCH_CHECK(!poisoned_, kGroupFailed);
     TORCH_CHECK(!initialized_, "SHMEM group is already initialized");
     TORCH_CHECK(worldSize >= 2 && worldSize <= kMaxWorldSize && rank >= 0 && rank < worldSize,
                 "invalid SHMEM topology");
+    if (groupSize == 0) groupSize = kDefaultGroupSize;
+    TORCH_CHECK(groupSize >= 1 && groupSize <= 32 && worldSize <= 2 * groupSize, "invalid SHMEM rank group size");
     TORCH_CHECK(lanes >= 1 && lanes <= 4, "SHMEM lanes must be in [1, 4]");
     TORCH_CHECK(heapBytes > 0, "SHMEM heap_size must be positive");
     const char* soc = aclrtGetSocName();
@@ -146,7 +150,7 @@ void ShmemGroup::Initialize(int32_t device, int64_t rank, int64_t worldSize, int
     ShmemGroupConfig config{device,
                             static_cast<uint32_t>(rank),
                             static_cast<uint32_t>(worldSize),
-                            kRanksPerNode,
+                            static_cast<uint32_t>(groupSize),
                             static_cast<uint32_t>(lanes),
                             SelectHeapBytes(heapBytes),
                             0};
@@ -202,9 +206,10 @@ TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 {
     m.def(
         "_initialize_shmem_group(Tensor device_anchor, int rank, int world_size, int lanes, int heap_size, "
-        "str endpoint, int[] uid) -> ()",
+        "str endpoint, int[] uid, int group_size=0) -> ()",
         &InitializeShmemGroup);
     m.def("_destroy_shmem_group(Tensor device_anchor) -> ()", &DestroyShmemGroup);
+    m.def("_shmem_group_size() -> int", []() -> int64_t { return kDefaultGroupSize; });
 }
 
 }  // namespace deepep::ep_gmm_fused
