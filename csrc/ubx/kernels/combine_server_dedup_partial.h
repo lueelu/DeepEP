@@ -49,6 +49,9 @@ public:
         packetBytes_ = blocks_ * 512U;
         inputBytes_ = layout.inputBytes;
         stageBase_ = window + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET + uint64_t(bs) * k * packetBytes_;
+#ifdef DEEPEP_EP16_COMPACT_MEMBERS
+        stageBase_ += PayloadProbe::bankOffset;
+#endif
         inputLanes_ = layout.inputLanes;
         outputLanes_ = layout.outputLanes;
         if (inputLanes_ == 0U || outputLanes_ == 0U) {

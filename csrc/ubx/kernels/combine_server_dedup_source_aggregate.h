@@ -129,6 +129,9 @@ private:
         sum_ = scratch[2U * computeBytes].ReinterpretCast<float>();
         inputs_ = scratch.ReinterpretCast<uint16_t>();
         outputs_ = scratch[outputOffset].ReinterpretCast<uint16_t>();
+#ifdef DEEPEP_EP16_COMPACT_RETURNS
+        result += PayloadProbe::bankOffset;
+#endif
         result_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(result));
         resultFlags_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(result));
 

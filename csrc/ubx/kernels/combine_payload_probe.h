@@ -2,6 +2,8 @@
 #pragma once
 
 #include <ubx/kernels/ll_transport.h>
+#include <ubx/kernels/ep_memory_server_dedup_buffer_layout.h>
+#include <deep_ep/common/compiled.hpp>
 #include <c_api/defs/defs.h>
 #include <c_api/reg_compute/compute/reg_arith.h>
 #include <c_api/reg_compute/compute/reg_broadcast.h>
@@ -26,6 +28,13 @@ constexpr uint32_t stride = blocksPerSlot * fragmentBytes;
 static_assert(samples <= blocksPerSlot);
 constexpr uint32_t escapeReady = 1U << fragments;
 constexpr uint32_t footer = payloadBytes + witness;
+// Group4 DispatchBank::Fits bounds Dispatch and the legacy Combine reservation
+// to the lower half of each bank. A growing shape must never interpret retired
+// Dispatch payload as ready. This upper slice belongs to the same SHMEM allocation.
+constexpr uint64_t bankOffset = deep_ep::kEpServerDedupWindowBytes / 2U;
+static_assert(bankOffset + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET + 17ULL * 512 * 8 * stride
+              <= deep_ep::kEpServerDedupWindowUsableBytes);
+
 
 // A zeroed SHMEM stripe is empty. Encode only a zero witness as 1. A row
 // containing either 0 or 1 also publishes a 32-byte record with the bitmap of
@@ -96,6 +105,7 @@ __aicore__ inline void Put(const __gm__ UbxDispatch::CommArgs* args, uint32_t pe
                            AscendC::LocalTensor<uint8_t> packet)
 {
     using namespace AscendC;
+    offset += bankOffset;
     UbxTransport::Check(args, peer, offset, stride);
     if (!args->peerMems[peer]) {
         Trap();
