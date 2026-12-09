@@ -217,12 +217,15 @@ public:
         }
     }
     __aicore__ void Admit(uint32_t p) {
-        // WRITE is one WQEBB in the pinned SDK. Reserve one additional WQEBB
-        // before every batch, so pressure can always post an SO+CQE checkpoint.
+        // A batch fits in the same 32 WQEBBs even when dispatch gathers rows.
+        // Keep one additional block available for the SO+CQE checkpoint.
         static_assert(get_wqe_bb_cnt<aclshmemi_udma_opcode_t::UDMA_OP_WRITE>() == 1U);
         EnsureCredit(p, kBatchWqes + 1U);
     }
     __aicore__ void SubmitBatch(uint32_t count, uint32_t spans, bool metadata) {
+        SubmitWqeBlocks(count, count, spans, metadata);
+    }
+    __aicore__ void SubmitWqeBlocks(uint32_t count, uint32_t blocks, uint32_t spans, bool metadata) {
         if constexpr (Trace::enabled) {
             trace_->Accumulate(Trace::Wqes, count);
             trace_->Accumulate(Trace::Spans, spans);
@@ -233,34 +236,34 @@ public:
                 trace_->Count(Trace::MetadataFlushes);
             }
             auto* state = reinterpret_cast<__gm__ aclshmemi_udma_queue_state_t*>(peers_[last_].state);
-            if (!aclshmemi_udma_sq_has_credit(state, count)) trace_->Count(Trace::SubmitNoCredit);
+            if (!aclshmemi_udma_sq_has_credit(state, blocks)) trace_->Count(Trace::SubmitNoCredit);
         }
         const uint64_t start = TraceNow();
         auto* ctx = peers_[last_].context;
         auto* state = reinterpret_cast<__gm__ aclshmemi_udma_queue_state_t*>(peers_[last_].state);
         // Admission preceded VF; no other AIV writes this physical SQ. Do not
         // use aggregate flush: it unconditionally counts a CQE for each batch.
-        if (!count || count > kBatchWqes || !aclshmemi_udma_sq_has_credit(state, count + 1U)) {
+        if (!count || count > blocks || blocks > kBatchWqes || !aclshmemi_udma_sq_has_credit(state, blocks + 1U)) {
             trap(); return;
         }
         const uint32_t head = state->sq_head;
         const uint32_t index = head % ctx->depth;
-        const uint32_t first = count < ctx->depth - index ? count : ctx->depth - index;
+        const uint32_t first = blocks < ctx->depth - index ? blocks : ctx->depth - index;
         AscendC::LocalTensor<uint8_t> view;
         view.address_.logicPos = static_cast<uint8_t>(AscendC::TPosition::VECOUT);
         view.address_.bufferAddr = reinterpret_cast<uint64_t>(scratch_);
         aclshmemi_udma_copy_wqe_from_ub(
             reinterpret_cast<__gm__ uint8_t*>(ctx->buf_addr + uint64_t(index) * kWqeBytes),
             view, first * kWqeBytes, EVENT_ID5);
-        if (first != count) {
+        if (first != blocks) {
             view.address_.bufferAddr = reinterpret_cast<uint64_t>(scratch_ + first * kWqeBytes);
             aclshmemi_udma_copy_wqe_from_ub(
-                reinterpret_cast<__gm__ uint8_t*>(ctx->buf_addr), view, (count - first) * kWqeBytes, EVENT_ID5);
+                reinterpret_cast<__gm__ uint8_t*>(ctx->buf_addr), view, (blocks - first) * kWqeBytes, EVENT_ID5);
             TraceCount(Trace::SqWraps);
         }
         // Both ring spans are visible before the doorbell. The SDK copy's
         // MTE3_S releases UB, but NOT the payload or metadata GM sources.
-        aclshmemi_udma_post_send_update_info(head + count, ctx, state);
+        aclshmemi_udma_post_send_update_info(head + blocks, ctx, state);
         TraceAdd(Trace::WqeSubmitCycles, start);
     }
 

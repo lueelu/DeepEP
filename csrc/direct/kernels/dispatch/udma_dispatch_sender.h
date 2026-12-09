@@ -12,9 +12,23 @@ inline constexpr uint32_t kDispatchSenderBytes = kDispatchEpochOffset + 32 + kDi
 static_assert(kDispatchSenderBytes % 32 == 0);
 
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
-// span[3]: low 32 bits are the first WQE, bit 32 selects UB indices,
-// bit 33 marks indices retained in the sender-owned short-tail buffer.
+// span[3]: low 32 bits are the first logical field, bit 32 selects UB indices,
+// bit 33 marks saved indices, and bits 40..47 hold the first gathered WQEBB.
 // GM spans remain available for token scheduling.
+inline constexpr uint32_t kDispatchSpanBlockShift = 40U;
+
+// A WRITE occupies ceil((48 + 16 * entries) / 64) WQEBBs. Each group
+// consumes at most one block per input row, including a one-row tail.
+__aicore__ inline void CountDispatchSgeSpan(uint32_t rows, uint32_t max_sges,
+    uint32_t& wqes, uint32_t& blocks)
+{
+    const uint32_t groups = rows >> (max_sges == 4U ? 2U : 3U);
+    const uint32_t tail = rows & (max_sges - 1U);
+    wqes += groups + (tail != 0U);
+    blocks += groups * ((max_sges + 6U) / 4U) + (tail ? (tail + 6U) / 4U : 0U);
+}
+
+template <uint32_t MaxSges>
 __simt_vf__ __launch_bounds__(32) inline void BuildDispatchWqes(
     __ubuf__ uint64_t* wqes, __ubuf__ uint64_t* spans, __ubuf__ uint64_t* headers, __ubuf__ uint64_t* remote_bases,
     uint64_t x, uint64_t scales, uint32_t x_bytes, uint32_t scale_bytes,
@@ -23,7 +37,8 @@ __simt_vf__ __launch_bounds__(32) inline void BuildDispatchWqes(
     const uint32_t i = threadIdx.x;
     if (i >= count)
         return;
-    if (!span_count || (fields != 1U && fields != 2U)) {
+    static_assert(MaxSges == 1U || MaxSges == 4U || MaxSges == 8U);
+    if (!span_count || (fields != 1U && fields != 2U) || (MaxSges > 1U && fields != 1U)) {
         __asc_simt_vf::__trap();
         return;
     }
@@ -62,16 +77,30 @@ __simt_vf__ __launch_bounds__(32) inline void BuildDispatchWqes(
         __asc_simt_vf::__trap();
         return;
     }
-    auto* header = headers + peer * 2U * 8U;
-    auto* wqe = wqes + i * 8U;
-    wqe[0] = header[0];
-    wqe[1] = header[1];
-    wqe[2] = header[2];
-    wqe[3] = header[3];
-    wqe[4] = header[4];
-    wqe[5] = output[scale ? 1 : 0] + uint64_t(row) * bytes;
-    wqe[6] = bytes;
-    wqe[7] = (scale ? scales : x) + uint64_t(token) * bytes;
+    uint32_t block = i, member = 0, entries = 1;
+    if constexpr (MaxSges > 1U) {
+        // One lane writes each SGE. Only its group leader writes the SQE,
+        // using the absolute remote address of that group's first row.
+        const uint32_t offset = i - begin;
+        member = offset % MaxSges;
+        const uint32_t left = length - (offset - member);
+        entries = left < MaxSges ? left : MaxSges;
+        block = uint32_t(span[3] >> kDispatchSpanBlockShift) + (offset / MaxSges) * ((MaxSges + 6U) / 4U);
+    }
+    auto* wqe = wqes + block * 8U;
+    if (!member) {
+        auto* header = headers + peer * 2U * 8U;
+        wqe[0] = header[0];
+        // DW2[31:24] carries sge_num. Preserve TPN and the adjacent DW3.
+        wqe[1] = MaxSges == 1U ? header[1] :
+            ((header[1] & ~(uint64_t{0xff} << 24U)) | (uint64_t(entries) << 24U));
+        wqe[2] = header[2];
+        wqe[3] = header[3];
+        wqe[4] = header[4];
+        wqe[5] = output[scale ? 1 : 0] + row * bytes;
+    }
+    wqe[6U + member * 2U] = bytes;
+    wqe[7U + member * 2U] = (scale ? scales : x) + uint64_t(token) * bytes;
 }
 
 template <uint32_t Capacity = kMaxPeers, uint32_t Qps = 1, class Trace = DisabledDispatchDeviceTrace>
@@ -161,7 +190,7 @@ public:
 
     // Preserve only unbuilt UB spans before any list-window overwrite. No SQ
     // flush is introduced: visits and partial batches can cross windows/channels.
-    // A span has at most one saved token per WQE, hence 32 int32 entries suffice.
+    // Batches admit at most 32 logical fields, hence 32 saved indices suffice.
     __aicore__ void PreserveIndices()
     {
         auto* spans = reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kRequestsOffset);
@@ -169,7 +198,7 @@ public:
         const uint32_t fields = td_.has_x_scales && td_.num_scales != 0 && td_.scale_element_bytes != 0 && !td_.packed_peer_scales ? 2U : 1U;
         for (uint32_t s = 0; s < spans_; ++s) {
             auto* span = spans + s * 4U;
-            if ((span[3] >> 32U) != 1U) continue;
+            if (((span[3] >> 32U) & 3U) != 1U) continue;
             const uint32_t field = static_cast<uint32_t>(span[2] >> 32U);
             const uint32_t count = static_cast<uint32_t>(span[1] >> 32U);
             const uint32_t tokens = (field + count + fields - 1U) / fields;
@@ -201,6 +230,10 @@ public:
         span[1] = uint64_t(row) | (uint64_t(n) << 32U);
         span[2] = uint64_t(p) | (uint64_t(field) << 32U);
         span[3] = uint64_t(rows_pending_) | (uint64_t(ub_indices) << 32U);
+        if (td_.dispatch_payload_sges > 1U) {
+            span[3] |= uint64_t(sge_blocks_) << kDispatchSpanBlockShift;
+            CountDispatchSgeSpan(n, td_.dispatch_payload_sges, sge_wqes_, sge_blocks_);
+        }
         ++spans_;
         rows_pending_ += n;
         last_ = p;
@@ -217,24 +250,26 @@ public:
         const uint64_t built = Base::TraceNow();
         AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID5);
         AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID5);
-        asc_vf_call<BuildDispatchWqes>(
-            dim3(32), reinterpret_cast<__ubuf__ uint64_t*>(scratch_),
-            reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kRequestsOffset),
-            reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kHeadersOffset),
-            reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kDispatchBasesOffset), x_, scales_,
-            td_.hidden * td_.x_element_bytes, td_.num_scales * td_.scale_element_bytes,
-            td_.num_tokens, td_.has_x_scales && td_.num_scales != 0 && td_.scale_element_bytes != 0 && !td_.packed_peer_scales ? 2U : 1U, spans_,
-            rows_pending_);
+        uint32_t wqes = rows_pending_, blocks = rows_pending_;
+        if (td_.dispatch_payload_sges > 1U) {
+            wqes = sge_wqes_;
+            blocks = sge_blocks_;
+            if (td_.dispatch_payload_sges == 4U) BuildBatch<4U>(1U);
+            else BuildBatch<8U>(1U);
+        } else {
+            BuildBatch<1U>(td_.has_x_scales && td_.num_scales && td_.scale_element_bytes && !td_.packed_peer_scales ? 2U : 1U);
+        }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID5);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID5);
         Base::FinishWqeBuild(built);
-        Base::SubmitBatch(rows_pending_, spans_, false);
+        Base::SubmitWqeBlocks(wqes, blocks, spans_, false);
         rows_pending_ = 0;
         spans_ = 0;
         saved_indices_ = 0;
+        sge_wqes_ = sge_blocks_ = 0;
     }
 
-    // One visit is at most udma_wqes_per_visit WQEs for one peer.
+    // One visit is at most udma_wqes_per_visit logical fields for one peer.
     // Baseline Qps=1 keeps its original batching, with no extra flush.
     __aicore__ void BeginVisit(uint32_t p)
     {
@@ -298,9 +333,22 @@ public:
     }
 
 private:
+    template <uint32_t MaxSges>
+    __aicore__ void BuildBatch(uint32_t fields)
+    {
+        asc_vf_call<BuildDispatchWqes<MaxSges>>(
+            dim3(32), reinterpret_cast<__ubuf__ uint64_t*>(scratch_),
+            reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kRequestsOffset),
+            reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kHeadersOffset),
+            reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kDispatchBasesOffset), x_, scales_,
+            td_.hidden * td_.x_element_bytes, td_.num_scales * td_.scale_element_bytes,
+            td_.num_tokens, fields, spans_, rows_pending_);
+    }
+
     const DispatchTilingData& td_;
     uint64_t x_, scales_;
     uint32_t rows_pending_ = 0, spans_ = 0, saved_indices_ = 0;
+    uint32_t sge_wqes_ = 0, sge_blocks_ = 0;
     uint32_t next_qp_[Qps == 2 ? Capacity : 1]{};
 };
 using DispatchSender = DispatchSenderT<>;
