@@ -332,7 +332,7 @@ class SymmBuffer:
         error = None
         try:
             self.allocate_inputs()
-            if not bf16 and hasattr(ext, "max_workspace_bytes"):
+            if not bf16 and not urma_capable and hasattr(ext, "max_workspace_bytes"):
                 ws_bytes = int(
                     ext.max_workspace_bytes(
                         hidden,
@@ -346,7 +346,7 @@ class SymmBuffer:
                         ranks_per_node,
                         route_weight_before_quant,
                         variable_token_counts,
-                        urma_capable,
+                        False,
                         0,
                     )
                 )
@@ -399,6 +399,7 @@ class SymmBuffer:
         call_backend=None,
         shared_mode=None,
         force_s0_mte=False,
+        shared_intermediate=0,
     ):
         integer("BS", bs, 1, self.num_max_tokens_per_rank)
         if self.mma_type == "bf16xbf16":
@@ -432,6 +433,37 @@ class SymmBuffer:
         if plan is None:
             plan = self._plans_by_key.get(plan_key)
         if plan is None:
+            ext = _extension()
+            if (
+                self._urma_capable
+                and call_backend == "mte"
+                and hasattr(ext, "max_workspace_bytes")
+                and self._plan_bs not in self._retained_replay_bs
+            ):
+                needed_shared_ws = int(
+                    ext.max_workspace_bytes(
+                        self.hidden,
+                        self.intermediate_hidden,
+                        self.num_topk,
+                        self.num_experts // self.group.size(),
+                        self.group.size(),
+                        self.num_max_tokens_per_rank,
+                        self.mma_type == "fp8xfp4",
+                        self.num_shared_experts,
+                        self.ranks_per_node,
+                        self.route_weight_before_quant,
+                        self.variable_token_counts,
+                        True,
+                        shared_intermediate,
+                        True,
+                    )
+                )
+                if needed_shared_ws > 0 and (
+                    self._shared_workspace is None or self._shared_workspace.numel() < needed_shared_ws
+                ):
+                    import torch
+
+                    self._shared_workspace = torch.empty((needed_shared_ws,), dtype=torch.uint8, device=self._device)
             workspace_hint = None
             if self._shared_workspace is not None and self._plan_bs not in self._retained_replay_bs:
                 workspace_hint = self._shared_workspace
@@ -439,7 +471,6 @@ class SymmBuffer:
                 workspace_hint = previous.workspace_tensor
             runtime = self._runtime
             base_address = require_native("MegaMoE").megamoe_workspace_address(runtime.native)
-            ext = _extension()
             if call_backend == "urma":
                 symm_addr = base_address + self._mte_symm_bytes
                 symm_bytes = self._urma_symm_bytes
@@ -453,6 +484,8 @@ class SymmBuffer:
             extra_kwargs = {}
             if call_backend != "mte":
                 extra_kwargs["backend"] = call_backend
+                if shared_intermediate > 0:
+                    extra_kwargs["shared_intermediate"] = shared_intermediate
             if call_backend == "mte" and self._mte_context is not None:
                 extra_kwargs["context_hint"] = self._mte_context
             effective_shared = 0 if force_s0_mte else self.num_shared_experts
@@ -475,6 +508,15 @@ class SymmBuffer:
                 workspace_hint,
                 **extra_kwargs,
             )
+            plan_ws = getattr(plan, "workspace_tensor", None)
+            if (
+                self._urma_capable
+                and plan_ws is not None
+                and hasattr(plan_ws, "numel")
+                and self._plan_bs not in self._retained_replay_bs
+                and (self._shared_workspace is None or plan_ws.numel() > self._shared_workspace.numel())
+            ):
+                self._shared_workspace = plan_ws
             if call_backend == "mte" and self._mte_context is None and hasattr(plan, "context_tensor"):
                 self._mte_context = plan.context_tensor
             self._plans_by_key[plan_key] = plan
@@ -659,16 +701,29 @@ class SymmBuffer:
 
     def destroy(self):
         with self._lock:
-            self._runtime.close()
+            seen = set()
+            plans = []
+            if self._plan is not None:
+                plans.append(self._plan)
+            if hasattr(self, "_plans_by_key"):
+                plans.extend(self._plans_by_key.values())
+            if hasattr(self, "_graph_plans"):
+                plans.extend(self._graph_plans.values())
+            for p in plans:
+                if id(p) not in seen:
+                    seen.add(id(p))
+                    if hasattr(p, "release_urma_channels"):
+                        p.release_urma_channels()
             self._plan = self._plan_bs = self._plan_key = None
             if hasattr(self, "_plans_by_key"):
                 self._plans_by_key.clear()
             if hasattr(self, "_retained_replay_bs"):
                 self._retained_replay_bs.clear()
-            self._shared_workspace = None
-            self._mte_context = None
             if hasattr(self, "_graph_plans"):
                 self._graph_plans.clear()
+            self._runtime.close()
+            self._shared_workspace = None
+            self._mte_context = None
             self.x = self.x_sf = self.topk_idx = self.topk_weights = None
 
     def __del__(self):
@@ -1281,12 +1336,14 @@ def _run(
         with npu_api().stream(runtime.stream):
             urma_shared_mode = 1 if shared_is_bf16 else (2 if shared_is_nz else 0)
             force_s0_mte = (not urma) and shared_is_bf16
+            call_shared_i = int(shared[0].shape[1]) // 2 if urma and shared[0] is not None else 0
             b._prepare(
                 data.shape[0],
                 capturing=capturing,
                 call_backend=call_backend,
                 shared_mode=urma_shared_mode if urma else None,
                 force_s0_mte=force_s0_mte,
+                shared_intermediate=call_shared_i,
             )
             if urma:
                 if tiled and routed_owner is None:

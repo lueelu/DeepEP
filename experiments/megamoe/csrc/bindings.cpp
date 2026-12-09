@@ -32,7 +32,7 @@ PYBIND11_MODULE(_C, module)
                py::arg("topk"), py::arg("experts"), py::arg("world"), py::arg("max_tokens"), py::arg("is_a8w4"),
                py::arg("shared_experts"), py::arg("ranks_per_node"), py::arg("route_weight_before_quant") = false,
                py::arg("variable_token_counts") = false, py::arg("include_urma") = false,
-               py::arg("shared_intermediate") = 0);
+               py::arg("shared_intermediate") = 0, py::arg("include_mte") = true);
     module.def("allocate_timer", &deepep::megamoe::allocate_timer, py::arg("example"), py::arg("backend") = "mte");
     module.def("_inference_max_recv_tokens", &deepep::megamoe::InferenceMaxRecvTokens);
     py::class_<Plan>(module, "Plan")
@@ -52,6 +52,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("activation_clamp") = py::none(), py::arg("routed_table") = py::none(),
              py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false)
         .def("warmup_jit", &Plan::warmup_jit, py::arg("shared_mode") = 0)
+        .def("release_urma_channels", &Plan::release_urma_channels)
         .def("enable_compute_replay", &Plan::enable_compute_replay)
         .def("disable_compute_replay", &Plan::disable_compute_replay)
         .def_property_readonly("compute_replay_enabled", &Plan::compute_replay_enabled)

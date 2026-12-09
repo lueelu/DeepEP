@@ -19,9 +19,11 @@ bool urma_shape_supported(int64_t world, int64_t local_experts, int64_t max_toke
 int64_t urma_buffer_size(int64_t world, int64_t local_experts, int64_t max_tokens, int64_t topk, int64_t hidden,
                          bool route_weight_before_quant);
 
+bool is_pod_direct_urma_machine();
+
 int64_t urma_workspace_bytes(int64_t world, int64_t intermediate, int64_t topk, int64_t max_tokens, int64_t hidden,
                              int64_t shared_experts, int64_t shared_intermediate, int64_t local_experts,
-                             bool route_weight_before_quant, const PlatformInfo& platform);
+                             bool route_weight_before_quant, const PlatformInfo& platform, bool use_direct_urma);
 
 torch::Tensor allocate_urma_timer(const torch::Tensor& example);
 
@@ -31,7 +33,11 @@ public:
              int64_t world, int64_t max_tokens, int64_t shared_experts, int64_t shared_intermediate, uint64_t ffts,
              uint64_t symmetric_address, int64_t symmetric_bytes, bool route_weight_before_quant,
              bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint);
+    ~UrmaPlan();
+    UrmaPlan(const UrmaPlan&) = delete;
+    UrmaPlan& operator=(const UrmaPlan&) = delete;
 
+    void release_direct_channels() noexcept;
     void warmup_jit(uint32_t shared_mode);
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
@@ -62,6 +68,7 @@ private:
     uint64_t shared_bf16_x_addr_ = 0;
     uint64_t ffts_ = 0;
     uint64_t symmetric_address_ = 0;
+    uint64_t direct_urma_channels_ = 0;
     int64_t bs_ = 0;
     int64_t hidden_ = 0;
     int64_t intermediate_ = 0;
@@ -74,6 +81,7 @@ private:
     int64_t rank_ = 0;
     uint32_t topk_weights_type_ = 0;
     bool variable_token_counts_ = false;
+    bool direct_urma_acquired_ = false;
 };
 
 }  // namespace deepep::megamoe

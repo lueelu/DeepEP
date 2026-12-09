@@ -136,6 +136,12 @@ __aicore__ inline void ResetInvocationFlags(const Arguments& a, uint32_t worker)
     ResetFlagRegion<S>(a.inputScaleDone, groupBytes, worker);
     ResetFlagRegion<S>(a.activationDone, groupBytes, worker);
     ResetFlagRegion<S>(a.gmm2Done, groupBytes, worker);
+    if (a.gmm2SlotFree != 0U && a.gmm2RingCvs != 0U) {
+        ResetFlagRegion<S>(a.gmm2SlotFree, uint64_t(kWorld) * uint64_t(a.gmm2RingCvs) * kFlagBytes, worker);
+    }
+    if (a.directUrmaChannels != 0U && a.directUrmaEpoch != 0U) {
+        ResetFlagRegion<S>(a.directUrmaEpoch, uint64_t(kWorld) * 8ULL * kFlagBytes, worker);
+    }
     ResetFlagRegion<S>(a.gmmIssued, S::kCubeCores * kFlagBytes, worker);
     ResetFlagRegion<S>(a.localFlags, 9U * kFlagBytes, worker);
     if (a.sharedExperts) {

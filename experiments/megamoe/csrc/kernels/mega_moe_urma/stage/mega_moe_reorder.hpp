@@ -46,6 +46,19 @@ URMA_REORDER_INLINE constexpr ReorderSpan PlanReorderSpan(const RowSegment& segm
 namespace MegaMoeUrma {
 static_assert(kReorderUbBytes == ActivationUbContract::inputEnd);
 
+template <class S>
+__aicore__ inline uint64_t Gmm2RemoteRow(const Arguments& args, const RowSegment& segment)
+{
+    if (args.gmm2RingCvs == 0U) return segment.receiveRow;
+    const uint32_t peerOrd = segment.sourceRank - (segment.sourceRank > args.config.rank ? 1U : 0U);
+    const uint32_t peerRow =
+        static_cast<uint32_t>(segment.receiveRow - static_cast<uint64_t>(segment.sourceRank) * S::kSourceRowCapacity);
+    const uint32_t inCv = peerRow - segment.cv * args.config.cvRows;
+    return (static_cast<uint64_t>(peerOrd) * args.gmm2RingCvs + (segment.cv & (args.gmm2RingCvs - 1U))) *
+               args.config.cvRows +
+           inCv;
+}
+
 // The paired AIC already filled low128KiB via FIX. Consume it in place and
 // drain MTE3 before the caller releases the single RX ownership credit.
 template <class S>
@@ -65,7 +78,7 @@ __aicore__ inline void ReorderGmm2Tile(const Arguments& args, const Fragment& fr
     RowSegment segment{};
     while (cursor.Next(segment)) {
         const bool local = segment.sourceRank == args.config.rank;
-        const uint64_t row = local ? segment.returnRow : segment.receiveRow;
+        const uint64_t row = local ? segment.returnRow : Gmm2RemoteRow<S>(args, segment);
         const DataCopyExtParams copy{static_cast<uint16_t>(segment.rows), columns * 2U,
                                      (kReorderColumns - columns) * 2U / 32U, (h - columns) * 2U, 0U};
         if (local)
@@ -111,7 +124,7 @@ __aicore__ inline void ReorderGmm2TileAsync(const Arguments& args, const Fragmen
     RowSegment segment{};
     while (cursor.Next(segment)) {
         const bool local = segment.sourceRank == args.config.rank;
-        const uint64_t row = local ? segment.returnRow : segment.receiveRow;
+        const uint64_t row = local ? segment.returnRow : Gmm2RemoteRow<S>(args, segment);
         const DataCopyExtParams copy{static_cast<uint16_t>(segment.rows), columns * 2U,
                                      (kReorderColumns - columns) * 2U / 32U, (h - columns) * 2U, 0U};
         if (local)

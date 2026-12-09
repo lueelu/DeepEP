@@ -56,12 +56,23 @@ __aicore__ inline void SharedBody(MegaMoeUrma::Arguments& args)
     MegaMoeUrma::ProcessShared<Spec>(args);
 }
 
+template <class T>
+__aicore__ inline auto InitSkSystemArgs(T* s, int) -> decltype(s->SkInit(), void())
+{
+    s->SkInit();
+}
+
+template <class T>
+__aicore__ inline void InitSkSystemArgs(T*, long)
+{
+}
+
 template <bool kShared, uint32_t kSkSlot, uint32_t kCapacity, uint32_t kHidden, uint32_t kIntermediate, uint32_t kTopK,
           uint32_t kLocalExperts, uint32_t kEp, uint32_t kWeightsType, uint32_t kCubeCores = MegaMoeUrma::kAic,
           uint32_t kVectorCores = 2U * MegaMoeUrma::kAic, uint32_t kSharedBf16 = 0U>
 __aicore__ inline void MegaMoeUrmaSk(const MegaMoeUrma::Arguments* args, sk::SkSystemArgs* system_args)
 {
-    system_args->SkInit();
+    InitSkSystemArgs(system_args, 0);
     // The stages consume a mutable argument block while the SuperKernel
     // parameter view is read-only.
     MegaMoeUrma::Arguments block = *args;

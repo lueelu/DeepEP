@@ -158,7 +158,7 @@ deepep_apply_deepjit(megamoe_ext)
 target_link_libraries(megamoe_ext PRIVATE ${TORCH_LIBRARIES} "${TORCH_PYTHON_LIBRARY}"
     "${TORCH_NPU_LIBRARY}" megamoe_kernel shmem ascendcl ascend_runtime ${CMAKE_DL_LIBS})
 target_link_directories(megamoe_ext PRIVATE "${ASCEND_HOME_PATH}/lib64")
-target_link_libraries(megamoe_ext PRIVATE platform tiling_api)
+target_link_libraries(megamoe_ext PRIVATE platform tiling_api hcomm c_sec)
 target_link_options(megamoe_ext PRIVATE -Wl,-z,relro,-z,now,-z,noexecstack)
 add_dependencies(megamoe_ext megamoe_device)
 
