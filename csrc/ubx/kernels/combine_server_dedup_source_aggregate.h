@@ -72,18 +72,21 @@ public:
         while (remaining != 0U) {
             const uint32_t task = pending_.GetValue(scan);
             const uint32_t token = task & 0xffffU;
-            const bool ready = (LocalHierarchy && (task >> 16U) == 0U) || Probe(token, task >> 16U);
+            const uint32_t readyKey = task >> 16U;
+            const bool ready = (LocalHierarchy && readyKey == 0U) || Probe(token, readyKey);
             if (!ready) {
                 if (++scan == remaining) scan = 0U;
                 continue;
             }
-#ifndef DEEPEP_EP16_COMPACT_RETURNS
+#ifdef DEEPEP_EP16_COMPACT_RETURNS
+            const uint32_t mask = readyKey;
+#else
             // No further probes after this point: clear every original token's
             // complete K*N flags, including mask-inactive slots. This source is
             // independent of the final token's in-flight payload and yOut.
             if (remaining == 1U) ClearFlags();
-#endif
             const uint32_t mask = enableDedup_ ? masks_.GetValue(token - begin_) : 0U;
+#endif
             if (dtype_ == UbxDispatch::DISPATCH_DEDUP_DATA_TYPE_FP16)
                 Aggregate<half>(token, mask, completed);
             else
@@ -160,10 +163,13 @@ private:
                 Trap();
                 return;
             }
-            const uint32_t expected = (enableDedup_ ? uint32_t(GetBitCount<1>(uint64_t(mask))) : k_) * blocks_;
-            // BuildLayout admits B <= 65536; the existing flag DMA bound is
-            // <=4095. Cache both fields in the original uint32 task slot.
-            pending_.SetValue(p, (begin_ + p) | (expected << 16U));
+#ifdef DEEPEP_EP16_COMPACT_RETURNS
+            // The compact K8 reader needs the live slots on every retry.
+            const uint32_t readyKey = enableDedup_ ? mask : (1U << k_) - 1U;
+#else
+            const uint32_t readyKey = (enableDedup_ ? uint32_t(GetBitCount<1>(uint64_t(mask))) : k_) * blocks_;
+#endif
+            pending_.SetValue(p, (begin_ + p) | (readyKey << 16U));
         }
     }
     template <class T>
@@ -180,11 +186,11 @@ private:
         WaitFlag<E>(7U);
     }
 
-    __aicore__ inline bool Probe(uint32_t token, uint32_t expected)
+    __aicore__ inline bool Probe(uint32_t token, uint32_t readyKey)
     {
 #ifdef DEEPEP_EP16_COMPACT_RETURNS
         auto first = resultFlags_[(uint64_t(token) * k_ * PayloadProbe::stride + PayloadProbe::witness) / 4U];
-        return PayloadProbe::Ready(flags_, probeSum_, first, k_, masks_.GetValue(token - begin_));
+        return PayloadProbe::Ready(flags_, probeSum_, first, k_, readyKey);
 #else
         // The previous probe's V_S retired its flag-buffer reader. This UB is
         // independent of payload compute/output, so do not wait for that Vector
@@ -199,7 +205,7 @@ private:
 
         ReduceSum(probeSum_, flags_, work_, 1U, flags, 1U);
         Sync<HardEvent::V_S>();
-        const bool ready = probeSum_.GetValue(0U) == float(expected);
+        const bool ready = probeSum_.GetValue(0U) == float(readyKey);
 
         return ready;
 #endif

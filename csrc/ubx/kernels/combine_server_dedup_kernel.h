@@ -598,7 +598,12 @@ private:
         if constexpr (SplitLocal) {
             // Reserve only unused tail space. M5 must not recycle it as input
             // while the member clear still reads it. Tiled routes drain per tile.
+#ifdef DEEPEP_EP16_COMPACT_MEMBERS
+            // Each consumed row reads this same zero pattern, including its footer.
+            constexpr uint32_t bytes = PayloadProbe::samples * 32U;
+#else
             const uint32_t bytes = EpCombineM5FlagBytes(h_, topK_);
+#endif
             if (tokens_ == totalRows_ && bytes <= UbBytes - workspace_.totalBytes) {
                 workspace_.scratchBytes -= bytes;
                 partial.SetClearSource(arena_.Get<uint8_t>()[UbBytes - bytes].ReinterpretCast<float>());
