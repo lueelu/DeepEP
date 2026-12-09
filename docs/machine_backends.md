@@ -240,6 +240,11 @@ UDMA peer 路径的 fresh dispatch 默认使用32个 notify AIV 和32个逻辑 c
 通信与独立 layout 的核数仍由 `num_sms` 决定，permute 可通过 `permute_num_sms` 独立指定。融合 layout/notify 时整个融合
 kernel 使用 notify 核数；发送 P/W/Q、visit 和 QP 分配仍按通信核数选择。
 
+V2 BF16 的 `do_expand=0/1` 共用 P/W/Q、visit 和发送核分工。固定 EP、拓扑、通信核数
+和算子后，`hidden <= 2816` 沿用 H2816 的发送方案。唯一的例外是 EP8/G8 的
+32 核及以上 dispatch，`hidden <= 2048` 用 P1/W2/Q1，更宽的行用 P1/W1/Q1，两者均为
+visit16。展开路径在 dispatch 通信后 permute，在 combine 通信前 unpermute，按实际行宽传输。
+
 ```python
 recv_x, recv_topk, recv_weights, handle, event = buffer.dispatch(
     x, topk_idx=topk_idx, topk_weights=topk_weights, num_experts=256,

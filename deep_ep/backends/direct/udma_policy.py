@@ -91,7 +91,7 @@ class UdmaPolicy:
     workers_per_peer: int
     qps_per_worker: int
     wqes_per_visit: int
-    version: str = "clos-v4"
+    version: str = "clos-v5"
     ranks_per_group: int = 0
     topology_known: bool = False
     peer_order: int = 0
@@ -129,14 +129,14 @@ class UdmaPolicy:
     def reservation_spec(self):
         """Union all automatic ownership mappings for this Buffer's topology.
 
-        Core counts remain dynamic. Baseline plans cover V1, non-BF16 and
-        expanded paths; BF16 V2 plans cover every row-size policy interval.
+        Core counts remain dynamic. Baseline plans cover V1 and non-BF16.
+        V2 BF16 uses the same ownership before and after local permutation.
         Visit, copy/weight mode and payload coalescing do not change QP masks.
         """
         mappings = set()
-        # Representatives of the selector's <=4096 bucket, 2048..12288
-        # profile range and 8192..12288 weighted range, including fallbacks.
-        row_sizes = (1, 2048, 4096, 4097, 8192, 12288, 12289)
+        # Cover narrow EP8 dispatch, the H2816 plan, the weighted override,
+        # and the fallback above the fitted range.
+        row_sizes = (4096, 5632, 8192, 12289)
         for cores in range(8, _MAX_NUM_AIV + 1, 2):
             try:
                 baseline = self.for_num_aiv(cores)
@@ -221,9 +221,11 @@ class UdmaPolicy:
     def for_launch(self, num_aiv, row_bytes, operation, *, bf16=False, expanded=False, v2=True):
         """Select using rank-invariant metadata only; never read tensor values.
 
-        Profiles are in-sample BF16 fits, not performance guarantees. Unmeasured
-        dtypes/expanded/V1 paths retain the baseline algorithm. Token/receive
-        counts deliberately do not participate, so skew cannot split protocols.
+        V2 BF16 uses the H2816 profile for narrower rows, with a measured
+        W2 exception for EP8/G8 dispatch at 32+ AIVs. Local permutation
+        (expanded) does not change peer ownership or transport.
+        V1 and other dtypes use the baseline. Token and receive counts are
+        rank-local and do not participate in protocol selection.
         """
         if operation not in ("dispatch", "combine", "weighted"):
             raise ValueError("unknown UDMA operation")
@@ -235,14 +237,13 @@ class UdmaPolicy:
             # Every automatic launch above 32 AIVs uses the complete 32-AIV
             # plan for the same operation, row width, API and dtype. Additional
             # AIVs do not reselect ownership, visit or copy/weight preferences.
-            plan = self.for_launch(32, row_bytes, operation, bf16=bf16, expanded=expanded, v2=v2)
+            plan = self.for_launch(32, row_bytes, operation, bf16=bf16, v2=v2)
             plan.validate_num_aiv(num_aiv)
             return plan
         if (
             (self.extend_large_rows or self.world_size in (8, 16))
             and self.world_size in (4, 8, 16)
             and v2
-            and not expanded
             and bf16
             and 8 <= cores <= 64
             and row_bytes > 12288
@@ -254,7 +255,6 @@ class UdmaPolicy:
             return self.for_launch(num_aiv, 12288, operation, bf16=True)
         inherit_sender_tier = (
             v2
-            and not expanded
             and bf16
             and 8 <= cores < 32
             and (
@@ -268,7 +268,7 @@ class UdmaPolicy:
                 # Select the complete sender plan at the measured core budget.
                 # Extra cores may assist local work, but cannot change ownership,
                 # peer order, visit, or the weight transport preference.
-                plan = self.for_launch(tier, row_bytes, operation, bf16=bf16, expanded=expanded, v2=v2)
+                plan = self.for_launch(tier, row_bytes, operation, bf16=bf16, v2=v2)
                 if operation == "combine":
                     plan = replace(plan, self_copy=1 if cores - plan.send_workers >= plan.send_workers else 2)
                 plan.validate_num_aiv(num_aiv)
@@ -291,22 +291,24 @@ class UdmaPolicy:
             )
             plan.validate_num_aiv(num_aiv)
             return plan
-        if v2 and not expanded and bf16:
-            bucket = "small" if row_bytes <= 4096 else "large"
+        if v2 and bf16:
             # EP32 unweighted combine has no fitted override: every core budget
             # retains rank/P4/W1/Q1/visit32, with spare cores used independently.
             # Larger budgets already inherit the complete 32-core plan above.
             # Uncovered intermediate budgets retain their existing selection.
             profile_cores = 8 if 8 <= cores < 16 else 32 if cores == 32 else None
-            entry = _PROFILES.get((self.world_size, profile_cores, bucket, operation))
+            entry = _PROFILES.get((self.world_size, profile_cores, operation))
             # EP4's low-core dispatch keeps three payload owners and leaves
             # the remaining AIVs for metadata/self-copy at wider row sizes too.
             # Only scheduling is extended; actual transfer sizes remain intact.
-            profile_row_fits = 2048 <= row_bytes and (
-                row_bytes <= 12288 or (self.world_size == 4 and profile_cores == 8 and operation == "dispatch")
+            profile_row_fits = row_bytes <= 12288 or (
+                self.world_size == 4 and profile_cores == 8 and operation == "dispatch"
             )
             if entry is not None and profile_row_fits and self.topology_known and self.ranks_per_group in entry[0]:
                 _, p, w, q, visit, copy, auxiliary_sender_budget = entry
+                # For EP8/G8, W2 wins at H1536 and W1 wins at H2816.
+                if self.world_size == 8 and profile_cores == 32 and operation == "dispatch" and row_bytes <= 4096:
+                    w = 2
                 plan = replace(
                     self,
                     peer_order=0,
@@ -486,48 +488,26 @@ def _contiguous_group_size(hosts):
     return blocks[0][1]
 
 
-# In-sample conservative fits: BF16, non-expanded, EP4/8/16/32,
-# 2 KiB / 5.5 KiB / 12 KiB rows, random routing. Group sizes are
-# eligibility constraints, NOT an assumed physical rank-to-server mapping.
-# key: EP, communication AIVs, row-byte bucket, operation.
-# The large-row EP8/16 rank candidates share parameters across the measured
-# H2816/4096/6144 interval; no token-count or exact-hidden exceptions.
+# BF16 sender profiles measured with random routing at H2816.
+# Measured group sizes constrain topology eligibility.
+# key: EP, communication AIVs, operation.
 # value: measured G, rank P, W, Q, visit, self-copy, sender budget for auxiliary-core selection.
-# No intermediate group/RR plan or post-selection rank conversion is used.
 _PROFILES = {
-    (4, 8, "large", "dispatch"): ((4,), 1, 1, 2, 32, 0, 3),
-    (4, 8, "large", "combine"): ((4,), 1, 2, 1, 32, 2, 8),
-    (4, 8, "large", "weighted"): ((4,), 1, 2, 1, 32, 2, 8),
-    (4, 8, "small", "dispatch"): ((4,), 1, 2, 1, 32, 0, 8),
-    (4, 8, "small", "combine"): ((4,), 1, 2, 1, 32, 2, 8),
-    (4, 8, "small", "weighted"): ((4,), 1, 1, 2, 32, 2, 3),
-    (4, 32, "small", "dispatch"): ((4,), 1, 2, 1, 32, 0, 6),
-    (4, 32, "small", "combine"): ((4,), 1, 2, 1, 32, 1, 8),
-    (4, 32, "small", "weighted"): ((4,), 1, 2, 1, 32, 2, 8),
-    (8, 8, "large", "dispatch"): ((8,), 2, 2, 1, 32, 0, 8),
-    (8, 8, "large", "combine"): ((8,), 1, 1, 1, 32, 2, 7),
-    (8, 8, "large", "weighted"): ((8,), 1, 1, 1, 32, 2, 8),
-    (8, 8, "small", "dispatch"): ((8,), 1, 1, 2, 32, 0, 8),
-    (8, 8, "small", "combine"): ((8,), 1, 1, 2, 32, 2, 7),
-    (8, 8, "small", "weighted"): ((8,), 1, 1, 2, 32, 2, 8),
-    (8, 32, "large", "dispatch"): ((8,), 1, 1, 1, 16, 0, 7),
-    (8, 32, "large", "combine"): ((8,), 1, 1, 1, 32, 1, 7),
-    (8, 32, "large", "weighted"): ((8,), 1, 1, 1, 32, 0, 7),
-    (8, 32, "small", "dispatch"): ((8,), 1, 2, 1, 16, 0, 16),
-    (8, 32, "small", "combine"): ((8,), 1, 2, 1, 8, 1, 14),
-    (8, 32, "small", "weighted"): ((8,), 1, 1, 1, 16, 2, 8),
-    (16, 8, "large", "dispatch"): ((8, 16), 2, 1, 1, 16, 0, 8),
-    (16, 8, "large", "combine"): ((8, 16), 2, 1, 1, 8, 2, 8),
-    (16, 8, "large", "weighted"): ((8, 16), 2, 1, 1, 8, 2, 8),
-    (16, 8, "small", "dispatch"): ((8, 16), 2, 1, 2, 32, 0, 8),
-    (16, 8, "small", "combine"): ((8, 16), 2, 1, 2, 32, 2, 8),
-    (16, 8, "small", "weighted"): ((8, 16), 4, 2, 1, 32, 2, 8),
-    (16, 32, "large", "dispatch"): ((8, 16), 4, 2, 1, 16, 0, 8),
-    (16, 32, "large", "combine"): ((8, 16), 2, 1, 1, 8, 1, 8),
-    (16, 32, "large", "weighted"): ((8, 16), 2, 1, 1, 8, 0, 8),
-    (16, 32, "small", "dispatch"): ((8, 16), 2, 2, 1, 8, 0, 16),
-    (16, 32, "small", "combine"): ((8, 16), 2, 1, 1, 32, 1, 8),
-    (16, 32, "small", "weighted"): ((8, 16), 2, 2, 1, 4, 0, 16),
-    (32, 32, "large", "dispatch"): ((8,), 4, 1, 1, 32, 0, 8),
-    (32, 32, "large", "weighted"): ((8,), 4, 1, 1, 4, 0, 8),
+    (4, 8, "dispatch"): ((4,), 1, 1, 2, 32, 0, 3),
+    (4, 8, "combine"): ((4,), 1, 2, 1, 32, 2, 8),
+    (4, 8, "weighted"): ((4,), 1, 2, 1, 32, 2, 8),
+    (8, 8, "dispatch"): ((8,), 2, 2, 1, 32, 0, 8),
+    (8, 8, "combine"): ((8,), 1, 1, 1, 32, 2, 7),
+    (8, 8, "weighted"): ((8,), 1, 1, 1, 32, 2, 8),
+    (8, 32, "dispatch"): ((8,), 1, 1, 1, 16, 0, 7),
+    (8, 32, "combine"): ((8,), 1, 1, 1, 32, 1, 7),
+    (8, 32, "weighted"): ((8,), 1, 1, 1, 32, 0, 7),
+    (16, 8, "dispatch"): ((8, 16), 2, 1, 1, 16, 0, 8),
+    (16, 8, "combine"): ((8, 16), 2, 1, 1, 8, 2, 8),
+    (16, 8, "weighted"): ((8, 16), 2, 1, 1, 8, 2, 8),
+    (16, 32, "dispatch"): ((8, 16), 4, 2, 1, 16, 0, 8),
+    (16, 32, "combine"): ((8, 16), 2, 1, 1, 8, 1, 8),
+    (16, 32, "weighted"): ((8, 16), 2, 1, 1, 8, 0, 8),
+    (32, 32, "dispatch"): ((8,), 4, 1, 1, 32, 0, 8),
+    (32, 32, "weighted"): ((8,), 4, 1, 1, 4, 0, 8),
 }
