@@ -286,7 +286,7 @@ private:
             if (!active) return false;
         }
         const uint32_t ring = SplitLocal ? CombineMemberRing(active, owned.count, singleTile) : active;
-#ifndef DEEPEP_EP16_COMPACT_MEMBERS
+#ifndef DEEPEP_EP16_COMPACT_HIDDEN
         uint64_t mask[2] = {0xffU, 0U};
         for (uint32_t lane = 0; lane < ring; ++lane)
             Duplicate<float>(resultUb_[lane * resultStride_].ReinterpretCast<float>()[120U],
@@ -312,7 +312,7 @@ private:
             const uint32_t lane = task % ring;
             WaitFlag<HardEvent::MTE3_MTE2>(lane);
             auto packet = resultUb_[lane * resultStride_];
-#ifdef DEEPEP_EP16_COMPACT_MEMBERS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
             PayloadProbe::CopyAndPut(args_, owner, offset, packet, expert_[uint64_t(row) * h_], lane);
 #else
             UbxTransport::Check(args_, owner, offset, resultStride_);
@@ -458,7 +458,7 @@ private:
     }
     __aicore__ inline void SeedDirectLanes(uint32_t activeLanes)
     {
-#ifdef DEEPEP_EP16_COMPACT_RETURNS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
         for (uint32_t lane = 0; lane < activeLanes; ++lane) SetFlag<HardEvent::MTE3_MTE2>(lane);
 #else
         uint64_t flagMask[2] = {0xffU, 0U};
@@ -521,7 +521,7 @@ private:
                 if (token >= bs_ || topk >= topK_) { Trap(); return; }
                 const uint32_t lane = sendSequence++ % activeLanes;
 
-#ifdef DEEPEP_EP16_COMPACT_RETURNS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
                 WaitFlag<HardEvent::MTE3_MTE2>(lane);
                 const uint64_t offset = window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET +
                                         (uint64_t(token) * topK_ + topk) * PayloadProbe::stride;
@@ -568,7 +568,7 @@ private:
 
         // Final retirement includes unused seeded lanes, never a per-token drain.
         for (uint32_t lane = 0; lane < activeLanes; ++lane) {
-#ifdef DEEPEP_EP16_COMPACT_RETURNS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
             WaitFlag<HardEvent::MTE3_MTE2>(lane);
 #else
             WaitFlag<HardEvent::V_MTE2>(lane);
@@ -598,7 +598,7 @@ private:
         if constexpr (SplitLocal) {
             // Reserve only unused tail space. M5 must not recycle it as input
             // while the member clear still reads it. Tiled routes drain per tile.
-#ifdef DEEPEP_EP16_COMPACT_MEMBERS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
             // Each consumed row reads this same zero pattern, including its footer.
             constexpr uint32_t bytes = PayloadProbe::samples * 32U;
 #else

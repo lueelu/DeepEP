@@ -4,7 +4,7 @@
 #ifndef COMBINE_DEDUP_EP_SERVER_DEDUP_SOURCE_AGGREGATE_H
 #define COMBINE_DEDUP_EP_SERVER_DEDUP_SOURCE_AGGREGATE_H
 
-#ifdef DEEPEP_EP16_COMPACT_RETURNS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
 #include <ubx/kernels/combine_payload_probe.h>
 #endif
 #include <kernel_operator.h>
@@ -78,7 +78,7 @@ public:
                 if (++scan == remaining) scan = 0U;
                 continue;
             }
-#ifdef DEEPEP_EP16_COMPACT_RETURNS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
             const uint32_t mask = readyKey;
 #else
             // No further probes after this point: clear every original token's
@@ -132,18 +132,18 @@ private:
         sum_ = scratch[2U * computeBytes].ReinterpretCast<float>();
         inputs_ = scratch.ReinterpretCast<uint16_t>();
         outputs_ = scratch[outputOffset].ReinterpretCast<uint16_t>();
-#ifdef DEEPEP_EP16_COMPACT_RETURNS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
         result += PayloadProbe::bankOffset;
 #endif
         result_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(result));
         resultFlags_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(result));
 
-#ifdef DEEPEP_EP16_COMPACT_RETURNS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
         resultFlags_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
 #endif
         output_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(yOut));
         if (count_ == 0U) return;
-#ifdef DEEPEP_EP16_COMPACT_RETURNS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
         Duplicate(work_, 0.0f, PayloadProbe::samples * 8U);
         Sync<HardEvent::V_S>();
         Sync<HardEvent::S_MTE3>();
@@ -163,7 +163,7 @@ private:
                 Trap();
                 return;
             }
-#ifdef DEEPEP_EP16_COMPACT_RETURNS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
             // The compact K8 reader needs the live slots on every retry.
             const uint32_t readyKey = enableDedup_ ? mask : (1U << k_) - 1U;
 #else
@@ -188,7 +188,7 @@ private:
 
     __aicore__ inline bool Probe(uint32_t token, uint32_t readyKey)
     {
-#ifdef DEEPEP_EP16_COMPACT_RETURNS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
         auto first = resultFlags_[(uint64_t(token) * k_ * PayloadProbe::stride + PayloadProbe::witness) / 4U];
         return PayloadProbe::Ready(flags_, probeSum_, first, k_, readyKey);
 #else
@@ -240,7 +240,7 @@ private:
             retiredOutputs_ |= retire;
         }
 
-#ifdef DEEPEP_EP16_COMPACT_RETURNS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
         const uint64_t offset = (uint64_t(token) * k_ + k) * PayloadProbe::stride;
         auto src = UbxTransport::Tensor(reinterpret_cast<GM_ADDR>(result_.GetPhyAddr(offset / 2U)), true);
         PayloadProbe::Load(inputs_[finalLayout_.inputOffsets[lane] / 2U], src, flags_, k, work_);

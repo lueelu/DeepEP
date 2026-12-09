@@ -9,7 +9,7 @@
 #include <ubx/kernels/ll_transport.h>
 #include <ubx/kernels/combine_rdma_return.h>
 #include <ubx/kernels/combine_stage_wire.h>
-#ifdef DEEPEP_EP16_COMPACT_MEMBERS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
 #include <ubx/kernels/combine_payload_probe.h>
 #endif
 #include <ubx/kernels/comm_args.h>
@@ -49,7 +49,7 @@ public:
         packetBytes_ = blocks_ * 512U;
         inputBytes_ = layout.inputBytes;
         stageBase_ = window + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET + uint64_t(bs) * k * packetBytes_;
-#ifdef DEEPEP_EP16_COMPACT_MEMBERS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
         stageBase_ += PayloadProbe::bankOffset;
 #endif
         inputLanes_ = layout.inputLanes;
@@ -111,7 +111,7 @@ public:
         SetFlag<HardEvent::V_MTE2>(7U);
         WaitFlag<HardEvent::V_MTE2>(7U);
 
-#ifndef DEEPEP_EP16_COMPACT_RETURNS
+#ifndef DEEPEP_EP16_COMPACT_HIDDEN
         uint32_t flagLanes = outputLanes_;
 #endif
         if constexpr (SplitLocal) {
@@ -119,7 +119,7 @@ public:
                 const uint32_t count = plan_.End(0U);
                 // Output event ownership passes to final reduction even on idle cores.
                 if (!count) return 0U;
-#ifndef DEEPEP_EP16_COMPACT_RETURNS
+#ifndef DEEPEP_EP16_COMPACT_HIDDEN
                 if (count < flagLanes) flagLanes = count;
 #endif
                 // These DMA destinations are disjoint from the packet flags below.
@@ -127,7 +127,7 @@ public:
             }
         }
         for (uint32_t lane = 0; lane < inputLanes_; ++lane) SetFlag<HardEvent::V_MTE2>(lane);
-#ifndef DEEPEP_EP16_COMPACT_RETURNS
+#ifndef DEEPEP_EP16_COMPACT_HIDDEN
         uint64_t flagMask[2] = {0xffU, 0U};
         for (uint32_t lane = 0; lane < flagLanes; ++lane) {
             Duplicate<float>(outputs_[lane * packetBytes_].ReinterpretCast<float>()[120U], 1.0f, flagMask,
@@ -208,7 +208,7 @@ private:
             // the V_S decision that finished reading the previous flags.
             if (count) UbxTransport::Sync<HardEvent::V_MTE2>(7U);
         }
-#ifdef DEEPEP_EP16_COMPACT_MEMBERS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
         if (count) {
             auto zeros = deferClear_ ? clearSource_ : work_;
             Duplicate(zeros, 0.0f, PayloadProbe::samples * 8U);
@@ -234,7 +234,7 @@ private:
                 done_.SetValue(task, 1);
             }
         }
-#ifdef DEEPEP_EP16_COMPACT_MEMBERS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
         if (count) {
             if (deferClear_) SetFlag<HardEvent::MTE3_S>(7U);
             else UbxTransport::Sync<HardEvent::MTE3_S>(7U);
@@ -261,7 +261,7 @@ private:
 
     __aicore__ inline bool MembersArrived(uint32_t source, uint32_t token, uint32_t members)
     {
-#ifdef DEEPEP_EP16_COMPACT_MEMBERS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
         return PayloadProbe::Ready(flags_, sumFlags_, MemberFlags(source, token), members, (1U << members) - 1U);
 #else
         const uint32_t flags = members * blocks_;
@@ -397,7 +397,7 @@ private:
             DataCopyPad(inputs_[lane * inputBytes_ / 2U], data, {1U, h_ * 2U, 0U, 0U, 0U},
                         {false, 0U, 0U, uint16_t(0)});
         } else {
-#ifdef DEEPEP_EP16_COMPACT_MEMBERS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
             PayloadProbe::Load(inputs_[lane * inputBytes_ / 2U], UbxTransport::Tensor(Inbox(source, token, member), true),
                                flags_, member - 1U, deferClear_ ? clearSource_ : work_);
 #else
@@ -443,7 +443,7 @@ private:
 
         inputSequence_ += contributions;
 
-#ifndef DEEPEP_EP16_COMPACT_RETURNS
+#ifndef DEEPEP_EP16_COMPACT_HIDDEN
         Cast(low_.template ReinterpretCast<T>(), sum_, RoundMode::CAST_RINT, h_);
         PipeBarrier<PIPE_V>();
 #endif
@@ -455,7 +455,7 @@ private:
         WaitFlag<HardEvent::MTE3_V>(lane);
 
         auto output = outputs_[lane * packetBytes_];
-#ifdef DEEPEP_EP16_COMPACT_RETURNS
+#ifdef DEEPEP_EP16_COMPACT_HIDDEN
         Cast(output.ReinterpretCast<bfloat16_t>(), sum_, RoundMode::CAST_RINT, h_);
         PipeBarrier<PIPE_V>();
         const uint64_t offset = window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET +

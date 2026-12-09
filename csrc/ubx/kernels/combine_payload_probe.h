@@ -18,7 +18,7 @@
 #include <c_api/reg_compute/store/storealign.h>
 
 namespace UbxCombine::PayloadProbe {
-constexpr uint32_t fragmentBytes = 512, payloadBytes = 2U * DEEPEP_EP16_COMPACT_MEMBERS;
+constexpr uint32_t fragmentBytes = 512, payloadBytes = 2U * DEEPEP_EP16_COMPACT_HIDDEN;
 constexpr uint32_t fragments = payloadBytes / fragmentBytes;
 static_assert(payloadBytes % fragmentBytes == 0U && fragments <= 16U);
 constexpr uint32_t witness = 480, samples = fragments + 1;
