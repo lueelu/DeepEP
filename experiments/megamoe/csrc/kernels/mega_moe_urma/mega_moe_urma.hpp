@@ -140,7 +140,7 @@ __aicore__ inline void ProcessRouted(Arguments& args)
             PipeBarrier<PIPE_ALL>();
         }
         if (GetSubBlockIdx() == 1U && block < communicationWorkers) {
-            Quiet(PeerForOwner(args.config.rank, block));
+            DirectUrmaQuiet(args, block);
         }
     }
     // A local MIX join, not a rank barrier: every reducer, peer owner and AIC
@@ -265,7 +265,7 @@ __aicore__ inline void ProcessShared(Arguments& a)
                 while (GetSystemCycle() - t < 200U) {
                 }
             }
-            Quiet(PeerForOwner(a.config.rank, block));
+            DirectUrmaQuiet(a, block);
         }
     }
     // SharedAdd is now fused into ReduceGeneric<S, true>; one final local join suffices.

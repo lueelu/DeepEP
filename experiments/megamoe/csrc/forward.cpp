@@ -4,6 +4,7 @@
 #include "forward.hpp"
 #include "csrc_ep32/forward.hpp"
 #include "kernel_launch.hpp"
+#include "urma_dual_path.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -396,7 +397,8 @@ struct UrmaWorkspace {
 
     UrmaWorkspace(torch::Tensor example, int64_t world, int64_t intermediate, int64_t topk, int64_t cv_rows,
                   int64_t max_tokens, int64_t rank, uint64_t ffts, uint64_t symmetric_address, int64_t shared_experts,
-                  int64_t shared_intermediate, int64_t num_experts, const PlatformInfo& platform, int64_t topk_weights_type)
+                  int64_t shared_intermediate, int64_t num_experts, const PlatformInfo& platform,
+                  int64_t topk_weights_type, uint64_t direct_urma_channels)
     {
         const int64_t max_recv_rows = world * max_tokens * topk;
         args_.config = UrmaLayout(world, max_tokens, topk, example.size(1), max_recv_rows, cv_rows, topk_weights_type);
@@ -414,65 +416,103 @@ struct UrmaWorkspace {
         args_.ffts = ffts;
         const uint64_t expanded_rows = static_cast<uint64_t>(max_tokens) * topk;
         const uint64_t groups = MegaMoeUrma::RouteGroupCapacity(max_recv_rows, config.localExperts);
+        constexpr uint32_t kActRingGroups = 64U;
+        constexpr uint32_t kGmm2RingCvs = 16U;
+        const bool use_act_ring =
+            static_cast<uint64_t>(max_recv_rows) > static_cast<uint64_t>(kActRingGroups) * MegaMoeUrma::kComputeTileM;
+        const bool use_gmm2_ring =
+            (direct_urma_channels != 0U) && (world > 1) &&
+            (static_cast<uint64_t>(max_recv_rows) > static_cast<uint64_t>(world - 1) * kGmm2RingCvs * 256ULL);
+        args_.activationRingGroups = use_act_ring ? kActRingGroups : 0U;
+        args_.gmm2RingCvs = use_gmm2_ring ? kGmm2RingCvs : 0U;
+        const uint64_t act_rows =
+            use_act_ring ? (static_cast<uint64_t>(kActRingGroups) * MegaMoeUrma::kComputeTileM)
+                         : static_cast<uint64_t>(max_recv_rows);
         const uint64_t chunks = uint64_t(world) * config.maxPeerChunks;
+        // When linear gmm2Output is used (e.g. small BS or SHMEM fallback), sub-allocate inside its untouched self-hole.
+        const uint64_t hole_bytes = !use_gmm2_ring ? (expanded_rows * config.hidden * 2) : 0ULL;
+        uint64_t hole_used = 0;
         uint64_t offset = 0;
         std::vector<std::pair<uint64_t*, uint64_t>> regions;
+        std::vector<std::pair<uint64_t*, uint64_t>> hole_regions;
         regions.reserve(48);
+        hole_regions.reserve(24);
         auto reserve = [&](uint64_t& slot, uint64_t bytes) {
             regions.emplace_back(&slot, offset);
             offset += Align(std::max<uint64_t>(bytes, kAlignment));
         };
+        auto reserve_reusable = [&](uint64_t& slot, uint64_t bytes) {
+            const uint64_t aligned = Align(std::max<uint64_t>(bytes, kAlignment));
+            if (hole_bytes > 0 && bytes > 0 && hole_used + aligned <= hole_bytes) {
+                hole_regions.emplace_back(&slot, hole_used);
+                hole_used += aligned;
+            } else {
+                regions.emplace_back(&slot, offset);
+                offset += aligned;
+            }
+        };
 
+        const uint64_t gmm2_out_bytes =
+            use_gmm2_ring ? (static_cast<uint64_t>(world - 1) * kGmm2RingCvs * 256ULL * config.hidden * 2)
+                          : (static_cast<uint64_t>(max_recv_rows) * config.hidden * 2);
+        reserve(args_.gmm2Output, gmm2_out_bytes);
+        if (use_gmm2_ring) {
+            reserve(args_.gmm2SlotFree,
+                    static_cast<uint64_t>(MegaMoeUrma::kWorld) * kGmm2RingCvs * MegaMoeUrma::kFlagBytes);
+        } else {
+            args_.gmm2SlotFree = 0;
+        }
+        reserve_reusable(args_.expandedX, expanded_rows * config.hidden);
+        reserve_reusable(args_.expandedScale, expanded_rows * config.dispatchScaleStride);
+        reserve_reusable(args_.expertRoutes, static_cast<uint64_t>(num_experts) * expanded_rows * sizeof(int32_t));
         if (args_.sharedExperts) {
             const uint64_t si = args_.sharedIntermediate;
             const uint64_t shared_groups = (max_tokens + 255U) / 256U;
-            reserve(args_.sharedGmm1, static_cast<uint64_t>(max_tokens) * si * 4);
+            reserve_reusable(args_.sharedOutput, static_cast<uint64_t>(max_tokens) * config.hidden * 2);
+            reserve_reusable(args_.sharedGmm1, static_cast<uint64_t>(max_tokens) * si * 4);
             // Allocate 2 bytes per element so both FP8 (1B) and BF16 (2B) shared activations fit.
-            reserve(args_.sharedActivation, static_cast<uint64_t>(max_tokens) * si * 2);
-            reserve(args_.sharedActivationScale, static_cast<uint64_t>(max_tokens) * (si / 32));
-            reserve(args_.sharedOutput, static_cast<uint64_t>(max_tokens) * config.hidden * 2);
-            reserve(args_.sharedRoutedOutput, static_cast<uint64_t>(max_tokens) * config.hidden * 4);
-            reserve(shared_bf16_x_addr_, static_cast<uint64_t>(max_tokens) * config.hidden * 2);
-            reserve(args_.sharedGmm1Done, shared_groups * (si / 256) * MegaMoeUrma::kFlagBytes);
-            reserve(args_.sharedActivationDone, shared_groups * MegaMoeUrma::kFlagBytes);
+            reserve_reusable(args_.sharedActivation, static_cast<uint64_t>(max_tokens) * si * 2);
+            reserve_reusable(args_.sharedActivationScale, static_cast<uint64_t>(max_tokens) * (si / 32));
+            // Fused Reduce+SharedAdd only uses per-M256-group completion flags at the head of sharedRoutedOutput.
+            reserve_reusable(args_.sharedRoutedOutput, shared_groups * MegaMoeUrma::kFlagBytes);
+            reserve_reusable(args_.sharedGmm1Done, shared_groups * (si / 256) * MegaMoeUrma::kFlagBytes);
+            reserve_reusable(args_.sharedActivationDone, shared_groups * MegaMoeUrma::kFlagBytes);
         }
-        reserve(args_.expandedX, expanded_rows * config.hidden);
-        reserve(args_.expandedScale, expanded_rows * config.dispatchScaleStride);
-        reserve(args_.gatheredInputScale, static_cast<uint64_t>(max_recv_rows) * (config.hidden / 32));
-        reserve(args_.gatheredRouteWeights, topk_weights_type ? static_cast<uint64_t>(max_recv_rows) * 32U : 0U);
+        reserve_reusable(args_.quantX, static_cast<uint64_t>(max_tokens) * config.hidden);
+        reserve_reusable(args_.quantXScale, static_cast<uint64_t>(max_tokens) * (config.hidden / 32));
+        reserve_reusable(args_.gatheredInputScale, act_rows * (config.hidden / 32));
+        reserve(args_.gatheredRouteWeights, topk_weights_type ? act_rows * 32U : 0U);
         reserve(args_.gmm1Output, 0);  // routed fused GMM1 writes to paired UB
-        reserve(args_.activation, static_cast<uint64_t>(max_recv_rows) * intermediate);
-        reserve(args_.activationScale, static_cast<uint64_t>(max_recv_rows) * (intermediate / 32));
-        reserve(args_.gmm2Output, static_cast<uint64_t>(max_recv_rows) * config.hidden * 2);
+        reserve(args_.activation, act_rows * intermediate);
+        reserve_reusable(args_.activationScale, act_rows * (intermediate / 32));
         reserve(args_.fragments, 0);  // lazy descriptor; placeholder for lifetime bookkeeping
         reserve(args_.segments, 0);   // lazy descriptor; placeholder for lifetime bookkeeping
-        reserve(args_.computeBatches, groups * sizeof(MegaMoeUrma::ComputeBatch));
-        reserve(args_.computeTasks, 2 * groups * sizeof(MegaMoeUrma::ComputeBatchTask));
+        reserve_reusable(args_.computeBatches, groups * sizeof(MegaMoeUrma::ComputeBatch));
+        reserve_reusable(args_.computeTasks, 2 * groups * sizeof(MegaMoeUrma::ComputeBatchTask));
         reserve(args_.chunkGroupIndices, 0);  // lazy descriptor; placeholder for lifetime bookkeeping
         reserve(args_.sendChunks, 0);         // lazy descriptor; placeholder for lifetime bookkeeping
         reserve(args_.recvChunks, 0);         // lazy descriptor; placeholder for lifetime bookkeeping
         reserve(args_.packRounds, 0);         // lazy descriptor; placeholder for lifetime bookkeeping
-        reserve(args_.packReady, chunks * MegaMoeUrma::kFlagBytes);
+        reserve_reusable(args_.packReady, chunks * MegaMoeUrma::kFlagBytes);
         reserve(args_.gmm1Done, 0);  // FIFO hardware completion replaces per-tile GM flags
-        reserve(args_.inputScaleDone, groups * MegaMoeUrma::kFlagBytes);
-        reserve(args_.activationDone, groups * MegaMoeUrma::kFlagBytes);
-        reserve(args_.gmm2Done, groups * MegaMoeUrma::kFlagBytes);
+        reserve_reusable(args_.inputScaleDone, groups * MegaMoeUrma::kFlagBytes);
+        reserve_reusable(args_.activationDone, groups * MegaMoeUrma::kFlagBytes);
+        reserve_reusable(args_.gmm2Done, groups * MegaMoeUrma::kFlagBytes);
         reserve(args_.order, 0);  // compact order exists only in explicit post-run diagnostics
-        reserve(args_.reduceIndex, expanded_rows * sizeof(int64_t));
+        reserve_reusable(args_.reduceIndex, expanded_rows * sizeof(int64_t));
         reserve(args_.reduceDependencies, 0);  // Reduce constructs its own UB dependency cache
-        reserve(args_.expertRoutes, static_cast<uint64_t>(num_experts) * expanded_rows * sizeof(int32_t));
-        reserve(args_.routeCounts, static_cast<uint64_t>(num_experts) * sizeof(int64_t));
-        reserve(args_.routeOffsets, static_cast<uint64_t>(num_experts + 1) * sizeof(int64_t));
-        reserve(args_.routeHistogram, static_cast<uint64_t>(num_experts) * sizeof(uint32_t));
-        reserve(args_.routeInfo, Align(sizeof(MegaMoeUrma::DeviceRouteInfo)));
-        reserve(args_.routeConfig, Align(sizeof(Config)));
+        reserve_reusable(args_.routeCounts, static_cast<uint64_t>(num_experts) * sizeof(int64_t));
+        reserve_reusable(args_.routeOffsets, static_cast<uint64_t>(num_experts + 1) * sizeof(int64_t));
+        reserve_reusable(args_.routeHistogram, static_cast<uint64_t>(num_experts) * sizeof(uint32_t));
+        reserve_reusable(args_.routeInfo, Align(sizeof(MegaMoeUrma::DeviceRouteInfo)));
+        reserve_reusable(args_.routeConfig, Align(sizeof(Config)));
         reserve(args_.gmm2Contiguous, 0);     // routed GMM2 writes directly to paired UB
         reserve(args_.peerReorderRanges, 0);  // lazy descriptor; placeholder for lifetime bookkeeping
         reserve(args_.peerReorderSpans, 0);   // lazy descriptor; placeholder for lifetime bookkeeping
-        reserve(args_.quantX, static_cast<uint64_t>(max_tokens) * config.hidden);
-        reserve(args_.quantXScale, static_cast<uint64_t>(max_tokens) * (config.hidden / 32));
         reserve(args_.localFlags,
                 (shared_experts ? MegaMoeUrma::SharedLocalFlagCount(platform.aic) : 16U) * MegaMoeUrma::kFlagBytes);
+        const uint64_t direct_epoch_bytes = MegaMoeUrma::kWorld * 8ULL * MegaMoeUrma::kFlagBytes;
+        reserve(args_.directUrmaEpoch, direct_epoch_bytes);
         reserve(args_.gmmIssued, platform.aic * MegaMoeUrma::kFlagBytes);
         reserve(args_.systemWorkspace, platform.system_workspace + (2ULL << 20));
         args_.gmm2MatmulDone = 0;  // reserved ABI slot; direct same-core completion -> Reorder
@@ -485,6 +525,19 @@ struct UrmaWorkspace {
         for (const auto& [slot, region_offset] : regions) {
             *slot = base + region_offset;
         }
+        if (hole_bytes > 0) {
+            const uint64_t hole_base = args_.gmm2Output + static_cast<uint64_t>(rank) * hole_bytes;
+            for (const auto& [slot, region_offset] : hole_regions) {
+                *slot = hole_base + region_offset;
+            }
+        }
+        if (args_.sharedExperts) {
+            // Disjoint temporal reuse: shared_bf16_x is only read by SharedGmm1 (before RunCubeAndPrologue),
+            // whereas sharedOutput is only written by SharedGmm2 (after RunCubeAndPrologue).
+            shared_bf16_x_addr_ = args_.sharedOutput;
+        }
+        ASCEND_DEEPEP_CHECK_ACL(
+            aclrtMemset(reinterpret_cast<void*>(args_.directUrmaEpoch), direct_epoch_bytes, 0, direct_epoch_bytes));
     }
 
     // Rebuild only the active URMA configuration. All local tensors and the
@@ -579,6 +632,9 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         auto* device_platform = platform_ascendc::PlatformAscendCManager::GetInstance();
         platform_.block_dim = device_platform->CalcTschBlockDim(platform_.aiv, platform_.aic, platform_.aiv);
         TORCH_CHECK(aclshmem_n_pes() == world, "MegaMoE plan does not match its SHMEM runtime");
+        direct_urma_channels_ = GetOrCreateDirectUrmaChannels(static_cast<uint32_t>(aclshmem_my_pe()),
+                                                              static_cast<uint32_t>(world_), symmetric_address_,
+                                                              static_cast<uint64_t>(symmetric_bytes_));
     }
 
     // Both backends resolve peer mappings once during plan preparation.
@@ -613,7 +669,12 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     // are available. MTE keeps its existing eager allocation in prepare.
 }
 
-Plan::~Plan() = default;
+Plan::~Plan()
+{
+    if (backend_ == Backend::Urma && symmetric_address_ != 0 && world_ > 1) {
+        ReleaseDirectUrmaChannels(static_cast<uint32_t>(world_), symmetric_address_);
+    }
+}
 uint32_t Plan::effective_wave() const { return ep32_ ? ep32_->effective_wave() : 0; }
 bool Plan::bf16_decode_active(uint32_t bs) const { return ep32_ && ep32_->bf16_decode_active(bs); }
 
@@ -778,7 +839,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
             const int64_t workspace_cv = world_ == 16 ? 128 : 256;
             urma_ = std::make_unique<UrmaWorkspace>(example_, world_, intermediate_, topk_, workspace_cv,
                                                     max_tokens_, aclshmem_my_pe(), ffts_, symmetric_address_,
-                                                    shared_experts_, shared_i, world_ * experts_, platform_, topk_weights_type_);
+                                                    shared_experts_, shared_i, world_ * experts_, platform_,
+                                                    topk_weights_type_, direct_urma_channels_);
             shared_intermediate_ = shared_i;
         }
         // Select CV from (world_, max_tokens_) rather than per-rank bs so sender
@@ -835,6 +897,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         args.trace = timer ? Address(*timer) : 0;
         args.traceCapacity = trace_capacity;
         args.coarseTrace = 0;
+        args.directUrmaChannels = direct_urma_channels_;
         if (has_shared) {
             args.sharedWeight1 = Address(*shared_weight1);
             args.sharedWeight2 = Address(*shared_weight2);
