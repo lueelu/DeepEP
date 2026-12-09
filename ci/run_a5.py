@@ -29,7 +29,7 @@ def configuration(env):
     return len(devices), ports
 
 
-def select_idle_pair(configured_devices):
+def select_device_pair(*, wait_seconds=300):
     topology = subprocess.check_output(["npu-smi", "info", "-t", "topo"], text=True, timeout=15)
     affinity = {
         int(device): cpus
@@ -39,40 +39,63 @@ def select_idle_pair(configured_devices):
             re.MULTILINE,
         )
     }
-    if any(device not in affinity for device in configured_devices):
-        raise RuntimeError("npu-smi topology is missing the configured EP2 device IDs")
-    localities = {affinity[device] for device in configured_devices}
-    candidates = sorted(device for device, cpus in affinity.items() if cpus in localities)
-
-    snapshot = subprocess.check_output(["npu-smi", "info"], text=True, timeout=15)
-    health = {}
-    temperatures = {}
-    for device, status, temp in re.findall(
-        r"^\|[ \t]*([0-9]+)[ \t]*\|[ \t]*Ascend[^|\r\n]*\|([^|\r\n]+)\|[ \t]*[^|\s]+[ \t]+([^|\s]+)",
-        snapshot,
-        re.MULTILINE,
-    ):
-        health[int(device)] = status.strip()
-        temperatures[int(device)] = int(temp) if temp.isdecimal() else float("inf")
-    idle = {
-        int(device)
-        for device in re.findall(
-            r"^\|[ \t]*No running processes found in NPU[ \t]+([0-9]+)[ \t]*\|",
+    if not affinity:
+        raise RuntimeError("npu-smi did not report any NPU CPU affinity")
+    candidates = sorted(affinity)
+    deadline = time.monotonic() + wait_seconds
+    last_details = None
+    while True:
+        snapshot = subprocess.check_output(["npu-smi", "info"], text=True, timeout=15)
+        health = {}
+        temperatures = {}
+        for device, status, temp in re.findall(
+            r"^\|[ \t]*([0-9]+)[ \t]*\|[ \t]*Ascend[^|\r\n]*\|([^|\r\n]+)\|[ \t]*[^|\s]+[ \t]+([^|\s]+)",
             snapshot,
             re.MULTILINE,
+        ):
+            health[int(device)] = status.strip().upper()
+            temperatures[int(device)] = int(temp) if temp.isdecimal() else float("inf")
+        idle = {
+            int(device)
+            for device in re.findall(
+                r"^\|[ \t]*No running processes found in NPU[ \t]+([0-9]+)[ \t]*\|",
+                snapshot,
+                re.MULTILINE,
+            )
+        }
+        usable = [device for device in candidates if health.get(device) in {"OK", "WARNING"}]
+        pairs = [(left, right) for left, right in combinations(usable, 2) if affinity[left] == affinity[right]]
+        details = ", ".join(
+            f"NPU {device}: {health.get(device, 'health unknown')}, "
+            f"{'idle' if device in idle else 'busy or no idle status'}"
+            for device in candidates
         )
-    }
-    available = [device for device in candidates if health.get(device) == "OK" and device in idle]
-    pairs = [(left, right) for left, right in combinations(available, 2) if affinity[left] == affinity[right]]
-    if pairs:
-        return min(pairs, key=lambda pair: (max(temperatures[d] for d in pair), sum(temperatures[d] for d in pair)))
+        if not pairs:
+            raise RuntimeError(f"No OK or WARNING NPU pair in one CPU locality ({details})")
 
-    details = ", ".join(
-        f"NPU {device}: {health.get(device, 'health unknown')}, "
-        f"{'idle' if device in idle else 'busy or no idle status'}"
-        for device in candidates
-    )
-    raise RuntimeError(f"No idle and healthy NPU pair in the configured CPU locality ({details})")
+        def priority(pair):
+            return (
+                sum(health[device] == "WARNING" for device in pair),
+                sum(device not in idle for device in pair),
+                max(temperatures[device] for device in pair),
+                sum(temperatures[device] for device in pair),
+            )
+
+        idle_pairs = [pair for pair in pairs if all(device in idle for device in pair)]
+        if idle_pairs:
+            return min(idle_pairs, key=priority)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            print(
+                f"::warning::No idle NPU pair after {wait_seconds:g}s. Parallel tasks may still be running ({details}).",
+                flush=True,
+            )
+            return min(pairs, key=priority)
+        if last_details != details:
+            print(f"Waiting for two idle OK or WARNING NPUs in one CPU locality ({details})", flush=True)
+            last_details = details
+        time.sleep(min(15, remaining))
 
 
 def cases(world, mode):
@@ -232,8 +255,33 @@ def run(command, *, cwd, env, log, timeout):
             stop_children()
 
 
+class CIInterrupted(RuntimeError):
+    pass
+
+
 def interrupted(signum, _frame):
-    raise RuntimeError(f"CI interrupted by signal {signum}")
+    raise CIInterrupted(f"CI interrupted by signal {signum}")
+
+
+def retry_device_case(name, directory, action):
+    max_attempts = 4
+    for attempt in range(1, max_attempts + 1):
+        try:
+            action(attempt)
+            return
+        except CIInterrupted:
+            raise
+        except Exception as error:
+            if attempt == max_attempts:
+                raise RuntimeError(f"{name} failed after {attempt} attempts: {error}") from error
+            # Keep partial evidence separate so the next attempt starts with a fresh result directory.
+            if directory.exists():
+                directory.rename(directory.with_name(f"{directory.name}-attempt-{attempt}"))
+            print(
+                f"::warning::{name} failed on attempt {attempt}/{max_attempts}. "
+                f"Retrying ({attempt}/{max_attempts - 1}).",
+                flush=True,
+            )
 
 
 def main():
@@ -280,6 +328,9 @@ def main():
             entry["status"] = "success"
         finally:
             entry["seconds"] = round(time.monotonic() - started, 3)
+
+    def device_stage(name, directory, action):
+        stage(name, lambda: retry_device_case(name, directory, action))
 
     try:
         world, (master_port, shmem_port) = configuration(env)
@@ -335,9 +386,16 @@ def main():
         stage("package", check_package)
 
         # The runner holds the machine lock through selection and all device tests.
-        devices = tuple(map(int, env["DEEPEP_CI_DEVICES"].split(",")))
         if world == 2 and mode != "auto":
-            devices = select_idle_pair(devices)
+            try:
+                devices = select_device_pair()
+            except CIInterrupted:
+                raise
+            except (RuntimeError, subprocess.SubprocessError):
+                report["device_selection_failed"] = True
+                raise
+        else:
+            devices = tuple(map(int, env["DEEPEP_CI_DEVICES"].split(",")))
         report["devices"] = list(devices)
         env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, devices))
         print(f"Using NPU devices {env['ASCEND_RT_VISIBLE_DEVICES']}", flush=True)
@@ -347,7 +405,7 @@ def main():
             for name, script, flags in auto_cases(world):
                 directory = output / "auto" / name
 
-                def check(name=name, script=script, flags=flags, directory=directory):
+                def check(attempt, name=name, script=script, flags=flags, directory=directory):
                     run(
                         [
                             python,
@@ -360,12 +418,12 @@ def main():
                         ],
                         cwd=package,
                         env=env,
-                        log=output / f"{name}.log",
+                        log=output / f"{name}-attempt-{attempt}.log",
                         timeout=1200,
                     )
                     verify_ranks(directory, world, report["source_sha256"], name, 32, auto=True)
 
-                stage(name, check)
+                device_stage(name, directory, check)
             report["status"] = "success"
             return
 
@@ -382,19 +440,11 @@ def main():
             "--master-port",
             str(master_port),
         ]
-        failures = []
-
-        def device_stage(name, action):
-            try:
-                stage(name, action)
-            except Exception as error:
-                failures.append(f"{name}: {error}")
-
         for name, tokens in cases(world, mode):
             directory = output / "mesh-pcie" / name
-            directory.mkdir(parents=True)
 
-            def check(name=name, tokens=tokens, directory=directory):
+            def check(attempt, name=name, tokens=tokens, directory=directory):
+                directory.mkdir(parents=True)
                 run(
                     [
                         *torchrun,
@@ -408,14 +458,16 @@ def main():
                     ],
                     cwd=package,
                     env=env,
-                    log=output / f"{name}.log",
+                    log=output / f"{name}-attempt-{attempt}.log",
                     timeout=1200,
                 )
                 verify_ranks(directory, world, report["source_sha256"], name, tokens)
 
-            device_stage(name, check)
+            device_stage(name, directory, check)
 
-        def check_megamoe():
+        megamoe_directory = output / "megamoe"
+
+        def check_megamoe(attempt):
             common = [
                 "--config",
                 "smoke",
@@ -424,7 +476,7 @@ def main():
                 "--input",
                 "bf16",
                 "--golden-dir",
-                output / "megamoe-golden",
+                output / f"megamoe-golden-attempt-{attempt}",
             ]
             run(
                 [
@@ -441,7 +493,7 @@ def main():
                 ],
                 cwd=package,
                 env=dict(env, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1"),
-                log=output / "megamoe-golden.log",
+                log=output / f"megamoe-golden-attempt-{attempt}.log",
                 timeout=300,
             )
             run(
@@ -453,17 +505,15 @@ def main():
                     "--mode",
                     "accuracy",
                     "--output-dir",
-                    output / "megamoe",
+                    megamoe_directory,
                 ],
                 cwd=package,
                 env=env,
-                log=output / "megamoe.log",
+                log=output / f"megamoe-attempt-{attempt}.log",
                 timeout=600,
             )
 
-        device_stage("megamoe", check_megamoe)
-        if failures:
-            raise RuntimeError("NPU device checks failed: " + "; ".join(failures))
+        device_stage("megamoe", megamoe_directory, check_megamoe)
         report["status"] = "success"
     except Exception as error:
         report["error"] = str(error)

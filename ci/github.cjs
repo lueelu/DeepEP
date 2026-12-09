@@ -276,7 +276,12 @@ async function finalize({ github, context, core, env }) {
     if (invalid.size) throw new Error([...invalid.values()].join('; '));
     if (env.CI_A5_RESULT !== 'success') {
       const failed = report.stages.filter(stage => stage.status === 'failure').map(stage => stage.name);
-      throw new Error(failed.length ? `NPU failed at ${failed.join(', ')}` : 'NPU job did not succeed');
+      if (failed.length) throw new Error(`NPU failed at ${failed.join(', ')}`);
+      if (report.device_selection_failed === true && verified.has('package') && report.world === 2 &&
+          report.mode !== 'auto') {
+        throw new Error('NPU selection failed: need two OK or WARNING devices in one CPU locality');
+      }
+      throw new Error('NPU job did not succeed');
     }
     validateReport(report, env);
     state = 'success';

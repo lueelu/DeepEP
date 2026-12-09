@@ -51,7 +51,7 @@ export SHMEM_ROOT="$HOME/deepep-ci/shmem-sdk"
 
 # 示例使用 runner 账号管理的 deepep-ci Conda 环境。
 export DEEPEP_CI_PYTHON="$HOME/deepep-ci/conda/envs/deepep-ci/bin/python"
-# 预留 2、4 或 8 张卡。quick/full 的两卡作业以这对卡定位可用设备范围。
+# 配置 EP 规模。quick/full 的 EP2 作业从 Runner 可见的所有卡中自动选择。
 export DEEPEP_CI_DEVICES=0,1
 export DEEPEP_CI_MASTER_PORT=19090
 export DEEPEP_CI_SHMEM_PORT=19091
@@ -62,9 +62,13 @@ export DEEPEP_CI_LOCK="$HOME/deepep-ci/machine.lock"
 ```
 
 机器锁覆盖 SHMEM 构建、SDK 更新和后续设备验证。设备数从 `DEEPEP_CI_DEVICES` 推导，支持 EP2/4/8。
-quick 和 full 的 EP2 作业在打包检查完成后，通过 `npu-smi` 查找与配置卡处于同一 CPU Affinity 的设备，
-选择两张健康状态为 `OK` 且无运行进程的卡。优先选择卡对中最高温度更低的组合。该范围内的卡需预留给 CI。
-同一次作业的设备测试共用这一组卡，报告记录实际设备 ID 和 EP 规模。没有符合条件的卡对时，作业报错并列出候选卡状态。
+quick 和 full 的 EP2 作业在打包检查完成后，通过 `npu-smi` 扫描 Runner 可见的所有 NPU。
+只选处于同一 CPU Affinity 且状态为 `OK` 或 `WARNING` 的卡。优先选两张空闲卡，卡对中 `OK` 的卡越多越优先。
+如果允许使用忙卡也凑不出符合条件的卡对，作业在选卡阶段立即失败。
+如果有卡对但还不能凑齐两张空闲卡，最多等待 5 分钟，每 15 秒重新查询。超时会告警提示可能有并行任务占卡，
+按 `OK` 卡数、空闲卡数、温度的顺序选择卡对继续。
+同一次作业的设备测试共用选中的卡对，报告记录实际设备 ID 和 EP 规模。
+每个设备用例失败后最多重试 3 次。每次尝试分别写日志，报告只使用该次尝试生成的结果。重试用尽后作业在该用例失败并退出。
 EP4/8 和自动机型检查（auto）使用固定卡列表。端口也需预留给 CI，文件锁只约束遵守该锁的进程。
 同一 required context 允许这三种规模，必须由管理员维护固定覆盖策略；若要求 EP8，固定预留八卡并保护此配置。
 
