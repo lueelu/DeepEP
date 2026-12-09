@@ -286,12 +286,14 @@ private:
             if (!active) return false;
         }
         const uint32_t ring = SplitLocal ? CombineMemberRing(active, owned.count, singleTile) : active;
+#ifndef DEEPEP_EP16_COMPACT_MEMBERS
         uint64_t mask[2] = {0xffU, 0U};
         for (uint32_t lane = 0; lane < ring; ++lane)
             Duplicate<float>(resultUb_[lane * resultStride_].ReinterpretCast<float>()[120U],
                              1.0f, mask, uint8_t(blocks_), 1U, 16U);
         Sync<HardEvent::V_MTE2>();
         Sync<HardEvent::V_MTE3>();
+#endif
         for (uint32_t lane = 0; lane < ring; ++lane) SetFlag<HardEvent::MTE3_MTE2>(lane);
         uint32_t cacheBegin = 0U, cacheEnd = 0U;
         for (uint32_t task = 0; task < owned.count; ++task) {
@@ -307,13 +309,17 @@ private:
                 return false;
             }
             const uint64_t offset = stageBase_ + uint64_t(slot) * resultStride_;
-            UbxTransport::Check(args_, owner, offset, resultStride_);
             const uint32_t lane = task % ring;
             WaitFlag<HardEvent::MTE3_MTE2>(lane);
             auto packet = resultUb_[lane * resultStride_];
+#ifdef DEEPEP_EP16_COMPACT_MEMBERS
+            PayloadProbe::CopyAndPut(args_, owner, offset, packet, expert_[uint64_t(row) * h_], lane);
+#else
+            UbxTransport::Check(args_, owner, offset, resultStride_);
             LoadDirectWire(packet.ReinterpretCast<uint16_t>(), expert_[uint64_t(row) * h_], h_ * 2U);
             UbxTransport::Sync<HardEvent::MTE2_MTE3>(lane);
             DataCopy(UbxTransport::Tensor(args_->peerMems[owner] + offset, true), packet, resultStride_);
+#endif
             SetFlag<HardEvent::MTE3_MTE2>(lane);
             if constexpr (SplitLocal) {
                 if (overlap && task + 1U == active) PrepareDirectRows();
@@ -452,6 +458,9 @@ private:
     }
     __aicore__ inline void SeedDirectLanes(uint32_t activeLanes)
     {
+#ifdef DEEPEP_EP16_COMPACT_RETURNS
+        for (uint32_t lane = 0; lane < activeLanes; ++lane) SetFlag<HardEvent::MTE3_MTE2>(lane);
+#else
         uint64_t flagMask[2] = {0xffU, 0U};
         for (uint32_t lane = 0; lane < activeLanes; ++lane) {
             // The entire 32B Flag is initialized once and is not touched by Copy.
@@ -461,6 +470,7 @@ private:
             SetFlag<HardEvent::MTE3_V>(lane);
         }
         PipeBarrier<PIPE_V>();
+#endif
     }
 
     __aicore__ inline void ReturnDirectTokens(bool prepared)
@@ -511,6 +521,14 @@ private:
                 if (token >= bs_ || topk >= topK_) { Trap(); return; }
                 const uint32_t lane = sendSequence++ % activeLanes;
 
+#ifdef DEEPEP_EP16_COMPACT_RETURNS
+                WaitFlag<HardEvent::MTE3_MTE2>(lane);
+                const uint64_t offset = window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET +
+                                        (uint64_t(token) * topK_ + topk) * PayloadProbe::stride;
+                PayloadProbe::CopyAndPut(args_, source, offset, resultUb_[lane * resultStride_],
+                                         expert_[uint64_t(row) * h_], lane);
+                SetFlag<HardEvent::MTE3_MTE2>(lane);
+#else
                 // Input lifetime ends after Vector has consumed its last block.
 
                 WaitFlag<HardEvent::V_MTE2>(lane);
@@ -543,14 +561,19 @@ private:
                 SendReturnPacket<SplitLocal>(returnBatch_, args_, source, offset, output, resultStride_);
 
                 SetFlag<HardEvent::MTE3_V>(lane);
+#endif
             }
             // The next server scan can overlap pending output DMA.
         }
 
         // Final retirement includes unused seeded lanes, never a per-token drain.
         for (uint32_t lane = 0; lane < activeLanes; ++lane) {
+#ifdef DEEPEP_EP16_COMPACT_RETURNS
+            WaitFlag<HardEvent::MTE3_MTE2>(lane);
+#else
             WaitFlag<HardEvent::V_MTE2>(lane);
             WaitFlag<HardEvent::MTE3_V>(lane);
+#endif
         }
     }
     // M4→M5交接需保留尚未完成的MTE3输出槽；只等待当前要复用的输入/向量资源。

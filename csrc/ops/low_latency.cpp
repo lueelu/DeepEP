@@ -532,7 +532,7 @@ void bind_low_latency(py::module_& module)
         if (session.ll_rdma()) {
             deep_ep::launch_combine_put(
                 reinterpret_cast<void*>(stream_address), cores, session.world(), capacity, ub_bytes, h, k, e,
-                put_plan, args.commArgs, args.expertOut, args.destinationIndex, args.sendCounts, args.expertScales,
+                dtype == "bfloat16", put_plan, args.commArgs, args.expertOut, args.destinationIndex, args.sendCounts, args.expertScales,
                 args.tokenType, args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData);
         } else {
             combine_server_dedup_kernel_do(reinterpret_cast<void*>(stream_address), &args);

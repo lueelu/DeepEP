@@ -4,6 +4,9 @@
 #ifndef COMBINE_DEDUP_EP_SERVER_DEDUP_SOURCE_AGGREGATE_H
 #define COMBINE_DEDUP_EP_SERVER_DEDUP_SOURCE_AGGREGATE_H
 
+#ifdef DEEPEP_EP16_COMPACT_RETURNS
+#include <ubx/kernels/combine_payload_probe.h>
+#endif
 #include <kernel_operator.h>
 
 #include <ubx/kernels/ep_memory_server_dedup_combine_config.h>
@@ -74,10 +77,12 @@ public:
                 if (++scan == remaining) scan = 0U;
                 continue;
             }
+#ifndef DEEPEP_EP16_COMPACT_RETURNS
             // No further probes after this point: clear every original token's
             // complete K*N flags, including mask-inactive slots. This source is
             // independent of the final token's in-flight payload and yOut.
             if (remaining == 1U) ClearFlags();
+#endif
             const uint32_t mask = enableDedup_ ? masks_.GetValue(token - begin_) : 0U;
             if (dtype_ == UbxDispatch::DISPATCH_DEDUP_DATA_TYPE_FP16)
                 Aggregate<half>(token, mask, completed);
@@ -127,8 +132,16 @@ private:
         result_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(result));
         resultFlags_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(result));
 
+#ifdef DEEPEP_EP16_COMPACT_RETURNS
+        resultFlags_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+#endif
         output_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(yOut));
         if (count_ == 0U) return;
+#ifdef DEEPEP_EP16_COMPACT_RETURNS
+        Duplicate(work_, 0.0f, PayloadProbe::samples * 8U);
+        Sync<HardEvent::V_S>();
+        Sync<HardEvent::S_MTE3>();
+#endif
         GlobalTensor<uint32_t> maskGm;
         GlobalTensor<float> weightGm;
         if (enableDedup_) maskGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(masks));
@@ -166,6 +179,10 @@ private:
 
     __aicore__ inline bool Probe(uint32_t token, uint32_t expected)
     {
+#ifdef DEEPEP_EP16_COMPACT_RETURNS
+        auto first = resultFlags_[(uint64_t(token) * k_ * PayloadProbe::stride + PayloadProbe::witness) / 4U];
+        return PayloadProbe::Ready(flags_, probeSum_, first, k_, masks_.GetValue(token - begin_));
+#else
         // The previous probe's V_S retired its flag-buffer reader. This UB is
         // independent of payload compute/output, so do not wait for that Vector
         // work before issuing the next flag read. Inactive slot flags stay zero.
@@ -182,6 +199,7 @@ private:
         const bool ready = probeSum_.GetValue(0U) == float(expected);
 
         return ready;
+#endif
     }
 
     __aicore__ inline void ClearFlags()
@@ -213,8 +231,14 @@ private:
             retiredOutputs_ |= retire;
         }
 
+#ifdef DEEPEP_EP16_COMPACT_RETURNS
+        const uint64_t offset = (uint64_t(token) * k_ + k) * PayloadProbe::stride;
+        auto src = UbxTransport::Tensor(reinterpret_cast<GM_ADDR>(result_.GetPhyAddr(offset / 2U)), true);
+        PayloadProbe::Load(inputs_[finalLayout_.inputOffsets[lane] / 2U], src, flags_, k, work_);
+#else
         DataCopy(inputs_[finalLayout_.inputOffsets[lane] / 2U], result_[(uint64_t(token) * k_ + k) * packetBytes_ / 2U],
                  {uint16_t(blocks_), 15U, 1U, 0U});
+#endif
         SetFlag<HardEvent::MTE2_V>(lane);
     }
     template <class T>

@@ -15,6 +15,10 @@ __aicore__ inline void CombinePut(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinat
     const auto* args = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
     util_set_ffts_config(args->fftsVal);
     static_assert(!LocalHierarchy || (Group == 4U && !RemoteFirst));
+#ifdef DEEPEP_EP16_COMPACT_MEMBERS
+    static_assert(LocalHierarchy && Hidden == DEEPEP_EP16_COMPACT_MEMBERS && TopK == 8);
+    static_assert(UbxCombine::EpCombineM5WorkBytes(Hidden, TopK) >= UbxCombine::PayloadProbe::samples * 32U);
+#endif
     uint32_t magic = 0U;
     if constexpr (!LocalHierarchy) {
         AscendC::TPipe pipe;
