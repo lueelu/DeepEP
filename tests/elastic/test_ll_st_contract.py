@@ -29,7 +29,8 @@ def test_launch_identities():
     "world,argv",
     [
         (8, []),
-        (16, ["--num-max-tokens-per-rank", "257"]),
+        (16, ["--num-max-tokens-per-rank", "513"]),
+        (16, ["--num-tokens", "513"]),
         (16, ["--num-tokens", "32", "--num-max-tokens-per-rank", "16"]),
         (16, ["--num-sms", "64"]),
         (16, ["--num-qps", "2"]),
@@ -46,7 +47,56 @@ def test_ll_capacity_boundary_and_defaults():
     args = st.make_parser().parse_args(["--num-tokens", "8", "--num-max-tokens-per-rank", "255"])
     assert st.validate_args(args, 16) == 255
     assert not args.skip_check and not args.skip_perf_test and args.repeat_combine >= 2
-    assert st.validate_args(st.make_parser().parse_args([]), 16) == 16
+    assert st.validate_args(st.make_parser().parse_args([]), 16) == 512
+    for b in (257, 511, 512):
+        args = st.make_parser().parse_args(["--num-tokens", str(b)])
+        assert st.validate_args(args, 16) == 512
+
+
+def test_ep16_m512_layout_fits_both_dispatch_banks(tmp_path):
+    import shutil
+
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++ compiler unavailable")
+    source = tmp_path / "m512_layout.cpp"
+    source.write_text(r"""
+#include <cassert>
+#include <deep_ep/layout/ep/dispatch_ep16.hpp>
+
+template <unsigned H, unsigned E, deep_ep::Ep16InputMode Mode>
+void check() {
+    using L = deep_ep::Ep16Layout<H, 512, E, 8, Mode>;
+    static_assert(L::kCapacity == 512);
+    static_assert(L::Wire::kMirrorBitmapBytes * 8 >= L::kCapacity);
+    static_assert(deep_ep::WorkspaceBytes(H, 512, E, 8, Mode) <= 192U * 1024U);
+    for (unsigned bank : {0U, 1U})
+        for (unsigned bs : {1U, 256U, 257U, 511U, 512U}) {
+            const deep_ep::DispatchBank layout(bs, 512, H, 8, bank, E, Mode);
+            assert(layout.Fits(bank));
+            assert(layout.finalBegin < layout.finalEnd && layout.finalEnd < layout.memberEnd);
+            assert(layout.memberEnd <= layout.recv && layout.recv < layout.mirror);
+            assert(layout.mirror < layout.countRecv && layout.countRecv < layout.countRelay);
+        }
+}
+
+int main() {
+    check<4096, 640, deep_ep::Ep16InputMode::SharedSmoothInt8>();
+    check<3840, 384, deep_ep::Ep16InputMode::SharedSmoothInt8>();
+    check<3584, 384, deep_ep::Ep16InputMode::SharedSmoothInt8>();
+    check<4096, 640, deep_ep::Ep16InputMode::Fp8>();
+    check<3840, 384, deep_ep::Ep16InputMode::Fp8>();
+    check<3584, 384, deep_ep::Ep16InputMode::Fp8>();
+}
+""")
+    binary = tmp_path / "m512_layout"
+    result = subprocess.run([
+        compiler, "-std=c++17", "-include", "initializer_list",
+        "-I" + str(Path(st.__file__).resolve().parents[2] / "deep_ep/include"),
+        str(source), "-o", str(binary),
+    ], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    subprocess.run([str(binary)], check=True)
 
 
 def test_unique_routes_and_expanded_counts():
@@ -184,17 +234,109 @@ def test_cartesian_product_covers_all_axes_and_scalar_cases():
     cases = list(st.matrix_cases(args))
     assert len(cases) == 64
     assert len({tuple(getattr(case, key) for key in st.MATRIX_FIELDS) for case in cases}) == 64
-    assert st.validate_args(args, 16) == 16
-    assert all(st.validate_args(case, 16) == case.num_tokens for case in cases)
+    assert st.validate_args(args, 16) == 512
+    assert all(st.validate_args(case, 16) == 512 for case in cases)
     assert cases[0].num_tokens == 8 and cases[-1].num_tokens == 16
     assert cases[0].do_cpu_sync == 0 and cases[1].do_cpu_sync == 1
     assert isinstance(args.num_tokens, list)  # Expansion must not mutate parser input.
+    assert args.num_max_tokens_per_rank == 512
+
+
+@pytest.mark.parametrize(
+    "extra,capacities",
+    [
+        ([], [512, 512, 512]),
+        (["--num-max-tokens-per-rank", "256"], [256, 256, 256]),
+        (["--fresh-buffer-per-case"], [512, 512, 512]),
+    ],
+)
+def test_batch_sweep_capacity_matches_native_preflight(extra, capacities):
+    args = st.parse_args(["--num-tokens", "64", "1", "128", *extra])
+    cases = list(st.matrix_cases(args))
+    dispatch, combine = [], []
+    native = SimpleNamespace(
+        low_latency_layout=lambda *shape: dispatch.append(shape) or {},
+        low_latency_combine_tiling=lambda *shape: combine.append(shape),
+    )
+    st.validate_native_cases(native, cases, 16)
+    assert [st.validate_args(case, 16) for case in cases] == capacities
+    assert [shape[1] for shape in dispatch] == capacities
+    assert [shape[1] for shape in combine] == [64, 1, 128]
+    assert [shape[-1] for shape in combine] == capacities
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_worker_batch_sweep_buffer_and_control_lifecycle(monkeypatch, tmp_path, fresh):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    for name in ("RANK", "WORLD_SIZE", "LOCAL_RANK", "LOCAL_WORLD_SIZE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DEEPEP_LL_BACKEND", "rdma")
+    control = SimpleNamespace(close=Mock(), abort=Mock())
+    store_factory = Mock(return_value=control)
+    dist = SimpleNamespace()
+    torch = SimpleNamespace(
+        distributed=dist, npu=SimpleNamespace(set_device=Mock()),
+        set_num_threads=Mock(), no_grad=nullcontext,
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "torch.distributed", dist)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "deep_ep._store", SimpleNamespace(
+        StoreGroup=SimpleNamespace(from_env=store_factory),
+    ))
+    native = SimpleNamespace(
+        dispatch_low_latency=Mock(),
+        low_latency_core_config=lambda: {"active_aiv": 56},
+        low_latency_implementation="ndr-hns1825",
+        low_latency_rdma_enabled=True,
+        low_latency_ranks_per_group=4,
+        low_latency_core_protocol="test",
+        low_latency_layout=lambda *shape: {},
+        low_latency_combine_tiling=lambda *shape: None,
+    )
+    monkeypatch.setitem(sys.modules, "deep_ep._native", SimpleNamespace(require_native=lambda _: native))
+    buffers, calls = [], []
+
+    def create_buffer(**kwargs):
+        buffer = SimpleNamespace(destroy=Mock(), capacity=kwargs["num_max_tokens_per_rank"])
+        assert kwargs["group"] is control
+        buffers.append(buffer)
+        return buffer
+
+    installed = SimpleNamespace(__file__="/installed/deep_ep/__init__.py", ElasticBuffer=create_buffer)
+    monkeypatch.setattr(st.runpy, "run_path", lambda _: {"_import_installed_deep_ep": lambda: installed})
+    monkeypatch.setattr(st, "host_gather", lambda args, value, phase: [value] * 16)
+    monkeypatch.setattr(st, "agree_check", lambda check, args, rank: check())
+
+    def run_case(buffer, args, rank, world, m, mode):
+        assert buffer.capacity == m
+        calls.append((buffer, args.num_tokens, m))
+        return {"config": st.case_config(args, m), "route": mode, "correctness": "passed", "backend": "ll"}
+
+    monkeypatch.setattr(st, "run_case", run_case)
+    args = st.parse_args([
+        "--num-processes", "16", "--num-tokens", "64", "1", "128",
+        "--output-dir", str(tmp_path), "--run-name", "batch-sweep", "--skip-perf-test",
+        *(["--fresh-buffer-per-case"] if fresh else []),
+    ])
+    st.worker(0, args)
+    store_factory.assert_called_once()
+    control.close.assert_called_once()
+    control.abort.assert_not_called()
+    assert len(buffers) == (3 if fresh else 1)
+    assert [b for _, b, _ in calls] == [64, 1, 128]
+    assert [m for _, _, m in calls] == [512] * 3
+    assert all(buffer is buffers[index if fresh else 0] for index, (buffer, _, _) in enumerate(calls))
+    for buffer in buffers:
+        buffer.destroy.assert_called_once()
 
 
 def test_matrix_dedup_and_invalid_member():
     args = st.make_parser().parse_args(["--num-tokens", "8", "8", "16"])
     assert [case.num_tokens for case in st.matrix_cases(args)] == [8, 16]
-    args = st.make_parser().parse_args(["--num-tokens", "8", "257"])
+    args = st.make_parser().parse_args(["--num-tokens", "8", "513"])
     with pytest.raises(ValueError, match="Unsupported LL combination"):
         st.validate_args(args, 16)
 
@@ -208,7 +350,7 @@ def test_native_preflight_dispatch_and_combine():
     args = st.make_parser().parse_args(["--dtype", "fp8", "--hidden", "4096", "7168"])
     with pytest.raises(ValueError, match="dispatch layout rejected"):
         st.validate_native_cases(native, list(st.matrix_cases(args)), 16)
-    assert calls == [(16, 16, 4096, 8, 128, "bfloat16", 16)]
+    assert calls == [(16, 16, 4096, 8, 128, "bfloat16", 512)]
     native.low_latency_layout = lambda *shape: {}
 
     def reject_combine(*shape):
@@ -438,7 +580,7 @@ def test_reference_base_is_ahead_of_every_rank():
 def test_graph_calibration_arguments_are_bounded():
     base = ["--clock-align", "--clock-align-mode", "graph", "--dispatch-only", "--do-cpu-sync", "0",
             "--num-processes", "16"]
-    assert st.validate_args(st.parse_args(base), 16) == 16
+    assert st.validate_args(st.parse_args(base), 16) == 512
     for extra in (["--clock-align-calibration-windows", "0"],
                   ["--clock-align-calibration-gap-secs", "-1"],
                   ["--clock-align-model-max-age-secs", "0"]):
@@ -618,10 +760,11 @@ def test_graph_output_checks_every_node_against_the_route():
 
 def test_profiler_replays_inside_the_active_step(tmp_path, monkeypatch):
     events = []
-    state = {"action": "none"}
+    state = {"action": "none", "now": 0, "deadline": None}
 
     class FakeProfile:
         def __enter__(self):
+            state["now"] += 3  # startup can exceed the two-second replay lead
             state["action"] = "active"
             events.append("start_trace")
             return self
@@ -639,6 +782,8 @@ def test_profiler_replays_inside_the_active_step(tmp_path, monkeypatch):
     class FakeGraph:
         def replay(self):
             events.append(f"replay:{state['action']}")
+            if state["deadline"] is not None:
+                assert state["deadline"] > state["now"]
 
     class FakeStreamContext:
         def __enter__(self):
@@ -667,8 +812,43 @@ def test_profiler_replays_inside_the_active_step(tmp_path, monkeypatch):
     assert events == ["start_trace", "stream_enter", "replay:active", "synchronize",
                       "step:active", "finalize"]
 
+    windows = _fake_windows(0)
+    model = st.ll_clock_model.fit_model(windows, 0)
+    initial_cycle = windows[-1]["l"]
+    args = SimpleNamespace(clock_align_model_max_age_secs=600, clock_align_calibration_windows=3)
+
+    def fresh_window(*args):
+        events.append("anchor")
+        cycle = initial_cycle + state["now"] * 1_000_000_000
+        return dict(windows[-1], window=3, l=cycle, r=cycle, error_cycles=0, round_trip_cycles=0)
+
+    def gather(args, payload, key):
+        events.append("ready" if ".graph.ready." in key else "anchor_gather")
+        return [payload]
+
+    monkeypatch.setattr(st, "clock_window", fresh_window)
+    monkeypatch.setattr(st, "host_gather", gather)
+
+    def prepare():
+        assert state["action"] == "active"
+        # Choosing a base after startup still fails if its device anchor is old.
+        stale = st.reference_base([model], 2_000_000)
+        assert stale < initial_cycle + state["now"] * 1_000_000_000
+        fresh, models, raw, reanchor = st.refresh_graph_clock_model({}, args, "dispatch", 0, model, 1, 0)
+        assert raw is None and reanchor["accepted"] and fresh["l0"] > model["l0"]
+        state["deadline"] = (st.reference_base(models, 2_000_000) - initial_cycle) / 1_000_000_000
+        events.append("prepare_deadline")
+
+    events.clear()
+    assert st.replay_with_profile(
+        FakeGraph(), object(), tmp_path / "prepared", 100, "dispatch", prepare=prepare
+    ) == ["extracted"]
+    assert events == ["start_trace", "ready", "anchor", "anchor_gather", "prepare_deadline", "stream_enter", "replay:active",
+                      "synchronize", "step:active", "finalize"]
+
     events.clear()
     state["action"] = "none"
+    state["deadline"] = None
     with FakeProfile():
         FakeProfile().step()
         FakeGraph().replay()

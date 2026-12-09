@@ -468,7 +468,7 @@ void bind_low_latency(py::module_& module)
                                  rdma_stage_base, profile_out, session.rank(), b, deep_ep::kNumRanksPerHost,
                                  session.ll_rdma() ? int(deep_ep::rdma::kBackend) : 0,
                                  session.ll_rdma() ? int(session.ll_rdma_qps()) : 0, int64_t(session.capacity()),
-                                 shmemx_get_ffts_config(), session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
+                                 session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
                                  int(deep_ep::jit_num_ubuf_bytes_per_vec_core()), int(group), fp8, smooth_int8, dedup,
                                  session.ll_rdma(), reinterpret_cast<void*>(stream_address));
     });

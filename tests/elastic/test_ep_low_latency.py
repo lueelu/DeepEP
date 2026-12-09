@@ -110,10 +110,15 @@ class MatrixValues(argparse.Action):
 
 def matrix_cases(args):
     axes = [value if isinstance(value, list) else [value] for value in (getattr(args, key) for key in MATRIX_FIELDS)]
+    capacity = args.num_max_tokens_per_rank
+    if capacity is None and not args.fresh_buffer_per_case:
+        # Keep the Buffer bound and dispatch workspace fixed across the BS sweep.
+        capacity = max(axes[0])
     for values in product(*axes):
         case = argparse.Namespace(**vars(args))
         for key, value in zip(MATRIX_FIELDS, values):
             setattr(case, key, value)
+        case.num_max_tokens_per_rank = capacity
         yield case
 
 
@@ -203,15 +208,17 @@ def validate_native_cases(native, cases, world):
     for case in cases:
         dtype = {"bf16": "bfloat16", "fp8": "float8_e4m3fn"}[case.dtype]
         shape = (world, case.num_tokens, case.hidden, case.num_topk, case.num_experts)
+        capacity = validate_args(case, world)
+        dispatch_shape = (world, capacity, case.hidden, case.num_topk, case.num_experts)
         try:
             layout = (
-                native.low_latency_layout(*shape, dtype, True)
+                native.low_latency_layout(*dispatch_shape, dtype, True)
                 if getattr(case, "smooth", "none") != "none"
-                else native.low_latency_layout(*shape, dtype)
+                else native.low_latency_layout(*dispatch_shape, dtype)
             )
             if layout is None:
                 raise ValueError("dispatch layout rejected")
-            native.low_latency_combine_tiling(*shape, "bfloat16", validate_args(case, world))
+            native.low_latency_combine_tiling(*shape, "bfloat16", capacity)
         except (ValueError, RuntimeError) as exc:
             raise ValueError(
                 f"Unsupported LL combination {case_config(case, validate_args(case, world))}: {exc}"
@@ -246,9 +253,13 @@ def make_parser():
     parser.add_argument("--shmem-ip-port", default=None)
     parser.add_argument("--shmem-port", type=int, default=None)
     parser.add_argument(
-        "--num-tokens", nargs="+", action=MatrixValues, type=int, default=16, help="Actual B, identical on all ranks"
+        "--num-tokens", nargs="+", action=MatrixValues, type=int, default=16,
+        help="Actual B values, identical on all ranks; reuse one Buffer for the whole list by default",
     )
-    parser.add_argument("--num-max-tokens-per-rank", type=int, default=None, help="M; omitted means actual B")
+    parser.add_argument(
+        "--num-max-tokens-per-rank", type=int, default=512,
+        help="M, default 512; all B values must fit the shared Buffer capacity",
+    )
     parser.add_argument("--hidden", nargs="+", action=MatrixValues, type=int, default=7168)
     parser.add_argument("--num-topk", nargs="+", action=MatrixValues, type=int, default=8)
     parser.add_argument("--num-experts", nargs="+", action=MatrixValues, type=int, default=128)
@@ -703,8 +714,8 @@ def validate_args(args, world):
     if world not in (16, 32, 64, 128, 256):
         raise ValueError("LL ST requires EP16/32/64/128/256; EP8 would exercise HT, not LL")
     m = args.num_tokens if args.num_max_tokens_per_rank is None else args.num_max_tokens_per_rank
-    if not 0 < args.num_tokens <= m <= 256:
-        raise ValueError("LL ST requires 0 < actual B <= M <= 256")
+    if not 0 < args.num_tokens <= m <= 512:
+        raise ValueError("LL ST requires 0 < actual B <= M <= 512")
     if not 4 <= args.hidden <= 2147483647:
         raise ValueError("H must be >=4 for ST row identifiers and fit native int; native layout checks apply")
     if not 1 <= args.num_topk <= 16 or not world <= args.num_experts <= 1024 or args.num_experts % world:
@@ -1344,6 +1355,26 @@ def calibrate_clock_model(state, args, operation, replay_id=None):
     return model, models, raw
 
 
+def refresh_graph_clock_model(state, args, operation, replay_id, model, world, rank):
+    """Refresh the anchor after every rank's profiler is ready."""
+    host_gather(args, rank, f"{operation}.graph.ready.{replay_id}")
+    raw, reanchor = None, None
+    if ll_clock_model.model_age_seconds(model) > float(args.clock_align_model_max_age_secs):
+        model, models, raw = calibrate_clock_model(state, args, operation, replay_id)
+    else:
+        window = clock_window(state, args, operation, int(args.clock_align_calibration_windows) + replay_id)
+        residual = ll_clock_model.reanchor_residual(model, window)
+        allowed = ll_clock_model.reanchor_limit(model, window)
+        reanchor = dict(residual_cycles=residual, limit_cycles=allowed, accepted=abs(residual) <= allowed)
+        if abs(residual) > allowed:
+            model, models, raw = calibrate_clock_model(state, args, operation, replay_id)
+        else:
+            model = ll_clock_model.reanchor(model, window)
+            models = host_gather(args, model, f"{operation}.clock.reanchor.{replay_id}")
+            validate_clock_models(models, world, "reanchor", rank, replay_id)
+    return model, models, raw, reanchor
+
+
 def reference_base(models, lead_us):
     """Common reference-domain instant that is still ahead of every rank."""
     latest = max(ll_clock_model.reference_now(item) for item in models)
@@ -1689,12 +1720,13 @@ def summarize_replay(
     )
 
 
-def replay_with_profile(graph, stream, directory, iterations, operation):
+def replay_with_profile(graph, stream, directory, iterations, operation, prepare=None):
     """Replay one graph under the profiler and return the Dispatch durations.
 
     With ``wait=0, warmup=0, active=1`` the first step is the recording one, so
     the replay must happen before the first ``profiler.step()``: stepping first
-    would stop and export an empty window.
+    would stop and export an empty window. Deadline preparation runs after
+    profiler startup, so startup cannot consume the replay's lead time.
     """
     import torch
     import torch_npu
@@ -1716,6 +1748,8 @@ def replay_with_profile(graph, stream, directory, iterations, operation):
         with_flops=False,
         with_modules=False,
     ) as profiler:
+        if prepare is not None:
+            prepare()
         with torch.npu.stream(stream):
             graph.replay()
         torch.npu.synchronize()
@@ -1948,56 +1982,51 @@ def graph_clock_alignment(buffer, invoke, args, operation, rank, world, mode, ch
     reports, perf = [], None
     reanchor_checks, ages = [], []
     for replay_id in range(replays):
-        # Re-anchor for every replay; refit only when the rate is older than the
-        # admitted age or the new anchor disagrees with the old prediction. The
-        # recovery is bounded to one refit per replay, never a retry loop.
         reanchor = None
-        if ll_clock_model.model_age_seconds(model) > float(args.clock_align_model_max_age_secs):
-            model, models, raw = calibrate_clock_model(state, args, operation, replay_id)
-            calibration_rows.append(dict(phase=f"replay {replay_id}", windows=raw))
-        else:
-            window = clock_window(state, args, operation, int(args.clock_align_calibration_windows) + replay_id)
-            residual = ll_clock_model.reanchor_residual(model, window)
-            allowed = ll_clock_model.reanchor_limit(model, window)
-            reanchor = dict(residual_cycles=residual, limit_cycles=allowed, accepted=abs(residual) <= allowed)
-            if abs(residual) > allowed:
-                model, models, raw = calibrate_clock_model(state, args, operation, replay_id)
-                calibration_rows.append(dict(phase=f"replay {replay_id}", windows=raw))
-            else:
-                model = ll_clock_model.reanchor(model, window)
-                models = host_gather(args, model, f"{operation}.clock.reanchor.{replay_id}")
-                validate_clock_models(models, world, "reanchor", rank, replay_id)
-        reanchor_checks.append(reanchor)
-        ages.append(round(ll_clock_model.model_age_seconds(model), 3))
+        base = targets = table = budgets = budget_summary = None
 
-        base = reference_base(models, args.clock_align_lead_us)
-        targets = [base + index * interval for index in range(iterations)]
-        table = [ll_clock_model.local_deadline(model, target) for target in targets]
-        budgets = deadline_budgets(model, table, f"{operation}.graph", rank, replay_id)
-        budget_payloads = host_gather(
-            args,
-            dict(rank=rank, error_ns=[item["total_ns"] for item in budgets], limit=limit_ns),
-            f"{operation}.graph.budget.{replay_id}",
-        )
-        # The two-rank budget is checked before the graph is submitted, so a
-        # model that cannot meet the configured precision never runs.
-        budget_summary = check_submit_budget(
-            budget_payloads, world, iterations, limit_ns, f"{operation}.graph", rank, replay_id
-        )
+        def prepare_replay():
+            nonlocal model, models, reanchor, base, targets, table, budgets, budget_summary
+            # reference_base uses the latest device anchor, so that anchor must
+            # be taken after startup as well. Keep refits bounded to one replay.
+            model, models, fresh_raw, reanchor = refresh_graph_clock_model(
+                state, args, operation, replay_id, model, world, rank
+            )
+            if fresh_raw is not None:
+                calibration_rows.append(dict(phase=f"replay {replay_id}", windows=fresh_raw))
+            reanchor_checks.append(reanchor)
+            ages.append(round(ll_clock_model.model_age_seconds(model), 3))
+            base = reference_base(models, args.clock_align_lead_us)
+            targets = [base + index * interval for index in range(iterations)]
+            table = [ll_clock_model.local_deadline(model, target) for target in targets]
+            budgets = deadline_budgets(model, table, f"{operation}.graph", rank, replay_id)
+            budget_payloads = host_gather(
+                args,
+                dict(rank=rank, error_ns=[item["total_ns"] for item in budgets], limit=limit_ns),
+                f"{operation}.graph.budget.{replay_id}",
+            )
+            # The two-rank budget is checked before the graph is submitted, so
+            # a model that cannot meet the configured precision never runs.
+            budget_summary = check_submit_budget(
+                budget_payloads, world, iterations, limit_ns, f"{operation}.graph", rank, replay_id
+            )
 
-        with torch.npu.stream(stream):
-            records.fill_(-1)  # a missing write must never look like valid evidence
-            deadlines.copy_(torch.tensor(table, dtype=torch.int64, device=device))
-            if captured:
-                fill_count_sentinels(captured)
-        # Same-stream ordering makes the refreshed table, sentinels and counts
-        # visible to the replay without any extra flush of the storages.
-        runtime.stream.synchronize()
+            with torch.npu.stream(stream):
+                records.fill_(-1)  # a missing write must never look like valid evidence
+                deadlines.copy_(torch.tensor(table, dtype=torch.int64, device=device))
+                if captured:
+                    fill_count_sentinels(captured)
+            # Same-stream ordering makes the refreshed table, sentinels and
+            # counts visible to the replay without an extra storage flush.
+            runtime.stream.synchronize()
         profiled = not args.skip_perf_test and replay_id + 1 == replays
         samples = None
         if profiled:
-            samples = replay_with_profile(graph, stream, directory / f"replay_{replay_id:02d}", iterations, operation)
+            samples = replay_with_profile(
+                graph, stream, directory / f"replay_{replay_id:02d}", iterations, operation, prepare=prepare_replay
+            )
         else:
+            prepare_replay()
             replay_graph()
         try:
             evidence = validate_wait_records(
@@ -2614,7 +2643,7 @@ def worker(local_rank, args):
     world, identity, external_local = launch_config(args, os.environ)
     rank = identity if external_local is not None else identity + local_rank
     args.trace_rank = rank
-    m = validate_args(args, world)
+    validate_args(args, world)
     cases = list(matrix_cases(args))
     torch.npu.set_device(local_rank)
     torch.set_num_threads(1)
@@ -2746,7 +2775,7 @@ def worker(local_rank, args):
                 deep_ep.ElasticBuffer,
                 **identity_args,
                 num_bytes=args.num_bytes,
-                num_max_tokens_per_rank=m,
+                num_max_tokens_per_rank=validate_args(case, world),
                 hidden=0,
                 num_topk=0,
                 explicitly_destroy=True,
@@ -2760,6 +2789,12 @@ def worker(local_rank, args):
 
         if not args.fresh_buffer_per_case:
             buffer = create_buffer(args)
+            if rank == 0:
+                print(
+                    f"[LL ST] sharing one ElasticBuffer across {len(cases)} cases, "
+                    f"M={validate_args(args, world)}",
+                    flush=True,
+                )
         with torch.no_grad():
             results = []
             for case_id, case in enumerate(cases):

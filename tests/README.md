@@ -202,7 +202,7 @@ MTE 完成后再发布 generation 的顺序，以及出口完成协议保持不�
 
 ## LL 正确性与性能
 
-LL 要求 EP16/32/64/128、`0 < B ≤ M ≤ 256`、固定 8 GiB 工作区。默认 `M=B`；BS32/96/256 均可进入 LL，其他 shape 与选项仍须通过检查。先在无设备环境检查矩阵：
+LL 测试脚本允许 EP16/32/64/128/256、`0 < B ≤ M ≤ 512`，使用固定 8 GiB 工作区；EP16 RoCE Dispatch 的容量上限为 512，其他拓扑及 shape 仍须通过对应原生能力检查。`--num-max-tokens-per-rank` 默认 512，也可显式指定较小的 M。一次传入多个 BS 时，默认共用一个 ElasticBuffer 和一次通信域初始化。用 `--num-tokens 32 96 256 512` 一次跑完，避免在外层逐 BS 启动脚本。`--fresh-buffer-per-case` 仅用于逐 case 重建 Buffer 的诊断，各 case 仍使用指定的 M（默认 512）。先在无设备环境检查矩阵：
 
 ```bash
 python tests/elastic/test_ep_low_latency.py --plan \
@@ -242,7 +242,7 @@ capture 只登记操作、不执行，因此 records 在 capture 后必须仍是
 
 每次重放都在图外重新取锚点（超过 `--clock-align-model-max-age-secs` 或新锚点偏离旧预测超出预算时重拟合，且每次 replay 最多一次）、选择未来的共同起点、在原地址刷新死线表、把 records 与计数输出清成哨兵，重放后单独校验该次的全部记录与全部节点输出：每个活动 AIV 核的 `enter/release/batch/core` 必须齐全，`enter` 早于死线、`release` 不早于死线；每个节点的计数按 `(local expert, source rank)` 累计 ABI 与路由期望逐一比对，payload/scales 复用 `verify_dispatch`。记录槽为 128 B（schema 2，`low_latency_clock_wait_record_stride_bytes`，参数块 40 B），与旧的四 word 存储不兼容，遇到旧 wheel 会直接报版本不匹配。全局预算按每个 iteration 的最差两个 rank 预算求和，跨 rank 汇总一致；`--clock-align-max-pair-error-ns` 配置时在提交前失败，未配置时状态为 `reported_only`。
 
-最后一次重放由 profiler 采样（replay 在 active step 内、`step()` 之前），从 `kernel_details.csv` 提取 Dispatch Duration 并校验 100 个 wait 与 100 个 Dispatch 交替出现，AOT 的 `dispatch_server_dedup_kernel` 与 JIT 的 `dispatch_jit` 都映射到同一逻辑 Dispatch；`--skip-perf-test` 关闭这次采样。`--clock-align-graph-exp-prefix 100` 在校准之后、fresh anchor 之前补上正式 Exp 前缀，原生验收保持 0。验收范围只到模型域：逐次偏差、传播后的两两误差界、holdout 残差与校准年龄都会写入 `clock_graph/.../clock_alignment.json`，不包含 SuperKernel 融合解析，也不据此声称物理首指令对齐。
+最后一次重放由 profiler 采样（replay 在 active step 内、`step()` 之前）。先完成各 rank 的 profiler 启动，再在图外同步就绪状态、取新的设备时钟锚点并选择未来起点、刷新死线表，避免启动耗时消耗 lead；就绪同步每次 replay 只执行一次。从 `kernel_details.csv` 提取 Dispatch Duration 并校验 100 个 wait 与 100 个 Dispatch 交替出现，AOT 的 `dispatch_server_dedup_kernel` 与 JIT 的 `dispatch_jit` 都映射到同一逻辑 Dispatch；`--skip-perf-test` 关闭这次采样。`--clock-align-graph-exp-prefix 100` 在校准之后、fresh anchor 之前补上正式 Exp 前缀，原生验收保持 0。验收范围只到模型域：逐次偏差、传播后的两两误差界、holdout 残差与校准年龄都会写入 `clock_graph/.../clock_alignment.json`，不包含 SuperKernel 融合解析，也不据此声称物理首指令对齐。
 
 ## 日志与结果
 
