@@ -66,6 +66,41 @@ __aicore__ inline GM_ADDR ResolveExpertAddress(uint64_t baseOrTable, bool isTabl
     return reinterpret_cast<GM_ADDR>(baseOrTable + byteOffset);
 }
 
+__aicore__ inline uint64_t ActivationRingRow(const Arguments& args, const Fragment& fragment, uint32_t group)
+{
+    return args.activationRingGroups != 0U ? static_cast<uint64_t>(group % args.activationRingGroups) * kComputeTileM
+                                           : fragment.rowBegin;
+}
+
+template <class S>
+__aicore__ inline bool IsGatherRingSlotFree(const Arguments& args, uint32_t group)
+{
+    if (args.activationRingGroups == 0U || group < args.activationRingGroups) return true;
+    const uint32_t prev = group - args.activationRingGroups;
+    const auto prevFrag = LoadFragment<S>(args, prev);
+    return ReadGmByPassDCache(ComputeFlag(args.activationDone, prev)) >=
+           static_cast<int32_t>(FragmentGmm1Tiles<S>(args, prevFrag));
+}
+
+template <class S>
+__aicore__ inline void WaitGmm2RingSlots(const Arguments& args, const Fragment& fragment)
+{
+    const uint32_t R = args.gmm2RingCvs;
+    if (R == 0U) return;
+    auto cursor = RuntimeSegments<S>(args, fragment).MakeCursor();
+    RowSegment segment{};
+    while (cursor.Next(segment)) {
+        if (segment.sourceRank == args.config.rank || segment.cv < R) continue;
+        const uint32_t peerOrd = segment.sourceRank - (segment.sourceRank > args.config.rank ? 1U : 0U);
+        const uint32_t slot = segment.cv & (R - 1U);
+        const uint32_t needed = segment.cv - R + 1U;
+        const uint32_t flagIdx = peerOrd * R + slot;
+        if (ReadGmByPassDCache(ComputeFlag(args.gmm2SlotFree, flagIdx)) < static_cast<int32_t>(needed)) {
+            WaitComputeFlag(args.gmm2SlotFree, flagIdx, needed);
+        }
+    }
+}
+
 // Routed callers pass S::kIntermediate; the optional shared expert keeps its
 // separately planned projection width and passes it explicitly.
 template <class S>
@@ -77,15 +112,16 @@ __aicore__ inline UrmaMegaMoeImpl::GMMAddrInfo Gmm1Addresses(const Arguments& ar
     const uint64_t scaleH = h / 32U;
     const uint64_t expert = fragment.expert;
     const bool isTable = args.config.isPerExpertWeightTensor != 0U;
+    const uint64_t ringRow = ActivationRingRow(args, fragment, fragment.segmentBegin);
     UrmaMegaMoeImpl::GMMAddrInfo addr{};
     // X is gathered directly from source-major receive rows. MX scale rows
     // have been packed once by AIV1 to preserve the normal aligned L1 loader.
     addr.aGlobal = reinterpret_cast<GM_ADDR>(args.symmetric + args.config.receiveXOffset);
-    addr.aScaleGlobal = reinterpret_cast<GM_ADDR>(args.gatheredInputScale + fragment.rowBegin * scaleH);
+    addr.aScaleGlobal = reinterpret_cast<GM_ADDR>(args.gatheredInputScale + ringRow * scaleH);
     addr.bGlobal = ResolveExpertAddress(args.weight1, isTable, expert, expert * h * n / 2U);
     addr.bScaleGlobal = ResolveExpertAddress(args.weightScale1, isTable, expert, expert * scaleH * n);
     addr.gmm1OutGlobal = reinterpret_cast<GM_ADDR>((args.gmm1Output ? args.gmm1Output : args.activation) +
-                                                   fragment.rowBegin * n * sizeof(bfloat16_t));
+                                                   ringRow * n * sizeof(bfloat16_t));
     return addr;
 }
 
@@ -98,13 +134,15 @@ __aicore__ inline UrmaMegaMoeImpl::GMMAddrInfo Gmm2Addresses(const Arguments& ar
     const uint64_t scaleI = i / 32U;
     const uint64_t expert = fragment.expert;
     const bool isTable = args.config.isPerExpertWeightTensor != 0U;
+    const uint64_t ringRow = ActivationRingRow(args, fragment, fragment.segmentBegin);
     UrmaMegaMoeImpl::GMMAddrInfo addr{};
-    addr.aGlobal = reinterpret_cast<GM_ADDR>(args.activation + fragment.rowBegin * i);
-    addr.aScaleGlobal = reinterpret_cast<GM_ADDR>(args.activationScale + fragment.rowBegin * scaleI);
+    addr.aGlobal = reinterpret_cast<GM_ADDR>(args.activation + ringRow * i);
+    addr.aScaleGlobal = reinterpret_cast<GM_ADDR>(args.activationScale + ringRow * scaleI);
     addr.bGlobal = ResolveExpertAddress(args.weight2, isTable, expert, expert * i * h / 2U);
     addr.bScaleGlobal = ResolveExpertAddress(args.weightScale2, isTable, expert, expert * scaleI * h);
     // The peer's communication AIV1 copies full rows after all group N tiles finish.
-    addr.gmm2OutGlobal = reinterpret_cast<GM_ADDR>(args.gmm2Output + fragment.rowBegin * h * sizeof(bfloat16_t));
+    addr.gmm2OutGlobal = reinterpret_cast<GM_ADDR>(
+        args.gmm2Output + (args.gmm2RingCvs != 0U ? 0ULL : fragment.rowBegin) * h * sizeof(bfloat16_t));
     return addr;
 }
 
@@ -224,6 +262,9 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block,
         // Earlier ready publications are progressed independently by paired AIV1.
         const uint64_t wait = 0U;
         if (!ready) WaitComputeFlag(flags, fragmentIndex, expected);
+        if (!gmm1 && args.gmm2RingCvs != 0U) {
+            WaitGmm2RingSlots<S>(args, fragment);
+        }
     }
     const Phase phase = gmm1 ? Phase::Gmm1 : Phase::Gmm2;
     timer.Begin(phase);
@@ -375,10 +416,11 @@ __aicore__ inline void GatherInputScaleImpl(const Arguments& args, const Fragmen
     }
     SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
-    DataCopyPad(destination[fragment.rowBegin * scaleBytes], scratch,
+    const uint64_t ringRow = ActivationRingRow(args, fragment, index);
+    DataCopyPad(destination[ringRow * scaleBytes], scratch,
                 {static_cast<uint16_t>(fragment.rows), scaleBytes, 0U, 0U, 0U});
     if (S::kWeightsType) {
-        DataCopyPad(weights[fragment.rowBegin * 32U], weightScratch, {1U, fragment.rows * 32U, 0U, 0U, 0U});
+        DataCopyPad(weights[ringRow * 32U], weightScratch, {1U, fragment.rows * 32U, 0U, 0U, 0U});
     }
     SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
@@ -406,8 +448,16 @@ __aicore__ inline void RunReadyActivationTile(const Arguments& args, uint32_t wo
     const auto fragmentMeta = FragmentTraceMeta(fragment, fragmentIndex);
     auto addr = Gmm1Addresses<S>(args, fragment, S::kIntermediate);
     addr.activationToGmm2Flag = nullptr;
-    epilogue.UpdateGlobalAddr({static_cast<int64_t>(fragment.rowBegin * S::kIntermediate),
-                               static_cast<int64_t>(fragment.rowBegin * (S::kIntermediate / 32U)), 0, 0, 0, 0});
+    if (args.activationRingGroups != 0U && fragmentIndex >= args.activationRingGroups) {
+        const uint32_t prev = fragmentIndex - args.activationRingGroups;
+        const uint32_t reqGmm2 = S::kHidden / kComputeTileN;
+        if (ReadGmByPassDCache(ComputeFlag(args.gmm2Done, prev)) < static_cast<int32_t>(reqGmm2)) {
+            WaitComputeFlag(args.gmm2Done, prev, reqGmm2);
+        }
+    }
+    const uint64_t ringRow = ActivationRingRow(args, fragment, fragmentIndex);
+    epilogue.UpdateGlobalAddr({static_cast<int64_t>(ringRow * S::kIntermediate),
+                               static_cast<int64_t>(ringRow * (S::kIntermediate / 32U)), 0, 0, 0, 0});
     auto config = UrmaRoutedGmmConfig::BuildGmm1ProblemConfig(FragmentShape<S>(args, fragment, S::kIntermediate), job,
                                                               kComputeTileM);
     const auto layouts = UrmaRoutedGmmConfig::BuildLayouts(config);
@@ -482,7 +532,7 @@ __aicore__ inline void RunActivation(Arguments& args, uint32_t worker, Timer& ti
         // tiles ahead of it parks GMM1 behind the activation queue.
         if (nextGather < args.config.fragmentCount) {
             const auto fragment = LoadFragment<S>(args, nextGather);
-            if (AreGroupInputsReady<S>(args, fragment)) {
+            if (AreGroupInputsReady<S>(args, fragment) && IsGatherRingSlotFree<S>(args, nextGather)) {
                 if (idle) {
                     (void)idleStart;
                     idle = false;
@@ -612,10 +662,18 @@ private:
                                    ActivationOp& op)
     {
         const uint32_t n = tile * kColumns;
+        if (a.activationRingGroups != 0U && group >= a.activationRingGroups) {
+            const uint32_t prev = group - a.activationRingGroups;
+            const uint32_t reqGmm2 = S::kHidden / kComputeTileN;
+            if (ReadGmByPassDCache(ComputeFlag(a.gmm2Done, prev)) < static_cast<int32_t>(reqGmm2)) {
+                WaitComputeFlag(a.gmm2Done, prev, reqGmm2);
+            }
+        }
+        const uint64_t ringRow = ActivationRingRow(a, f, group);
         // I is256-aligned, so fused N128 task columns have no partial tail.
         // Only the M tail changes; each UB input row remains256 BF16 elements.
-        op.UpdateGlobalAddr({static_cast<int64_t>(f.rowBegin * S::kIntermediate),
-                             static_cast<int64_t>(f.rowBegin * (S::kIntermediate / 32U)), 0, 0, 0, 0});
+        op.UpdateGlobalAddr({static_cast<int64_t>(ringRow * S::kIntermediate),
+                             static_cast<int64_t>(ringRow * (S::kIntermediate / 32U)), 0, 0, 0, 0});
         auto meta = ComputeTileTraceMeta(FragmentTraceMeta(f, group), 0U, n, f.rows, kColumns);
         timer.Begin(Phase::Activation);
         const auto start = timer.TraceBegin();
@@ -623,7 +681,7 @@ private:
             AscendC::GlobalTensor<float> weights;
             weights.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.gatheredRouteWeights));
             auto ub = op.GetTopkWeightTensor();
-            AscendC::DataCopy(ub, weights[f.rowBegin * 8U], f.rows * 8U);
+            AscendC::DataCopy(ub, weights[ringRow * 8U], f.rows * 8U);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
         }
