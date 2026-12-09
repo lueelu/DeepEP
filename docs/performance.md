@@ -13,7 +13,7 @@ Modified by Joyce_An 2026
 | --- | --- | --- |
 | HT profiler 入口 | torch_npu profiler 记录的 Notify、cached dispatch 或 combine kernel 耗时 | 保存各 rank 统计，不自动汇总 |
 | HT peer-table 入口 | NPU Event 计时；另有独立插桩采样 | 按每次采样取 rank MAX，再计算均值与中位数 |
-| LL 系统测试 | torch_npu profiler 记录的 dispatch/combine kernel task 耗时 | 先算各 rank 均值，再报告最大 rank 均值 |
+| LL 系统测试 | torch_npu profiler 记录的 dispatch/combine kernel task 耗时 | 每轮取各 rank 的最大耗时，再跨轮计算均值和分位数 |
 | 通用 benchmark 协议 | 同步 Host 墙钟，包含调用至结果可消费的等待 | 逐 iteration 取 rank MAX，再求均值与分位数 |
 
 HT、LL 入口可以执行设备测量；通用入口当前支持配置规划，其 native 测量适配器未接入。通用协议的 CPU 测试和 dry-run 不产生设备性能结论。
@@ -38,7 +38,9 @@ cached Dispatch 的采样默认开启前置 barrier，包括 API 墙钟、clean 
 
 dispatch 和 combine 分别采集 profiler 记录，combine 所需的 dispatch 和专家输入准备在其采集区间之外。统计只使用指定 kernel 的正有限耗时样本，单位为微秒，不包含整个 Python API 或 MoE 前向的全部工作。
 
-每个 rank 保存原始样本。`--perf-tail=N` 使用最后 N 个样本统计，0 表示全部。各 rank 分别计算 mean/min/median/max/p95/p99；分位数在线性位置 `(N-1)*p` 上插值。汇总字段 `max_rank_mean_kernel_us` 为各 rank 均值的最大值，不是逐轮 rank MAX 的均值。
+默认预热 10 轮、正式采样 50 轮。每次提交 dispatch 或 combine 前，各 rank 先等本卡工作完成，再等所有 rank 到齐。Profiler 提取目标 kernel 在本卡上从开始执行到结束的时长，集合发生在计时之前。各卡按本地 kernel 启动顺序匹配轮次。计算从全组最早启动到最晚结束的跨度还需要经过校准的跨卡时钟。
+
+`rounds.csv` 保存每轮最慢 rank 的 kernel 耗时（µs）。`summary.csv` 中的 `round_max_mean_us` 和 `round_max_p95_us` 分别是这些逐轮最大值的均值和 P95，另有中位数、P99、最小值和最大值。默认汇总全部正式样本，显式设置 `--perf-tail=N` 可只统计最后 N 轮。分位数在线性位置 `(N-1)*p` 上插值。原始逐 rank 样本保存在各 rank 的 `samples.json` 中。`max_rank_mean_kernel_us` 表示先对每张卡取均值，再选其中最大值。
 
 默认测量前检查 dispatch、combine 和重复调用的正确性。`--skip-check` 会标记跳过精度，不能将该结果写成精度通过。发布记录应保留配置、源码和依赖版本、各 rank 样本、profiler 输出及正常退出记录。`summary.json` 中的配置和路径可能包含本地信息，公开前检查导出内容。
 

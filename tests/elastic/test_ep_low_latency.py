@@ -86,8 +86,8 @@ def make_parser():
     parser.add_argument(
         "--perf-tail",
         type=int,
-        default=30,
-        help="Statistics use last N samples; default: min(30, num_iters); 0 uses all",
+        default=0,
+        help="Statistics use the last N measured iterations; 0 (default) uses all",
     )
     parser.add_argument("--num-processes", type=int, default=8, help="Local spawned processes, as in DeepEP")
     parser.add_argument("--num-nodes", type=int, default=1)
@@ -145,7 +145,7 @@ def make_parser():
     parser.add_argument(
         "--delay-exp-after", type=int, default=None, help="Exp padding after the first kernel; default: 1000"
     )
-    parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--num-iters", type=int, default=50)
     parser.add_argument("--dispatch-only", action="store_true")
     parser.add_argument("--repeat-combine", type=int, default=2)
@@ -170,7 +170,10 @@ def kernel_durations(root, kernel, expected):
                 rows.append((float(start) if start else None, value))
     if len(rows) != expected:
         raise ValueError(f"{kernel}: expected {expected} profiler records, found {len(rows)} in {root}")
-    if all(start is not None for start, _ in rows):
+    if expected > 1:
+        starts = [start for start, _ in rows]
+        if any(start is None or not math.isfinite(start) for start in starts) or len(set(starts)) != expected:
+            raise ValueError(f"{kernel}: distinct local start times are required to identify all {expected} iterations")
         rows.sort(key=lambda row: row[0])
     return [value for _, value in rows]
 
@@ -197,6 +200,9 @@ def sample_stats(values):
 
 
 def summarize_kernel(samples_by_rank, kernel, tail):
+    # Each column is one measured iteration. Device clocks are local to each rank.
+    round_max = [max(column) for column in zip(*samples_by_rank, strict=True)]
+    round_stats = sample_stats(round_max[-tail:] if tail else round_max)
     ranks = []
     for rank, raw in enumerate(samples_by_rank):
         selected = raw[-tail:] if tail else raw
@@ -207,6 +213,8 @@ def summarize_kernel(samples_by_rank, kernel, tail):
         "measurement": "kernel_duration_us",
         "kernel": kernel,
         "perf_tail": tail,
+        "round_max_kernel_us": round_max,
+        "round_max_stats": round_stats,
         "ranks": ranks,
         "min_rank_mean_kernel_us": fastest["mean_us"],
         "median_rank_mean_kernel_us": statistics.median(row["mean_us"] for row in ranks),
@@ -228,22 +236,28 @@ def case_result_summary(result):
                     for row in result[operation]["ranks"]
                 ],
             }
+            summary[operation].pop("round_max_kernel_us", None)
     return summary
 
 
 def write_reports(directory, report):
     directory = Path(directory)
     (directory / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
-    summaries, ranks = [], []
+    summaries, ranks, rounds = [], [], []
     for result in report["results"]:
         for operation in ("dispatch", "combine"):
             if operation not in result:
                 continue
             perf = result[operation]
             base = {"case_id": result["case_id"], **result["config"], "route": result["route"], "operation": operation}
+            round_stats = perf.get("round_max_stats", {})
             summaries.append(
                 {
                     **base,
+                    **{
+                        f"round_max_{key}": round_stats.get(key)
+                        for key in ("samples", "mean_us", "median_us", "p95_us", "p99_us", "min_us", "max_us")
+                    },
                     **{
                         key: perf[key]
                         for key in (
@@ -258,7 +272,11 @@ def write_reports(directory, report):
             ranks.extend(
                 {**base, **{key: value for key, value in rank.items() if key != "kernel_us"}} for rank in perf["ranks"]
             )
-    for filename, rows in (("summary.csv", summaries), ("ranks.csv", ranks)):
+            rounds.extend(
+                {**base, "iteration": iteration, "round_max_kernel_us": duration}
+                for iteration, duration in enumerate(perf.get("round_max_kernel_us", []), start=1)
+            )
+    for filename, rows in (("summary.csv", summaries), ("ranks.csv", ranks), ("rounds.csv", rounds)):
         if rows:
             with (directory / filename).open("w", newline="") as stream:
                 writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
@@ -317,9 +335,6 @@ def parse_args(argv=None):
                     ]
                 )
     args = make_parser().parse_args(configured + argv)
-    tail_explicit = any(option == "--perf-tail" or option.startswith("--perf-tail=") for option in configured + argv)
-    if not tail_explicit:
-        args.perf_tail = min(args.perf_tail, args.num_iters)
     resolve_delay_counts(args)
     if args.shmem_port is not None:
         if not 0 < args.shmem_port < 65536:
@@ -661,29 +676,21 @@ def measure(invoke, args, operation, profile_dir, progress=None):
         delay = torch.zeros(args.delay_rows, args.delay_cols, dtype=torch.float32, device="npu")
         for _ in range(args.delay_exp_before):
             torch.exp(delay, out=delay)
-        # Capture the first call before exp padding, then align ranks once.
-        with torch.profiler.record_function(f"deepep_ll_{operation}"):
-            if operation == "combine" and args.group_backend == "gloo":
-                completion_boundary(args)
-            output = trace_call(args, f"{operation}.invoke", invoke)
-        for _ in range(args.delay_exp_after):
-            torch.exp(delay, out=delay)
-        trace_call(
-            args,
-            f"{operation}.alignment.after_exp",
-            dist.all_reduce,
-            alignment,
-            op=dist.ReduceOp.SUM,
-            async_op=False,
-        )
-        # Remaining captured calls have no per-iteration all_reduce.
-        for iteration in range(1, args.num_iters):
+        for iteration in range(args.num_iters):
+            completion_boundary(args)
             with torch.profiler.record_function(f"deepep_ll_{operation}"):
-                if operation == "combine" and args.group_backend == "gloo":
-                    # CPU collectives cannot order completion of prior NPU combine calls.
-                    completion_boundary(args)
                 output = trace_call(args, f"{operation}.invoke", invoke)
-        # Finish device work once before exporting; no per-iteration NPU sync/event wait.
+            if iteration == 0:
+                for _ in range(args.delay_exp_after):
+                    torch.exp(delay, out=delay)
+                trace_call(
+                    args,
+                    f"{operation}.alignment.after_exp",
+                    dist.all_reduce,
+                    alignment,
+                    op=dist.ReduceOp.SUM,
+                    async_op=False,
+                )
         trace_call(args, "device.synchronize", torch.npu.synchronize)
         del output, delay, alignment
     if progress:
@@ -974,8 +981,8 @@ def worker(local_rank, args):
                 "result_count": len(results),
                 "config": vars(args),
                 "package": deep_ep.__file__,
-                "measurement": "torch_npu profiler kernel tasks; per-rank statistics and slowest rank mean",
-                "alignment": "separate dispatch/combine captures: all_reduce + exp padding; Gloo combine uses completion boundaries",
+                "measurement": "device kernel duration in us; maximum across ranks per iteration, then statistics across iterations",
+                "alignment": "all ranks complete prior NPU work before each measured dispatch and combine",
                 "results": results,
             }
             write_reports(args.run_directory, report)

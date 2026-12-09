@@ -241,7 +241,7 @@ master 地址、master 端口和 SHMEM endpoint 必须通过 CLI、JSON 或环�
 
 HT 阶段日志的 `dispatch.enter/combine.enter` 包含 Host 准备和提交；`return` 只表示接口返回；`readback.done` 表示设备回读结束，随后 `precision.passed` 才表示比较通过。阶段间隔不是 kernel 耗时。
 
-LL 为每次运行建立独立目录，保存配置、case 结果、逐 rank profiler 记录及 `summary.json`；执行性能测量时还写入 `summary.csv/ranks.csv`。查看所有 rank 的退出和销毁日志，不能仅凭摘要文件存在判定整个作业成功。精度判据见[精度说明](../docs/precision.md)。
+LL 为每次运行建立独立目录，保存配置、case 结果、逐 rank profiler 记录及 `summary.json`。性能测量还生成 `ranks.csv`（每卡统计）、`rounds.csv`（每轮最慢卡的 kernel 耗时）和 `summary.csv`（跨轮汇总）。查看所有 rank 的退出和销毁日志，不能仅凭摘要文件存在判定整个作业成功。精度判据见[精度说明](../docs/precision.md)。
 
 出现异常时先查原始堆栈及其他 rank 日志。停在 `buffer.destroy.begin` 表示清理尚未完成，不应覆盖原始错误或把重跑记录算作本次成功。
 
