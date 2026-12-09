@@ -684,12 +684,6 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayoutWithBuffer {
     } buffers;
 };
 
-// 中文审计：这里包含跨rank计数交换，不属于four_metadata测得的本地路由阶段。
-// 修改计数协议需联查dispatch_server_dedup_kernel.h中的阶段顺序及Receiver使用的前缀布局。
-// Adapted from Memory's CalAndSendCntByRankAndExpert / WaitDispatch / cumsum
-// chain. Counts cover the complete original routing tensor, including relay routes.
-// P6: one DispatchContext, three stateless phases. No Init/Process lifetime:
-//   count → send → recv run in dispatch_body order on the shared UB map.
 struct DispatchContext {
     TransportView view{};
     __gm__ uint8_t* x = nullptr;
@@ -2265,14 +2259,12 @@ struct DispatchArgs {
     int32_t backend;
     int32_t stage_block_num;
     int64_t peer_mem_bytes;
-    int64_t ffts_val;
 };
-EP_STATIC_ASSERT(sizeof(DispatchArgs) == 176U, "SuperKernel argument view must match the JIT ABI");
+EP_STATIC_ASSERT(sizeof(DispatchArgs) == 168U, "SuperKernel argument view must match the JIT ABI");
 EP_STATIC_ASSERT(offsetof(DispatchArgs, rank_idx) == 136U, "rank slot offset");
 EP_STATIC_ASSERT(offsetof(DispatchArgs, num_tokens) == 140U, "token count slot offset");
 EP_STATIC_ASSERT(offsetof(DispatchArgs, physical_ranks_per_host) == 144U, "ranks-per-host slot offset");
 EP_STATIC_ASSERT(offsetof(DispatchArgs, peer_mem_bytes) == 160U, "peer memory slot offset");
-EP_STATIC_ASSERT(offsetof(DispatchArgs, ffts_val) == 168U, "ffts slot offset");
 
 // The static UB maps (DispatchUBLayout / DispatchUBLayoutWithBuffer) are
 // defined next to the phase classes above; dispatch_body only instantiates them.
@@ -2289,9 +2281,16 @@ __aicore__ inline void dispatch_body(
     __gm__ uint8_t* input_scales, __gm__ uint8_t* peer_ptrs, __gm__ uint8_t* rdma_remote_base, __gm__ uint8_t* rdma_stage_base,
     __gm__ uint8_t* profile_out,
     const int32_t rank_idx, const int32_t num_tokens, const int32_t physical_ranks_per_host,
-    const int32_t backend, const int32_t stage_block_num, const int64_t peer_mem_bytes,
-    const int64_t ffts_val, CoreContext core)
+    const int32_t backend, const int32_t stage_block_num, const int64_t peer_mem_bytes, CoreContext core)
 {
+#ifdef DEEPEP_EP16_DISPATCH
+    RunEp16Dispatch<kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts, kNumVecCores,
+                    kNumUbBytes, kNumRanksPerGroup, kPrequantized, kSmoothInt8, kDedup, kRdma>(
+        x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out, expert_token_nums_out, send_counts_out,
+        token_type_out, destination_index_out, relay_read_index_out, source_mask_out, source_weights_out,
+        input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out, rank_idx,
+        num_tokens, physical_ranks_per_host, backend, stage_block_num, peer_mem_bytes, core);
+#else
     (void)rdma_stage_base;
     TransportView view{};
     view.peer_words = reinterpret_cast<__gm__ const uint64_t*>(peer_ptrs);
@@ -2311,8 +2310,6 @@ __aicore__ inline void dispatch_body(
     EP_DEVICE_ASSERT(num_tokens > 0 && uint32_t(num_tokens) <= kNumMaxTokensPerRank);
     EP_DEVICE_ASSERT(view.is_rdma() == kRdma);
 
-    util_set_ffts_config(uint64_t(ffts_val));
-
     // The admitted input element is BF16; prequantized rows are opaque FP8
     // packs, so this type only sizes the plain path.
     using XType = bfloat16_t;
@@ -2320,7 +2317,6 @@ __aicore__ inline void dispatch_body(
     // carries the byte count, matching DeepEP-Ascend's kNumHiddenBytes.
     constexpr uint32_t kNumHiddenElems = kPrequantized ? kNumHiddenBytes
                                                        : kNumHiddenBytes / sizeof(XType);
-#ifndef DEEPEP_EP16_DISPATCH
     static_assert(!kSmoothInt8, "Shared Smooth INT8 requires EP16 Group4");
     using ub_layout_t = DispatchUBLayoutWithBuffer<kNumRanks, kNumMaxTokensPerRank, kNumHiddenElems, kNumTopk,
                                                    kNumExperts, kNumVecCores, kNumUbBytes, kNumRanksPerGroup,
@@ -2329,8 +2325,6 @@ __aicore__ inline void dispatch_body(
     // Lane count is a compile-time fact; the map asserts at least one lane.
     // UB address space starts at zero; the map's member order is the layout.
     auto* ub = reinterpret_cast<__ubuf__ ub_layout_t*>(uint64_t(0U));
-
-#endif
 
     profile::DeviceProfile profile_state;
     if constexpr (true) {
@@ -2364,14 +2358,6 @@ __aicore__ inline void dispatch_body(
     context.num_tokens = uint32_t(num_tokens);
     context.window_offset = DispatchServerDedupWindowOffset(int64_t(magic));
     context.core = core;
-#ifdef DEEPEP_EP16_DISPATCH
-    static_assert(kNumRanks == 16U && kNumVecCores == 56U && (kPrequantized || kSmoothInt8),
-                  "EP16 Group4 requires FP8 or shared Smooth INT8");
-    static_assert(!(kPrequantized && kSmoothInt8), "Smooth INT8 requires BF16 input");
-    RunEp16Dispatch<kNumMaxTokensPerRank, kNumUbBytes, kNumHiddenElems, kNumTopk, kNumExperts,
-                      kSmoothInt8 ? Ep16InputMode::SharedSmoothInt8 : Ep16InputMode::Fp8>(context);
-#else
-
     CountPhaseState count_state;
     CountStageBegin<ub_layout_t>(context, count_state);
     profile_state.Mark<4>();
@@ -2436,8 +2422,7 @@ __global__ __aicore__ void dispatch_impl(
     __gm__ uint8_t* input_scales, __gm__ uint8_t* peer_ptrs, __gm__ uint8_t* rdma_remote_base, __gm__ uint8_t* rdma_stage_base,
     __gm__ uint8_t* profile_out,
     const int32_t rank_idx, const int32_t num_tokens, const int32_t physical_ranks_per_host,
-    const int32_t backend, const int32_t stage_block_num, const int64_t peer_mem_bytes,
-    const int64_t ffts_val)
+    const int32_t backend, const int32_t stage_block_num, const int64_t peer_mem_bytes)
 {
     EP_STATIC_ASSERT(kNumVecCores > 0 && kNumMaxTokensPerRank > 0 && kNumHiddenBytes > 0);
     dispatch_body<kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts, kNumVecCores,
@@ -2445,7 +2430,7 @@ __global__ __aicore__ void dispatch_impl(
         x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out, expert_token_nums_out, send_counts_out,
         token_type_out, destination_index_out, relay_read_index_out, source_mask_out, source_weights_out,
         input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out, rank_idx,
-        num_tokens, physical_ranks_per_host, backend, stage_block_num, peer_mem_bytes, ffts_val,
+        num_tokens, physical_ranks_per_host, backend, stage_block_num, peer_mem_bytes,
         OrdinaryCoreContext());
 }
 
@@ -2466,7 +2451,7 @@ __aicore__ inline void dispatch_impl_sk(const DispatchArgs* args, sk::SkSystemAr
         args->relay_read_index_out, args->source_mask_out, args->source_weights_out, args->input_scales,
         args->peer_ptrs, args->rdma_remote_base, args->rdma_stage_base, args->profile_out,
         args->rank_idx, args->num_tokens, args->physical_ranks_per_host, args->backend, args->stage_block_num,
-        args->peer_mem_bytes, args->ffts_val, core);
+        args->peer_mem_bytes, core);
 }
 
 }  // namespace deep_ep

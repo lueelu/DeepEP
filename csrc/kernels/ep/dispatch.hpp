@@ -89,7 +89,7 @@ static void launch_dispatch(void* x, void* expert_ids, void* expert_scales, void
                             void* source_mask_out, void* source_weights_out, void* input_scales, void* peer_ptrs,
                             void* rdma_remote_base, void* rdma_stage_base, void* profile_out, const int& rank_idx,
                             const int& num_tokens, const int& physical_ranks_per_host, const int& backend,
-                            const int& stage_block_num, const int64_t& peer_mem_bytes, const int64_t& ffts_val,
+                            const int& stage_block_num, const int64_t& peer_mem_bytes,
                             const int& num_ranks, const int& num_max_tokens_per_rank, const int& num_hidden_bytes,
                             const int& num_topk, const int& num_experts, const int& num_vec_cores,
                             const int& num_ub_bytes, const int& num_ranks_per_group, const bool& prequantized,
@@ -111,7 +111,7 @@ static void launch_dispatch(void* x, void* expert_ids, void* expert_scales, void
         "send_counts_out, token_type_out, destination_index_out, relay_read_index_out, source_mask_out, "
         "source_weights_out, input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out, "
         "rank_idx, num_tokens, physical_ranks_per_host, backend, stage_block_num, "
-        "peer_mem_bytes, ffts_val, OrdinaryCoreContext()";
+        "peer_mem_bytes, OrdinaryCoreContext()";
     std::string source = std::format(R"(
 #include <deep_ep/impls/ep/dispatch.hpp>
 
@@ -127,7 +127,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void dispatch_jit
     __gm__ uint8_t* peer_ptrs, __gm__ uint8_t* rdma_remote_base, __gm__ uint8_t* rdma_stage_base,
     __gm__ uint8_t* profile_out,
     int32_t rank_idx, int32_t num_tokens, int32_t physical_ranks_per_host, int32_t backend,
-    int32_t stage_block_num, int64_t peer_mem_bytes, int64_t ffts_val)
+    int32_t stage_block_num, int64_t peer_mem_bytes)
 {{
     dispatch_body<{}>({});
 }}
@@ -161,8 +161,7 @@ static void __instantiate_kernel() {{
     jit->launch(kernel, launch_options, x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out,
                 expert_token_nums_out, send_counts_out, token_type_out, destination_index_out, relay_read_index_out,
                 source_mask_out, source_weights_out, input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base,
-                profile_out, rank_idx, num_tokens, physical_ranks_per_host, backend, stage_block_num, peer_mem_bytes,
-                ffts_val);
+                profile_out, rank_idx, num_tokens, physical_ranks_per_host, backend, stage_block_num, peer_mem_bytes);
 }
 
 }  // namespace deep_ep
