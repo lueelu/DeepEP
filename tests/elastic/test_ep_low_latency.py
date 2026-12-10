@@ -1088,7 +1088,8 @@ def verify_group4_source_metadata(handle, args, world, rank, routes):
                 masks.append(packed)
             if plans[role, :, 0].tolist() != masks:
                 raise AssertionError("Pair8 receiver masks differ from source routes")
-            weights = torch.arange(1, 9, dtype=torch.float32).div(32).repeat(args.num_tokens, 1)
+            weights = torch.zeros((args.num_tokens, 8), dtype=torch.float32)
+            weights[:, :args.num_topk] = torch.arange(1, args.num_topk + 1, dtype=torch.float32).div(32)
             torch.testing.assert_close(plans[role, :, 8:].contiguous().view(torch.float32), weights, rtol=0, atol=0)
         return
     expected_masks, expected_weights = [], []

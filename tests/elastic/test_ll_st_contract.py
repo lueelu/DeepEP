@@ -3,8 +3,12 @@
 
 """CPU checks for the LL device ST launcher, reference and measurement contract."""
 
+import csv
 import importlib.util
+import json
 from pathlib import Path
+import shutil
+import socket
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -53,53 +57,190 @@ def test_ll_capacity_boundary_and_defaults():
         assert st.validate_args(args, 16) == 512
 
 
-def test_ep16_m512_layout_fits_both_dispatch_banks(tmp_path):
-    import shutil
-
+def test_ep16_layout_capacity_and_token_addresses(tmp_path):
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ compiler unavailable")
-    source = tmp_path / "m512_layout.cpp"
+    source = tmp_path / "ep16_storage.cpp"
     source.write_text(r"""
 #include <cassert>
+#include <cstring>
+#include <initializer_list>
+#include <type_traits>
+#include <utility>
 #include <deep_ep/layout/ep/dispatch_ep16.hpp>
 
 template <unsigned H, unsigned E, deep_ep::Ep16InputMode Mode>
-void check() {
+void check_capacity() {
     using L = deep_ep::Ep16Layout<H, 512, E, 8, Mode>;
     static_assert(L::kCapacity == deep_ep::kEp16MaxTokens);
-    if constexpr (L::kPair8) {
-        constexpr auto recordCount = (L::kCapacity + deep_ep::kPlanTokens - 1) / deep_ep::kPlanTokens;
-        static_assert(recordCount == 74 && recordCount * 512 == deep_ep::kPlanAreaBytes);
-        constexpr uint64_t sourceRows = L::kCapacity * L::kTopK;
-        constexpr uint64_t wire = ((H * 2 + 479U) / 480U) * 512U;
-        static_assert((2 * sourceRows + L::kCapacity) * wire <= deep_ep::kPair8ShapeStripe);
-        static_assert(deep_ep::kPair8PlanInbox + deep_ep::kPlanAreaBytes <= deep_ep::kEpServerDedupWindowUsableBytes);
-    }
+    constexpr auto recordCount = (L::kCapacity + deep_ep::kPlanTokens - 1) / deep_ep::kPlanTokens;
+    static_assert(recordCount == 74 && recordCount * 512 == deep_ep::kPlanAreaBytes);
+    static_assert(deep_ep::kPair8PlanInbox + deep_ep::kPlanAreaBytes <= deep_ep::kEpServerDedupWindowUsableBytes);
+    static_assert(L::kMaxTasks >= (L::kCapacity * deep_ep::kRanks + deep_ep::kReceiverCount - 1U) /
+                                     deep_ep::kReceiverCount);
     static_assert(L::Wire::kMirrorBitmapBytes * 8 >= L::kCapacity);
-    static_assert(deep_ep::WorkspaceBytes(H, 512, E, 8, Mode) <= 192U * 1024U);
-    for (unsigned bank : {0U, 1U})
-        for (unsigned bs : {1U, 256U, 257U, 511U, 512U}) {
-            const deep_ep::DispatchBank layout(bs, 512, H, 8, bank, E, Mode);
-            assert(layout.Fits(bank));
-            assert(layout.finalBegin < layout.finalEnd && layout.finalEnd < layout.memberEnd);
-            assert(layout.memberEnd <= layout.recv && layout.recv < layout.mirror);
-            assert(layout.mirror < layout.countRecv && layout.countRecv < layout.countRelay);
-        }
+    static_assert(sizeof(typename L::UBLayout) <= 192U * 1024U);
+    for (unsigned bank : {0U, 1U}) {
+        const auto& mem = L::kBanks[bank];
+        const uint64_t combine_token = ((uint64_t(H) * 2U + 479U) / 480U) * 512U;
+        assert(mem.final_begin == uint64_t(bank) * deep_ep::kWindowBytes + (2U << 20U));
+        assert(mem.final_end == mem.final_begin + uint64_t(L::kCapacity) * L::kTopK * combine_token);
+        assert(mem.member_end == mem.final_end + 16ULL * L::kCapacity * L::kTopK * combine_token);
+        assert(mem.Fits(bank));
+        assert(mem.final_begin < mem.final_end && mem.final_end < mem.member_end);
+        assert(mem.member_end <= mem.recv && mem.recv < mem.mirror);
+        assert(mem.mirror < mem.count_recv && mem.count_recv < mem.count_relay);
+        assert(mem.end == mem.count_relay + 6U * 512U);
+    }
 }
 
+template <unsigned H, unsigned M, unsigned E, unsigned K, deep_ep::Ep16InputMode Mode>
+void check() {
+    using L = deep_ep::Ep16Layout<H, M, E, K, Mode>;
+    using UB = typename L::UBLayout;
+    using Sender = typename L::SenderUB;
+    using Receiver = typename L::ReceiverUB;
+    static_assert(std::is_standard_layout_v<UB>);
+    static_assert(sizeof(UB) == deep_ep::WorkspaceBytes(H, M, E, K, Mode));
+    static_assert(sizeof(UB) <= 192U * 1024U);
+    static_assert(offsetof(UB, epoch) >= sizeof(Sender));
+    static_assert(offsetof(UB, epoch) >= sizeof(Receiver));
+    static_assert(offsetof(Sender, tokens) % 256U == 0U);
+    static_assert(offsetof(Receiver, prefix) % 256U == 0U);
+    static_assert(offsetof(Receiver, samples) % 256U == 0U);
+    static_assert(offsetof(Receiver, row_meta) % 32U == 0U);
+    static_assert(sizeof(typename L::TokenPollUB) >= L::kSampleStride + 256U);
+    static_assert(L::kBanks[0].mirror - L::kBanks[0].recv == uint64_t(16U) * M * L::kSlotBytes);
+    static_assert(L::kBanks[1].end - L::kBanks[0].end == deep_ep::kWindowBytes);
+    static_assert(L::Wire::get_slot(15U, M - 1U) == 16U * M - 1U);
+    static_assert(offsetof(deep_ep::Ep16CountFrame, card_tokens) == 448U);
+    static_assert(offsetof(deep_ep::Ep16CountFrame, card_bitmap) == 320U);
+    static_assert(offsetof(deep_ep::Ep16CountFrame, reserved) == 384U);
+    static_assert(sizeof(deep_ep::Ep16CountFrame::card_bitmap) * 8U >= M);
+    static_assert(L::Wire::kMirrorBitmapOffset + L::Wire::kMirrorBitmapBytes <= 320U);
+    static_assert(M * K < L::Wire::kInvalidExpertOrdinal);
+    static_assert(offsetof(deep_ep::Ep16CountFrame, epoch) == 480U);
+    static_assert(L::kMaxTasks == (M * deep_ep::kRanks + deep_ep::kReceiverCount - 1U) /
+                                     deep_ep::kReceiverCount);
+    static_assert(sizeof(Receiver::pending) / sizeof(uint32_t) >= L::kMaxTasks);
+    static_assert(sizeof(L::SenderStateUB::seen) / sizeof(uint32_t) >= E);
+    static_assert(offsetof(typename L::CountUB, frame) == L::kRouteWords * sizeof(uint32_t));
+    static_assert(L::kPacket.header_bytes == 64U && L::kPacket.identity_bytes == 32U);
+    constexpr uint64_t original_scales = deep_ep::Align(H) + 64U;
+    constexpr uint64_t original_scale_bytes = Mode == deep_ep::Ep16InputMode::Fp8 ? ((H + 127U) / 128U) * 4U : 4U;
+    constexpr uint64_t metadata_end = deep_ep::Align(original_scales + original_scale_bytes, 32U);
+    static_assert(L::kSlotBytes == deep_ep::Align(
+        metadata_end + 32U, 256U));
+    static_assert(sizeof(typename L::RowMetaUB) == 32U);
+    static_assert(offsetof(typename L::RowMetaUB, destination) == 0U);
+    static_assert(sizeof(typename L::CountUB) == deep_ep::Align(L::kRouteWords * 4U + 512U, 256U));
+    static_assert(L::kTokenSampleBytes == (L::kLocalFragments - 1U) * 32U + L::kSlotBytes - deep_ep::Align(H));
+    static_assert(L::Wire::kExpertOrdinalPhysical == L::kPacket.header_offset + 48U);
+    static_assert(L::Wire::kExpertOrdinalPhysical >=
+                  L::kPacket.header_offset + sizeof(typename L::Wire::RelayHeader));
+    static_assert(L::Wire::kExpertOrdinalPhysical + 8U * sizeof(uint16_t) <= L::kScalesOffset);
+    static_assert(offsetof(typename L::Wire::IdentityTrailer, duplicate_cards) ==
+                  L::Wire::kIdentityDuplicateCardsWord * sizeof(uint32_t));
+
+    UB storage;
+    Receiver receiver_storage;
+    typename L::UBBuffer tokens(storage.workspace.sender.tokens[0], 1U, 8U);
+    for (unsigned slot = 0; slot < 8; ++slot) {
+        const auto token = tokens.get_token(slot);
+        auto* base = storage.workspace.sender.tokens[slot];
+        assert(token.get_base_ptr() == base);
+        assert(token.get_hidden_ptr() == base);
+        assert(token.get_header_ptr() == base + L::kPacket.header_offset);
+        assert(token.get_expert_ordinals_ptr() == base + L::Wire::kExpertOrdinalPhysical);
+        assert(token.get_scales_ptr() == base + L::kPacket.scales_offset);
+        assert(token.get_identity_ptr() == base + L::kPacket.trailer_offset);
+        typename L::UBSample sample(receiver_storage.samples[slot]);
+        auto* sampledBase = receiver_storage.samples[slot];
+        assert(sample.get_header_ptr() == sampledBase + L::kSampledMetadataOffset);
+        assert(sample.get_expert_ordinals_ptr() == sampledBase + L::kSampledMetadataOffset + 48U);
+        auto* ordinals = token.template get_expert_ordinals_ptr<uint16_t>();
+        *token.template get_header_ptr<uint32_t>() = K;
+        *token.template get_identity_ptr<uint32_t>() = slot;
+        for (unsigned k = 0U; k < 8U; ++k) {
+            ordinals[k] = k < K ? uint16_t(M * K - 1U) : L::Wire::kInvalidExpertOrdinal;
+        }
+        std::memcpy(sample.get_header_ptr(), token.get_header_ptr(), L::kSampledMetadataBytes);
+        auto* sampled_ordinals = sample.template get_expert_ordinals_ptr<uint16_t>();
+        assert(*sample.template get_header_ptr<uint32_t>() == K);
+        assert(*sample.template get_identity_ptr<uint32_t>() == slot);
+        for (unsigned k = 0U; k < 8U; ++k)
+            assert(sampled_ordinals[k] == (k < K ? M * K - 1U : 0xFFFFU));
+        assert(sample.get_scales_ptr() - sample.get_header_ptr() ==
+               token.get_scales_ptr() - token.get_header_ptr());
+        assert(sample.get_identity_ptr() + 32U == sampledBase + L::kTokenSampleBytes);
+        for (unsigned probe = 0; probe < L::kTokenProbeCount; ++probe) {
+            assert(token.get_probe_ptr(probe) == base + probe * 512U);
+            assert(sample.get_probe_ptr(probe) == sampledBase + probe * 32U);
+        }
+    }
+    if constexpr (Mode == deep_ep::Ep16InputMode::SharedSmoothInt8)
+        assert(storage.workspace.sender.fp32 == storage.workspace.sender.products);
+
+    auto* peer = reinterpret_cast<uint8_t*>(uintptr_t(8ULL << 30U));
+    for (unsigned bank : {0U, 1U}) {
+        const auto& mem = L::kBanks[bank];
+        const auto recv = mem.get_recv_buffer(peer);
+        const auto mirror = mem.get_mirror_buffer(peer);
+        assert(uintptr_t(recv.get_buffer_end_ptr()) == uintptr_t(peer) + mem.mirror);
+        assert(uintptr_t(mirror.get_buffer_end_ptr()) <= uintptr_t(peer) + mem.count_recv);
+        for (unsigned q = 0U; q < M; ++q) {
+            for (unsigned row : {0U, 15U})
+                assert(uintptr_t(recv.get_token(row, q).get_base_ptr()) ==
+                       uintptr_t(peer) + mem.recv + (uint64_t(row) * M + q) * L::kSlotBytes);
+            for (unsigned source : {0U, 15U}) {
+                const uint32_t descriptor = L::Wire::get_descriptor(7U, source, q);
+                assert((descriptor & 15U) == 7U);
+                assert((descriptor >> 4U) == source * M + q);
+                assert((descriptor >> 4U) / M == source);
+            }
+        }
+        assert(uintptr_t(mem.get_count_recv_ptr(peer, 15U)) ==
+               uintptr_t(peer) + mem.count_recv + 15U * 512U);
+        assert(uintptr_t(mem.get_count_relay_ptr(peer, 5U)) ==
+               uintptr_t(peer) + mem.count_relay + 5U * 512U);
+    }
+}
+
+template <unsigned H, unsigned M, unsigned E, unsigned K>
+void modes() {
+    check<H, M, E, K, deep_ep::Ep16InputMode::Fp8>();
+    check<H, M, E, K, deep_ep::Ep16InputMode::SharedSmoothInt8>();
+}
+template <unsigned H, unsigned M, unsigned E, unsigned... Ks>
+void all_topk(std::integer_sequence<unsigned, Ks...>) {
+    (modes<H, M, E, Ks + 1U>(), ...);
+}
 int main() {
-    check<4096, 640, deep_ep::Ep16InputMode::SharedSmoothInt8>();
-    check<3840, 384, deep_ep::Ep16InputMode::SharedSmoothInt8>();
-    check<3584, 384, deep_ep::Ep16InputMode::SharedSmoothInt8>();
-    check<4096, 640, deep_ep::Ep16InputMode::Fp8>();
-    check<3840, 384, deep_ep::Ep16InputMode::Fp8>();
-    check<3584, 384, deep_ep::Ep16InputMode::Fp8>();
+    check_capacity<4096, 640, deep_ep::Ep16InputMode::SharedSmoothInt8>();
+    check_capacity<3840, 384, deep_ep::Ep16InputMode::SharedSmoothInt8>();
+    check_capacity<3584, 384, deep_ep::Ep16InputMode::SharedSmoothInt8>();
+    check_capacity<4096, 640, deep_ep::Ep16InputMode::Fp8>();
+    check_capacity<3840, 384, deep_ep::Ep16InputMode::Fp8>();
+    check_capacity<3584, 384, deep_ep::Ep16InputMode::Fp8>();
+    modes<32, 1, 16, 1>();
+    modes<256, 32, 128, 8>();
+    modes<3584, 512, 384, 8>();
+    modes<3840, 257, 384, 7>();
+    modes<4096, 256, 384, 8>();
+    modes<4096, 512, 640, 8>();
+    modes<8160, 511, 1024, 1>();
+    modes<8192, 512, 1024, 8>();
+    all_topk<32, 1, 16>(std::make_integer_sequence<unsigned, 8>{});
+    all_topk<3584, 512, 384>(std::make_integer_sequence<unsigned, 8>{});
+    all_topk<3840, 257, 384>(std::make_integer_sequence<unsigned, 8>{});
+    all_topk<4096, 512, 640>(std::make_integer_sequence<unsigned, 8>{});
+    all_topk<8192, 511, 1024>(std::make_integer_sequence<unsigned, 8>{});
 }
 """)
-    binary = tmp_path / "m512_layout"
+    binary = tmp_path / "ep16_storage"
     result = subprocess.run([
-        compiler, "-std=c++17", "-include", "initializer_list",
+        compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
         "-I" + str(Path(st.__file__).resolve().parents[2] / "deep_ep/include"),
         str(source), "-o", str(binary),
     ], capture_output=True, text=True)
@@ -126,8 +267,8 @@ def test_kernel_csv_contract(tmp_path):
         st.kernel_durations(tmp_path, "combine_server_dedup_kernel", 1)
 
 
-@pytest.mark.parametrize("entry", ["dispatch_server_dedup_kernel"])
-def test_dispatch_profiler_entries_and_stable_tail(tmp_path, entry):
+def test_dispatch_profiler_entries_and_stable_tail(tmp_path):
+    entry = st.DISPATCH_LOGICAL_NAME
     # Reverse CSV order to check timestamp ordering before last-50 selection.
     rows = [f"void {entry}(),{i},{i}" for i in range(100, 0, -1)]
     rows += [f"{name},999,0" for name in (
@@ -163,9 +304,6 @@ def test_dispatch_profiler_rejects_different_task_names(tmp_path, second):
 
 
 def test_tail_stats_and_reports(tmp_path):
-    import json
-    import csv
-
     perf = st.summarize_kernel([[100, 2, 4], [1, 4, 8]], "dispatch_server_dedup_kernel", 2)
     assert perf["slowest_rank"] == 1 and perf["max_rank_mean_kernel_us"] == 6
     assert perf["ranks"][0]["samples"] == 2 and perf["ranks"][0]["kernel_us"] == [100, 2, 4]
@@ -178,10 +316,6 @@ def test_tail_stats_and_reports(tmp_path):
 
 
 def test_json_config_and_cli_override(tmp_path):
-    import json
-
-    import socket
-
     with socket.socket() as listener:
         listener.bind(("", 0))
         port = listener.getsockname()[1]
@@ -214,31 +348,12 @@ def test_help_without_device_import():
     assert "--skip-perf-test" in result.stdout and "--without-buffer-group" in result.stdout
 
 
-def matrix_argv():
-    return [
-        "--num-tokens",
-        "8",
-        "16",
-        "--dtype",
-        "bf16",
-        "fp8",
-        "--num-experts",
-        "64",
-        "128",
-        "--hidden",
-        "4096",
-        "7168",
-        "--num-topk",
-        "4",
-        "8",
-        "--do-cpu-sync",
-        "0",
-        "1",
-    ]
-
-
 def test_cartesian_product_covers_all_axes_and_scalar_cases():
-    args = st.make_parser().parse_args(matrix_argv())
+    args = st.make_parser().parse_args([
+        "--num-tokens", "8", "16", "--dtype", "bf16", "fp8",
+        "--num-experts", "64", "128", "--hidden", "4096", "7168",
+        "--num-topk", "4", "8", "--do-cpu-sync", "0", "1",
+    ])
     cases = list(st.matrix_cases(args))
     assert len(cases) == 64
     assert len({tuple(getattr(case, key) for key in st.MATRIX_FIELDS) for case in cases}) == 64
@@ -370,8 +485,6 @@ def test_native_preflight_dispatch_and_combine():
 
 
 def test_case_progress_identifies_failure(tmp_path):
-    import json
-
     args = st.parse_args(["--num-tokens", "16", "--do-cpu-sync", "0"])
     args.case_id = 7
     args.run_directory = str(tmp_path)
@@ -398,8 +511,6 @@ def test_case_result_omits_raw_samples_without_changing_statistics():
 
 
 def test_explicit_endpoints_required():
-    import socket
-
     with socket.socket() as listener:
         listener.bind(("", 0))
         port = str(listener.getsockname()[1])
@@ -420,8 +531,6 @@ def test_explicit_endpoints_required():
 
 
 def test_json_fp8_scale_matrix_covers_sync_modes(tmp_path):
-    import json
-
     config = tmp_path / "fp8.json"
     config.write_text(
         json.dumps(
@@ -453,8 +562,6 @@ def test_exp_prefix_stays_fixed_independent_of_operator_iterations(iterations):
 
 
 def test_delay_defaults_honor_json_and_explicit_overrides(tmp_path):
-    import json
-
     path = tmp_path / "delay.json"
     path.write_text(json.dumps({"loops": 100, "delay_exp_before": 100}))
     args = st.parse_args(["--config", str(path)])
@@ -474,18 +581,11 @@ def test_cannot_change_the_fixed_exp100_prefix(count):
 
 
 def _wait_rows(iterations, cores, stride, table, batch_tag=1):
-    rows = []
-    for index in range(iterations):
-        node = []
-        for core in range(cores):
-            slot = [0] * stride
-            slot[0] = table[index] - 1_000
-            slot[1] = table[index] + 10
-            slot[2] = batch_tag
-            slot[3] = core
-            node.append(slot)
-        rows.append(node)
-    return rows
+    return [
+        [[table[index] - 1_000, table[index] + 10, batch_tag, core] + [0] * (stride - 4)
+         for core in range(cores)]
+        for index in range(iterations)
+    ]
 
 
 def test_wait_record_evidence_needs_a_128_byte_slot():
@@ -500,30 +600,17 @@ def test_wait_record_evidence_needs_a_128_byte_slot():
         st.validate_wait_records(narrow, iterations=4, cores=3, words=4, stride_words=16,
                                  batch_tag=1, table=table, rank=0, label="replay")
 
-    missing = _wait_rows(4, 3, 16, table)
-    missing[2][1][0] = -1
-    with pytest.raises(RuntimeError, match="no wait record"):
-        st.validate_wait_records(missing, iterations=4, cores=3, words=4, stride_words=16,
-                                 batch_tag=1, table=table, rank=0, label="replay")
-
-    stolen = _wait_rows(4, 3, 16, table)
-    stolen[1][2][3] = 1
-    with pytest.raises(RuntimeError, match="not this call"):
-        st.validate_wait_records(stolen, iterations=4, cores=3, words=4, stride_words=16,
-                                 batch_tag=1, table=table, rank=0, label="replay")
-
-    early = _wait_rows(4, 3, 16, table)
-    early[1][0][1] = table[1] - 5
-    with pytest.raises(RuntimeError, match="released early"):
-        st.validate_wait_records(early, iterations=4, cores=3, words=4, stride_words=16,
-                                 batch_tag=1, table=table, rank=0, label="replay")
-
-    late = _wait_rows(4, 3, 16, table)
-    late[0][0][0] = table[0] + 5
-    late[0][0][1] = table[0] + 10
-    with pytest.raises(RuntimeError, match="entered after its deadline"):
-        st.validate_wait_records(late, iterations=4, cores=3, words=4, stride_words=16,
-                                 batch_tag=1, table=table, rank=0, label="replay")
+    for node, core, word, value, error in [
+        (2, 1, 0, -1, "no wait record"),
+        (1, 2, 3, 1, "not this call"),
+        (1, 0, 1, table[1] - 5, "released early"),
+        (0, 0, 0, table[0] + 5, "entered after its deadline"),
+    ]:
+        invalid = _wait_rows(4, 3, 16, table)
+        invalid[node][core][word] = value
+        with pytest.raises(RuntimeError, match=error):
+            st.validate_wait_records(invalid, iterations=4, cores=3, words=4, stride_words=16,
+                                     batch_tag=1, table=table, rank=0, label="replay")
 
     # The capture pass has no deadlines yet, so it only proves completeness.
     st.validate_wait_records(_wait_rows(4, 3, 16, table), iterations=4, cores=3, words=4,
@@ -531,48 +618,24 @@ def test_wait_record_evidence_needs_a_128_byte_slot():
 
 
 def test_wait_table_contract_rejects_the_previous_abi():
-    class Native:
-        low_latency_clock_wait_record_words = 4
-        low_latency_clock_wait_record_fields = ["enter", "release", "batch", "core"]
-        low_latency_clock_wait_schema = 2
-        low_latency_clock_wait_record_stride_words = 16
-        low_latency_clock_wait_record_stride_bytes = 128
-        low_latency_clock_wait_record_alignment_bytes = 128
-        low_latency_clock_wait_arg_bytes = 40
-        low_latency_clock_cycles_per_second = 1_000_000_000
-
-        def low_latency_clock_wait_table(self):
-            return None
-
-    assert st.clock_wait_table_contract(Native()) == (4, 16)
-    Native.low_latency_clock_wait_schema = 1
-    Native.low_latency_clock_wait_record_stride_words = 4
-    Native.low_latency_clock_wait_record_stride_bytes = 32
-    Native.low_latency_clock_wait_record_alignment_bytes = 32
+    native = SimpleNamespace(
+        low_latency_clock_wait_record_words=4,
+        low_latency_clock_wait_record_fields=["enter", "release", "batch", "core"],
+        low_latency_clock_wait_schema=2,
+        low_latency_clock_wait_record_stride_words=16,
+        low_latency_clock_wait_record_stride_bytes=128,
+        low_latency_clock_wait_record_alignment_bytes=128,
+        low_latency_clock_wait_arg_bytes=40,
+        low_latency_clock_cycles_per_second=1_000_000_000,
+        low_latency_clock_wait_table=lambda: None,
+    )
+    assert st.clock_wait_table_contract(native) == (4, 16)
+    native.low_latency_clock_wait_schema = 1
+    native.low_latency_clock_wait_record_stride_words = 4
+    native.low_latency_clock_wait_record_stride_bytes = 32
+    native.low_latency_clock_wait_record_alignment_bytes = 32
     with pytest.raises(RuntimeError, match="schema 2"):
-        st.clock_wait_table_contract(Native())
-
-
-def test_graph_replay_perf_requires_one_wait_before_every_dispatch(tmp_path):
-    rows = []
-    for index in range(3):
-        rows.append(f"clock_wait_table,{index + 1},{index * 10}")
-        rows.append(f"dispatch_server_dedup_kernel,{index + 2},{index * 10 + 5}")
-    (tmp_path / "kernel_details.csv").write_text(
-        "Name,Duration(us),Start Time(us)\n" + "\n".join(rows))
-    assert st.graph_replay_perf(tmp_path, 3, "dispatch") == [2.0, 3.0, 4.0]
-    with pytest.raises(ValueError, match="expected 4 each"):
-        st.graph_replay_perf(tmp_path, 4, "dispatch")
-
-    grouped = []
-    for index in range(3):
-        grouped.append(f"clock_wait_table,{index + 1},{index * 10}")
-    for index in range(3):
-        grouped.append(f"dispatch_server_dedup_kernel,{index + 2},{index * 10 + 40}")
-    (tmp_path / "kernel_details.csv").write_text(
-        "Name,Duration(us),Start Time(us)\n" + "\n".join(grouped))
-    with pytest.raises(ValueError, match="alternate"):
-        st.graph_replay_perf(tmp_path, 3, "dispatch")
+        st.clock_wait_table_contract(native)
 
 
 def test_reference_base_is_ahead_of_every_rank():
@@ -605,10 +668,11 @@ def test_profiler_admits_both_aot_and_jit_dispatch_names(tmp_path):
         rows = []
         for index in range(100):
             rows.append(f"clock_wait_table,1,{index * 200}")
-            rows.append(f"{name},40,{index * 200 + 1}")
+            rows.append(f"{name},{index + 2},{index * 200 + 1}")
         _profiler_csv(tmp_path / "kernel_details.csv", rows)
-        assert st.kernel_durations(tmp_path, st.DISPATCH_LOGICAL_NAME, 100) == [40.0] * 100
-        assert st.graph_replay_perf(tmp_path, 100, "dispatch") == [40.0] * 100
+        expected = list(range(2, 102))
+        assert st.kernel_durations(tmp_path, st.DISPATCH_LOGICAL_NAME, 100) == expected
+        assert st.graph_replay_perf(tmp_path, 100, "dispatch") == expected
         records = st.profiler_kernel_records(tmp_path, st.DISPATCH_PROFILER_ENTRIES)
         dispatches = [row for row in records if row["logical"] == st.DISPATCH_LOGICAL_NAME]
         assert dispatches[0]["entry"] == name and dispatches[0]["name"] == name
@@ -619,30 +683,22 @@ def test_profiler_rejects_wrong_counts_wait_gaps_and_extra_tasks(tmp_path):
     path = tmp_path / "kernel_details.csv"
     pairs = [(f"clock_wait_table,1,{i * 200}", f"dispatch_jit,40,{i * 200 + 1}") for i in range(100)]
 
-    _profiler_csv(path, [row for pair in pairs[:99] for row in pair])
-    with pytest.raises(ValueError, match="expected 100"):
-        st.graph_replay_perf(tmp_path, 100, "dispatch")
-
-    _profiler_csv(path, [pairs[i][1] for i in range(100)])
-    with pytest.raises(ValueError, match="0 waits"):
-        st.graph_replay_perf(tmp_path, 100, "dispatch")
-
-    _profiler_csv(path, ["clock_wait_table,1,0", "clock_wait_table,1,10",
-                         "dispatch_jit,40,20", "dispatch_jit,40,30"])
-    with pytest.raises(ValueError, match="alternate"):
-        st.graph_replay_perf(tmp_path, 2, "dispatch")
-
-    doubled = [row for pair in pairs for row in pair]
-    doubled += [row for pair in pairs for row in pair]
-    _profiler_csv(path, doubled)
-    with pytest.raises(ValueError, match="expected 100"):
-        st.kernel_durations(tmp_path, st.DISPATCH_LOGICAL_NAME, 100)
-
     near = [f"clock_wait_table_v1,1,{i * 200}" for i in range(100)]
     near += [f"dispatch_jit_suffix,40,{i * 200 + 1}" for i in range(100)]
-    _profiler_csv(path, near)
+    for rows, count, error in [
+        ([row for pair in pairs[:99] for row in pair], 100, "expected 100"),
+        ([pair[1] for pair in pairs], 100, "0 waits"),
+        (["clock_wait_table,1,0", "clock_wait_table,1,10",
+          "dispatch_jit,40,20", "dispatch_jit,40,30"], 2, "alternate"),
+        (near, 100, "expected 100"),
+    ]:
+        _profiler_csv(path, rows)
+        with pytest.raises(ValueError, match=error):
+            st.graph_replay_perf(tmp_path, count, "dispatch")
+
+    _profiler_csv(path, [row for pair in pairs for row in pair] * 2)
     with pytest.raises(ValueError, match="expected 100"):
-        st.graph_replay_perf(tmp_path, 100, "dispatch")
+        st.kernel_durations(tmp_path, st.DISPATCH_LOGICAL_NAME, 100)
 
 
 def test_peer_budget_takes_the_worst_two_of_one_iteration():
@@ -741,27 +797,18 @@ def test_graph_output_checks_every_node_against_the_route():
     expected = [2, 4, 4, 4, 4, 5]
     assert st.expected_send_counts(entries, 3) == expected
 
-    class Counts:
-        def __init__(self, values):
-            self.values = values
+    def output(values):
+        counts = SimpleNamespace(cpu=lambda: SimpleNamespace(tolist=lambda: list(values)))
+        return (None, None, None, SimpleNamespace(send_counts=counts), None)
 
-        def cpu(self):
-            return SimpleNamespace(tolist=lambda: list(self.values))
-
-    class Handle:
-        def __init__(self, values):
-            self.send_counts = Counts(values)
-
-    captured = [(None, None, None, Handle(expected), None) for _ in range(3)]
+    captured = [output(expected) for _ in range(3)]
     st.verify_graph_outputs(captured, expected, None, 0, 0)
 
-    stale = [(None, None, None, Handle(expected), None) for _ in range(2)]
-    stale[1] = (None, None, None, Handle([-1] * len(expected)), None)
+    stale = [output(expected), output([-1] * len(expected))]
     with pytest.raises(AssertionError, match="replay 1 node 1"):
         st.verify_graph_outputs(stale, expected, None, 0, 1)
 
-    mixed = [(None, None, None, Handle(expected), None) for _ in range(3)]
-    mixed[1] = (None, None, None, Handle([2, 4, 4, 4, 4, 4]), None)
+    mixed = [output(expected), output([2, 4, 4, 4, 4, 4]), output(expected)]
     with pytest.raises(AssertionError, match="node 1 count output differs at 5"):
         st.verify_graph_outputs(mixed, expected, None, 0, 0)
 

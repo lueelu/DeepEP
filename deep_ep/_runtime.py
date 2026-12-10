@@ -308,6 +308,8 @@ class Runtime:
             self.notify_lock = threading.RLock()
             self.notify_failed = False
             self.notify_inflight = None
+            self.low_latency_dispatch_initialized = False
+            self.low_latency_dispatch_capacity = 0
             self.stream = npu.Stream(device=self.device)
             if self.host_coordinated:
                 # Keep a failed collective constructor reserved until process exit.
@@ -452,15 +454,39 @@ class Runtime:
             failures = [(rank, peer[1]) for rank, peer in enumerate(peers) if peer[1] is not None]
             if failures:
                 raise RuntimeError(f"NDR device completion failed: {failures}")
-            # Combine reuse is a distinct collective phase, but needs only the
-            # native barrier acknowledgement, never native resource cleanup.
-            native_operation = "barrier" if operation == "combine_reuse" else operation
+            # First-use Dispatch initialization and Combine reuse need only
+            # the native barrier acknowledgement after their host exchange.
+            native_operation = (
+                "barrier" if operation in ("combine_reuse", "dispatch_init") else operation
+            )
             getattr(self.native, native_operation)(host_coordinated=True)
             if os.environ.get("DEEPEP_LL_INIT_TRACE") == "1":
                 print(f"[DeepEP init] rank={self.rank} HCCL {operation} complete", flush=True)
         except Exception:
             self.coordination_failed = True
             raise
+
+    def prepare_low_latency_dispatch(self, h, k, e, capacity, dtype, smooth_int8):
+        if self.ll_backend != "rdma" or self.world_size != 16:
+            return
+        with self.notify_lock:
+            if self.low_latency_dispatch_initialized:
+                return
+            if not self.host_coordinated:
+                raise RuntimeError("EP16 Dispatch initialization requires host coordination")
+
+            def prepare():
+                native = require_native("EP16 Dispatch bank initialization")
+                if not callable(getattr(native, "initialize_low_latency_dispatch", None)):
+                    raise RuntimeError("Reinstall the matching wheel with EP16 Dispatch bank initialization")
+                native.initialize_low_latency_dispatch(
+                    self.native, h, k, e, capacity, dtype, smooth_int8, self.stream.npu_stream
+                )
+                # The native initializer synchronizes its stream before returning.
+
+            self._host_collective("dispatch_init", prepare)
+            self.low_latency_dispatch_capacity = capacity
+            self.low_latency_dispatch_initialized = True
 
     def _prepare_combine_windows(self, b, h, k, e):
         layout = (b, h, k, e)
