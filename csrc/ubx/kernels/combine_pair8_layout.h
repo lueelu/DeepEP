@@ -9,7 +9,19 @@ constexpr uint32_t mailboxBlocks = maxTile * 2 / blockBytes + 1;
 constexpr uint32_t mailboxBytes = mailboxBlocks * blockBytes;
 constexpr uint32_t rowsPerStripe = (2 * slots + 1) * deep_ep::kEp16MaxTokens;
 static_assert(uint64_t(rowsPerStripe) * mailboxBytes <= deep_ep::kPair8ShapeStripe);
-static_assert(deep_ep::kWindowBytes / 2 + 2 * deep_ep::kPair8ShapeStripe <= deep_ep::kPair8PlanInbox);
+static_assert(deep_ep::kEpServerDedupControlBytes + 2 * deep_ep::kPair8ShapeStripe +
+              deep_ep::kEp16MaxPeerBiasBytes <= deep_ep::kEp16CombineMemBankBytes);
+
+__aicore__ inline constexpr uint64_t CounterOffset(uint32_t core)
+{
+    // Persistent MEM bank state belongs only to C0's control prefix.
+    return deep_ep::kEp16CombineMemBase + uint64_t(core) * 512U;
+}
+__aicore__ inline constexpr uint64_t BankOffset(uint32_t bank)
+{
+    return deep_ep::kEp16CombineMemBase + uint64_t(bank) * deep_ep::kEp16CombineMemBankBytes +
+        deep_ep::kEpServerDedupControlBytes;
+}
 
 __aicore__ inline constexpr uint32_t Tiles(uint32_t h) { return (h + maxTile - 1) / maxTile; }
 __aicore__ inline constexpr uint32_t TileWidth(uint32_t h)

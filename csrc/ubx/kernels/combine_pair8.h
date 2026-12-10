@@ -118,7 +118,7 @@ public:
         auto state = ub_.ReinterpretCast<uint32_t>();
         GlobalTensor<uint32_t> counter;
         counter.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->peerMems[rank_] +
-                                uint64_t(core) * UbxDispatch::kEpServerDedupMagicStride));
+                                Pair8Layout::CounterOffset(core)));
         DataCopy(state, counter, 8U);
         asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID7);
         asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID7);
@@ -129,7 +129,7 @@ public:
         DataCopy(counter, state, 8U);
         asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID7);
         asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID7);
-        base_ = deep_ep::DispatchServerDedupWindowOffset(bank) + PayloadProbe::bankOffset;
+        base_ = Pair8Layout::BankOffset(bank);
         args_ = args;
         if (core < senders) {
             GlobalTensor<int32_t> count;
@@ -241,8 +241,7 @@ private:
 
     __aicore__ inline uint64_t CompactOffset(uint32_t row) const
     {
-        // PayloadProbe::Put adds its own bankOffset to the supplied workspace offset.
-        return base_ - PayloadProbe::bankOffset + uint64_t(row) * wire;
+        return base_ + uint64_t(row) * wire;
     }
 
     __aicore__ inline void Receive(uint32_t worker, uint32_t bs)

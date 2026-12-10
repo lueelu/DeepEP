@@ -51,37 +51,45 @@ struct PacketLayout {
 
 constexpr uint32_t kLocalBatchTokens = 8U, kReceiverSlots = 8U, kReceiverBanks = 2U;
 
-constexpr uint64_t kWindowBytes = 4ULL << 30U;
-// Fixed mailbox outside Dispatch payloads and both Combine shape stripes.
-constexpr uint64_t kPair8PlanInbox = kWindowBytes / 2U + 2U * kPair8ShapeStripe;
-static_assert(kPair8PlanInbox + kPlanAreaBytes <= kEpServerDedupWindowUsableBytes);
-constexpr uint64_t kGroup4StateOffset = (2ULL << 30U) - (1ULL << 20U);
+// EP16 owns disjoint Dispatch, MEM Combine, URMA and final flag regions.
+// URMA already contains its own ping-pong banks; only MEM's remainder is split.
+constexpr uint64_t kEp16DispatchBytes = 1ULL << 30U;
+constexpr uint64_t kEp16DispatchBankBytes = kEp16DispatchBytes / 2U;
+constexpr uint64_t kEp16CombineUrmaBytes = 512ULL << 20U;
+constexpr uint64_t kEp16FlagTailBytes = DISPATCH_DEDUP_FLAG_BUFF_BYTES;
+constexpr uint64_t kEp16CombineUrmaBase =
+    kEpServerDedupPeerBytes - kEp16FlagTailBytes - kEp16CombineUrmaBytes;
+constexpr uint64_t kEp16CombineMemBase = kEp16DispatchBytes;
+constexpr uint64_t kEp16CombineMemBankBytes = (kEp16CombineUrmaBase - kEp16CombineMemBase) / 2U;
+constexpr uint64_t kEp16MaxPeerBiasBytes = (kNumMaxRanksPerGroup - 1ULL) * 1024U;
+constexpr uint64_t kEp16MaxSlotBytes = PacketLayout(8192U, 8U, Ep16InputMode::Fp8).slot_bytes;
+constexpr uint64_t kPair8PlanInbox = kEpServerDedupControlBytes +
+    (kNumMaxRanksPerGroup + 1ULL) * kEp16MaxTokens * kEp16MaxSlotBytes + 22ULL * 512U;
+static_assert(kPair8PlanInbox + kPlanAreaBytes + kEp16MaxPeerBiasBytes <= kEp16DispatchBankBytes);
+static_assert(kEp16CombineMemBase + 2U * kEp16CombineMemBankBytes == kEp16CombineUrmaBase);
+static_assert(kEp16CombineUrmaBase + kEp16CombineUrmaBytes + kEp16FlagTailBytes == kEpServerDedupPeerBytes);
+
+__aicore__ inline constexpr uint64_t Ep16PlanInbox(uint32_t epoch, uint32_t block) {
+    return uint64_t(epoch & 1U) * kEp16DispatchBankBytes + kPair8PlanInbox + uint64_t(block) * 512U;
+}
+
 constexpr uint32_t kEpochOffset = 32U;
 constexpr uint32_t kEp16TokenSentinel = 0x7F807FFFU;  // BF16/FP8 NaN and symmetric INT8's reserved -128.
 constexpr uint32_t kSenderCount = 12U, kRelayCount = 12U, kReceiverCount = 32U;
 constexpr uint32_t kReceiverBegin = kSenderCount + kRelayCount;
-constexpr uint32_t kCountProducerEnd = kSenderCount + 16U, kCountRelayEnd = kCountProducerEnd + 6U, kCores = 56U;
-static_assert(kSenderCount + kRelayCount + kReceiverCount == kCores);
+constexpr uint32_t kCountProducerEnd = kSenderCount + 16U, kCountRelayEnd = kCountProducerEnd + 6U;
 static_assert(kCountProducerEnd - kSenderCount == 16U);
-constexpr uint32_t kRanks = 16U, kRelayPairedRankBit = 2U;
+constexpr uint32_t kRelayPairedRankBit = 2U;
 
 __aicore__ inline constexpr bool is_sender(uint32_t core) {
     return core < kSenderCount;
 }
 
+struct Ep16RankCount {
+    uint32_t value;
+};
+
 struct DispatchBank {
-    union {
-        uint64_t final_begin;
-        uint64_t finalBegin;
-    };
-    union {
-        uint64_t final_end;
-        uint64_t finalEnd;
-    };
-    union {
-        uint64_t member_end;
-        uint64_t memberEnd;
-    };
     uint64_t recv, mirror;
     union {
         uint64_t count_recv;
@@ -93,17 +101,19 @@ struct DispatchBank {
     };
     uint64_t end;
 
+    // Fixed maximum reservations keep data, count and plan addresses stable
+    // when H/M/K change on the same Session.
+    __aicore__ inline constexpr DispatchBank(Ep16RankCount ranks, uint32_t, uint32_t, uint32_t,
+                                             uint32_t bank, uint32_t, Ep16InputMode)
+        : recv(uint64_t(bank) * kEp16DispatchBankBytes + kEpServerDedupControlBytes),
+          mirror(recv + uint64_t(ranks.value) * kEp16MaxTokens * kEp16MaxSlotBytes),
+          count_recv(mirror + uint64_t(kEp16MaxTokens) * kEp16MaxSlotBytes),
+          count_relay(count_recv + uint64_t(ranks.value) * 512U),
+          end(count_relay + 6U * 512U + kPlanAreaBytes) {}
+
     __aicore__ inline constexpr DispatchBank(uint32_t capacity, uint32_t hidden, uint32_t topk, uint32_t bank,
-                                             uint32_t, Ep16InputMode mode)
-        : final_begin(static_cast<uint64_t>(bank) * kWindowBytes + (2ULL << 20U)),
-          final_end(final_begin + static_cast<uint64_t>(capacity) * topk *
-                                      ((static_cast<uint64_t>(hidden) * 2U + 479U) / 480U) * 512U),
-          member_end(final_end + 16ULL * capacity * topk * ((static_cast<uint64_t>(hidden) * 2U + 479U) / 480U) * 512U),
-          recv(Align(member_end)),
-          mirror(recv + uint64_t(kRanks) * capacity * PacketLayout(hidden, topk, mode).slot_bytes),
-          count_recv(Align(mirror + static_cast<uint64_t>(capacity) * PacketLayout(hidden, topk, mode).slot_bytes)),
-          count_relay(count_recv + 16U * 512U),
-          end(count_relay + 6U * 512U) {}
+                                             uint32_t experts, Ep16InputMode mode)
+        : DispatchBank(Ep16RankCount{16U}, capacity, hidden, topk, bank, experts, mode) {}
 
     // Preserve the upstream Host layout constructor; runtime BS does not alter
     // the fixed-capacity Dispatch banks.
@@ -112,7 +122,8 @@ struct DispatchBank {
         : DispatchBank(capacity, hidden, topk, bank, experts, mode) {}
 
     __aicore__ inline constexpr bool Fits(uint32_t bank) const {
-        return end <= uint64_t(bank) * kWindowBytes + kGroup4StateOffset;
+        return bank < 2U &&
+            end + kEp16MaxPeerBiasBytes <= uint64_t(bank + 1U) * kEp16DispatchBankBytes;
     }
 };
 
@@ -130,8 +141,9 @@ static_assert(sizeof(Ep16CountFrame) == 512U && offsetof(Ep16CountFrame, card_bi
               offsetof(Ep16CountFrame, card_tokens) == 448U &&
               offsetof(Ep16CountFrame, epoch) == 480U);
 
+template <uint32_t NumRanks>
 struct alignas(256) Ep16CountPollUB {
-    uint32_t flags[kRanks][8];
+    uint32_t flags[NumRanks][8];
     uint32_t result[64];
 };
 
@@ -170,6 +182,7 @@ struct alignas(256) Ep16SenderUBLayout<State, Hidden, Stride, Ep16InputMode::Sha
     uint8_t tokens[kLocalBatchTokens][Stride];
 };
 
+template <uint32_t NumRanks = 16U>
 __aicore__ inline constexpr uint64_t WorkspaceBytes(uint32_t hidden, uint32_t capacity, uint32_t experts, uint32_t topk,
                                                     Ep16InputMode mode) {
     // Host admission mirrors the sizes of the actual arrays below. No host
@@ -177,7 +190,7 @@ __aicore__ inline constexpr uint64_t WorkspaceBytes(uint32_t hidden, uint32_t ca
     const PacketLayout packet(hidden, topk, mode);
     const uint64_t routes = Align(uint64_t(capacity) * topk * 4U, 256U);
     const uint64_t sample = Align(packet.sample_bytes, 256U);
-    const uint64_t poll = math::max(sample + 256U, uint64_t(sizeof(Ep16CountPollUB)));
+    const uint64_t poll = math::max(sample + 256U, uint64_t(sizeof(Ep16CountPollUB<NumRanks>)));
     const uint64_t reset = packet.fragments * 32U;
     const uint64_t sender_state = Align(routes + Align(uint64_t(experts) * 4U, 256U) + 256U + reset, 256U) + poll;
     const uint64_t quantization =
@@ -186,31 +199,38 @@ __aicore__ inline constexpr uint64_t WorkspaceBytes(uint32_t hidden, uint32_t ca
             : 0U;
     const uint64_t sender = sender_state + quantization + kLocalBatchTokens * packet.slot_bytes;
     const uint64_t count_publish = Align(routes + 512U, 256U);
-    const uint64_t staging = math::max(math::max(count_publish, uint64_t(kRanks) * 512U),
+    const uint64_t staging = math::max(math::max(count_publish, uint64_t(NumRanks) * 512U),
                                       uint64_t(kReceiverBanks * kReceiverSlots) * packet.slot_bytes);
     const uint64_t receiver =
         Align(staging + Align(uint64_t(experts) * 4U, 256U) +
-                  kReceiverSlots * sample + 256U + math::max(uint64_t(sizeof(Ep16CountPollUB)), Align(reset, 256U)) +
+                  kReceiverSlots * sample + 256U +
+                  math::max(uint64_t(sizeof(Ep16CountPollUB<NumRanks>)), Align(reset, 256U)) +
                   Align(uint64_t(experts / 16U) * 8U, 256U) + 512U +
-                  Align(uint64_t((capacity * kRanks + kReceiverCount - 1U) / kReceiverCount) * 4U, 256U) +
+                  Align(uint64_t((capacity * NumRanks + kReceiverCount - 1U) / kReceiverCount) * 4U, 256U) +
                   kReceiverBanks * kReceiverSlots * topk * sizeof(Ep16RowMetadataUB) +
                   kReceiverBanks * kReceiverSlots * 32U,
               256U);
     return math::max(math::max(sender, receiver), uint64_t(8192U)) + Align(sizeof(Ep16EpochUB), 256U);
 }
 
-template <uint32_t HiddenElems, uint32_t Capacity, uint32_t Experts, uint32_t Topk, Ep16InputMode Mode>
+template <uint32_t HiddenElems, uint32_t Capacity, uint32_t Experts, uint32_t Topk, Ep16InputMode Mode,
+          uint32_t NumRanks = 16U, uint32_t NumVecCores = 56U>
 struct Ep16Layout {
     static_assert(HiddenElems > 0U && HiddenElems <= 8192U && HiddenElems % 32U == 0U);
-    static_assert(Experts >= kRanks && Experts <= 1024U && Experts % kRanks == 0U);
+    static_assert(NumRanks == 16U, "EP16 uses 16 ranks");
+    static_assert(NumVecCores == kSenderCount + kRelayCount + kReceiverCount,
+                  "EP16 core partition requires 12 send, 12 relay, and 32 receiver cores");
+    static_assert(Experts >= NumRanks && Experts <= 1024U && Experts % NumRanks == 0U);
     static_assert(Topk > 0U && Topk <= 8U && Topk <= Experts);
     static_assert(Capacity > 0U && Capacity <= kEp16MaxTokens);
     static_assert(Capacity * Topk < 0xFFFFU, "expert ordinals leave the invalid value reserved");
 
     static constexpr uint32_t kHiddenElems = HiddenElems;
     static constexpr uint32_t kCapacity = Capacity;
+    static constexpr uint32_t kNumRanks = NumRanks;
+    static constexpr uint32_t kNumVecCores = NumVecCores;
     static constexpr uint32_t kNumExperts = Experts;
-    static constexpr uint32_t kExpertsPerRank = Experts / kRanks;
+    static constexpr uint32_t kExpertsPerRank = Experts / NumRanks;
     static constexpr uint32_t kTopK = Topk;
     static constexpr bool kPair8 = true;
     static constexpr Ep16InputMode kInputMode = Mode;
@@ -225,6 +245,7 @@ struct Ep16Layout {
     static constexpr uint32_t kTokenProbeCount = kLocalFragments;
     static constexpr uint32_t kLocalSlotBytes = static_cast<uint32_t>(kPacket.slot_bytes);
     static constexpr uint32_t kSlotBytes = kLocalSlotBytes;
+    static_assert(kSlotBytes <= kEp16MaxSlotBytes, "EP16 packet fits the fixed GM reservation");
     static constexpr uint32_t kTokenUbStride = uint32_t(Align(kSlotBytes, 256U));
     static constexpr uint32_t kSampledMetadataOffset = (kLocalFragments - 1U) * 32U;
     static constexpr uint32_t kSampledMetadataBytes = static_cast<uint32_t>(kPacket.metadata_bytes);
@@ -380,7 +401,8 @@ struct Ep16Layout {
     using UBBuffer = BufferLayout<__ubuf__ uint8_t>;
     static constexpr uint32_t kRouteWords = uint32_t(Align(uint64_t(Capacity) * Topk * 4U, 256U) / 4U);
     static constexpr uint32_t kSampleStride = uint32_t(Align(kTokenSampleBytes, 256U));
-    static constexpr uint32_t kMaxTasks = (Capacity * kRanks + kReceiverCount - 1U) / kReceiverCount;
+    static constexpr uint32_t kMaxTasks = (Capacity * NumRanks + kReceiverCount - 1U) / kReceiverCount;
+    using CountPollUB = Ep16CountPollUB<NumRanks>;
 
     struct alignas(256) CountUB {
         uint32_t routes[kRouteWords];
@@ -396,7 +418,7 @@ struct Ep16Layout {
         uint32_t mirror_bitmap[64];
         uint32_t reset_pattern[kTokenProbeCount][8];
         union {
-            Ep16CountPollUB count;
+            CountPollUB count;
             TokenPollUB token;
         } poll;
     };
@@ -408,14 +430,14 @@ struct Ep16Layout {
         // the count snapshot is retired before any payload slot is loaded.
         union {
             CountUB counts;
-            Ep16CountFrame received_counts[kRanks];
+            Ep16CountFrame received_counts[NumRanks];
             uint8_t tokens[kReceiverBanks * kReceiverSlots][kTokenUbStride];
         } staging;
         uint32_t prefix[Align(uint64_t(Experts) * 4U, 256U) / 4U];
         alignas(256) uint8_t samples[kReceiverSlots][kSampleStride];
         uint32_t probe_results[kReceiverSlots][8];
         union {
-            Ep16CountPollUB count;
+            CountPollUB count;
             uint32_t reset_pattern[kTokenProbeCount][8];
         } control;
         int64_t totals[Align(uint64_t(kExpertsPerRank) * 8U, 256U) / 8U];
@@ -434,7 +456,7 @@ struct Ep16Layout {
         } workspace;
         Ep16EpochUB epoch;
     };
-    static_assert(sizeof(UBLayout) == WorkspaceBytes(HiddenElems, Capacity, Experts, Topk, Mode),
+    static_assert(sizeof(UBLayout) == WorkspaceBytes<NumRanks>(HiddenElems, Capacity, Experts, Topk, Mode),
                   "host admission and actual UB storage agree");
     static_assert(kTokenUbStride == kSlotBytes, "UB buffer views use the current wire stride");
     static_assert(kSampledMetadataOffset + kSampledMetadataBytes <= kSampleStride);
@@ -444,10 +466,10 @@ struct Ep16Layout {
 
     struct BankLayout : DispatchBank {
         __aicore__ inline constexpr BankLayout(uint32_t bank)
-            : DispatchBank(Capacity, HiddenElems, Topk, bank, Experts, Mode) {}
+            : DispatchBank(Ep16RankCount{NumRanks}, Capacity, HiddenElems, Topk, bank, Experts, Mode) {}
 
         __aicore__ inline GMBuffer get_recv_buffer(__gm__ uint8_t* peer) const {
-            return GMBuffer(math::advance_ptr<__gm__ uint8_t>(peer, recv), kRanks, Capacity);
+            return GMBuffer(math::advance_ptr<__gm__ uint8_t>(peer, recv), NumRanks, Capacity);
         }
         __aicore__ inline GMBuffer get_mirror_buffer(__gm__ uint8_t* peer) const {
             return GMBuffer(math::advance_ptr<__gm__ uint8_t>(peer, mirror), 1U, Capacity);
