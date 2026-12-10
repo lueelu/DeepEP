@@ -27,7 +27,7 @@ namespace MegaMoeOptimizedImpl {
 // 借鉴DeepGEMM的寄存器内归并；不能照搬其无权重sum，因为本路径尚未应用top-k权重。
 template <bool HasSharedOutput = false>
 __simd_vf__ inline void WeightedUnpermuteVf(__ubuf__ bfloat16_t* inputs, __ubuf__ float* weights, uint32_t topK,
-                                            uint32_t channels)
+                                            uint32_t channels, __ubuf__ bfloat16_t* output)
 {
     const auto mask16 = asc_create_mask_b16(PAT_ALL);
     const auto mask32 = asc_create_mask_b32(PAT_ALL);
@@ -37,7 +37,6 @@ __simd_vf__ inline void WeightedUnpermuteVf(__ubuf__ bfloat16_t* inputs, __ubuf_
     if constexpr (HasSharedOutput) {
         asc_duplicate_scalar(productSign, uint32_t{0x80000000});
     }
-    auto output = inputs;
     for (uint32_t channel = 0; channel < channels; channel += 128U) {
         vector_float sum0, sum1, firstScale;
         auto input = inputs + channel;
@@ -88,7 +87,7 @@ __simd_vf__ inline void WeightedUnpermuteVf(__ubuf__ bfloat16_t* inputs, __ubuf_
         asc_float2bfloat16_rn(out0, sum0, mask32, ASC_POSITION_EVEN);
         asc_float2bfloat16_rn(out1, sum1, mask32, ASC_POSITION_EVEN);
         asc_deintlv(packed, unused, out0, out1);
-        // 只覆盖已读完的第一行当前chunk；不覆盖后续channel或其他输入。
+        // In-place callers overwrite only channels already consumed from the first row.
         asc_storealign_postupdate(output, packed, 128U, mask16);
     }
 }

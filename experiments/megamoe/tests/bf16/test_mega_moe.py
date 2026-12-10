@@ -152,6 +152,11 @@ def parse_args(argv=None):
     )
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument(
+        "--check-forward-mask",
+        action="store_true",
+        help="Compare mixed and fully masked forward calls with zero-weight dense routes",
+    )
+    parser.add_argument(
         "--tensor-hashes",
         action="store_true",
         help="Record full input and result SHA-256 outside timing for comparisons across builds",
@@ -372,6 +377,8 @@ def launch_options(args):
         argv.append("--bitwise")
     if args.tensor_hashes:
         argv.append("--tensor-hashes")
+    if args.check_forward_mask:
+        argv.append("--check-forward-mask")
     if args.save_topk_grad:
         argv.append("--save-topk-grad")
     if args.profile_forward_kernel:
@@ -605,13 +612,15 @@ def suite_performance_summary(cases, args):
             f"{roofline[scope]['floor_ms']:.2f}" for scope in ("forward", "backward", "complete") if scope in roofline
         )
         overhead = roofline.get("complete", {}).get("overhead_ms")
+        latencies = "".join(
+            f"{perf[key]['median']:>9.2f}" if key in perf else f"{'--':>9}"
+            for key in ("forward_ms", "backward_ms", "complete_ms")
+        )
         rows.append(
             f"[SUMMARY] {record['id']:<14}"
             f"{config['seq']:>5}{config['hidden']:>6}{config['ffn']:>6}{config['topk']:>4}"
             f"{config['expert_per_rank'] * len(args.devices):>5}"
-            f"{perf['forward_ms']['median']:>9.2f}"
-            f"{perf['backward_ms']['median']:>9.2f}"
-            f"{perf['complete_ms']['median']:>9.2f}  "
+            f"{latencies}  "
             f"{speed_cell:<15} "
             f"{mfu_cell:<12}"
             f"{floor_cell:<20}" + (f"{overhead:>+12.2f}" if overhead is not None else f"{'--':>12}")
@@ -993,6 +1002,35 @@ def apply_data_profile(inputs, args, token_start=0):
         inputs["w1"][:, :, 0] = torch.cat((gate, up))
 
 
+def check_forward_mask(op, tensors, capacity, args, rank, world):
+    import torch
+    import torch.distributed as dist
+
+    x, ids, weights, w1, w2, _ = tensors
+    host_ids = ids.cpu()
+    pattern = (torch.arange(args.seq) + rank) % 4
+    mixed = (pattern == 0)[:, None].expand_as(host_ids).clone()
+    mixed[pattern == 1, 0] = True
+    mixed[pattern == 2, -1] = True
+    options = dict(save_gmm1_output=args.save_gmm1_output, swiglu_limit=args.swiglu_limit, api=args.api)
+    reports = {}
+    for name, mask in (("mixed", mixed), ("all", torch.ones_like(mixed))):
+        device_mask = mask.to(x.device)
+        ref, _ = fused_forward(op, x, ids, weights.masked_fill(device_mask, 0), w1, w2, capacity, **options)
+        masked_ids = host_ids.masked_fill(mask, -1)
+        result, counts = fused_forward(
+            op, x, masked_ids.to(x.device), weights.masked_fill(device_mask, float("nan")), w1, w2, capacity, **options
+        )
+        expected = torch.bincount(masked_ids[~mask].long(), minlength=world * args.expert_per_rank)
+        dist.all_reduce(expected)
+        expected = expected.reshape(world, args.expert_per_rank)[rank]
+        reports[name] = bool(
+            torch.equal(ref.detach().cpu(), result.detach().cpu()) and torch.equal(counts.cpu(), expected)
+        )
+    op.x, op.topk_idx, op.topk_weights = x, ids, weights
+    return reports
+
+
 def make_buffer(operator_type, group, args, world):
     return operator_type(
         group,
@@ -1284,6 +1322,9 @@ def execute_case(local_rank, args, rank, world, op, phase_seconds, execution_mod
             "scope": "finite/count smoke checks only",
         }
     del values, y, counts, raw_baseline, mixed_baseline, truth
+    if args.check_forward_mask:
+        report["forward_mask"] = check_forward_mask(op, tensors, capacity, args, rank, world)
+        report["passed"] &= all(report["forward_mask"].values())
     failed = torch.tensor(int(not report["passed"]), dtype=torch.int32)
     dist.all_reduce(failed)
     if not int(failed.item()) and performance:

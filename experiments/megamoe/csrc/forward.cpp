@@ -330,10 +330,11 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     // ExpertTokenNumCopyOut likewise writes all local-expert entries, so these
     // returned tensors do not need a device-wide pre-clear.
     auto expertTokenNums = torch::empty({expertPerRank}, topkIds.options().dtype(torch::kInt32));
-    // Inference uses only the working route indices and prefixes up to this offset.
+    // Inference writes the active sorted rows, every inverse route, and all consumed prefixes.
+    // Its routing scratch is private to this call. Training retains its initialized saved state.
     auto routingState = weight_before_gmm2_
                             ? AllocateTrainingSavedState(savedStateLayout, x)
-                            : torch::zeros({static_cast<int64_t>(savedStateLayout.savedTokenCountsOffset)},
+                            : torch::empty({static_cast<int64_t>(savedStateLayout.savedTokenCountsOffset)},
                                            x.options().dtype(torch::kUInt8));
     torch::Tensor dispatchOutput;
     if (weight_before_gmm2_ && saveDispatchedX) {

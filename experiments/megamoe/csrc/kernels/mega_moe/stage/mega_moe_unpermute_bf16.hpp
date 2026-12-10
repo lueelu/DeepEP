@@ -180,7 +180,7 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
 template <typename TopkWeightT = bfloat16_t>
 __aicore__ inline void UnpermuteByHiddenChunk(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, GM_ADDR outputAddr,
                                               uint32_t hidden, uint32_t topK, uint32_t tokenBegin, uint32_t tokenCount,
-                                              GM_ADDR weightsAddr = nullptr, bool applyWeights = false)
+                                              GM_ADDR weightsAddr, bool applyWeights, uint32_t activeRows)
 {
     using namespace AscendC;
     if (tokenCount == 0) {
@@ -207,13 +207,20 @@ __aicore__ inline void UnpermuteByHiddenChunk(GM_ADDR indicesAddr, GM_ADDR expan
         for (uint32_t col = 0; col < hidden; col += chunkCols) {
             const uint32_t remaining = hidden - col;
             const uint32_t count = remaining < chunkCols ? remaining : chunkCols;
+            bool first = true;
             for (uint32_t route = 0; route < topK; ++route) {
                 const auto index = static_cast<uint32_t>(indices.GetValue(token * topK + route));
+                if (index >= activeRows) continue;
                 DataCopy(row, expandedX[uint64_t{index} * hidden + col], count);
                 SyncFunc<HardEvent::MTE2_V>();
                 const float weight = applyWeights ? RouteWeight<TopkWeightT>(weightsAddr, token * topK + route) : 1.0F;
-                AccumulateUnpermuteRoute(sum, converted, row, count, route == 0, applyWeights, weight);
+                AccumulateUnpermuteRoute(sum, converted, row, count, first, applyWeights, weight);
+                first = false;
                 SyncFunc<HardEvent::V_MTE2>();
+            }
+            if (first) {
+                Duplicate(sum, 0.0F, count);
+                PipeBarrier<PIPE_V>();
             }
             Cast(row, sum, RoundMode::CAST_RINT, count);
             SyncFunc<HardEvent::V_MTE3>();

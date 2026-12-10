@@ -115,7 +115,7 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
     if y.requires_grad:
         raise ValueError("y must not require gradients before this call")
     validate_buffer_inputs(b, bs)
-    x, ids, p = b.x[:bs], b.topk_idx[:bs], b.topk_weights[:bs]
+    x, ids, p = (t if t.size(0) == bs else t[:bs] for t in (b.x, b.topk_idx, b.topk_weights))
     e, f, h = b.num_experts // b.group.size(), b.intermediate_hidden, b.hidden
     canonical = tuple(w1.shape) == (e, 2 * f, h) and tuple(w2.shape) == (e, h, f)
     legacy = tuple(w1.shape) == (e, h, 2 * f) and tuple(w2.shape) == (e, f, h)
@@ -123,7 +123,9 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
         raise ValueError("BF16 weights must match [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H]")
     if any(t.dtype != torch.bfloat16 or t.device != b._device or not t.is_contiguous() for t in (w1, w2)):
         raise ValueError("BF16 weights must be contiguous on the buffer device")
-    if any(y.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2)):
+    input_storages = {t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2)}
+    output_storage = y.untyped_storage().data_ptr()
+    if output_storage in input_storages:
         raise ValueError("y must not overlap BF16 inputs")
     if stats is not None:
         if (
@@ -133,7 +135,8 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
             or not stats.is_contiguous()
         ):
             raise ValueError("Cumulative stats must be contiguous local-expert int32 on the buffer device")
-        if any(stats.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2, y)):
+        stats_storage = stats.untyped_storage().data_ptr()
+        if stats_storage == output_storage or stats_storage in input_storages:
             raise ValueError("Cumulative stats must not overlap inputs or output")
     gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2))
     if gradients and not b.need_grad:

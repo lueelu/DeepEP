@@ -30,7 +30,7 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
 
     if world <= 0 or config["model"]["num_experts"] % world:
         raise ValueError("Global experts must divide positive EP size")
-    if input_kind not in ("bf16", "fp8") or routing not in ("balanced", "random", "skewed"):
+    if input_kind not in ("bf16", "fp8") or routing not in ("balanced", "random", "skewed", "masked", "all_masked"):
         raise ValueError("Invalid Golden input/routing")
     token_indices(bs, check_tokens)
     # 权重/输入或参考算法变化自动失效；编译参数、性能轮数不影响 Golden。
@@ -43,11 +43,13 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         world=world,
         bs=bs,
         input=input_kind,
+        weight_format=config.get("weight_format", "fp4"),
         routing=routing,
         check_tokens=check_tokens,
         numerical_contract="ascend_post_gmm2_route_weight_v1",
         weight_storage=dict(
-            routed="FP4_E2M1", shared="FP8_E4M3" if config.get("shared_weight_bits", 8) == 8 else "FP4_E2M1"
+            routed="FP8_E4M3" if config.get("weight_format", "fp4") == "fp8" else "FP4_E2M1",
+            shared="FP8_E4M3" if config.get("shared_weight_bits", 8) == 8 else "FP4_E2M1",
         ),
     )
 
@@ -132,13 +134,14 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     if any(not 0 <= rank < spec["world"] for rank in ranks):
         raise ValueError("Golden source rank exceeds EP size")
     model, bs, world = spec["model"], spec["bs"], spec["world"]
+    routed_bits = 8 if spec["weight_format"] == "fp8" else 4
     local = model["num_experts"] // world
     selected = token_indices(bs, spec["check_tokens"])
     counts = np.zeros(model["num_experts"], dtype=np.int64)
     sources = {}
     for source in range(world):
         x, ids, weights = inputs(config, source, bs, spec["routing"], world=world)
-        counts += np.bincount(ids.ravel(), minlength=len(counts))
+        counts += np.bincount(ids[ids >= 0], minlength=len(counts))
         if source in ranks:
             sources[source] = (dequantize_input(*quantize_input(x[selected])), ids[selected], weights[selected])
         if source == 0 or (source + 1) % 8 == 0:
@@ -155,7 +158,13 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
             if not needed:
                 continue
             # 必须保留原始 RNG 的整组生成顺序；单专家重新播种会改变待测权重。
-            raw = make_weights(local, model["hidden"], model["intermediate_hidden"], config["seed"] + owner)
+            raw = make_weights(
+                local,
+                model["hidden"],
+                model["intermediate_hidden"],
+                config["seed"] + owner,
+                weight_bits=routed_bits,
+            )
             for expert in needed:
                 token, slot = np.where(ids == owner * local + expert)
                 pair = tuple((data[expert], scale[expert]) for data, scale in raw)
@@ -174,7 +183,7 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
 
     def forward(job):
         token, route_weight, pair = job
-        bits = config.get("shared_weight_bits", 8) if route_weight is None else 4
+        bits = config.get("shared_weight_bits", 8) if route_weight is None else routed_bits
         w1, w2 = (unpack_weight(projection, weight_bits=bits) for projection in pair)
         result = np.empty((len(token), model["hidden"]), dtype=np.float32)
         for start in range(0, len(token), chunk_tokens):
@@ -281,7 +290,10 @@ def main():
     parser.add_argument("--ranks", required=True, help="Source ranks on this host, e.g. 0-7")
     parser.add_argument("--golden-dir", type=Path, default=Path("benchmark-golden"))
     parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
-    parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
+    parser.add_argument("--weight-format", choices=("fp4", "fp8"), default="fp4")
+    parser.add_argument(
+        "--routing", choices=("balanced", "random", "skewed", "masked", "all_masked"), default="balanced"
+    )
     parser.add_argument("--check-tokens", type=int, default=0)
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     parser.add_argument("--chunk-tokens", type=int, default=256)
@@ -296,7 +308,7 @@ def main():
     from .benchmark import load_config
     from .timer.__main__ import parse_ranks
 
-    config, ranks = load_config(args.config, args.bs_values), parse_ranks(args.ranks)
+    config, ranks = load_config(args.config, args.bs_values, args.weight_format), parse_ranks(args.ranks)
     if args.ep_size <= 0 or any(rank >= args.ep_size for rank in ranks):
         parser.error("ranks must be within EP size")
     print(f"[GOLDEN] workers={args.workers} BLAS_threads={threads} chunk_tokens={args.chunk_tokens}", flush=True)
