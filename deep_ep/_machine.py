@@ -7,6 +7,7 @@ products do not silently select an algorithm. Physical IDs are never EP ranks.
 import ctypes
 import hashlib
 import json
+import os
 import inspect
 import subprocess
 from pathlib import Path
@@ -231,6 +232,10 @@ def select(machine_type="auto", group=None, rootinfo_path=None):
     error, result = None, None
     try:
         machine_type = normalize_machine_type(machine_type)
+        if machine_type == "auto":
+            env_machine_type = os.environ.get("DEEPEP_MACHINE_TYPE")
+            if env_machine_type:
+                machine_type = normalize_machine_type(env_machine_type)
         if machine_type not in KINDS:
             raise ValueError(f"machine_type must be one of {KINDS}")
         result = (

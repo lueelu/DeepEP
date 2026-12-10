@@ -1,9 +1,12 @@
 // Copyright (c) 2026, Lu Lu
+// Owns SHMEM lifecycle and EP16 private RDMA resources consumed by dispatch_ep16.hpp.
+// 管理 SHMEM 生命周期和 EP16 RDMA 私有暂存区，供 Dispatch 使用并保留 Combine 原有布局。
 
 #include "runtime/session.hpp"
 #ifdef DEEPEP_LL_RDMA
 #include "runtime/ll_core_config.hpp"
 #include <deep_ep/common/compiled.hpp>
+#include <deep_ep/layout/ep/ep16_hybrid.hpp>
 #include "runtime/ll_rdma_qp_config.hpp"
 #endif
 #include <cstring>
@@ -172,13 +175,27 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     const uint64_t workspace_bytes = bytes + ((bytes == (8ULL << 30)) ? (2ULL << 20) : 0ULL);
     uint64_t staging_bytes = 0;
 #ifdef DEEPEP_LL_RDMA
+    uint32_t ep16_gid_index = 0U;
     if (ll_rdma_) {
         if (bytes != (8ULL << 30)) throw std::invalid_argument("RDMA LL requires the 8 GiB workspace");
+        if (size == int(deep_ep::kNumRanksPerHost)) {
+            // The resource owner qualifies the actual source GID used by the NIC.
+            // The pinned SHMEM SQ descriptor does not expose this doorbell field.
+            const char* gid = std::getenv("DEEPEP_UBX_RDMA_GID_INDEX");
+            char* end = nullptr;
+            const unsigned long value = gid ? std::strtoul(gid, &end, 10) : 128UL;
+            if (!gid || !*gid || *end || value > 127UL)
+                throw std::invalid_argument(
+                    "EP16 native RDMA requires DEEPEP_UBX_RDMA_GID_INDEX in [0,127] matching the local QP");
+            ep16_gid_index = uint32_t(value);
+        }
         ll_rdma_qps_ = query_ll_core_config().active;
-        validate_ll_rdma_qps(ll_rdma_qps_, size > int(deep_ep::kNumRanksPerHost));
+        validate_ll_rdma_qps(ll_rdma_qps_, size >= int(deep_ep::kNumRanksPerHost));
         low_latency_cores_ = ll_rdma_qps_;
         const uint64_t used_staging = uint64_t(ll_rdma_qps_) * deep_ep::rdma::kCoreBytes;
-        if (size > int(deep_ep::kNumRanksPerHost))
+        if (size == int(deep_ep::kNumRanksPerHost))
+            staging_bytes = (deep_ep::ep16_hybrid::AllocationBytes(ll_rdma_qps_) + alignment - 1U) / alignment * alignment;
+        else if (size > int(deep_ep::kNumRanksPerHost))
             staging_bytes = (used_staging + alignment - 1U) / alignment * alignment;
     }
 #endif
@@ -193,7 +210,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     attr.option_attr.data_op_engine_type =
         udma ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA) : ACLSHMEM_DATA_OP_MTE;
 #ifdef DEEPEP_LL_RDMA
-    if (ll_rdma_) attr.option_attr.data_op_engine_type = size > int(deep_ep::kNumRanksPerHost)
+    if (ll_rdma_) attr.option_attr.data_op_engine_type = size >= int(deep_ep::kNumRanksPerHost)
         ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE) : ACLSHMEM_DATA_OP_MTE;
 #endif
     if (megamoe_roce_) attr.option_attr.data_op_engine_type =
@@ -214,7 +231,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     bool runtime_started = false;
     try {
 #ifdef DEEPEP_LL_RDMA
-        if (ll_rdma_ && size > int(deep_ep::kNumRanksPerHost)) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, ll_rdma_qps_), "ROCE QP configuration");
+        if (ll_rdma_ && size >= int(deep_ep::kNumRanksPerHost)) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, ll_rdma_qps_), "ROCE QP configuration");
 #endif
         if (megamoe_roce_) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, options.roce_qps), "MegaMoE RoCE QPs");
         if (options.dedicated_peer_qp) {
@@ -278,7 +295,18 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         init_trace(rank, "workspace memset enter");
         check(aclrtMemset(workspace_, allocation_bytes, 0, allocation_bytes), "aclrtMemset");
         init_trace(rank, "workspace memset return");
-        if (staging_bytes) ll_rdma_stage_ = static_cast<uint8_t*>(workspace_) + workspace_bytes;
+        if (staging_bytes) {
+            ll_rdma_stage_ = static_cast<uint8_t*>(workspace_) + workspace_bytes;
+#ifdef DEEPEP_LL_RDMA
+            if (ll_rdma_ && size == int(deep_ep::kNumRanksPerHost)) {
+                // Keep Combine's per-core staging prefix at its original offset.
+                auto* control = static_cast<uint8_t*>(ll_rdma_stage_) +
+                                deep_ep::ep16_hybrid::ControlOffset(ll_rdma_qps_);
+                check(aclrtMemcpy(control, sizeof(ep16_gid_index), &ep16_gid_index,
+                                  sizeof(ep16_gid_index), ACL_MEMCPY_HOST_TO_DEVICE), "initialize EP16 runtime GID");
+            }
+#endif
+        }
         if (options.required_peer_transports) {
             peer_access_error_ = check_peer_access(rank, size, options.required_peer_transports);
         }

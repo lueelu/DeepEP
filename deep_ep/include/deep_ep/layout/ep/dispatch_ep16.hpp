@@ -146,6 +146,15 @@ struct alignas(32) Ep16RowMetadataUB {
 };
 static_assert(sizeof(Ep16RowMetadataUB) == 32U);
 
+struct alignas(256) Ep16RdmaSenderUB {
+    uint32_t selected[kEp16MaxTokens];
+    uint32_t tasks[256];
+    uint32_t stage_flags[128][8];
+    uint32_t stage_counts[128][8];
+    alignas(256) uint8_t io[512U + 64U * 64U];
+};
+static_assert(sizeof(Ep16RdmaSenderUB) == 15872U);
+
 template <typename State, uint32_t Hidden, uint32_t Stride, Ep16InputMode Mode>
 struct Ep16SenderUBLayout;
 
@@ -179,7 +188,8 @@ __aicore__ inline constexpr uint64_t WorkspaceBytes(uint32_t hidden, uint32_t ca
     const uint64_t sample = Align(packet.sample_bytes, 256U);
     const uint64_t poll = math::max(sample + 256U, uint64_t(sizeof(Ep16CountPollUB)));
     const uint64_t reset = packet.fragments * 32U;
-    const uint64_t sender_state = Align(routes + Align(uint64_t(experts) * 4U, 256U) + 256U + reset, 256U) + poll;
+    const uint64_t sender_state =
+        Align(routes + Align(uint64_t(experts) * 4U, 256U) + 256U + reset, 256U) + poll + sizeof(Ep16RdmaSenderUB);
     const uint64_t quantization =
         mode == Ep16InputMode::SharedSmoothInt8
             ? 2U * Align(uint64_t(hidden) * 4U, 256U) + Align(uint64_t(hidden) * 2U, 256U) + 256U
@@ -399,6 +409,7 @@ struct Ep16Layout {
             Ep16CountPollUB count;
             TokenPollUB token;
         } poll;
+        Ep16RdmaSenderUB rdma;
     };
     using SenderUB = Ep16SenderUBLayout<SenderStateUB, HiddenElems, kTokenUbStride, Mode>;
 

@@ -21,9 +21,11 @@
 #include <c_api/sync/sync.h>
 #include <c_api/vector_datamove/vector_datamove.h>
 
+#include <deep_ep/comm/rdma.hpp>
 #include <deep_ep/common/compiled.hpp>
 #include <deep_ep/common/math.hpp>
 #include <deep_ep/layout/ep/dispatch_ep16.hpp>
+#include <deep_ep/layout/ep/ep16_hybrid.hpp>
 
 namespace deep_ep {
 
@@ -394,23 +396,39 @@ __aicore__ inline void Ep16PublishPairPlans(__gm__ uint8_t* expert_scales, __gm_
 
 // Collect only after this worker has drained its relay/receiver payload work.
 // A delayed peer plan therefore cannot stall expert reception.
-__aicore__ inline void Ep16CollectPairPlans(__gm__ uint8_t* pair8_plan, uint64_t local, uint32_t worker,
-                                            uint32_t bs, uint32_t generation, __ubuf__ uint8_t* frame,
+template <class L>
+__aicore__ inline void Ep16CollectPairPlans(__gm__ uint8_t* pair8_plan, uint64_t local, uint32_t rank,
+                                            const typename L::BankLayout& mem, uint32_t worker, uint32_t bs,
+                                            uint32_t generation, __ubuf__ uint8_t* frame,
                                             __ubuf__ Ep16CountPollUB* scratch, __ubuf__ uint32_t* epoch) {
-    for (uint32_t block = worker; block * kPlanTokens < bs; block += kRanks) {
+    auto* peer_count = mem.get_count_recv_ptr(reinterpret_cast<__gm__ uint8_t*>(local), rank ^ 8U);
+    while (!ep16_try_count_flags(peer_count, 1U, scratch, epoch)) {
+    }
+    asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID0);
+    asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID0);
+    asc_copy_gm2ub_align(frame,
+                         math::advance_ptr<__gm__ uint8_t>(peer_count, offsetof(Ep16CountFrame, card_tokens)),
+                         1U, 32U, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 32U, 32U);
+    asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    const uint32_t peer_bs = reinterpret_cast<__ubuf__ uint32_t*>(frame)[1];
+    for (uint32_t block = worker; block * kPlanTokens < peer_bs; block += kRanks) {
         const uint32_t first = block * kPlanTokens;
-        const uint32_t bytes = math::min(kPlanTokens, bs - first) * kPlanRecordBytes;
+        const uint32_t bytes = math::min(kPlanTokens, peer_bs - first) * kPlanRecordBytes;
         auto* incoming = reinterpret_cast<__gm__ Ep16CountFrame*>(local + Ep16PlanInbox(generation, block));
         while (!ep16_try_count_flags(incoming, 1U, scratch, epoch)) {
         }
-        asc_copy_gm2ub_align(frame, reinterpret_cast<__gm__ uint8_t*>(incoming), 1U, bytes, 0U, 0U, false,
-                             asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, bytes);
-        asc_sync_notify(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-        asc_sync_wait(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-        asc_copy_ub2gm_align(pair8_plan + (bs + first) * kPlanRecordBytes, frame, 1U, bytes,
-                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, bytes);
-        asc_sync_notify(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        if (first < bs) {
+            const uint32_t write_bytes = math::min(bytes, (bs - first) * kPlanRecordBytes);
+            asc_copy_gm2ub_align(frame, reinterpret_cast<__gm__ uint8_t*>(incoming), 1U, write_bytes, 0U, 0U, false,
+                                 asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, write_bytes, write_bytes);
+            asc_sync_notify(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+            asc_sync_wait(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+            asc_copy_ub2gm_align(pair8_plan + (bs + first) * kPlanRecordBytes, frame, 1U, write_bytes,
+                                 asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, write_bytes, write_bytes);
+            asc_sync_notify(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+            asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        }
     }
 }
 
@@ -418,7 +436,7 @@ template <class L>
 __aicore__ inline void ep16_publish_counts(__gm__ uint8_t* expert_ids, __gm__ uint8_t* expert_scales,
                                            __gm__ uint8_t* pair8_plan,
                                            __gm__ const uint64_t* peer_bases, uint32_t rank, uint32_t core,
-                                           const typename L::BankLayout& mem, uint32_t bs,
+                                           const typename L::BankLayout& mem, uint32_t bs, bool rdma_enabled,
                                            __ubuf__ typename L::CountUB* ub, __ubuf__ uint32_t* epoch) {
     using Wire = typename L::Wire;
     const uint32_t target = core - kSenderCount, paired = rank ^ kRelayPairedRankBit;
@@ -427,7 +445,42 @@ __aicore__ inline void ep16_publish_counts(__gm__ uint8_t* expert_ids, __gm__ ui
     asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID0);
     asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID0);
     ep16_prepare_count_frame_vf<L>(ub->routes, bs, rank, target, &ub->frame, epoch);
+    asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+    asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+    // Publish source rank's own token count so peers with heterogeneous BS can size Relay/Receiver/Plan loops.
+    ub->frame.card_tokens[1] = bs;
+    if (target == paired && rdma_enabled && ep16_hybrid::PercentX2(bs) > 0U) {
+        const uint32_t pct = ep16_hybrid::PercentX2(bs);
+        auto* mb = reinterpret_cast<__ubuf__ uint32_t*>(frame + Wire::kMirrorBitmapOffset);
+        for (uint32_t g = 0U; g < ep16_hybrid::kGroups; ++g) {
+            const auto grp = ep16_hybrid::Group(bs, g * ep16_hybrid::kPeers);
+            const uint32_t end = grp.first + grp.count;
+            uint32_t acc = 0U;
+            for (uint32_t w = grp.first >> 5U; w <= ((end - 1U) >> 5U); ++w) {
+                const uint32_t w_lo = w << 5U;
+                const uint32_t lo_bit = grp.first > w_lo ? (grp.first - w_lo) : 0U;
+                const uint32_t hi_bit = end < w_lo + 32U ? (end - w_lo) : 32U;
+                uint32_t word = mb[w];
+                const uint32_t range_mask = (hi_bit == 32U ? ~0U : ((1U << hi_bit) - 1U)) & (~0U << lo_bit);
+                uint32_t active = word & range_mask;
+                if (!active) continue;
+                uint32_t clear_mask = 0U;
+                while (active) {
+                    const uint32_t bit = active & (~active + 1U);
+                    active ^= bit;
+                    acc += pct;
+                    if (acc >= 200U) {
+                        acc -= 200U;
+                        clear_mask |= bit;
+                    }
+                }
+                if (clear_mask) mb[w] = word & ~clear_mask;
+            }
+        }
+    }
     const bool cross = Wire::is_two_hop(rank, target);
+    asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID0);
+    asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
     asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
     auto* output = cross ? mem.get_count_relay_ptr(reinterpret_cast<__gm__ uint8_t*>(peer_bases[paired]),
@@ -523,11 +576,283 @@ __aicore__ inline void ep16_read_local_field(__gm__ uint8_t* input, __ubuf__ uin
                          asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, padded_bytes);
 }
 
+// Vectorized single-SGE (64B) HNS-1825 WRITE batch encoder (4 WRs per 64-lane register).
+// Produces wire-identical bytes to rdma::encode_write() with tail-only CQE signaling.
+__simd_vf__ inline void ep16_encode_write_batch_vf(
+    __ubuf__ uint32_t* out, __ubuf__ uint32_t* tasks, uint32_t count,
+    uint32_t sq_head, uint32_t wr_head, uint32_t sq_depth,
+    uint32_t remote_key, uint32_t local_key, uint32_t slot_bytes,
+    uint64_t remote_base, uint64_t local_group_base) {
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    const vector_int32_t lane = asc_arange(0);
+    vector_uint32_t zero, one, word_mask, wr_mask, desc_mask, depth_vec, mask_lo8, mask_hi8;
+    vector_uint32_t wr_offset, word, wr_index, packed, selection0, slot, words;
+    vector_uint32_t val, t0, t1, header, unit_prod, delta_lo, delta_hi, lo, hi, carry_vec;
+    asc_duplicate_scalar(zero, 0U, all);
+    asc_duplicate_scalar(one, 1U, all);
+    asc_duplicate_scalar(word_mask, 15U, all);
+    asc_duplicate_scalar(wr_mask, 3U, all);
+    asc_duplicate_scalar(desc_mask, 0xFFFFFFU, all);
+    asc_duplicate_scalar(depth_vec, sq_depth, all);
+    asc_duplicate_scalar(mask_lo8, 0x00FF00FFU, all);
+    asc_duplicate_scalar(mask_hi8, 0xFF00FF00U, all);
+    asc_shiftright_scalar(wr_offset, reinterpret_cast<const vector_uint32_t&>(lane), int16_t(4), all);
+    asc_and(word, reinterpret_cast<const vector_uint32_t&>(lane), word_mask, all);
+
+    const uint32_t rem_base_lo = static_cast<uint32_t>(remote_base);
+    const uint32_t rem_base_hi = static_cast<uint32_t>(remote_base >> 32U);
+    const uint32_t loc_base_lo = static_cast<uint32_t>(local_group_base);
+    const uint32_t loc_base_hi = static_cast<uint32_t>(local_group_base >> 32U);
+    const uint32_t lkey_mask = local_key & 0xFFFFFF00U;
+    const uint32_t sge_lkey = (local_key & 0x3FFFFFFFU) | 0x80000000U;
+    const uint32_t slot_units256 = slot_bytes >> 8U;
+
+#define EP16_WQE_FIELD(COL, REG)                                         \
+    do {                                                                 \
+        const auto m_ = asc_eq_scalar(word, uint32_t(COL), all);         \
+        asc_select(words, REG, words, m_);                               \
+    } while (0)
+#define EP16_WQE_CONST(COL, VAL)                                         \
+    do {                                                                 \
+        asc_duplicate_scalar(val, uint32_t(VAL), all);                   \
+        EP16_WQE_FIELD(COL, val);                                        \
+    } while (0)
+
+    for (uint32_t base = 0U; base < count; base += 4U) {
+        const uint32_t batch_wrs = count - base < 4U ? count - base : 4U;
+        uint32_t active_words = batch_wrs * 16U;
+        asc_add_scalar(wr_index, wr_offset, base, all);
+        const auto valid_wr = asc_lt_scalar(wr_index, count, all);
+        const auto is_tail = asc_eq_scalar(wr_index, count - 1U, all);
+
+        packed = asc_gather(tasks, wr_index, valid_wr);
+        asc_select(packed, packed, zero, valid_wr);
+        asc_shiftright_scalar(selection0, packed, int16_t(24), all);
+        asc_and(slot, packed, desc_mask, all);
+        asc_shiftright_scalar(slot, slot, int16_t(4), all);
+
+        asc_duplicate_scalar(words, 0U, all);
+
+        // Word 0: owner | signaled/opcode | wr_seq(1-SGE = 2)
+        asc_add_scalar(val, wr_index, sq_head, all);
+        asc_and(val, val, depth_vec, all);
+        const auto owner_hi = asc_ne_scalar(val, 0U, all);
+        asc_duplicate_scalar(t0, 0xC0000000U, all);
+        asc_duplicate_scalar(t1, 0x40000000U, all);
+        asc_select(header, t0, t1, owner_hi);
+        asc_duplicate_scalar(t0, 0x00A40000U, all);
+        asc_duplicate_scalar(t1, 0x00240000U, all);
+        asc_select(val, t0, t1, is_tail);
+        asc_or(header, header, val, all);
+        asc_add_scalar(val, wr_index, wr_head, all);
+        asc_and(val, val, wr_mask, all);
+        asc_shiftleft_scalar(val, val, int16_t(12), all);
+        asc_add_scalar(val, val, 2U, all);
+        asc_or(header, header, val, all);
+        EP16_WQE_FIELD(0, header);
+
+        EP16_WQE_CONST(1, 0x10000000U);
+
+        asc_duplicate_scalar(t0, 0x24000000U, all);
+        asc_duplicate_scalar(t1, 0x04000000U, all);
+        asc_select(val, t0, t1, is_tail);
+        EP16_WQE_FIELD(4, val);
+
+        EP16_WQE_CONST(5, slot_bytes);
+
+        // Words 8, 9: remote_base + (slot * slot_units256) * 256
+        asc_mul_scalar(unit_prod, slot, slot_units256, all);
+        asc_shiftleft_scalar(delta_lo, unit_prod, int16_t(8), all);
+        asc_shiftright_scalar(delta_hi, unit_prod, int16_t(24), all);
+        asc_add_scalar(lo, delta_lo, rem_base_lo, all);
+        const auto rem_carry = asc_lt(lo, delta_lo, all);
+        asc_select(carry_vec, one, zero, rem_carry);
+        asc_add(hi, delta_hi, carry_vec, all);
+        asc_add_scalar(hi, hi, rem_base_hi, all);
+        EP16_WQE_FIELD(8, hi);
+        EP16_WQE_FIELD(9, lo);
+
+        EP16_WQE_CONST(10, remote_key);
+        EP16_WQE_CONST(11, lkey_mask);
+
+        // Words 12, 13: local_group_base + selection0 * kMaxPacketBytes
+        asc_mul_scalar(delta_lo, selection0, ep16_hybrid::kMaxPacketBytes, all);
+        asc_add_scalar(lo, delta_lo, loc_base_lo, all);
+        const auto loc_carry = asc_lt(lo, delta_lo, all);
+        asc_select(carry_vec, one, zero, loc_carry);
+        asc_add_scalar(hi, carry_vec, loc_base_hi, all);
+        EP16_WQE_FIELD(12, hi);
+        EP16_WQE_FIELD(13, lo);
+
+        EP16_WQE_CONST(14, slot_bytes);
+        EP16_WQE_CONST(15, sge_lkey);
+
+        // Parallel host-to-big-endian byte swap (be32) across all 64 lanes.
+        asc_shiftright_scalar(t0, words, int16_t(8), all);
+        asc_and(t0, t0, mask_lo8, all);
+        asc_shiftleft_scalar(t1, words, int16_t(8), all);
+        asc_and(t1, t1, mask_hi8, all);
+        asc_or(words, t0, t1, all);
+        asc_shiftright_scalar(t0, words, int16_t(16), all);
+        asc_shiftleft_scalar(t1, words, int16_t(16), all);
+        asc_or(words, t0, t1, all);
+
+        asc_storealign(out + base * 16U, words, asc_update_mask_b32(active_words));
+    }
+
+#undef EP16_WQE_CONST
+#undef EP16_WQE_FIELD
+}
+
+template <class L>
+__simd_vf__ inline void ep16_select_rdma_vf(__ubuf__ uint32_t* routes, __ubuf__ uint32_t* selected,
+                                            __ubuf__ uint32_t* peer_hits, uint32_t first_token,
+                                            uint32_t token_count, uint32_t rank, uint32_t peer, uint32_t ratio) {
+    constexpr uint32_t kShift = 20U;
+    constexpr uint32_t kRecip200 = ((1U << kShift) + 199U) / 200U;
+    static_assert(256U * 100U * (200U * kRecip200 - (1U << kShift)) < (1U << kShift));
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t lane = asc_arange(0), shift_index;
+    vector_uint32_t zero, one, two, wrap, last, carry, token, route_index;
+    vector_uint32_t expert, destination, zone, bit, candidate, peer_hit, hit, prefix, previous;
+    vector_uint32_t selection, before, global;
+    asc_duplicate_scalar(zero, 0U, all);
+    asc_duplicate_scalar(one, 1U, all);
+    asc_duplicate_scalar(two, 2U, all);
+    asc_duplicate_scalar(wrap, 63U, all);
+    asc_duplicate_scalar(last, 63U, all);
+    asc_duplicate_scalar(carry, 0U, all);
+    for (uint32_t base = 0U; base < token_count; base += 64U) {
+        asc_add_scalar(token, reinterpret_cast<vector_uint32_t&>(lane), first_token + base, all);
+        const auto active = asc_lt_scalar(token, first_token + token_count, all);
+        asc_mul_scalar(route_index, token, L::kTopK, all);
+        asc_duplicate_scalar(candidate, 0U, all);
+        asc_duplicate_scalar(peer_hit, 0U, all);
+        for (uint16_t k = 0U; k < L::kTopK; ++k) {
+            asc_add_scalar(global, route_index, uint32_t(k), all);
+            expert = asc_gather(routes, global, active);
+            const auto valid = asc_lt_scalar(expert, L::kNumExperts, active);
+            asc_mul_scalar(destination, expert,
+                           ((1U << kShift) + L::kExpertsPerRank - 1U) / L::kExpertsPerRank, valid);
+            asc_shiftright_scalar(destination, destination, int16_t(kShift), valid);
+            asc_and(bit, destination, two, valid);
+            asc_shiftright_scalar(zone, destination, int16_t(2), valid);
+            const auto other_bit = asc_ne_scalar(bit, rank & 2U, valid);
+            const auto other_zone = asc_ne_scalar(zone, rank / 4U, valid);
+            const auto remote = asc_and(other_bit, other_zone, all);
+            asc_select(hit, one, zero, remote);
+            asc_or(candidate, candidate, hit, all);
+            const auto matches_peer = asc_eq_scalar(destination, peer, valid);
+            asc_select(hit, one, zero, matches_peer);
+            asc_or(peer_hit, peer_hit, hit, all);
+        }
+        prefix = candidate;
+        for (uint32_t step = 1U; step < 64U; step <<= 1U) {
+            asc_add_scalar(shift_index, lane, int32_t(64U - step), all);
+            asc_and(shift_index, shift_index, reinterpret_cast<vector_int32_t&>(wrap), all);
+            asc_gather(previous, prefix, reinterpret_cast<vector_uint32_t&>(shift_index));
+            const auto has_prev = asc_ge_scalar(lane, int32_t(step), all);
+            asc_select(previous, previous, zero, has_prev);
+            asc_add(prefix, prefix, previous, all);
+        }
+        asc_add(prefix, prefix, carry, all);
+        asc_gather(carry, prefix, last);
+        asc_sub(before, prefix, candidate, all);
+        asc_mul_scalar(selection, prefix, ratio * kRecip200, all);
+        asc_mul_scalar(before, before, ratio * kRecip200, all);
+        asc_shiftright_scalar(selection, selection, int16_t(kShift), all);
+        asc_shiftright_scalar(before, before, int16_t(kShift), all);
+        asc_sub(before, selection, before, all);
+        const auto take = asc_ne_scalar(before, 0U, active);
+        asc_select(selection, selection, zero, take);
+        asc_scatter(selected, selection, token, active);
+        asc_scatter(peer_hits, peer_hit, token, active);
+    }
+}
+
+template <class L>
+__aicore__ inline void ep16_submit_rdma(__gm__ uint8_t* rdma_remote_base, __gm__ uint8_t* rdma_stage_base,
+                                        uint32_t stage_block_num, uint64_t peer_mem_bytes, uint32_t rank, uint32_t core,
+                                        const typename L::BankLayout& mem, uint32_t task_count, uint32_t group_selected,
+                                        __ubuf__ Ep16RdmaSenderUB* rdma_ub, __ubuf__ uint32_t* epoch,
+                                        const AscendC::LocalTensor<uint8_t>& rdma_scratch, rdma::QueueContext& queue,
+                                        bool& posted) {
+    using namespace ep16_hybrid;
+    if (!task_count) return;
+    const uint32_t peer = Peer(rank, core);
+    const uint64_t stage = reinterpret_cast<uint64_t>(rdma_stage_base);
+    if (!posted) {
+        const uint64_t state = stage + QueueOffset(stage_block_num, core);
+        const uint32_t gid = rdma::detail::read_u32(stage + ControlOffset(stage_block_num));
+        const auto status = rdma::bind_queue(queue, peer, core + 1U, rdma_stage_base,
+            AllocationBytes(stage_block_num), rdma_remote_base, peer_mem_bytes,
+            state, state + 64U, gid, kPendingCapacity, 1U);
+        EP_DEVICE_ASSERT(status == rdma::Status::success);
+        posted = true;
+    }
+    rdma::detail::DeviceIo io(rdma_scratch);
+    auto* wqe_out = reinterpret_cast<__ubuf__ uint32_t*>(rdma_ub->io + 512U);
+    // Match the rank bias in peer_buffer_base() and comm::RemoteAddress().
+    const uint64_t remote_base = queue.queue.remote_address + static_cast<uint64_t>(peer) * 1024U + mem.recv;
+    const uint64_t local_group_base = queue.queue.local_address + PayloadOffset(stage_block_num) +
+        static_cast<uint64_t>(core / kPeers) * kMaxSelected * kMaxPacketBytes;
+    const uint64_t flags_gm = stage + StageFlagsOffset(stage_block_num) +
+        static_cast<uint64_t>(core / kPeers) * kMaxSelected * kStageFlagBytes;
+    const uint32_t flags_bytes = group_selected * kStageFlagBytes;
+
+    const uint32_t e0 = epoch[0];
+    uint32_t task = 0U;
+    while (task < task_count) {
+        const uint32_t first_sel0 = rdma_ub->tasks[task] >> 24U;
+        for (;;) {
+            asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID0);
+            asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID0);
+            asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(rdma_ub->stage_flags),
+                                 reinterpret_cast<__gm__ uint8_t*>(flags_gm), 1U, flags_bytes, 0U, 0U, false,
+                                 asc_load_l2_cache_mode::NOTALLOC_CLEAN, flags_bytes, flags_bytes);
+            asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
+            asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
+            const auto* f = rdma_ub->stage_flags[first_sel0];
+            if (((f[0] ^ e0) | (f[1] ^ e0) | (f[2] ^ e0) | (f[3] ^ e0) |
+                 (f[4] ^ e0) | (f[5] ^ e0) | (f[6] ^ e0) | (f[7] ^ e0)) == 0U) break;
+        }
+        const uint32_t remain = task_count - task;
+        const uint32_t limit = remain < 64U ? remain : 64U;
+        uint32_t batch_count = 1U;
+        while (batch_count < limit) {
+            const uint32_t next_sel0 = rdma_ub->tasks[task + batch_count] >> 24U;
+            const auto* nf = rdma_ub->stage_flags[next_sel0];
+            if (((nf[0] ^ e0) | (nf[1] ^ e0) | (nf[2] ^ e0) | (nf[3] ^ e0) |
+                 (nf[4] ^ e0) | (nf[5] ^ e0) | (nf[6] ^ e0) | (nf[7] ^ e0)) != 0U) break;
+            ++batch_count;
+        }
+        if (queue.state.sq_head - queue.state.sq_completed >= queue.queue.sq_depth - batch_count ||
+            queue.state.cq_head - queue.state.cq_completed >= queue.queue.cq_depth ||
+            queue.state.cq_head - queue.state.cq_completed >= queue.queue.pending_capacity) {
+            EP_DEVICE_ASSERT(rdma::quiet(queue.queue, queue.state, io, 10000000U) == rdma::Status::success);
+        }
+        asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID0);
+        asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID0);
+        ep16_encode_write_batch_vf(wqe_out, rdma_ub->tasks + task, batch_count,
+            queue.state.sq_head, queue.state.wr_head, queue.queue.sq_depth,
+            queue.queue.remote_key, queue.queue.local_key, L::kSlotBytes,
+            remote_base, local_group_base);
+        asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        const auto status = rdma::post_send_batch(queue.queue, queue.state, io, 512U, batch_count, batch_count);
+        EP_DEVICE_ASSERT(status == rdma::Status::success);
+        task += batch_count;
+    }
+}
+
 template <class L>
 __aicore__ inline void ep16_send_packets(__gm__ uint8_t* x, __gm__ uint8_t* expert_ids,
-                                         __gm__ uint8_t* input_scales, __gm__ const uint64_t* peer_bases, uint32_t rank,
+                                         __gm__ uint8_t* input_scales, __gm__ const uint64_t* peer_bases,
+                                         __gm__ uint8_t* rdma_remote_base, __gm__ uint8_t* rdma_stage_base,
+                                         uint32_t stage_block_num, uint64_t peer_mem_bytes, uint32_t rank,
                                          uint32_t core, const typename L::BankLayout& mem, uint32_t bs,
-                                         __ubuf__ typename L::SenderUB* ub, __ubuf__ uint32_t* epoch) {
+                                         bool rdma_enabled, __ubuf__ typename L::SenderUB* ub, __ubuf__ uint32_t* epoch,
+                                         const AscendC::LocalTensor<uint8_t>& rdma_scratch) {
     using Wire = typename L::Wire;
     const uint32_t each = bs / kSenderCount, extra = bs % kSenderCount;
     const uint32_t first_token = core * each + math::min(core, extra);
@@ -544,6 +869,38 @@ __aicore__ inline void ep16_send_packets(__gm__ uint8_t* x, __gm__ uint8_t* expe
                                   math::min(L::kNumExperts - first_expert, 64U), seen + first_expert);
     asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+    const bool rdma_active = rdma_enabled && ep16_hybrid::PercentX2(bs) > 0U;
+    uint32_t task_count = 0U, group_selected = 0U;
+    if (rdma_active) {
+        const uint32_t pct = ep16_hybrid::PercentX2(bs);
+        const auto grp = ep16_hybrid::Group(bs, core);
+        const uint32_t peer = ep16_hybrid::Peer(rank, core);
+        auto* peer_hits = ub->state.rdma.stage_counts[0];
+        ep16_select_rdma_vf<L>(routes, ub->state.rdma.selected, peer_hits, grp.first, grp.count, rank, peer, pct);
+        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+        asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+        for (uint32_t t = grp.first; t < grp.first + grp.count; ++t) {
+            const uint32_t sel = ub->state.rdma.selected[t];
+            if (sel) {
+                group_selected = sel;
+                if (peer_hits[t]) {
+                    const uint32_t slot = Wire::get_slot(rank, t);
+                    ub->state.rdma.tasks[task_count++] = ((sel - 1U) << 24U) | (slot << 4U) | peer;
+                }
+            }
+        }
+        EP_DEVICE_ASSERT(group_selected <= ep16_hybrid::kMaxSelected);
+    }
+    // Pre-compute expert ordinals in ascending token order so RDMA staging can precede MEM emission.
+    uint16_t pre_ordinals[44][8];
+    for (uint32_t i = 0U; i < num_tokens; ++i) {
+        const uint32_t token = first_token + i;
+        for (uint32_t k = 0U; k < 8U; ++k) pre_ordinals[i][k] = Wire::kInvalidExpertOrdinal;
+        for (uint32_t k = 0U; k < L::kTopK; ++k) {
+            const uint32_t expert = routes[token * L::kTopK + k];
+            if (expert < L::kNumExperts) pre_ordinals[i][k] = static_cast<uint16_t>(seen[expert]++);
+        }
+    }
     if constexpr (L::kInputMode == Ep16InputMode::SharedSmoothInt8) {
         // One shared table per sender core, one quantization per source token.
         asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub->smooth),
@@ -563,25 +920,57 @@ __aicore__ inline void ep16_send_packets(__gm__ uint8_t* x, __gm__ uint8_t* expe
     asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
     uint32_t next_slot = 0U;
-    for (uint32_t token = first_token; token < first_token + num_tokens; ++token) {
-        uint32_t header[L::kTopK + 1U], direct[L::kTopK], direct_count = 0U, duplicate_cards = 0U;
-        uint32_t trailer_experts[8], expert_ordinals[8];
-        for (uint32_t k = 0U; k < 8U; ++k) {
-            trailer_experts[k] = Wire::kInvalidExpertId;
-            expert_ordinals[k] = Wire::kInvalidExpertOrdinal;
+
+    rdma::QueueContext queue{};
+    bool posted = false;
+    // Interleave 1 MEM/mirror token per 1 RDMA-selected token during Phase 0 so all 12 Relay cores
+    // wake up immediately at token 0 and stay fed in lockstep while RDMA tokens are staged.
+    // Once this worker's RDMA tokens are staged, submit all RDMA WRITEs in one batch so NIC runs
+    // in parallel with the remaining MEM/mirror tokens.
+    const uint32_t token_end = first_token + num_tokens;
+    uint32_t rdma_cur = rdma_active ? first_token : token_end;
+    uint32_t mem_cur = first_token;
+    while (rdma_cur < token_end && ub->state.rdma.selected[rdma_cur] == 0U) ++rdma_cur;
+    while (mem_cur < token_end && rdma_active && ub->state.rdma.selected[mem_cur] != 0U) ++mem_cur;
+    bool rdma_submitted = !rdma_active;
+    bool next_is_mem = true;
+    while (rdma_cur < token_end || mem_cur < token_end || !rdma_submitted) {
+        if (!rdma_submitted && rdma_cur >= token_end) {
+            for (uint32_t slot = 0U; slot < kLocalBatchTokens; ++slot) {
+                if (pending_slots & (1U << slot)) asc_sync_wait(PIPE_MTE3, PIPE_S, static_cast<event_t>(slot));
+            }
+            pending_slots = 0U;
+            ep16_submit_rdma<L>(rdma_remote_base, rdma_stage_base, stage_block_num, peer_mem_bytes, rank, core, mem,
+                                task_count, group_selected, &ub->state.rdma, epoch, rdma_scratch, queue, posted);
+            rdma_submitted = true;
+            if (mem_cur >= token_end) break;
         }
-        {
+        uint32_t token;
+        if (!rdma_submitted && rdma_cur < token_end) {
+            if (next_is_mem && mem_cur < token_end) {
+                token = mem_cur++;
+                while (mem_cur < token_end && ub->state.rdma.selected[mem_cur] != 0U) ++mem_cur;
+                next_is_mem = false;
+            } else {
+                token = rdma_cur++;
+                while (rdma_cur < token_end && ub->state.rdma.selected[rdma_cur] == 0U) ++rdma_cur;
+                next_is_mem = true;
+            }
+        } else {
+            token = mem_cur++;
+            while (mem_cur < token_end && rdma_active && ub->state.rdma.selected[mem_cur] != 0U) ++mem_cur;
+        }
+        const uint32_t sel = rdma_active ? ub->state.rdma.selected[token] : 0U;
+            const uint32_t local_idx = token - first_token;
+            uint32_t header[L::kTopK + 1U], direct[L::kTopK], direct_count = 0U, duplicate_cards = 0U;
+            uint32_t trailer_experts[8];
+            for (uint32_t k = 0U; k < 8U; ++k) trailer_experts[k] = Wire::kInvalidExpertId;
             for (uint32_t i = 0U; i <= L::kTopK; ++i) header[i] = 0U;
             uint32_t destinations = 0U;
             for (uint32_t k = 0U; k < L::kTopK; ++k) {
                 const uint32_t expert = routes[token * L::kTopK + k];
-                if (expert >= L::kNumExperts) {
-                    trailer_experts[k] = Wire::kInvalidExpertId;
-                    continue;
-                }
+                if (expert >= L::kNumExperts) continue;
                 trailer_experts[k] = expert;
-                // Every TopK occurrence gets its expert row before card deduplication.
-                expert_ordinals[k] = seen[expert]++;
                 const uint32_t dest = expert / L::kExpertsPerRank, bit = 1U << dest;
                 if (destinations & bit) {
                     duplicate_cards |= bit;
@@ -589,119 +978,120 @@ __aicore__ inline void ep16_send_packets(__gm__ uint8_t* x, __gm__ uint8_t* expe
                 }
                 destinations |= bit;
                 const uint32_t descriptor = Wire::get_descriptor(dest, rank, token);
-                if (Wire::is_two_hop(rank, dest))
-                    header[1U + header[0]++] = descriptor;
-                else
+                if (Wire::is_two_hop(rank, dest)) {
+                    if (!sel) header[1U + header[0]++] = descriptor;
+                } else {
                     direct[direct_count++] = descriptor;
+                }
             }
-        }
-        if (!header[0] && !direct_count) continue;
-        const uint32_t slot = next_slot++ % kLocalBatchTokens;
-        const auto packet = tokens.get_token(slot);
-        if (pending_slots & (1U << slot)) {
-            // Scalar replaces the header and identity before MTE2 loads the
-            // payload, so the slot's completion must gate Scalar itself.
-            asc_sync_wait(PIPE_MTE3, PIPE_S, static_cast<event_t>(slot));
-            pending_slots &= ~(1U << slot);
-        }
-        // The slot is retired before its new header or payload is written.
-        {
-            // Always replace the metadata-block probe, including direct-only reuse.
-            auto* tail = packet.template get_header_ptr<__ubuf__ uint32_t>();
-            for (uint32_t word = 0U; word <= L::kTopK; ++word) tail[word] = header[word];
-            auto* ordinals = packet.template get_expert_ordinals_ptr<__ubuf__ uint32_t>();
-            for (uint32_t p = 0U; p < 4U; ++p)
-                ordinals[p] = expert_ordinals[p * 2U] | (expert_ordinals[p * 2U + 1U] << 16U);
-        }
-        {
-            auto* trailer_words = packet.template get_identity_ptr<__ubuf__ uint32_t>();
-            trailer_words[0U] = token;
-            for (uint32_t p = 0U; p < Wire::kIdentityExpertWords; ++p) {
-                const uint32_t hi = p * 2U + 1U < L::kTopK ? trailer_experts[p * 2U + 1U] : Wire::kInvalidExpertId;
-                trailer_words[p + 1U] = trailer_experts[p * 2U] | (hi << 16U);
+            if (!sel && !header[0] && !direct_count) continue;
+            const uint32_t slot = next_slot++ % kLocalBatchTokens;
+            const auto packet = tokens.get_token(slot);
+            if (pending_slots & (1U << slot)) {
+                asc_sync_wait(PIPE_MTE3, PIPE_S, static_cast<event_t>(slot));
+                pending_slots &= ~(1U << slot);
             }
-            trailer_words[Wire::kIdentitySourceWord] = rank;
-            trailer_words[Wire::kIdentityVersionWord] = Wire::kIdentityVersion;
-            trailer_words[Wire::kIdentityDuplicateCardsWord] = duplicate_cards;
-        }
-        asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID0);
-        asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID0);
-        if constexpr (L::kInputMode == Ep16InputMode::SharedSmoothInt8) {
+            {
+                auto* tail = packet.template get_header_ptr<__ubuf__ uint32_t>();
+                for (uint32_t word = 0U; word <= L::kTopK; ++word) tail[word] = header[word];
+                auto* ordinals = packet.template get_expert_ordinals_ptr<__ubuf__ uint32_t>();
+                for (uint32_t p = 0U; p < 4U; ++p)
+                    ordinals[p] = static_cast<uint32_t>(pre_ordinals[local_idx][p * 2U]) |
+                                  (static_cast<uint32_t>(pre_ordinals[local_idx][p * 2U + 1U]) << 16U);
+            }
+            {
+                auto* trailer_words = packet.template get_identity_ptr<__ubuf__ uint32_t>();
+                trailer_words[0U] = token;
+                for (uint32_t p = 0U; p < Wire::kIdentityExpertWords; ++p) {
+                    const uint32_t hi = p * 2U + 1U < L::kTopK ? trailer_experts[p * 2U + 1U] : Wire::kInvalidExpertId;
+                    trailer_words[p + 1U] = trailer_experts[p * 2U] | (hi << 16U);
+                }
+                trailer_words[Wire::kIdentitySourceWord] = rank;
+                trailer_words[Wire::kIdentityVersionWord] = Wire::kIdentityVersion;
+                trailer_words[Wire::kIdentityDuplicateCardsWord] = duplicate_cards;
+            }
             asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID0);
             asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID0);
-            asc_copy_gm2ub_align(
-                reinterpret_cast<__ubuf__ uint8_t*>(ub->input),
-                math::advance_ptr<__gm__ uint8_t>(x, static_cast<uint64_t>(token) * L::kHiddenElems * 2U), 1U,
-                L::kHiddenElems * 2U, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, L::kHiddenElems * 2U,
-                static_cast<uint32_t>(math::align(L::kHiddenElems * 2U, 32U)));
-            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            auto* products = ub->products;
-            auto* scalar = ub->scalar;
-            auto* quantized = packet.template get_hidden_ptr<__ubuf__ int8_t>();
-            ep16_compute_products_vf(scalar, products, reinterpret_cast<__ubuf__ bfloat16_t*>(ub->input), ub->smooth,
-                                     L::kHiddenElems);
-            asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
-            asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
-            const float maximum = scalar[0];
-            const float alpha = maximum == 0.0f ? 0.0f : 127.0f / maximum;
-            const float dequant = maximum == 0.0f ? 0.0f : 1.0f / alpha;
-            asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID0);
-            asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID0);
-            if (maximum == 0.0f)
-                ep16_fill_words_vf(reinterpret_cast<__ubuf__ uint32_t*>(quantized), 0U, L::kHiddenElems / 4U);
-            else
-                ep16_quantize_products_vf(quantized, products, alpha, L::kHiddenElems);
-            *packet.template get_scales_ptr<__ubuf__ float>() = dequant;
-            asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        } else {
-            ep16_read_local_field(math::advance_ptr<__gm__ uint8_t>(x, static_cast<uint64_t>(token) * L::kHiddenBytes),
-                                  packet.get_hidden_ptr(), L::kHiddenBytes);
-            if constexpr (L::kScaleBytes > 0U)
+            if constexpr (L::kInputMode == Ep16InputMode::SharedSmoothInt8) {
+                asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID0);
+                asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID0);
+                asc_copy_gm2ub_align(
+                    reinterpret_cast<__ubuf__ uint8_t*>(ub->input),
+                    math::advance_ptr<__gm__ uint8_t>(x, static_cast<uint64_t>(token) * L::kHiddenElems * 2U), 1U,
+                    L::kHiddenElems * 2U, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                    L::kHiddenElems * 2U, static_cast<uint32_t>(math::align(L::kHiddenElems * 2U, 32U)));
+                asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                auto* products = ub->products;
+                auto* scalar = ub->scalar;
+                auto* quantized = packet.template get_hidden_ptr<__ubuf__ int8_t>();
+                ep16_compute_products_vf(scalar, products, reinterpret_cast<__ubuf__ bfloat16_t*>(ub->input), ub->smooth,
+                                         L::kHiddenElems);
+                asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+                asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+                const float maximum = scalar[0];
+                const float alpha = maximum == 0.0f ? 0.0f : 127.0f / maximum;
+                const float dequant = maximum == 0.0f ? 0.0f : 1.0f / alpha;
+                asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID0);
+                asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID0);
+                if (maximum == 0.0f)
+                    ep16_fill_words_vf(reinterpret_cast<__ubuf__ uint32_t*>(quantized), 0U, L::kHiddenElems / 4U);
+                else
+                    ep16_quantize_products_vf(quantized, products, alpha, L::kHiddenElems);
+                *packet.template get_scales_ptr<__ubuf__ float>() = dequant;
+                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            } else {
                 ep16_read_local_field(
-                    math::advance_ptr<__gm__ uint8_t>(input_scales, static_cast<uint64_t>(token) * L::kScaleBytes),
-                    packet.get_scales_ptr(), L::kScaleBytes);
-        }
-        asc_sync_notify(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(slot));
-        asc_sync_wait(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(slot));
-        {
-            // IdentityTrailer is written by Scalar for every emitted token, including direct-only tokens.
+                    math::advance_ptr<__gm__ uint8_t>(x, static_cast<uint64_t>(token) * L::kHiddenBytes),
+                    packet.get_hidden_ptr(), L::kHiddenBytes);
+                if constexpr (L::kScaleBytes > 0U)
+                    ep16_read_local_field(
+                        math::advance_ptr<__gm__ uint8_t>(input_scales, static_cast<uint64_t>(token) * L::kScaleBytes),
+                        packet.get_scales_ptr(), L::kScaleBytes);
+            }
+            asc_sync_notify(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(slot));
+            asc_sync_wait(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(slot));
             asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID0);
             asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
-        }
-        for (uint32_t k = 0U; k < direct_count; ++k) {
-            const uint32_t descriptor = direct[k];
-            const auto output = mem.get_recv_buffer(reinterpret_cast<__gm__ uint8_t*>(peer_bases[descriptor & 15U]))
-                                    .get_token(descriptor >> 4U);
-            asc_copy_ub2gm_align(output.get_base_ptr(), packet.get_base_ptr(), 1U, L::kLocalSlotBytes,
-                                 asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, L::kLocalSlotBytes,
-                                 static_cast<uint32_t>(math::align(L::kLocalSlotBytes, 32U)));
-        }
-        if (header[0]) {
-            const auto output =
-                mem.get_mirror_buffer(reinterpret_cast<__gm__ uint8_t*>(peer_bases[paired])).get_token(token);
-            asc_copy_ub2gm_align(output.get_base_ptr(), packet.get_base_ptr(), 1U, L::kLocalSlotBytes,
-                                 asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, L::kLocalSlotBytes,
-                                 static_cast<uint32_t>(math::align(L::kLocalSlotBytes, 32U)));
-        }
-        asc_sync_notify(PIPE_MTE3, PIPE_S, static_cast<event_t>(slot));
-        pending_slots |= 1U << slot;
+            if (sel) {
+                const uint64_t stage_off = ep16_hybrid::PayloadSlot(stage_block_num, core, sel);
+                const uint64_t flag_off = ep16_hybrid::StageFlagSlot(stage_block_num, core, sel);
+                asc_copy_ub2gm_align(rdma_stage_base + stage_off, packet.get_base_ptr(), 1U, L::kLocalSlotBytes,
+                                     asc_store_l2_cache_mode::NOTALLOC_CLEAN, L::kLocalSlotBytes, L::kLocalSlotBytes);
+                asc_copy_ub2gm_align(rdma_stage_base + flag_off, reinterpret_cast<__ubuf__ uint8_t*>(epoch), 1U,
+                                     ep16_hybrid::kStageFlagBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN,
+                                     ep16_hybrid::kStageFlagBytes, ep16_hybrid::kStageFlagBytes);
+            }
+            if (header[0]) {
+                const auto output =
+                    mem.get_mirror_buffer(reinterpret_cast<__gm__ uint8_t*>(peer_bases[paired])).get_token(token);
+                asc_copy_ub2gm_align(output.get_base_ptr(), packet.get_base_ptr(), 1U, L::kLocalSlotBytes,
+                                     asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, L::kLocalSlotBytes,
+                                     static_cast<uint32_t>(math::align(L::kLocalSlotBytes, 32U)));
+            }
+            for (uint32_t k = 0U; k < direct_count; ++k) {
+                const uint32_t descriptor = direct[k];
+                const auto output = mem.get_recv_buffer(reinterpret_cast<__gm__ uint8_t*>(peer_bases[descriptor & 15U]))
+                                        .get_token(descriptor >> 4U);
+                asc_copy_ub2gm_align(output.get_base_ptr(), packet.get_base_ptr(), 1U, L::kLocalSlotBytes,
+                                     asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, L::kLocalSlotBytes,
+                                     static_cast<uint32_t>(math::align(L::kLocalSlotBytes, 32U)));
+            }
+            asc_sync_notify(PIPE_MTE3, PIPE_S, static_cast<event_t>(slot));
+            pending_slots |= 1U << slot;
     }
     for (uint32_t slot = 0U; slot < kLocalBatchTokens; ++slot)
         if (pending_slots & (1U << slot)) asc_sync_wait(PIPE_MTE3, PIPE_S, static_cast<event_t>(slot));
+    if (posted) EP_DEVICE_ASSERT(rdma::quiet(queue, rdma_scratch) == rdma::Status::success);
 }
 
 template <class L>
 __aicore__ inline void ep16_relay_packets(__gm__ const uint64_t* peer_bases, uint32_t rank, uint32_t core,
-                                          const typename L::BankLayout& mem, uint32_t bs,
+                                          const typename L::BankLayout& mem, uint32_t,
                                           __ubuf__ typename L::SenderUB* ub, __ubuf__ uint32_t* epoch) {
     using Wire = typename L::Wire;
     const uint32_t relay_core = core - kSenderCount;
-    const uint32_t each = bs / kRelayCount, extra = bs % kRelayCount;
-    const uint32_t first_token = relay_core * each + math::min(relay_core, extra);
-    const uint32_t num_tokens = each + static_cast<uint32_t>(relay_core < extra);
-    if (!num_tokens) return;
     const uint64_t local = peer_bases[rank];
     auto* count_frame =
         mem.get_count_recv_ptr(reinterpret_cast<__gm__ uint8_t*>(local), rank ^ kRelayPairedRankBit);
@@ -714,11 +1104,19 @@ __aicore__ inline void ep16_relay_packets(__gm__ const uint64_t* peer_bases, uin
     asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID0);
     asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub->state.mirror_bitmap),
                          math::advance_ptr<__gm__ uint8_t>(count_frame, Wire::kMirrorBitmapOffset), 1U,
-                         bs > 256U ? Wire::kMirrorBitmapBytes : 32U, 0U, 0U, false,
-                         asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, bs > 256U ? Wire::kMirrorBitmapBytes : 32U,
-                         static_cast<uint32_t>(math::align(bs > 256U ? Wire::kMirrorBitmapBytes : 32U, 32U)));
+                         Wire::kMirrorBitmapBytes, 0U, 0U, false,
+                         asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, Wire::kMirrorBitmapBytes,
+                         static_cast<uint32_t>(math::align(Wire::kMirrorBitmapBytes, 32U)));
+    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub->state.seen),
+                         math::advance_ptr<__gm__ uint8_t>(count_frame, offsetof(Ep16CountFrame, card_tokens)),
+                         1U, 32U, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 32U, 32U);
     asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    const uint32_t paired_bs = ub->state.seen[1];
+    const uint32_t each = paired_bs / kRelayCount, extra = paired_bs % kRelayCount;
+    const uint32_t first_token = relay_core * each + math::min(relay_core, extra);
+    const uint32_t num_tokens = each + static_cast<uint32_t>(relay_core < extra);
+    if (!num_tokens) return;
     const typename L::UBBuffer tokens(ub->tokens[0], 1U, kLocalBatchTokens);
     uint32_t pending_slots = 0U, next_slot = 0U;
     auto* bitmap = ub->state.mirror_bitmap;
@@ -1036,8 +1434,9 @@ __aicore__ inline void ep16_receive_packets(__gm__ uint8_t* expand_x, __gm__ uin
         const uint32_t overlap_begin = math::max(first_task, source_begin);
         const uint32_t overlap_end = math::min(end_task, source_end);
         if (overlap_begin < overlap_end) {
+            const uint32_t source_bs = ub->staging.received_counts[source].card_tokens[1];
             ep16_build_pending_slots_vf<L>(ub->staging.received_counts[source].card_bitmap, ub->pending,
-                bs, source, overlap_begin - source_begin, overlap_end - source_begin, output_first);
+                source_bs, source, overlap_begin - source_begin, overlap_end - source_begin, output_first);
             output_first += overlap_end - overlap_begin;
         }
         source_begin = source_end;
@@ -1148,8 +1547,9 @@ __aicore__ inline void run_ep16_dispatch(__gm__ uint8_t* x, __gm__ uint8_t* expe
                                          __gm__ uint8_t* expert_token_nums_out, __gm__ uint8_t* send_counts_out,
                                          __gm__ uint8_t* destination_index_out, __gm__ uint8_t* pair8_plan_out,
                                          __gm__ uint8_t* input_scales,
-                                         __gm__ uint8_t* peer_ptrs, uint32_t rank, uint32_t num_tokens,
-                                         uint32_t core_idx) {
+                                         __gm__ uint8_t* peer_ptrs, __gm__ uint8_t* rdma_remote_base,
+                                         __gm__ uint8_t* rdma_stage_base, uint32_t rank, uint32_t num_tokens,
+                                         uint32_t stage_block_num, uint64_t peer_mem_bytes, uint32_t core_idx) {
     static_assert(kNumRanks == kRanks && kNumVecCores == kCores && (kPrequantized || kSmoothInt8),
                   "EP16 Group4 requires FP8 or shared Smooth INT8");
     static_assert(!(kPrequantized && kSmoothInt8), "Smooth INT8 requires BF16 input");
@@ -1160,11 +1560,17 @@ __aicore__ inline void run_ep16_dispatch(__gm__ uint8_t* x, __gm__ uint8_t* expe
 
     const auto* peer_bases = reinterpret_cast<__gm__ const uint64_t*>(peer_ptrs);
     const uint64_t local = peer_bases[rank];
+    const bool rdma_enabled =
+        rdma_stage_base != nullptr && rdma_remote_base != nullptr && stage_block_num >= ep16_hybrid::kWorkers;
 
     const uint32_t magic = RotateDispatchServerDedupMagic(reinterpret_cast<__gm__ uint8_t*>(local), core_idx);
     const uint64_t window_offset = DispatchServerDedupWindowOffset(int64_t(magic));
     const auto& mem = L::kBanks[window_offset / kWindowBytes];
-    auto* ub = reinterpret_cast<__ubuf__ typename L::UBLayout*>(0U);
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::QuePosition::VECCALC> buffer;
+    pipe.InitBuffer(buffer, sizeof(typename L::UBLayout));
+    const auto storage = buffer.Get<uint8_t>();
+    auto* ub = reinterpret_cast<__ubuf__ typename L::UBLayout*>(storage.GetPhyAddr());
     auto* epoch = ub->epoch.values;
     const uint64_t epoch_address = local + core_idx * 512U + kEpochOffset;
     asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub->epoch.input),
@@ -1176,12 +1582,17 @@ __aicore__ inline void run_ep16_dispatch(__gm__ uint8_t* x, __gm__ uint8_t* expe
     asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
     if (is_sender(core_idx)) {
-        ep16_send_packets<L>(x, expert_ids, input_scales, peer_bases, rank, core_idx, mem, num_tokens,
-                             &ub->workspace.sender, epoch);
+        constexpr uint32_t kRdmaIoOffset =
+            offsetof(typename L::UBLayout, workspace) + offsetof(typename L::SenderUB, state) +
+            offsetof(typename L::SenderStateUB, rdma) + offsetof(Ep16RdmaSenderUB, io);
+        const auto rdma_scratch = storage[kRdmaIoOffset];
+        ep16_send_packets<L>(x, expert_ids, input_scales, peer_bases, rdma_remote_base, rdma_stage_base,
+                             stage_block_num, peer_mem_bytes, rank, core_idx, mem, num_tokens, rdma_enabled,
+                             &ub->workspace.sender, epoch, rdma_scratch);
     } else {
         if (core_idx < kCountProducerEnd) {
             ep16_publish_counts<L>(expert_ids, expert_scales, pair8_plan_out,
-                                   peer_bases, rank, core_idx, mem, num_tokens,
+                                   peer_bases, rank, core_idx, mem, num_tokens, rdma_enabled,
                                    &ub->workspace.receiver.staging.counts, epoch);
         } else if (core_idx < kCountRelayEnd) {
             ep16_forward_counts<L>(peer_bases, local, rank, core_idx, mem, &ub->workspace.receiver, epoch);
@@ -1195,9 +1606,9 @@ __aicore__ inline void run_ep16_dispatch(__gm__ uint8_t* x, __gm__ uint8_t* expe
         }
         if (core_idx < kCountProducerEnd) {
             auto* receiver = &ub->workspace.receiver;
-            Ep16CollectPairPlans(pair8_plan_out, local, core_idx - kSenderCount, num_tokens, epoch[0],
-                                reinterpret_cast<__ubuf__ uint8_t*>(&receiver->staging.counts.frame),
-                                &receiver->control.count, epoch);
+            Ep16CollectPairPlans<L>(pair8_plan_out, local, rank, mem, core_idx - kSenderCount, num_tokens, epoch[0],
+                                    reinterpret_cast<__ubuf__ uint8_t*>(&receiver->staging.counts.frame),
+                                    &receiver->control.count, epoch);
         }
     }
     // Persist only this core's count epoch after draining its IO.
