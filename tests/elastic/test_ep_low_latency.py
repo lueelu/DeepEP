@@ -691,8 +691,10 @@ def measure(invoke, args, operation, profile_dir, progress=None):
                     op=dist.ReduceOp.SUM,
                     async_op=False,
                 )
-        trace_call(args, "device.synchronize", torch.npu.synchronize)
-        del output, delay, alignment
+            trace_call(args, "device.synchronize", torch.npu.synchronize)
+            # Match warmup: release this result before the next invocation allocates its outputs.
+            del output
+        del delay, alignment
     if progress:
         progress(f"{operation}.read_profile")
     samples = []
