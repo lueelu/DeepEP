@@ -106,8 +106,16 @@ class SymmBuffer:
 
         self._backend_name = select_backend(group, num_max_tokens_per_rank, ranks_per_node)
         urma = self._backend_name == "urma"
+        self._urma_clos = False
         error = None
         try:
+            if urma:
+                import os
+
+                urma_clos = os.environ.get("DEEPEP_MEGAMOE_URMA_CLOS", "").strip()
+                if urma_clos not in ("", "0", "1"):
+                    raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS must be 0 or 1")
+                self._urma_clos = urma_clos == "1"
             integer("num_experts", num_experts, 1, 16384)
             integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 16384 if urma else 65536)
             integer("num_topk", num_topk, 1, min(8 if urma else 32, num_experts))
@@ -140,6 +148,8 @@ class SymmBuffer:
                     raise ValueError("base buffer must belong to the current device")
                 if base.group is not group or base._backend_name != self._backend_name:
                     raise ValueError("base buffer must share the same group and backend")
+                if urma and getattr(base, "_urma_clos", False) != self._urma_clos:
+                    raise ValueError("base buffer must share the same DEEPEP_MEGAMOE_URMA_CLOS mode")
         except (TypeError, ValueError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
@@ -155,6 +165,7 @@ class SymmBuffer:
             ranks_per_node,
             topk_weights_type,
             base is not None,
+            self._urma_clos,
         )
         collective_check(group, "configuration", error, config)
         ext = _extension()
@@ -260,6 +271,12 @@ class SymmBuffer:
         integer("BS", bs, 1, self.num_max_tokens_per_rank)
         if self._plan is not None:
             return
+        if self._backend_name == "urma":
+            import os
+
+            urma_clos = os.environ.get("DEEPEP_MEGAMOE_URMA_CLOS", "").strip()
+            if urma_clos not in ("", "0", "1") or (urma_clos == "1") != self._urma_clos:
+                raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS changed after SymmBuffer initialization")
         runtime = self._runtime
         address = require_native("MegaMoE").megamoe_workspace_address(runtime.native)
         ext = _extension()
