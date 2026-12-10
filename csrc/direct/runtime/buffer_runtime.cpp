@@ -210,6 +210,23 @@ void BufferRuntime::Destroy()
     ReleaseResources(true);
 }
 
+void BufferRuntime::AbortLocal()
+{
+    if (!shmem_) return;
+    shmem_->AbortLocal();
+    // The SDK reclaimed the whole symmetric heap. aclshmem_free is collective.
+    dispatch_output_control_ = nullptr;
+    comm_meta_ptr_ = nullptr;
+    workspace_ptr_ = nullptr;
+    initialized_ = false;
+    shmem_.reset();
+}
+
+bool BufferRuntime::LocalAbortStarted() const
+{
+    return shmem_ && shmem_->LocalAbortStarted();
+}
+
 void BufferRuntime::AbortHostWait()
 {
     // No instance mutex, device call or synchronization: callable by a stop thread.
@@ -246,6 +263,7 @@ std::vector<std::string> BufferRuntime::MteMappingErrors() const
 void BufferRuntime::ReleaseResources(bool synchronize)
 {
     if (shmem_ == nullptr) return;
+    TORCH_CHECK(!shmem_->LocalAbortStarted(), "cannot collectively release a locally aborted Buffer");
     if (initialized_) {
         if (synchronize) shmem_->Barrier();
         FreeResources();

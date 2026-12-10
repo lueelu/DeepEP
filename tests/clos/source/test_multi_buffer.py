@@ -144,6 +144,22 @@ def run_rank(local_rank, args):
             group, capacity, hidden=args.hidden, num_topk=args.num_topk, use_fp8_dispatch=args.dtype == "fp8", **kw
         )
 
+    def release(owner):
+        if not args.abort_local:
+            owner.destroy()
+            return
+        # HCCL is an independent control group. Drain old work before either
+        # cohort releases, then make the other cohort wait outside SHMEM.
+        torch.npu.synchronize()
+        for cohort in (0, 1):
+            dist.barrier(group=group)
+            torch.npu.synchronize()
+            if rank % 2 == cohort:
+                owner.abort_local()
+                owner.abort_local()
+        dist.barrier(group=group)
+        torch.npu.synchronize()
+
     print(f"MULTI_BUFFER_STAGE rank={rank} pid={os.getpid()} stage=create_old", flush=True)
     old = create(size_hint, small)
     pending = dispatch(old, small, rank)
@@ -228,8 +244,9 @@ def run_rank(local_rank, args):
     # Destroy either instance independently, then reuse the freed ID while the
     # other Buffer remains capable of dispatch/combine with its old handle.
     print(f"MULTI_BUFFER_STAGE rank={rank} stage=destroy_and_recreate", flush=True)
-    cached_buffer.destroy()
-    check_dispatch(pending, small, rank)
+    release(cached_buffer)
+    if not args.abort_local:
+        check_dispatch(pending, small, rank)
     replacement = create(size_hint, small)
     assert replacement.get_comm_stream() is comm_stream
     assert buffer.get_comm_stream() is comm_stream
@@ -240,13 +257,15 @@ def run_rank(local_rank, args):
     after = dispatch(buffer, args, rank, 56.0, newer[3])
     check_dispatch(after, args, rank, 56.0, cached=True)
     combine(buffer, after, args, rank, 56.0)
-    buffer.destroy()
-    check_dispatch(newer, args, rank, 8.0)
+    release(buffer)
+    if not args.abort_local:
+        check_dispatch(newer, args, rank, 8.0)
     again = dispatch(replacement, small, rank, 64.0, latest[3])
     check_dispatch(again, small, rank, 64.0, cached=True)
     combine(replacement, again, small, rank, 64.0)
-    replacement.destroy()
-    check_dispatch(latest, small, rank, 48.0)
+    release(replacement)
+    if not args.abort_local:
+        check_dispatch(latest, small, rank, 48.0)
     providers = {}
     for line in Path("/proc/self/maps").read_text().splitlines():
         path = line.split()[-1]
@@ -261,6 +280,7 @@ def run_rank(local_rank, args):
                 cycles=args.cycles,
                 num_aiv=args.num_aiv,
                 shared_communication_stream=True,
+                local_abort=args.abort_local,
                 communication_stream=comm_stream.npu_stream,
                 submission_order="old_then_new",
                 tokens=[small.num_tokens, args.num_tokens],
@@ -291,6 +311,7 @@ def main():
     p.add_argument("--experts-per-rank", type=int, default=32)
     p.add_argument("--num-aiv", type=int, default=32)
     p.add_argument("--dtype", choices=("bf16", "fp16", "fp8"), default="bf16")
+    p.add_argument("--abort-local", action="store_true", help="Release each Buffer one rank cohort at a time")
     p.add_argument("--cycles", type=int, default=5)
     p.add_argument("--seed", type=int, default=20260823)
     p.add_argument("--dist-init-method", default="tcp://127.0.0.1:29780")

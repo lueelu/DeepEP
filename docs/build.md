@@ -11,15 +11,18 @@ MegaMoE 和 EpGmmFused 各有一个可选构建开关。启用 MegaMoE 后，推
 
 ## 可选动态 SHMEM metadata
 
-默认仍使用固定 metadata 地址。需要动态地址时，先构建锁定的 SHMEM：
+默认的固定地址 SDK 取自 SHMEM #1174，支持按实例单边释放。动态地址 SDK 对应锁文件中的 `shmem_dynamic` 提交，需要单独构建。
 
 ```bash
 git submodule update --init --recursive
+dynamic_revision=$(python -c 'import json; print(json.load(open("dependencies.lock.json"))["shmem_dynamic"]["revision"])')
+git -C third-party/shmem fetch origin "$dynamic_revision"
+git -C third-party/shmem switch --detach "$dynamic_revision"
 python scripts/build_shmem.py --enable-device-symbol
 ```
 
 已有 SDK 要切换模式时，停止使用该 SDK 的进程后加 `--rebuild`，然后重新构建并安装
-DeepEP wheel。切回固定模式时不传 `--enable-device-symbol`。模式参与 SDK 身份和构建缓存，
+DeepEP wheel。切回固定模式时先用 `git submodule update --init third-party/shmem` 恢复默认源码，再用 `--rebuild` 构建固定地址 SDK。模式参与 SDK 身份和构建缓存，
 不能只替换 `libshmem.so`。使用外部动态 SDK 时，先用 `scripts/record_shmem_sdk.py`
 登记与锁定提交一致的安装包；动态模式要求同包的 `libshmem_device.a` 和设备头文件。
 

@@ -129,10 +129,9 @@ public:
                 if (!ctx->state_addr || !ctx->buf_addr || ctx->depth != shm::UDMA_SQ_BASKBLK_CNT ||
                     ctx->wqe_size != kWqeBytes)
                     trap();
-                auto* remote = reinterpret_cast<__gm__ uint8_t*>(aclshmem_ptr(workspace, peer));
+                auto* remote = deepep_udma_peer_address(workspace, peer, memory);
                 if (!remote)
                     trap();
-                auto* memory = aclshmemi_udma_get_mem_info(info, slot, qp);
                 const uint32_t index = lane * Capacity + i;
                 auto* headers = scratch_ + kHeadersOffset + index * 2U * kWqeBytes;
                 aclshmemi_udma_fill_sqe_base_ctx<

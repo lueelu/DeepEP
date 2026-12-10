@@ -548,6 +548,9 @@ class ElasticBuffer(BufferLifecycle):
         )
         return _checked_align(total, _ELASTIC_BUFFER_ALIGNMENT, "elastic buffer")
 
+    def _release_local_references(self) -> None:
+        self.runtime = None
+
     def _destroy_for_reinitialize(self) -> None:
         self._destroy_runtime()
 
@@ -564,6 +567,8 @@ class ElasticBuffer(BufferLifecycle):
         """Run DeepEP's collective teardown path once."""
 
         with _BOOTSTRAP_LOCK:
+            if self._local_abort_incomplete():
+                raise RuntimeError("Cannot collectively destroy a Buffer with incomplete local abort")
             if self._destroyed:
                 return
             self.barrier(use_comm_stream=True, with_cpu_sync=True)

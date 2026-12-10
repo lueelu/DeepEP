@@ -1,4 +1,4 @@
-"""Host cancellation and collective replacement of direct-backend Buffers."""
+"""Cancellation, local teardown and collective replacement of direct-backend Buffers."""
 
 from functools import wraps
 from threading import RLock
@@ -62,6 +62,38 @@ class BufferLifecycle:
         self._host_wait_aborted = True
         native.abort_host_wait()
 
+    def _local_abort_incomplete(self):
+        return getattr(self, "_locally_aborted", False) and self._native is not None
+
+    @exclusive
+    def abort_local(self) -> None:
+        """Release this rank's Global Clos Buffer without rendezvous with the old peers.
+
+        The recovery framework must first join host calls and guarantee that neither
+        local kernels nor remote transfers can access the old heap. Call outside graph
+        capture, in the original device context. Construct a new Buffer collectively on
+        the recovered process group. Never reuse handles or graphs from this Buffer.
+        """
+        from .buffer import _is_capturing
+
+        if _is_capturing():
+            raise RuntimeError("abort_local requires a call outside NPU graph capture")
+        with _BOOTSTRAP_LOCK:
+            if self._destroyed and not self._local_abort_incomplete():
+                return
+            try:
+                self._native.abort_local()
+            except Exception:
+                # Preflight errors leave the Buffer usable. Once SHMEM started
+                # teardown, suppress ordinary destruction, including Python GC.
+                if self._native.local_abort_started():
+                    self._destroyed = self._locally_aborted = True
+                raise
+            self._destroyed = self._locally_aborted = True
+            self._release_local_references()
+            self._native = None
+            self._communication_stream = None
+
     @exclusive
     def reinitialize(self):
         """Collectively destroy this Buffer and return a new one with the same arguments.
@@ -80,6 +112,8 @@ class BufferLifecycle:
 
         if _is_capturing():
             raise RuntimeError("reinitialize Buffer outside NPU graph capture")
+        if getattr(self, "_locally_aborted", False):
+            raise RuntimeError("After local abort, construct a new Buffer on the recovered group")
         if getattr(self, "_replacement_created", False):
             raise RuntimeError("Buffer was already replaced; use the returned Buffer")
         with _BOOTSTRAP_LOCK:
