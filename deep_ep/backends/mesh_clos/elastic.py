@@ -219,6 +219,8 @@ class ElasticBuffer:
         num_bytes is the entire symmetric workspace, cleared at construction.
         The workspace uses 1 GiB pages by default; allocation failure does not fall back to smaller pages.
         Dispatch validates exactly 8 GiB when selecting LL; no extra allocation.
+        EP16 LL uses fixed H, M, E, TopK and input family per buffer.
+        The first Dispatch initializes probes; later calls may change BS within M.
         """
         require_native("ElasticBuffer.__init__")
         if (
@@ -497,6 +499,8 @@ class ElasticBuffer:
         with runtime.notify_lock:
             if runtime.notify_failed:
                 raise RuntimeError("A previous communication launch failed; restart the distributed job")
+            if runtime.ll_backend == "rdma" and runtime.world_size == 16:
+                runtime.prepare_low_latency_dispatch(h, k, num_experts, capacity, dtype, smooth_int8)
             producer = EventHandle()
             with npu.stream(runtime.stream):
                 producer.current_stream_wait()
@@ -533,7 +537,7 @@ class ElasticBuffer:
                             if scales is not None
                             else None
                         )
-                    pair8 = runtime.ll_backend == "rdma" and plan.get("pair8", False)
+                    ep16 = runtime.ll_backend == "rdma" and runtime.world_size == 16
                     tensors = {
                         "input": hidden,
                         "indices": indices.to(torch.int32),
@@ -548,7 +552,7 @@ class ElasticBuffer:
                         "destination_index": torch.empty((c, 3), dtype=torch.int32, device=hidden.device),
                         "comm_args": runtime.low_latency_comm_args,
                     }
-                    if pair8:
+                    if ep16:
                         tensors["pair8_plan"] = torch.empty((2, b, 16), dtype=torch.int32, device=hidden.device)
                     else:
                         tensors.update(
@@ -595,7 +599,7 @@ class ElasticBuffer:
                         is_low_latency=True,
                     )
                     result.destination_index = tensors["destination_index"]
-                    if pair8:
+                    if ep16:
                         result._put_route_tag = native.low_latency_pair8_tag
                         result.pair8_plan = tensors["pair8_plan"]
                     else:
@@ -762,11 +766,13 @@ class ElasticBuffer:
     ]:
         """Return (expanded_x, None, expanded_weights, handle, event).
 
-        EP16 RoCE prequantized FP8 uses Group4 Dispatch with K8 and E384 (also E640 at H4096),
-        B1..512 on 56 AIV. Hidden sizes are bounded by actual UB/SHMEM capacity.
+        EP16 RoCE prequantized FP8 uses Group4 Dispatch with K1..8, E16..1024
+        divisible by 16, and B1..512 on 56 AIV. Hidden sizes are bounded by actual
+        UB/SHMEM capacity and require 32-element alignment.
         BF16 input with `smooth` uses shared Smooth INT8 Group4 directly, with the
-        same native layout limits. For K8 at H3840/H4096, the handle carries
-        per-expert row identities and the pair of source/relay plans for Combine.
+        same native layout limits. Every EP16 configuration retains per-expert
+        row identities and Pair8 source/relay plans, including zero-padded weights
+        when K<8.
         Unsupported EP16 RoCE configurations raise before payload launch.
         Other backends retain H <= 7168: BF16 (H divisible by 16) or FP8
         (H divisible by 128, with FP32 [T,H/128] scales),
@@ -786,7 +792,8 @@ class ElasticBuffer:
         LL returns no expanded weights: its combine applies the saved weights
         internally, so expert output must not be preweighted. With CPU sync
         and an existing EP group LL returns exact R rows; otherwise it returns
-        P*M*min(K,E/P) capacity rows. Default M resolution is unchanged.
+        P*M*min(K,E/P) capacity rows. EP16 LL retains the first resolved M
+        when the constructor has no token bound; later BS changes reuse it.
         `smooth` enables low-latency smooth INT8 dispatch for BF16 input: the
         expanded output becomes int8 with one FP32 dequant scale per row. A
         `[1, H]` FP32 table is shared by every expert (one quantized payload per
@@ -810,7 +817,7 @@ class ElasticBuffer:
             hidden = x[0] if isinstance(x, tuple) and len(x) == 2 else x
             if isinstance(hidden, torch.Tensor) and hidden.ndim == 2:
                 capacity = (
-                    (self.num_max_tokens_per_rank or hidden.shape[0])
+                    (self.num_max_tokens_per_rank or runtime.low_latency_dispatch_capacity or hidden.shape[0])
                     if num_max_tokens_per_rank is None
                     else num_max_tokens_per_rank
                 )

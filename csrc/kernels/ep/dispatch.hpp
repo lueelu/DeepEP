@@ -152,11 +152,9 @@ static void __instantiate_kernel() {{
         // 仅设备特化解析单文件 EP16 实现；hidden/capacity 由模板实参传入。
         options.extra_bisheng_flags.emplace_back("-DDEEPEP_EP16_DISPATCH=1");
     }
-    // A cached Group4 binary would write legacy metadata through the unused
-    // pointers. Include the handle ABI in the JIT identity for these shapes.
-    const int hidden = prequantized ? num_hidden_bytes : num_hidden_bytes / 2;
-    const bool pair8 = rdma && num_ranks == 16 && Ep16Pair8Shape(hidden, num_topk);
-    if (pair8) source += std::format("\nstatic_assert(deep_ep::kPair8HandleTag == {}U);\n", kPair8HandleTag);
+    // Every EP16 Dispatch uses the Pair8 handle ABI, independently of H/K.
+    if (rdma && num_ranks == 16)
+        source += std::format("\nstatic_assert(deep_ep::kPair8HandleTag == {}U);\n", kPair8HandleTag);
     const auto kernel = jit->compile("dispatch", source, options);
 
     // Launch. One explicit parameter per kernel argument.

@@ -1,10 +1,14 @@
-﻿// Copyright (c) 2026, Lu Lu
+// Copyright (c) 2026, Lu Lu
 
 #include "ops/low_latency.hpp"
 #include <pybind11/stl.h>
 #include <climits>
 #include <stdexcept>
 #include <string>
+#include <torch_npu/csrc/aten/common/from_blob.h>
+#include <torch_npu/csrc/core/npu/NPUGuard.h>
+#include <torch_npu/csrc/core/npu/NPUFunctions.h>
+#include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include <deep_ep/common/compiled.hpp>
 #include <deep_ep/layout/ep/token.hpp>
@@ -125,6 +129,22 @@ uint8_t combine_dtype_code(const std::string& dtype)
     if (dtype == "bfloat16") return CombineDedup::kEpServerDedupDtypeBf16;
     if (dtype == "float16") return CombineDedup::kEpServerDedupDtypeFp16;
     throw std::invalid_argument("LL combine supports BF16 or FP16 expert output");
+}
+void validate_ep16_dispatch(Session& session, int h, int k, int e, int capacity, bool fp8,
+                            bool smooth_int8, uint32_t cores)
+{
+    if (!session.ll_rdma() || session.world() != 16 || cores != deep_ep::kCores ||
+        capacity <= 0 || capacity > int(deep_ep::kEp16MaxTokens) ||
+        h <= 0 || h > 8192 || h % 32 || e < 16 || e > 1024 || e % 16 || k <= 0 || k > 8 || k > e ||
+        (!smooth_int8 && !fp8))
+        throw std::invalid_argument(
+            "EP16 Dispatch requires 56 AIV, aligned H<=8192, M<=512, E<=1024, K<=8, and FP8 or shared Smooth INT8");
+    const auto mode = smooth_int8 ? deep_ep::Ep16InputMode::SharedSmoothInt8 : deep_ep::Ep16InputMode::Fp8;
+    if (deep_ep::WorkspaceBytes(h, capacity, e, k, mode) > uint64_t(deep_ep::jit_num_ubuf_bytes_per_vec_core()))
+        throw std::invalid_argument("EP16 Dispatch workspace exceeds available UB");
+    const deep_ep::DispatchBank bank(capacity, h, k, 1U, e, mode);
+    if (!bank.Fits(1U) || bank.end > session.capacity())
+        throw std::invalid_argument("EP16 Dispatch overlaps reserved Combine memory or SHMEM bounds");
 }
 }  // namespace
 
@@ -292,7 +312,7 @@ void bind_low_latency(py::module_& module)
             try {
                 auto plan = layout(p, b, h, k, e, mode);
                 py::dict result;
-                result["pair8"] = p == 16 && deep_ep::Ep16Pair8Shape(h, k);
+                result["pair8"] = p == 16;
                 result["capacity_rows"] = plan.capacityRows;
                 // Smooth INT8 emits one FP32 scale per expanded row; the legacy
                 // per-128 packing only applies to prequantized FP8.
@@ -360,6 +380,44 @@ void bind_low_latency(py::module_& module)
         },
         py::arg("world"), py::arg("tokens"), py::arg("hidden"), py::arg("topk"), py::arg("experts"), py::arg("dtype"),
         py::arg("capacity"), py::arg("rdma") = false);
+    module.def("initialize_low_latency_dispatch",
+               [](Session& session, int h, int k, int e, int capacity, const std::string& dtype, bool smooth_int8,
+                  uintptr_t stream_address) {
+                   check_dispatch_dtype(dtype);
+                   if (!stream_address || session.combine_only() ||
+                       session.capacity() != deep_ep::kEpServerDedupPeerBytes || (smooth_int8 && dtype != "bfloat16"))
+                       throw std::invalid_argument("Invalid EP16 Dispatch initialization configuration");
+                   const auto cores = pin_session_cores(session);
+                   validate_ep16_dispatch(session, h, k, e, capacity, dtype == "float8_e4m3fn", smooth_int8, cores);
+                   auto* local = peer_buffer_base(session, session.rank());
+                   auto stream = reinterpret_cast<aclrtStream>(stream_address);
+                   py::gil_scoped_release release;
+                   // Session construction already zeroed magic/epoch/count storage.
+                   // Python calls this once before the first EP16 Dispatch.
+                   session.invalidate_dispatch_controls();
+                   const auto npu_stream = c10_npu::getStreamFromExternal(
+                       stream, c10_npu::getCurrentNPUStream().device_index());
+                   const c10_npu::NPUStreamGuard stream_guard(npu_stream);
+                   const auto mode = smooth_int8 ? deep_ep::Ep16InputMode::SharedSmoothInt8
+                                                : deep_ep::Ep16InputMode::Fp8;
+                   const deep_ep::PacketLayout packet(h, k, mode);
+                   const int64_t slots = int64_t(deep_ep::kRanks + 1U) * capacity;
+                   const int64_t slot_words = packet.slot_bytes / sizeof(uint32_t);
+                   for (uint32_t bank = 0U; bank < 2U; ++bank) {
+                       const deep_ep::DispatchBank layout(capacity, h, k, bank, e, mode);
+                       // Session owns the contiguous recv/mirror region; Torch only borrows it.
+                       auto storage = at_npu::native::from_blob(
+                           local + layout.recv, {slots * slot_words}, [](void*) {},
+                           at::TensorOptions().dtype(at::kInt), npu_stream.device());
+                       storage.as_strided({slots, int64_t(packet.fragments), 8},
+                                          {slot_words, 512 / sizeof(uint32_t), 1})
+                           .fill_(int64_t(deep_ep::kEp16TokenSentinel));
+                   }
+                   // External streams do not support NPUStream::synchronize.
+                   // Drain Torch's task queues and device work before acknowledging
+                   // the one-time initialization to the other ranks.
+                   c10_npu::device_synchronize();
+               });
     module.def("dispatch_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int rows,
                                           int capacity, const std::string& dtype, py::object smooth,
                                           uintptr_t stream_address) {
@@ -392,7 +450,8 @@ void bind_low_latency(py::module_& module)
         // PUT Combine stores the FIRST_HOP inbox base in one 32-bit header word
         // and publishes base + member as an int32 destination_index row. Reject
         // launches whose largest slot cannot be represented.
-        if (dedup && uint64_t(session.world()) * uint64_t(b) * uint64_t(k) > uint64_t(INT32_MAX) + 1U)
+        const bool ep16 = session.ll_rdma() && session.world() == 16;
+        if (!ep16 && dedup && uint64_t(session.world()) * uint64_t(b) * uint64_t(k) > uint64_t(INT32_MAX) + 1U)
             throw std::invalid_argument("LL PUT inbox slots exceed int32 metadata");
 
         void* comm_args = get("comm_args", {sizeof(deep_ep::comm::CommArgs)}, "uint8");
@@ -415,14 +474,13 @@ void bind_low_latency(py::module_& module)
                                        : (fp8 ? get("output_scales", {rows, (h + 127) / 128}, scale_dtype) : nullptr);
         void* expert_token_nums_out = get("expert_recv_counts", {e / session.world()}, "int64");
         void* send_counts_out = get("send_counts", {e}, "int32");
-        const bool pair8 = session.ll_rdma() && session.world() == 16 && deep_ep::Ep16Pair8Shape(h, k);
-        void* token_type_out = pair8 ? nullptr : get("token_type", {c}, "int32");
+        void* token_type_out = ep16 ? nullptr : get("token_type", {c}, "int32");
         void* destination_index_out = get("destination_index", {c, 3}, "int32");
-        void* relay_read_index_out = pair8 ? get("pair8_plan", {2, b, 16}, "int32") : get("relay_read_index", {c, k, 2}, "int32");
+        void* relay_read_index_out = ep16 ? get("pair8_plan", {2, b, 16}, "int32") : get("relay_read_index", {c, k, 2}, "int32");
         // Per-rank send metadata is sized by the admitted capacity M, while the
         // kernel only fills the first B rows.
-        void* source_mask_out = pair8 ? nullptr : get("source_mask", {capacity}, "int32");
-        void* source_weights_out = pair8 ? nullptr : get("source_weights", {capacity, k}, "float32");
+        void* source_mask_out = ep16 ? nullptr : get("source_mask", {capacity}, "int32");
+        void* source_weights_out = ep16 ? nullptr : get("source_weights", {capacity, k}, "float32");
         // Shared FP32 [1,H] coefficients occupy BF16's unused input-scales slot.
         // Revalidate native calls that bypass Python admission.
         void* smooth_ptr = nullptr;
@@ -444,22 +502,12 @@ void bind_low_latency(py::module_& module)
         void* input_scales =
             smooth_int8 ? smooth_ptr : (fp8 ? get("scales", {b, (h + 127) / 128}, scale_dtype) : nullptr);
         void* profile_out = reference_profile(tensors, cores);
-        const bool ep16 = session.ll_rdma() && session.world() == 16;
         if (smooth_int8 && !ep16)
             throw std::invalid_argument("Shared Smooth INT8 requires EP16 Group4");
         if (ep16) {
             if (profile_out != nullptr)
                 throw std::invalid_argument("EP16 Dispatch does not support reference-profile capture");
-            if (cores != 56U || capacity > int(deep_ep::kEp16MaxTokens) || h > 8192 || h % 32 ||
-                (!smooth_int8 && (k != 8 || (e != 384 && !(h == 4096 && e == 640)) || !fp8)))
-                throw std::invalid_argument("EP16 Dispatch requires 56 AIV, H<=8192, M<=512, and FP8 K8 with E384 or H4096/E640, or shared Smooth INT8");
-            const auto input_mode = smooth_int8 ? deep_ep::Ep16InputMode::SharedSmoothInt8 : deep_ep::Ep16InputMode::Fp8;
-            if (deep_ep::WorkspaceBytes(h, capacity, e, k, input_mode) >
-                uint64_t(deep_ep::jit_num_ubuf_bytes_per_vec_core()))
-                throw std::invalid_argument("EP16 Dispatch workspace exceeds available UB");
-            const deep_ep::DispatchBank bank(b, capacity, h, k, 1U, e, input_mode);
-            if (!bank.Fits(1U) || bank.end > session.capacity())
-                throw std::invalid_argument("EP16 Dispatch overlaps reserved Combine memory or SHMEM bounds");
+            validate_ep16_dispatch(session, h, k, e, capacity, fp8, smooth_int8, cores);
         }
         void* rdma_remote_base = session.ll_rdma() ? session.workspace() : nullptr;
         void* rdma_stage_base = session.ll_rdma() ? session.ll_rdma_stage() : nullptr;
