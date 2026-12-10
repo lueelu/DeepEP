@@ -15,7 +15,21 @@ inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uin
     const auto group = LlGroupForWorld(world);
     std::string source;
     const bool pair8 = world == 16U;
-    if (pair8) {
+    const bool pair8Urma = pair8 && bs > 256U && k == 8 && h <= 4096 && (h % 256 == 0);
+    if (pair8Urma) {
+        source = std::format(R"(
+#define DEEPEP_PAIR8_ROW_HIDDEN {}
+#define DEEPEP_PAIR8_FP16 {}
+#include <ubx/kernels/combine_pair8_urma.h>
+extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_put_jit(
+    GM_ADDR comm, GM_ADDR expert, GM_ADDR destination, GM_ADDR counts, GM_ADDR plan, GM_ADDR output, uint32_t bs, uint32_t rowLimit)
+{{
+    UbxCombine::Pair8Urma::Kernel kernel;
+    kernel.Run(comm, expert, destination, counts, plan, output, {}, bs, rowLimit);
+}}
+static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
+)", h, int(!bf16), e);
+    } else if (pair8) {
         source = std::format(R"(
 #define DEEPEP_PAIR8_ROW_HIDDEN {}
 #define DEEPEP_PAIR8_WAVES {}
