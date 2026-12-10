@@ -164,6 +164,7 @@ void bind_low_latency(py::module_& module)
 {
     if (deepep_ll_core_protocol_version() != deep_ep::kLlCoreProtocolVersion)
         throw std::runtime_error("LL Host/device core protocol mismatch; rebuild and reinstall the complete wheel");
+    module.attr("low_latency_pair8_fixed_pitch") = true;
     module.attr("low_latency_pair8_tag") = deep_ep::kPair8HandleTag;
     module.attr("low_latency_put_route_tag") = deep_ep::kEpServerDedupPutRouteTag;
     module.attr("low_latency_core_protocol") = deep_ep::kLlCoreProtocolVersion;
@@ -320,7 +321,7 @@ void bind_low_latency(py::module_& module)
         args.reserved0 = deep_ep::kNumRanksPerHost;
         args.peerMemBytes = session.capacity();
         args.fftsVal = shmemx_get_ffts_config();
-        if (session.ll_rdma()) {
+        if (session.ll_rdma_qps() != 0U) {
             args.reservedAddresses[0] = static_cast<uint8_t*>(session.workspace());
             args.reservedAddresses[1] = static_cast<uint8_t*>(session.ll_rdma_stage());
             args.reservedConfig[0] = deep_ep::rdma::kBackend;
@@ -523,7 +524,9 @@ void bind_low_latency(py::module_& module)
         args.expertOut = get("input", input_shape, dtype.c_str());
         args.destinationIndex = get("destination_index", {c, 3}, "int32");
         args.sendCounts = get("send_counts", {e}, "int32");
-        const bool pair8 = session.ll_rdma() && world == 16U && deep_ep::Ep16Pair8Shape(h, k);
+        const bool pair8 = session.ll_rdma() && world == 16U;
+        if (pair8 && !tensors.contains("pair8_plan"))
+            throw std::invalid_argument("EP16 Combine requires a native pair8 Dispatch handle");
         if (pair8 && (capacity > int(deep_ep::kEp16MaxTokens) || cores != 56U))
             throw std::invalid_argument("EP16 pair8 Combine requires 56 AIVs and capacity <= 512");
         args.expertScales = pair8 ? nullptr : get("source_weights", {capacity, k}, "float32");
@@ -537,7 +540,7 @@ void bind_low_latency(py::module_& module)
         session.invalidate_dispatch_controls();
         if (session.ll_rdma()) {
             deep_ep::launch_combine_put(
-                reinterpret_cast<void*>(stream_address), cores, session.world(), b, capacity, ub_bytes, h, k, e,
+                reinterpret_cast<void*>(stream_address), cores, session.world(), b, ub_bytes, h, k, e,
                 dtype == "bfloat16", put_plan, args.commArgs, args.expertOut, args.destinationIndex, args.sendCounts, args.expertScales,
                 args.tokenType, args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData);
         } else {

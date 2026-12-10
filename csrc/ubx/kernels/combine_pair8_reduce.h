@@ -33,7 +33,7 @@ __simd_vf__ inline void ReadyRows(__ubuf__ uint32_t* result, __ubuf__ uint32_t* 
     vector_int32_t lane = asc_arange(0);
     vector_uint32_t offsets, ones, bits, sum;
     asc_mul_scalar(offsets, reinterpret_cast<vector_uint32_t&>(lane), uint32_t(blocksPerSlot * 8U), live);
-    auto records = asc_gather(snapshot + fragments * 8U, offsets, live);
+    auto records = asc_gather(snapshot + footerBlock * 8U, offsets, live);
     const auto noRecord = asc_eq_scalar(records, 0U, live);
     vector_uint32_t blocked;
     asc_duplicate_scalar(blocked, 0U, live);
@@ -57,7 +57,7 @@ __simd_vf__ inline void AddTwo(__ubuf__ float* accum, __ubuf__ Element* a, __ubu
                                float wa, float wb)
 {
     const auto all = asc_create_mask_b32(PAT_ALL);
-    for (uint16_t i = 0; i < DEEPEP_EP16_COMPACT_HIDDEN / 64; ++i) {
+    for (uint16_t i = 0; i < PayloadProbe::tileWidth / 64; ++i) {
         const uint32_t offset = uint32_t(i) * 64U;
         VectorElement av, bv;
         vector_float sum, x, y, wx, wy, first, total;
@@ -95,6 +95,7 @@ public:
     __aicore__ inline void Drain() {
         for (uint32_t lane = 0; lane < 2 && lane < used_; ++lane)
             asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(lane));
+        used_ = 0;
     }
 };
 }  // namespace UbxCombine::Pair8Reduce

@@ -1,0 +1,28 @@
+// Copyright (c) 2026, Lu Lu
+#pragma once
+#include <deep_ep/layout/ep/dispatch_ep16.hpp>
+
+namespace UbxCombine::Pair8Layout {
+constexpr uint32_t maxTile = 4096, slots = 8, contexts = 4;
+constexpr uint32_t blockBytes = 512, markerBytes = 32, tileRows = 128;
+constexpr uint32_t mailboxBlocks = maxTile * 2 / blockBytes + 1;
+constexpr uint32_t mailboxBytes = mailboxBlocks * blockBytes;
+constexpr uint32_t rowsPerStripe = (2 * slots + 1) * deep_ep::kEp16MaxTokens;
+static_assert(uint64_t(rowsPerStripe) * mailboxBytes <= deep_ep::kPair8ShapeStripe);
+static_assert(deep_ep::kWindowBytes / 2 + 2 * deep_ep::kPair8ShapeStripe <= deep_ep::kPair8PlanInbox);
+
+__aicore__ inline constexpr uint32_t Tiles(uint32_t h) { return (h + maxTile - 1) / maxTile; }
+__aicore__ inline constexpr uint32_t TileWidth(uint32_t h)
+{
+    // One complete 512-byte fragment per 256 FP16/BF16 elements.
+    return ((h + Tiles(h) * 256U - 1) / (Tiles(h) * 256U)) * 256U;
+}
+__aicore__ inline constexpr uint32_t PacketBytes(uint32_t width) { return width * 2 + blockBytes; }
+__aicore__ inline constexpr uint32_t ArenaBytes(uint32_t width, uint32_t waves)
+{
+    const uint32_t send = 2 * PacketBytes(width) + tileRows * 12 + tileRows / 32 * (waves + 1) * markerBytes;
+    const uint32_t recv = (contexts * 4 + 2 * 2 + 2) * width + PacketBytes(width) + contexts * 512 +
+                          slots * mailboxBlocks * markerBytes + 256 + mailboxBlocks * markerBytes;
+    return send > recv ? send : recv;
+}
+}  // namespace UbxCombine::Pair8Layout

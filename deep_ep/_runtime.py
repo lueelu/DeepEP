@@ -228,6 +228,9 @@ class Runtime:
                     + 128 * int(self.use_roce or has_put_route)
                     + 256 * int(self.ll_backend == "rdma" and size == 16 and
                                 getattr(native, "low_latency_pair8_tag", None) == _PAIR8_ROUTE_TAG)
+                    # PR101 peers use a shape-dependent mailbox pitch.
+                    + 512 * int(self.ll_backend == "rdma" and size == 16 and
+                                getattr(native, "low_latency_pair8_fixed_pitch", False))
                     + ((int(getattr(native, "megamoe_combine_qps", 0)) << 8) if self.use_roce else 0)
                 )
                 if store_group:

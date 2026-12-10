@@ -271,34 +271,19 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
     return samples
 
 
-def reference_output(torch, reference, tokens, rank, hidden, experts, w, pair8=False):
-    # Independent of emitted words, inbox ordinals and the device owner table.
+def reference_output(torch, reference, tokens, rank, hidden, experts, w):
+    # Round the other half's subtotal to the wire dtype before final accumulation.
     bs = len(tokens)
     x = reference.payload([rank] * bs, range(bs), hidden, torch.bfloat16).to(torch.float8_e4m3fn).float()
     out = torch.zeros_like(x)
     for t, choices in enumerate(tokens):
-        if pair8:
-            local, remote = torch.zeros_like(x[t]), torch.zeros_like(x[t])
-            for k, expert in enumerate(choices):
-                if expert >= 0:
-                    value = (x[t] * ((expert % 4 + 1) / 4) + (expert % 3 - 1) / 8).bfloat16().float()
-                    subtotal = local if expert // (experts // 2) == rank // 8 else remote
-                    subtotal += value * w[t, k]
-            out[t] = local + remote.bfloat16().float()
-            continue
-        groups = {}
-        for k, e in enumerate(choices):
-            if e >= 0:
-                group = e // (experts // 16) // 4
-                key = (group, k if group == rank // 4 else -1)
-                groups.setdefault(key, []).append((k, e))
-        # Insertion order is the lowest TopK slot of each final contribution.
-        for slots in groups.values():
-            subtotal = torch.zeros_like(x[t])
-            for k, e in slots:
-                value = (x[t] * ((e % 4 + 1) / 4) + (e % 3 - 1) / 8).bfloat16().float()
+        local, remote = torch.zeros_like(x[t]), torch.zeros_like(x[t])
+        for k, expert in enumerate(choices):
+            if expert >= 0:
+                value = (x[t] * ((expert % 4 + 1) / 4) + (expert % 3 - 1) / 8).bfloat16().float()
+                subtotal = local if expert // (experts // 2) == rank // 8 else remote
                 subtotal += value * w[t, k]
-            out[t] += subtotal.bfloat16().float() if len(slots) > 1 else subtotal
+        out[t] = local + remote.bfloat16().float()
     return out.bfloat16()
 
 
@@ -431,7 +416,7 @@ def main(argv=None):
             prefix = handle.send_counts.tolist()
             rows = prefix[-1]
 
-            pair8 = world == 16 and args.hidden in (3840, 4096) and args.topk == 8
+            pair8 = world == 16
             put_tag = native.low_latency_pair8_tag if pair8 else native.low_latency_put_route_tag
             args.handle_format = "pair8-dispatch" if pair8 else "put1-dispatch"
 
@@ -451,7 +436,7 @@ def main(argv=None):
             reference.agree_check(check_dispatch, args, rank)
             expert = reference.prepare_experts(recv, [len(rows) for rows in entries], rank, args.experts, world, dtype)
             if world == 16:
-                expected = reference_output(torch, reference, routes[rank], rank, args.hidden, args.experts, weights.cpu(), pair8)
+                expected = reference_output(torch, reference, routes[rank], rank, args.hidden, args.experts, weights.cpu())
             else:
                 expected = reference.expected_combine(routes, rank, args.hidden, dtype)
             torch.npu.synchronize()

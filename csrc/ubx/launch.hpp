@@ -4,22 +4,20 @@
 #include <string>
 #include <deep_ep/layout/ep/dispatch_ep16.hpp>
 #include "kernels/ep/dispatch.hpp"
-#include "ubx/kernels/combine_return_schedule.h"
 #include "v2.hpp"
 
 namespace deep_ep {
-inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uint32_t bs, uint32_t capacity, uint32_t ub_bytes,
+inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uint32_t bs, uint32_t ub_bytes,
                                int h, int k, int e, bool bf16, const deepep::ubx::PutLaunchPlan& plan, void* comm, void* expert,
                                void* destination, void* counts, void* weights, void* types, void* relay, void* mask,
                                void* output, void* tiling)
 {
     const auto group = LlGroupForWorld(world);
-    const bool localHierarchy = UbxCombine::CombineSplitLocal(group, world, EpServerDedupEnabled(capacity, world, true));
     std::string source;
-    const bool pair8 = world == 16U && Ep16Pair8Shape(h, k);
+    const bool pair8 = world == 16U;
     if (pair8) {
         source = std::format(R"(
-#define DEEPEP_EP16_COMPACT_HIDDEN {}
+#define DEEPEP_PAIR8_ROW_HIDDEN {}
 #define DEEPEP_PAIR8_WAVES {}
 #define DEEPEP_PAIR8_FP16 {}
 #include <ubx/kernels/combine_pair8.h>
@@ -38,12 +36,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_put_
     GM_ADDR comm, GM_ADDR expert, GM_ADDR destination, GM_ADDR counts, GM_ADDR weights,
     GM_ADDR types, GM_ADDR relay, GM_ADDR mask, GM_ADDR output, GM_ADDR tiling, uint32_t rowLimit)
 {{
-    CombinePut<{}, {}, {}, {}, {}, {}, {}, {}>(comm, expert, destination, counts, weights, types, relay, mask,
+    CombinePut<{}, {}, {}, {}, {}, {}, {}>(comm, expert, destination, counts, weights, types, relay, mask,
                                             output, tiling, rowLimit);
 }}
 static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
 )",
-                                    group, h, k, e, ub_bytes, plan.wholeTable, plan.remoteFirst, localHierarchy);
+                                    group, h, k, e, ub_bytes, plan.wholeTable, plan.remoteFirst);
     }
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags = dispatch_flags();

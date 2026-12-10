@@ -14,41 +14,6 @@ class PartialTaskPlan {
 public:
     static constexpr uint32_t kMaxGroups = 16U;
 
-    // On one host every partial result uses peer MTE. Stripe FIRST_HOP
-    // rows directly in dispatch order; each owner validates its route later.
-    __aicore__ inline bool PrepareTypeOrder(AscendC::LocalTensor<uint8_t> scratch, uint32_t scratchBytes,
-                                            AscendC::LocalTensor<int32_t> owned, AscendC::GlobalTensor<int32_t> types,
-                                            uint32_t tokens, uint32_t core, uint32_t receivers)
-    {
-        using namespace AscendC;
-        if (!tokens) {
-            ends_[0] = 0U;
-            return true;
-        }
-        const uint32_t rows = EpCombineAlign(tokens, 64U);
-        const uint32_t vectorBytes = rows * 4U;
-        const uint32_t maskBytes = EpCombineAlign((rows + 7U) / 8U, 32U);
-        if (2U * vectorBytes + maskBytes > scratchBytes) return false;
-
-        auto compact = scratch.ReinterpretCast<int32_t>();
-        auto indices = scratch[vectorBytes].ReinterpretCast<int32_t>();
-        auto mask = scratch[2U * vectorBytes];
-        DataCopyPad(compact, types, {1U, tokens * 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
-        SetFlag<HardEvent::MTE2_V>(7U);
-        WaitFlag<HardEvent::MTE2_V>(7U);
-        Compares(mask, compact, int32_t(deep_ep::EpServerDedupTokenType::FirstHop), CMPMODE::EQ, rows);
-        CreateVecIndex(indices, int32_t(0), tokens);
-        PipeBarrier<PIPE_V>();
-        uint64_t selected = 0;
-        GatherMask(compact, indices, mask.ReinterpretCast<uint32_t>(), true, tokens, {1U, 1U, 0U, 0U}, selected);
-        SetFlag<HardEvent::V_S>(7U);
-        WaitFlag<HardEvent::V_S>(7U);
-        uint32_t count = 0U;
-        for (uint32_t task = core; task < selected; task += receivers) owned.SetValue(count++, compact.GetValue(task));
-        ends_[0] = count;
-        return true;
-    }
-
     __aicore__ inline bool Prepare(AscendC::LocalTensor<uint8_t> scratch, uint32_t scratchBytes,
                                    AscendC::LocalTensor<int32_t> ownedRows, AscendC::GlobalTensor<int32_t> types,
                                    AscendC::GlobalTensor<int32_t> routes, uint32_t tokens, uint32_t world,

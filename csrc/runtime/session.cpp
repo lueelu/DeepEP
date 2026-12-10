@@ -172,14 +172,16 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     const uint64_t workspace_bytes = bytes + ((bytes == (8ULL << 30)) ? (2ULL << 20) : 0ULL);
     uint64_t staging_bytes = 0;
 #ifdef DEEPEP_LL_RDMA
+    const bool cross_host_roce = ll_rdma_ && size > int(deep_ep::kNumRanksPerHost);
     if (ll_rdma_) {
         if (bytes != (8ULL << 30)) throw std::invalid_argument("RDMA LL requires the 8 GiB workspace");
-        ll_rdma_qps_ = query_ll_core_config().active;
-        validate_ll_rdma_qps(ll_rdma_qps_, size > int(deep_ep::kNumRanksPerHost));
-        low_latency_cores_ = ll_rdma_qps_;
+        low_latency_cores_ = query_ll_core_config().active;
+    }
+    if (cross_host_roce) {
+        ll_rdma_qps_ = low_latency_cores_;
+        validate_ll_rdma_qps(ll_rdma_qps_, true);
         const uint64_t used_staging = uint64_t(ll_rdma_qps_) * deep_ep::rdma::kCoreBytes;
-        if (size > int(deep_ep::kNumRanksPerHost))
-            staging_bytes = (used_staging + alignment - 1U) / alignment * alignment;
+        staging_bytes = (used_staging + alignment - 1U) / alignment * alignment;
     }
 #endif
     const uint64_t allocation_bytes = workspace_bytes + staging_bytes;
@@ -193,8 +195,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     attr.option_attr.data_op_engine_type =
         udma ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA) : ACLSHMEM_DATA_OP_MTE;
 #ifdef DEEPEP_LL_RDMA
-    if (ll_rdma_) attr.option_attr.data_op_engine_type = size > int(deep_ep::kNumRanksPerHost)
-        ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE) : ACLSHMEM_DATA_OP_MTE;
+    if (cross_host_roce)
+        attr.option_attr.data_op_engine_type = static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
 #endif
     if (megamoe_roce_) attr.option_attr.data_op_engine_type =
         static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
@@ -214,7 +216,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     bool runtime_started = false;
     try {
 #ifdef DEEPEP_LL_RDMA
-        if (ll_rdma_ && size > int(deep_ep::kNumRanksPerHost)) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, ll_rdma_qps_), "ROCE QP configuration");
+        if (cross_host_roce) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, ll_rdma_qps_), "ROCE QP configuration");
 #endif
         if (megamoe_roce_) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, options.roce_qps), "MegaMoE RoCE QPs");
         if (options.dedicated_peer_qp) {
