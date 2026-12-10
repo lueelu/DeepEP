@@ -134,6 +134,7 @@ class SymmBuffer:
         session_backend = "mte"
         mte_capable = True
         urma_capable = False
+        urma_clos = False
         error = None
         try:
             integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
@@ -192,6 +193,13 @@ class SymmBuffer:
                     num_shared_experts,
                 )
                 urma_capable = session_backend == "urma"
+                if urma_capable:
+                    import os
+
+                    raw_urma_clos = os.environ.get("DEEPEP_MEGAMOE_URMA_CLOS", "").strip()
+                    if raw_urma_clos not in ("", "0", "1"):
+                        raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS must be 0 or 1")
+                    urma_clos = raw_urma_clos == "1"
             if mma_type != "fp8xfp4" and num_shared_experts:
                 raise ValueError("Shared experts currently require FP8xFP4 weights")
             if type(route_weight_before_quant) is not bool or type(variable_token_counts) is not bool:
@@ -242,6 +250,7 @@ class SymmBuffer:
             route_weight_before_quant,
             variable_token_counts,
             session_backend,
+            urma_clos,
         )
         collective_check(group, "configuration", error, config)
         ext = _extension()
@@ -313,6 +322,7 @@ class SymmBuffer:
         self._mte_capable = mte_capable
         self._mte_max_tokens = mte_max_tokens
         self._urma_capable = urma_capable
+        self._urma_clos = urma_clos
         self._mte_symm_bytes = mte_symm_bytes
         self._urma_symm_bytes = urma_symm_bytes
         self.group, self.num_experts = group, num_experts
@@ -413,6 +423,12 @@ class SymmBuffer:
             from .backend import select_call_backend
 
             call_backend = select_call_backend(self, bs)
+        if call_backend == "urma":
+            import os
+
+            raw_urma_clos = os.environ.get("DEEPEP_MEGAMOE_URMA_CLOS", "").strip()
+            if raw_urma_clos not in ("", "0", "1") or (raw_urma_clos == "1") != getattr(self, "_urma_clos", False):
+                raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS changed after SymmBuffer initialization")
         plan_key = (bs, call_backend, force_s0_mte)
         default_key = call_backend == "mte" and not force_s0_mte
         if self._plan_key == plan_key and self._plan is not None:

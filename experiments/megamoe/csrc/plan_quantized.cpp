@@ -343,7 +343,7 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
         max_bytes =
             std::max(max_bytes, urma_workspace_bytes(world, intermediate, topk, max_tokens, hidden, shared_experts,
                                                      shared_intermediate, experts, route_weight_before_quant, platform,
-                                                     is_pod_direct_urma_machine()));
+                                                     is_pod_direct_urma_machine(world, ranks_per_node)));
     }
     return max_bytes;
 }
