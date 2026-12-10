@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-from contextlib import contextmanager
 from dataclasses import asdict
 import datetime
 import json
@@ -74,29 +73,6 @@ def host_durations(rows, fields, samples, mode):
         for name, (start, end) in intervals.items():
             result[name].append((row[end] - row[start]) / 1000)
     return result
-
-
-@contextmanager
-def store_topology_collective(group):
-    """Adapt constructor topology discovery to this benchmark's TCPStore group.
-
-    Keep bind_group's real host identities and topology inference. Other EP
-    groups retain their normal collective; restore it even if initialization fails.
-    """
-    from deep_ep import _machine
-
-    original = _machine.gather_records
-
-    def gather_records(ep_group, record):
-        if ep_group is group:
-            return group.gather(record)
-        return original(ep_group, record)
-
-    _machine.gather_records = gather_records
-    try:
-        yield
-    finally:
-        _machine.gather_records = original
 
 
 def parse_capture(directory, fused, samples, expanded=False, guards=0, simt_layout=False):
@@ -218,20 +194,19 @@ def main():
     rows = []
     old_env = {key: os.environ.get(key) for key in (HOST_PREP_ENV, DEFER_PLAN_ENV, HOST_TIMING_ENV, SIMT_LAYOUT_ENV)}
     os.environ[HOST_TIMING_ENV] = "0"
-    with store_topology_collective(group):
-        buffer = ElasticBuffer(
-            group,
-            combine_notify=True,
-            fused_layout_notify=args.fused_layout_notify,
-            num_max_tokens_per_rank=args.tokens,
-            hidden=args.hidden,
-            num_topk=args.topk,
-            explicitly_destroy=True,
-            transport="udma",
-            udma_auto_policy=True,
-            use_1g_huge_pages=args.huge_pages,
-            shmem_ip_port=f"tcp://{os.environ['MASTER_ADDR']}:{args.shmem_port}",
-        )
+    buffer = ElasticBuffer(
+        group,
+        combine_notify=True,
+        fused_layout_notify=args.fused_layout_notify,
+        num_max_tokens_per_rank=args.tokens,
+        hidden=args.hidden,
+        num_topk=args.topk,
+        explicitly_destroy=True,
+        transport="udma",
+        udma_auto_policy=True,
+        use_1g_huge_pages=args.huge_pages,
+        shmem_ip_port=f"tcp://{os.environ['MASTER_ADDR']}:{args.shmem_port}",
+    )
     if rank == 0:
         print(f"BUFFER_READY EP={world} AIV={args.aiv} initializations=1", flush=True)
     flush = L2CacheFlush(torch, buffer, args.flush_l2)

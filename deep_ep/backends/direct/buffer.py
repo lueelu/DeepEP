@@ -147,7 +147,6 @@ class Buffer(BufferLifecycle):
             operation_config=True,
         )
         if self._udma_auto_policy is not None:
-            self._udma_auto_policy = self._udma_auto_policy.bind_group(resolved_group)
             udma_schedule = "peer"
             udma_dispatch_peer_order = udma_combine_peer_order = "rank"
             udma_ranks_per_group = self._udma_auto_policy.ranks_per_group

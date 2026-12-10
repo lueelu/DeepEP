@@ -2,7 +2,7 @@
 
 import logging
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 from .config import Config, _MAX_NUM_AIV
@@ -91,15 +91,16 @@ class UdmaPolicy:
     workers_per_peer: int
     qps_per_worker: int
     wqes_per_visit: int
-    version: str = "clos-v5"
-    ranks_per_group: int = 0
-    topology_known: bool = False
+    version: str = "clos-v6"
+    ranks_per_group: int = field(init=False)
     peer_order: int = 0
     self_copy: int = 2  # 1: spare AIVs; 2: after submit; legacy 0 aliases 2.
     weight_mode: int = 0  # 0: legacy; 1: UDMA; 2: SIMT when spare AIVs exist.
     extend_large_rows: bool = False  # Additional EP4 extension; EP8/16 inherit wide-row plans by default.
 
     def __post_init__(self):
+        # The native rank-plan ABI requires a fixed divisor of EP.
+        object.__setattr__(self, "ranks_per_group", _logical_group(self.world_size))
         # Historical profiles/manual callers may still supply 0. Never report
         # or submit a copy-before-send plan, including the fixed EP128 profile.
         if self.peer_order != 0:
@@ -120,14 +121,13 @@ class UdmaPolicy:
             self.qps_per_worker,
             self.wqes_per_visit,
             self.ranks_per_group,
-            self.topology_known,
             self.extend_large_rows,
             self.reservation_spec(),
         )
 
     @lru_cache(maxsize=128)
     def reservation_spec(self):
-        """Union all automatic ownership mappings for this Buffer's topology.
+        """Union all automatic ownership mappings for this EP size.
 
         Core counts remain dynamic. Baseline plans cover V1 and non-BF16.
         V2 BF16 uses the same ownership before and after local permutation.
@@ -141,7 +141,7 @@ class UdmaPolicy:
             try:
                 baseline = self.for_num_aiv(cores)
             except ValueError:
-                continue  # This topology cannot launch at this core budget.
+                continue  # This EP cannot launch at this core budget.
             plans = [baseline]
             for size in row_sizes:
                 for operation in ("dispatch", "combine", "weighted"):
@@ -198,31 +198,12 @@ class UdmaPolicy:
             self.weight_mode,
         ]
 
-    def bind_group(self, group):
-        """Collect host identities once at construction, in EP-rank order."""
-        from pathlib import Path
-        import uuid
-        from ..._machine import gather_records
-
-        # Boot identity is shared across containers on the same Linux host.
-        # Never guess G from the process count or a user-overridden hostname.
-        try:
-            host = uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())
-            identity = str(host) if host.int else None
-        except (OSError, ValueError):
-            identity = None
-        hosts = gather_records(group, identity)
-        if len(hosts) != self.world_size:
-            raise ValueError("topology records do not match the EP group")
-        size = _contiguous_group_size(hosts)
-        return replace(self, ranks_per_group=size or _logical_group(self.world_size), topology_known=bool(size))
-
     @lru_cache(maxsize=1024, typed=True)
     def for_launch(self, num_aiv, row_bytes, operation, *, bf16=False, expanded=False, v2=True):
         """Select using rank-invariant metadata only; never read tensor values.
 
         V2 BF16 uses the H2816 profile for narrower rows, with a measured
-        W2 exception for EP8/G8 dispatch at 32+ AIVs. Local permutation
+        W2 exception for EP8 dispatch at 32+ AIVs. Local permutation
         (expanded) does not change peer ownership or transport.
         V1 and other dtypes use the baseline. Token and receive counts are
         rank-local and do not participate in protocol selection.
@@ -273,7 +254,7 @@ class UdmaPolicy:
                     plan = replace(plan, self_copy=1 if cores - plan.send_workers >= plan.send_workers else 2)
                 plan.validate_num_aiv(num_aiv)
                 return plan
-        plan = replace(base, wqes_per_visit=32, self_copy=0, weight_mode=0)
+        plan = replace(base, wqes_per_visit=32, self_copy=2, weight_mode=0)
         auxiliary_sender_budget = 0
         if self.world_size in (128, 256) and cores >= 16:
             # EP128 retains rank/P8; EP256 extends it to P16. Both use
@@ -292,10 +273,6 @@ class UdmaPolicy:
             plan.validate_num_aiv(num_aiv)
             return plan
         if v2 and bf16:
-            # EP32 unweighted combine has no fitted override: every core budget
-            # retains rank/P4/W1/Q1/visit32, with spare cores used independently.
-            # Larger budgets already inherit the complete 32-core plan above.
-            # Uncovered intermediate budgets retain their existing selection.
             profile_cores = 8 if 8 <= cores < 16 else 32 if cores == 32 else None
             entry = _PROFILES.get((self.world_size, profile_cores, operation))
             # EP4's low-core dispatch keeps three payload owners and leaves
@@ -304,9 +281,9 @@ class UdmaPolicy:
             profile_row_fits = row_bytes <= 12288 or (
                 self.world_size == 4 and profile_cores == 8 and operation == "dispatch"
             )
-            if entry is not None and profile_row_fits and self.topology_known and self.ranks_per_group in entry[0]:
-                _, p, w, q, visit, copy, auxiliary_sender_budget = entry
-                # For EP8/G8, W2 wins at H1536 and W1 wins at H2816.
+            if entry is not None and profile_row_fits:
+                p, w, q, visit, copy, auxiliary_sender_budget = entry
+                # For EP8, W2 wins at H1536 and W1 wins at H2816.
                 if self.world_size == 8 and profile_cores == 32 and operation == "dispatch" and row_bytes <= 4096:
                     w = 2
                 plan = replace(
@@ -318,8 +295,6 @@ class UdmaPolicy:
                     wqes_per_visit=visit,
                     self_copy=copy,
                 )
-            elif operation != "dispatch":
-                plan = replace(plan, self_copy=2)
             if operation in ("dispatch", "weighted") and cores >= 16 and 0 < cores - plan.send_workers <= 2:
                 # Avoid assigning all metadata/weights to just one or two AIVs.
                 # First remove duplicate payload workers, then grow peer ownership
@@ -340,22 +315,8 @@ class UdmaPolicy:
                 # Explicit rank plans retain the accepted weighted visit bands.
                 # Auxiliary budgets in the profiles preserve the measured weight
                 # preference even when a self-only sender slot is eliminated.
-                measured_weight_fit = (
-                    self.topology_known
-                    and (self.world_size, self.ranks_per_group) in ((32, 8), (64, 16))
-                    and cores == 32
-                    and 8192 <= row_bytes <= 12288
-                )
-                if measured_weight_fit:
-                    plan = replace(
-                        plan,
-                        peer_order=0,
-                        peers_per_worker=4,
-                        workers_per_peer=1,
-                        qps_per_worker=1,
-                        wqes_per_visit=8,
-                        self_copy=2,
-                    )
+                if self.world_size == 64 and cores == 32 and 8192 <= row_bytes <= 12288:
+                    plan = replace(plan, wqes_per_visit=8)
                 # SIMT needs an AIV outside the payload sending plan.
                 use_simt_weights = (
                     _simt_weight_row_fits(self.world_size, row_bytes)
@@ -451,11 +412,15 @@ def resolve_udma_policy(
         p *= 2
     if ((world_size - 2) // p + 1) * w * q > 32:
         raise ValueError("automatic UDMA policy cannot fit the 32-QP budget with P<=32")
+    extend = os.environ.get("DEEPEP_CLOS_EXTEND_LARGE_ROW_POLICY", "0")
+    if extend not in ("0", "1"):
+        raise ValueError("DEEPEP_CLOS_EXTEND_LARGE_ROW_POLICY must be 0 or 1")
+    policy = UdmaPolicy(world_size, p, w, q, visit, extend_large_rows=extend == "1")
     for name, supplied, effective in (
         ("udma_schedule", schedule, "peer"),
         ("udma_dispatch_peer_order", dispatch_order, "rank"),
         ("udma_combine_peer_order", combine_order, "rank"),
-        ("udma_ranks_per_group", ranks_per_group, None),
+        ("udma_ranks_per_group", ranks_per_group, policy.ranks_per_group),
         ("udma_peers_per_group_per_worker", peers_per_group_per_worker, None),
         ("udma_workers_per_peer", workers, w),
         ("udma_qps_per_worker", qps, q),
@@ -463,51 +428,30 @@ def resolve_udma_policy(
         ("udma_wqes_per_visit", wqes, visit),
     ):
         _check_override(name, supplied, effective, rank)
-    extend = os.environ.get("DEEPEP_CLOS_EXTEND_LARGE_ROW_POLICY", "0")
-    if extend not in ("0", "1"):
-        raise ValueError("DEEPEP_CLOS_EXTEND_LARGE_ROW_POLICY must be 0 or 1")
-    return UdmaPolicy(world_size, p, w, q, visit, extend_large_rows=extend == "1")
+    return policy
 
 
 def _logical_group(world):
     return next((g for g in (16, 8, 4, 2) if world % g == 0), world)
 
 
-def _contiguous_group_size(hosts):
-    if not hosts or any(not isinstance(host, str) or not host for host in hosts):
-        return 0
-    blocks = []
-    for host in hosts:
-        if not blocks or blocks[-1][0] != host:
-            blocks.append([host, 1])
-        else:
-            blocks[-1][1] += 1
-    sizes = {count for _, count in blocks}
-    if len(sizes) != 1 or len({host for host, _ in blocks}) != len(blocks):
-        return 0
-    return blocks[0][1]
-
-
 # BF16 sender profiles measured with random routing at H2816.
-# Measured group sizes constrain topology eligibility.
 # key: EP, communication AIVs, operation.
-# value: measured G, rank P, W, Q, visit, self-copy, sender budget for auxiliary-core selection.
+# value: rank P, W, Q, visit, self-copy, sender budget for auxiliary-core selection.
 _PROFILES = {
-    (4, 8, "dispatch"): ((4,), 1, 1, 2, 32, 0, 3),
-    (4, 8, "combine"): ((4,), 1, 2, 1, 32, 2, 8),
-    (4, 8, "weighted"): ((4,), 1, 2, 1, 32, 2, 8),
-    (8, 8, "dispatch"): ((8,), 2, 2, 1, 32, 0, 8),
-    (8, 8, "combine"): ((8,), 1, 1, 1, 32, 2, 7),
-    (8, 8, "weighted"): ((8,), 1, 1, 1, 32, 2, 8),
-    (8, 32, "dispatch"): ((8,), 1, 1, 1, 16, 0, 7),
-    (8, 32, "combine"): ((8,), 1, 1, 1, 32, 1, 7),
-    (8, 32, "weighted"): ((8,), 1, 1, 1, 32, 0, 7),
-    (16, 8, "dispatch"): ((8, 16), 2, 1, 1, 16, 0, 8),
-    (16, 8, "combine"): ((8, 16), 2, 1, 1, 8, 2, 8),
-    (16, 8, "weighted"): ((8, 16), 2, 1, 1, 8, 2, 8),
-    (16, 32, "dispatch"): ((8, 16), 4, 2, 1, 16, 0, 8),
-    (16, 32, "combine"): ((8, 16), 2, 1, 1, 8, 1, 8),
-    (16, 32, "weighted"): ((8, 16), 2, 1, 1, 8, 0, 8),
-    (32, 32, "dispatch"): ((8,), 4, 1, 1, 32, 0, 8),
-    (32, 32, "weighted"): ((8,), 4, 1, 1, 4, 0, 8),
+    (4, 8, "dispatch"): (1, 1, 2, 32, 0, 3),
+    (4, 8, "combine"): (1, 2, 1, 32, 2, 8),
+    (4, 8, "weighted"): (1, 2, 1, 32, 2, 8),
+    (8, 8, "dispatch"): (2, 2, 1, 32, 0, 8),
+    (8, 8, "combine"): (1, 1, 1, 32, 2, 7),
+    (8, 8, "weighted"): (1, 1, 1, 32, 2, 8),
+    (8, 32, "dispatch"): (1, 1, 1, 16, 0, 7),
+    (8, 32, "combine"): (1, 1, 1, 32, 1, 7),
+    (8, 32, "weighted"): (1, 1, 1, 32, 0, 7),
+    (16, 8, "dispatch"): (2, 1, 1, 16, 0, 8),
+    (16, 8, "combine"): (2, 1, 1, 8, 2, 8),
+    (16, 8, "weighted"): (2, 1, 1, 8, 2, 8),
+    (16, 32, "dispatch"): (4, 2, 1, 16, 0, 8),
+    (16, 32, "combine"): (2, 1, 1, 8, 1, 8),
+    (16, 32, "weighted"): (2, 1, 1, 8, 0, 8),
 }

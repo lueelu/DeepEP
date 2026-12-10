@@ -20,11 +20,12 @@ def public_runtime(monkeypatch):
     calls = []
     group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
 
-    def gather(_, record):
-        return [record, record]
+    def gather_selection(group, record):
+        assert isinstance(record, dict) and "selection" in record, "unexpected host placement collective"
+        return [record] * group.size()
 
-    monkeypatch.setattr(_machine, "gather_records", gather)
-    monkeypatch.setattr(_card_adapter, "gather_records", gather)
+    monkeypatch.setattr(_machine, "gather_records", gather_selection)
+    monkeypatch.setattr(_card_adapter, "gather_records", lambda group, record: [record] * group.size())
     monkeypatch.setattr(_card_adapter, "host_identity", lambda: "one-host")
     monkeypatch.setattr(elastic, "require_native", lambda _: None)
     monkeypatch.setattr(legacy, "require_native", lambda _: None)
@@ -38,6 +39,7 @@ def public_runtime(monkeypatch):
             assert type(args[16]) is int and args[16] in (1, 2)
             assert type(args[17]) is bool and args[17] == (args[3] == "udma")
             assert isinstance(args[18], str) and bool(args[18]) == args[17]
+            self.rank_group, self.qp_plans = args[13], args[18]
             calls.append(("native", args[3]))
 
         def mte_mapping_errors(self):
@@ -50,7 +52,7 @@ def public_runtime(monkeypatch):
     def bootstrap(*args, **kwargs):
         calls.append(("bootstrap", args[5]))
         if args[5] == "udma":
-            assert kwargs["udma_auto_options"][0] == "clos-v5"
+            assert kwargs["udma_auto_options"][0] == "clos-v6"
         return [], "test"
 
     monkeypatch.setattr(source_v1, "_is_capturing", lambda: False)
@@ -102,6 +104,35 @@ def test_machine_fixes_engine_before_bootstrap(
     finally:
         # CPU doubles own no native resources.
         instance._destroyed = True
+
+
+@pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])
+@pytest.mark.parametrize(
+    "host_sizes,cores,operation,group_field,schedule",
+    [((1, 2, 1), 8, "dispatch", 4, [1, 1, 2, 32]), ((8, 8, 8, 8), 32, "weighted", 16, [4, 1, 1, 32])],
+)
+def test_global_clos_auto_resources_ignore_rank_placement(
+    public_runtime, monkeypatch, api, host_sizes, cores, operation, group_field, schedule
+):
+    package, _, _ = public_runtime
+    ep = sum(host_sizes)
+    rank = 0
+    group = SimpleNamespace(rank=lambda: rank, size=lambda: ep)
+    for local_size in host_sizes:
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", str(local_size))
+        for local_rank in range(local_size):
+            monkeypatch.setenv("LOCAL_RANK", str(local_rank))
+            buf = getattr(package, api)(group, machine_type="global_clos", num_bytes=128 << 20)
+            try:
+                policy = buf.udma_auto_policy
+                assert buf.udma_ranks_per_group == buf._native.rank_group == group_field
+                assert buf._native.qp_plans == policy.reservation_spec()
+                if api == "ElasticBuffer":
+                    plan = policy.for_launch(cores, 5632, operation, bf16=True)
+                    assert plan.native_plan()[2:7] == [group_field, *schedule]
+            finally:
+                buf._destroyed = True
+            rank += 1
 
 
 @pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])

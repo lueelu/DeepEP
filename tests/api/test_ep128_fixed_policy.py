@@ -9,7 +9,7 @@ from deep_ep.backends.direct.udma_policy import UdmaPolicy, resolve_udma_policy
 @pytest.mark.parametrize("hidden", [2816, 6144, 7168])
 @pytest.mark.parametrize("operation", ["dispatch", "combine", "weighted"])
 def test_ep128_fixed_schedule(aiv, hidden, operation):
-    policy = UdmaPolicy(128, 8, 1, 1, 16, ranks_per_group=16, topology_known=True)
+    policy = UdmaPolicy(128, 8, 1, 1, 16)
     plan = policy.for_launch(aiv, hidden * 2, operation, bf16=True)
     assert plan.native_plan() == [1, 0, 16, 8, 1, 1, 16, 2, 0]
     assert plan.send_workers == 16
@@ -17,7 +17,7 @@ def test_ep128_fixed_schedule(aiv, hidden, operation):
 
 
 def test_ep128_low_core_capacity_fallback():
-    policy = UdmaPolicy(128, 8, 1, 1, 16, ranks_per_group=16, topology_known=True)
+    policy = UdmaPolicy(128, 8, 1, 1, 16)
     for operation in ("dispatch", "combine", "weighted"):
         plan = policy.for_launch(8, 5632, operation, bf16=True)
         assert plan.send_workers <= 8
