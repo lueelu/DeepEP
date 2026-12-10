@@ -42,7 +42,10 @@ public:
     // Unlike the destructor, propagate cleanup errors to the caller.
     void DestroyAfterBarrier();
     void AbortLocal();
-    bool LocalAbortStarted() const { return local_abort_started_; }
+    bool LocalAbortStarted() const
+    {
+        return local_abort_started_;
+    }
     std::shared_ptr<ascend_deepep::runtime::NotifyHostWait> HostWaitControl() const
     {
         return notify_host_wait_;

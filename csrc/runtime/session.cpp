@@ -215,7 +215,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
                   "aclshmemx_set_shared_jetty");
 #endif
             if (set_masks) {
-                check(set_masks(masks.empty() ? nullptr : masks.data(), masks.size()), "aclshmemx_set_udma_peer_qp_masks");
+                check(set_masks(masks.empty() ? nullptr : masks.data(), masks.size()),
+                      "aclshmemx_set_udma_peer_qp_masks");
             }
         }
 #endif

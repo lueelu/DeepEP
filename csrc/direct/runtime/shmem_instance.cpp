@@ -421,14 +421,13 @@ std::vector<uint64_t> ShmemInstance::PeerQpMasks() const
     if (!qp_reservation_.Masks().empty()) return qp_reservation_.Masks();
     std::vector<uint64_t> masks(world_size_);
     for (int peer = 0; peer < world_size_; ++peer)
-        masks[peer] =
-            (tuning_session_ || auto_resources_)
-                ? ascend_deepep::udma::TuningPeerMask(rank_, peer, world_size_, ranks_per_group_)
-            : token_schedule_ ? ascend_deepep::udma::TokenPeerMask(rank_, peer)
-                              : ascend_deepep::udma::PeerMask(
-                                    rank_, peer, world_size_, dispatch_peer_order_, combine_peer_order_,
-                                    ranks_per_group_, peers_per_group_per_worker_,
-                                    workers_per_peer_ * qps_per_worker_);
+        masks[peer] = (tuning_session_ || auto_resources_)
+                          ? ascend_deepep::udma::TuningPeerMask(rank_, peer, world_size_, ranks_per_group_)
+                      : token_schedule_
+                          ? ascend_deepep::udma::TokenPeerMask(rank_, peer)
+                          : ascend_deepep::udma::PeerMask(
+                                rank_, peer, world_size_, dispatch_peer_order_, combine_peer_order_, ranks_per_group_,
+                                peers_per_group_per_worker_, workers_per_peer_ * qps_per_worker_);
     return masks;
 }
 
@@ -512,8 +511,8 @@ void ShmemInstance::InitRuntime()
 #ifndef shmem_config_state_t
             ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_shared_jetty(ACLSHMEM_DATA_OP_UDMA, shared_jetty_));
             auto masks = shared_jetty_ ? PeerQpMasks() : std::vector<uint64_t>{};
-            ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(),
-                                                                      masks.size()));
+            ASCEND_DEEPEP_CHECK_SHMEM(
+                aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
 #endif
         }
 #endif

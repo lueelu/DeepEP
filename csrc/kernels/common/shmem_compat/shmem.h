@@ -36,8 +36,8 @@ ACLSHMEM_DEVICE void aclshmemi_udma_copy_wqe_from_ub(__gm__ uint8_t* dst_gm, Asc
 
 // P2P-mapped addresses are for MTE loads/stores. The UDMA SQE needs the
 // address in the peer's registered MR, which may have a different VA.
-ACLSHMEM_DEVICE __gm__ uint8_t* deepep_udma_peer_address(
-    __gm__ void* symmetric_ptr, uint32_t peer, __gm__ aclshmemi_ubmem_info_t* memory)
+ACLSHMEM_DEVICE __gm__ uint8_t* deepep_udma_peer_address(__gm__ void* symmetric_ptr, uint32_t peer,
+                                                         __gm__ aclshmemi_ubmem_info_t* memory)
 {
 #ifdef shmemx_abort
     return aclshmemi_remote_mr_addr(symmetric_ptr, aclshmemi_get_state()->heap_base, memory->addr);

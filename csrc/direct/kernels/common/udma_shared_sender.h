@@ -129,6 +129,7 @@ public:
                 if (!ctx->state_addr || !ctx->buf_addr || ctx->depth != shm::UDMA_SQ_BASKBLK_CNT ||
                     ctx->wqe_size != kWqeBytes)
                     trap();
+                auto* memory = aclshmemi_udma_get_mem_info(info, slot, qp);
                 auto* remote = deepep_udma_peer_address(workspace, peer, memory);
                 if (!remote)
                     trap();
