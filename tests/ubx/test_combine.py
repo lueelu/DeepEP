@@ -20,10 +20,10 @@ __test__ = False
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
-    result.add_argument("--tokens", type=int, nargs="+", default=[1, 2, 4, 32, 48, 64, 256])
-    result.add_argument("--hidden", type=int, default=3584)
+    result.add_argument("--tokens", type=int, nargs="+", help="EP16 defaults to powers of two through BS512")
+    result.add_argument("--hidden", type=int)
     result.add_argument("--topk", type=int, default=8)
-    result.add_argument("--experts", type=int, default=384)
+    result.add_argument("--experts", type=int)
     result.add_argument("--shape", type=int, nargs=2, action="append", metavar=("HIDDEN", "EXPERTS"),
                         help="Repeat to run multiple shapes on one buffer, overriding --hidden and --experts")
     result.add_argument("--capacity", type=int, help="Fixed Dispatch capacity for every BS (default: max(256, BS) per call)")
@@ -58,6 +58,24 @@ def benchmark_cases(args, world):
         output = args.output / f"h{hidden}-e{experts}" if args.shape else args.output
         cases.extend((hidden, experts, output, bs) for bs in args.tokens)
     return cases
+
+
+def set_workload_defaults(args, world):
+    if args.tokens is None:
+        if world == 16:
+            if args.capacity is None:
+                args.capacity = 512
+            if args.capacity < 1:
+                raise ValueError("Dispatch capacity must be positive")
+            args.tokens = [1 << i for i in range(10) if (1 << i) <= args.capacity]
+        else:
+            args.tokens = [1, 2, 4, 32, 48, 64, 256]
+    if world == 16 and not args.shape and args.hidden is None and args.experts is None:
+        args.shape = [(3840, 384), (4096, 640)]
+    if args.hidden is None:
+        args.hidden = 3584
+    if args.experts is None:
+        args.experts = 640 if world == 16 and args.hidden == 4096 else 384
 
 
 def rank_mean_report(gathered, tail):
@@ -253,12 +271,21 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
     return samples
 
 
-def reference_output(torch, reference, tokens, rank, hidden, experts, w):
+def reference_output(torch, reference, tokens, rank, hidden, experts, w, pair8=False):
     # Independent of emitted words, inbox ordinals and the device owner table.
     bs = len(tokens)
     x = reference.payload([rank] * bs, range(bs), hidden, torch.bfloat16).to(torch.float8_e4m3fn).float()
     out = torch.zeros_like(x)
     for t, choices in enumerate(tokens):
+        if pair8:
+            local, remote = torch.zeros_like(x[t]), torch.zeros_like(x[t])
+            for k, expert in enumerate(choices):
+                if expert >= 0:
+                    value = (x[t] * ((expert % 4 + 1) / 4) + (expert % 3 - 1) / 8).bfloat16().float()
+                    subtotal = local if expert // (experts // 2) == rank // 8 else remote
+                    subtotal += value * w[t, k]
+            out[t] = local + remote.bfloat16().float()
+            continue
         groups = {}
         for k, e in enumerate(choices):
             if e >= 0:
@@ -314,6 +341,7 @@ def main(argv=None):
     world, rank, local = (int(os.environ[key]) for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"))
     if int(os.environ["LOCAL_WORLD_SIZE"]) != 16 or world not in (16, 32, 64, 128, 256):
         raise ValueError("Use the Dispatch topology: 16 participating ranks per host")
+    set_workload_defaults(args, world)
     limit = 512 if world == 16 and args.topk == 8 else 256
     session_capacity = args.capacity if args.capacity is not None else max(256, max(args.tokens))
     if min(args.tokens) < 1 or not max(args.tokens) <= session_capacity <= limit:
@@ -340,7 +368,7 @@ def main(argv=None):
     spec.loader.exec_module(reference)
     deep_ep = runpy.run_path(str(elastic_dir / "test_dispatch.py"))["_import_installed_deep_ep"]()
     from deep_ep._native import require_native
-    put_tag = require_native("PUT1 Combine benchmark").low_latency_put_route_tag
+    native = require_native("Combine benchmark")
     args.handle_format = "put1-dispatch"
     options = dict(vars(args), output=str(args.output), cases=[(h, e, bs, name) for h, e, _, bs, name in cases])
     peer_options = [None] * world
@@ -403,9 +431,13 @@ def main(argv=None):
             prefix = handle.send_counts.tolist()
             rows = prefix[-1]
 
+            pair8 = world == 16 and args.hidden in (3840, 4096) and args.topk == 8
+            put_tag = native.low_latency_pair8_tag if pair8 else native.low_latency_put_route_tag
+            args.handle_format = "pair8-dispatch" if pair8 else "put1-dispatch"
+
             def check_dispatch():
                 if getattr(handle, "_put_route_tag", None) != put_tag:
-                    raise ValueError("Expected a native PUT1 handle from the installed Dispatch")
+                    raise ValueError("Expected a matching native handle from the installed Dispatch")
                 if not handle.is_low_latency or prefix != reference.expected_send_counts(entries, world):
                     raise AssertionError("Dispatch receive prefix differs from the input routes")
                 payload = recv[0] if isinstance(recv, tuple) else recv
@@ -419,7 +451,7 @@ def main(argv=None):
             reference.agree_check(check_dispatch, args, rank)
             expert = reference.prepare_experts(recv, [len(rows) for rows in entries], rank, args.experts, world, dtype)
             if world == 16:
-                expected = reference_output(torch, reference, routes[rank], rank, args.hidden, args.experts, weights.cpu())
+                expected = reference_output(torch, reference, routes[rank], rank, args.hidden, args.experts, weights.cpu(), pair8)
             else:
                 expected = reference.expected_combine(routes, rank, args.hidden, dtype)
             torch.npu.synchronize()

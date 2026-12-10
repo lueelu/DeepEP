@@ -533,6 +533,7 @@ class ElasticBuffer:
                             if scales is not None
                             else None
                         )
+                    pair8 = runtime.ll_backend == "rdma" and plan.get("pair8", False)
                     tensors = {
                         "input": hidden,
                         "indices": indices.to(torch.int32),
@@ -544,14 +545,18 @@ class ElasticBuffer:
                             (num_experts // runtime.world_size,), dtype=torch.int64, device=hidden.device
                         ),
                         "send_counts": torch.empty((num_experts,), dtype=torch.int32, device=hidden.device),
-                        "token_type": torch.empty((c,), dtype=torch.int32, device=hidden.device),
                         "destination_index": torch.empty((c, 3), dtype=torch.int32, device=hidden.device),
-                        "relay_read_index": torch.empty((c, k, 2), dtype=torch.int32, device=hidden.device),
-                        # Send metadata is capacity-sized; the kernel fills B rows.
-                        "source_mask": torch.empty((capacity,), dtype=torch.int32, device=hidden.device),
-                        "source_weights": torch.empty((capacity, k), dtype=torch.float32, device=hidden.device),
                         "comm_args": runtime.low_latency_comm_args,
                     }
+                    if pair8:
+                        tensors["pair8_plan"] = torch.empty((2, b, 16), dtype=torch.int32, device=hidden.device)
+                    else:
+                        tensors.update(
+                            token_type=torch.empty((c,), dtype=torch.int32, device=hidden.device),
+                            relay_read_index=torch.empty((c, k, 2), dtype=torch.int32, device=hidden.device),
+                            source_mask=torch.empty((capacity,), dtype=torch.int32, device=hidden.device),
+                            source_weights=torch.empty((capacity, k), dtype=torch.float32, device=hidden.device),
+                        )
                     attach(self, tensors, "dispatch")
                     retained += tuple(value for value in tensors.values() if value is not None)
                     runtime.notify_inflight = retained
@@ -589,13 +594,15 @@ class ElasticBuffer:
                         None,
                         is_low_latency=True,
                     )
-                    result.token_type = tensors["token_type"]
                     result.destination_index = tensors["destination_index"]
-                    if runtime.ll_backend == "rdma":
-                        result._put_route_tag = getattr(native, "low_latency_put_route_tag", None)
-                    result.relay_read_index = tensors["relay_read_index"]
-                    result.source_mask = tensors["source_mask"]
-                    result.source_weights = tensors["source_weights"]
+                    if pair8:
+                        result._put_route_tag = native.low_latency_pair8_tag
+                        result.pair8_plan = tensors["pair8_plan"]
+                    else:
+                        if runtime.ll_backend == "rdma":
+                            result._put_route_tag = getattr(native, "low_latency_put_route_tag", None)
+                        for name in ("token_type", "relay_read_index", "source_mask", "source_weights"):
+                            setattr(result, name, tensors[name])
                     result.send_counts = tensors["send_counts"]
                     # Expert counts remain kernel scratch; handle count tensors stay None.
                     result.metadata_only = False
@@ -755,14 +762,15 @@ class ElasticBuffer:
     ]:
         """Return (expanded_x, None, expanded_weights, handle, event).
 
-        EP16 RoCE prequantized FP8 uses Group4 Dispatch: E384/K8 and
+        EP16 RoCE prequantized FP8 uses Group4 Dispatch with K8 and E384 (also E640 at H4096),
         B1..512 on 56 AIV. Hidden sizes are bounded by actual UB/SHMEM capacity.
         BF16 input with `smooth` uses shared Smooth INT8 Group4 directly, with the
-        existing packet and output metadata contract and native layout limits.
+        same native layout limits. For K8 at H3840/H4096, the handle carries
+        per-expert row identities and the pair of source/relay plans for Combine.
         Unsupported EP16 RoCE configurations raise before payload launch.
         Other backends retain H <= 7168: BF16 (H divisible by 16) or FP8
         (H divisible by 128, with FP32 [T,H/128] scales),
-        Fresh calls with resolved num_max_tokens_per_rank <= 256 prefer LL;
+        Fresh calls prefer LL up to capacity 512 on EP16 RoCE and 256 elsewhere;
         unsupported LL options use HT only before payload launch. HT supports
         fresh/cached expanded routing with expert_alignment=1, num_qps=0/2,
         and num_compute_units=0/32 for BF16 or 0/64 for FP8. These hints do
@@ -1128,7 +1136,7 @@ class ElasticBuffer:
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], EventOverlap]:
         """Combine expert rows using the backend recorded by the dispatch handle.
 
-        LL applies handle.source_weights internally to unweighted BF16/FP16
+        LL applies the routing weights retained by Dispatch to unweighted BF16/FP16
         expert results. HT sums BF16 expert results without implicit weighting.
         Both return (output, None, event) and keep the handle reusable. No
         backend fallback is performed by combine.

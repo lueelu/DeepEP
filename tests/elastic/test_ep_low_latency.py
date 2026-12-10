@@ -907,7 +907,8 @@ def payload(sources, tokens, hidden, dtype):
     values = ((sources[:, None] * 3 + tokens[:, None] * 5 + cols) % 17 - 8).to(dtype)
     # Four small exact integers identify every row, even with FP8 input.
     values[:, 0], values[:, 1] = sources // 16, sources % 16
-    values[:, 2], values[:, 3] = tokens // 16, tokens % 16
+    high = tokens // 16
+    values[:, 2], values[:, 3] = torch.where(high < 16, high, 15 - high), tokens % 16
     return values
 
 
@@ -1027,7 +1028,8 @@ def verify_dispatch(recv, handle, entries, args, world, m, routes=None):
         ):
             raise AssertionError("FP8 scale layout mismatch")
     start = 0
-    if smooth:
+    pair8 = hasattr(handle, "pair8_plan")
+    if smooth or pair8:
         if args.group_backend == "tcpstore":
             rank = args.control_group.rank()
         else:
@@ -1036,7 +1038,7 @@ def verify_dispatch(recv, handle, entries, args, world, m, routes=None):
             rank = dist.get_rank()
     else:
         rank = 0
-    if smooth:
+    if smooth or pair8:
         if routes is None:
             routes = make_routes(world, args.num_tokens, args.num_topk, args.num_experts, args.seed, args.route)
         verify_group4_source_metadata(handle, args, world, rank, routes)
@@ -1049,7 +1051,8 @@ def verify_dispatch(recv, handle, entries, args, world, m, routes=None):
                 scales = recv[1][start : start + len(rows)].float().cpu()
                 identifiers = (block[:, :4] * scales / coefficient[:4]).round()
             ids = (identifiers[:, 0].to(torch.int64) * 16 + identifiers[:, 1].to(torch.int64)) * args.num_tokens
-            ids += identifiers[:, 2].to(torch.int64) * 16 + identifiers[:, 3].to(torch.int64)
+            high = identifiers[:, 2].to(torch.int64)
+            ids += torch.where(high >= 0, high, 15 - high) * 16 + identifiers[:, 3].to(torch.int64)
             order = ids.argsort()
             sources, tokens = zip(*rows)
             reference = payload(sources, tokens, args.hidden, torch.float32)
@@ -1061,6 +1064,8 @@ def verify_dispatch(recv, handle, entries, args, world, m, routes=None):
                 verify_group4_metadata(handle, args, world, rank, m, local, start, rows, order, routes)
                 start += len(rows)
                 continue
+            if pair8:
+                verify_group4_metadata(handle, args, world, rank, m, local, start, rows, order, routes)
             torch.testing.assert_close(block[order], reference, rtol=0, atol=0)
             if isinstance(recv, tuple):
                 actual_scales = recv[1][start : start + len(rows)].cpu()[order].contiguous()
@@ -1073,6 +1078,19 @@ def verify_dispatch(recv, handle, entries, args, world, m, routes=None):
 def verify_group4_source_metadata(handle, args, world, rank, routes):
     import torch
 
+    if hasattr(handle, "pair8_plan"):
+        plans = handle.pair8_plan.cpu()
+        for role, owner in enumerate((rank, rank ^ 8)):
+            masks = []
+            for selected in routes[owner]:
+                packed = sum(1 << (k + (8 if e // (args.num_experts // 2) != owner // 8 else 0))
+                             for k, e in enumerate(selected) if 0 <= e < args.num_experts)
+                masks.append(packed)
+            if plans[role, :, 0].tolist() != masks:
+                raise AssertionError("Pair8 receiver masks differ from source routes")
+            weights = torch.arange(1, 9, dtype=torch.float32).div(32).repeat(args.num_tokens, 1)
+            torch.testing.assert_close(plans[role, :, 8:].contiguous().view(torch.float32), weights, rtol=0, atol=0)
+        return
     expected_masks, expected_weights = [], []
     for selected in routes[rank]:
         valid = [0 <= e < args.num_experts for e in selected]
@@ -1102,6 +1120,12 @@ def verify_group4_metadata(handle, args, world, rank, capacity, local, start, ro
 
     experts_per_rank = args.num_experts // world
     dedup = capacity <= 512 and world == 16 and args.backend == "rdma"
+    if hasattr(handle, "pair8_plan"):
+        expert = rank * experts_per_rank + local
+        expected = [[source, token, routes[source][token].index(expert)] for source, token in rows]
+        if handle.destination_index[start:start + len(rows)].cpu()[order].tolist() != expected:
+            raise AssertionError("Pair8 expert row identity differs from input routes")
+        return
     types = handle.token_type[start : start + len(rows)].cpu()[order].tolist()
     destinations = handle.destination_index[start : start + len(rows)].cpu()[order].tolist()
     relay = handle.relay_read_index[start : start + len(rows)].cpu()[order]
@@ -2459,7 +2483,9 @@ def run_case(buffer, args, rank, world, m, mode):
             # Never allow --skip-check to hide an HT fallback.
             if not result_handle.is_low_latency or public_idx is not None or public_weights is not None:
                 raise AssertionError("ST did not execute the LL backend or returned unexpected public weights")
-            if result_handle.source_weights is None or result_handle.destination_index is None:
+            if result_handle.destination_index is None or (
+                result_handle.source_weights is None and getattr(result_handle, "pair8_plan", None) is None
+            ):
                 raise AssertionError("LL handle lost its native tables/weights")
             if not args.skip_check:
                 verify_dispatch(payload, result_handle, expected_entries, args, world, m, checked_routes)

@@ -2,7 +2,7 @@
 """Tensor/handle adapter for the isolated UBX route-plan kernel."""
 
 from ..._native import npu_api, require_native
-from ..._runtime import _PUT_ROUTE_TAG, runtime_of
+from ..._runtime import _PAIR8_ROUTE_TAG, _PUT_ROUTE_TAG, runtime_of
 from ...utils.event import EventHandle, EventOverlap
 
 
@@ -25,8 +25,9 @@ def combine(
     runtime.ensure_alive()
     if handle._buffer_token is not buffer._handle_token or handle.metadata_only:
         raise ValueError("UBX Combine requires this buffer's successful LL Dispatch handle")
-    if getattr(handle, "_put_route_tag", None) != _PUT_ROUTE_TAG:
-        raise ValueError("RoCE Combine requires a PUT1 Dispatch handle from a matching wheel")
+    pair8 = runtime.world_size == 16 and handle.hidden in (3840, 4096) and handle.num_topk == 8
+    if getattr(handle, "_put_route_tag", None) != (_PAIR8_ROUTE_TAG if pair8 else _PUT_ROUTE_TAG):
+        raise ValueError(f"RoCE Combine requires a matching {'pair8' if pair8 else 'PUT1'} Dispatch handle and wheel")
     if not handle.do_expand or handle.expert_alignment != 1:
         raise NotImplementedError("UBX Combine requires expanded, unpadded LL rows")
     if topk_weights is not None:
@@ -95,13 +96,14 @@ def combine(
                     "output": output,
                     "destination_index": handle.destination_index,
                     "send_counts": handle.send_counts,
-                    "source_weights": handle.source_weights,
-                    "token_type": handle.token_type,
-                    "relay_read_index": handle.relay_read_index,
-                    "source_mask": handle.source_mask,
                     "comm_args": runtime.low_latency_comm_args,
                     "tiling": cached[1],
                 }
+                if pair8:
+                    tensors["pair8_plan"] = handle.pair8_plan
+                else:
+                    for name in ("source_weights", "token_type", "relay_read_index", "source_mask"):
+                        tensors[name] = getattr(handle, name)
                 retained = (*tensors.values(), *biases, handle)
                 runtime.notify_inflight = retained
                 for value in (*tensors.values(), *biases):

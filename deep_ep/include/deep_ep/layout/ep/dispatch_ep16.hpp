@@ -18,6 +18,19 @@ __aicore__ inline constexpr uint32_t CeilLog2(uint32_t n)
     return bits;
 }
 
+__aicore__ inline constexpr bool Ep16Pair8Shape(uint32_t hidden, uint32_t topk)
+{
+    return topk == 8U && (hidden == 3840U || hidden == 4096U);
+}
+
+constexpr uint32_t kEp16MaxTokens = 512U;
+constexpr uint64_t kPair8ShapeStripe = 96ULL << 20U;
+
+// Seven aligned 64-byte plans and an epoch fit in one atomic 512-byte frame.
+constexpr uint32_t kPlanTokens = 7U, kPlanRecordBytes = 64U;
+constexpr uint64_t kPlanAreaBytes = ((kEp16MaxTokens + kPlanTokens - 1U) / kPlanTokens) * 512U;
+constexpr uint32_t kPair8HandleTag = 0x50325831U;
+
 struct PacketLayout {
     uint64_t hidden, scaleBytes, headerBytes, identityBytes, headerOffset, scalesOffset,
         weightsOffset, slotBytes, fragments, trailerOffset, metadataBytes, sampleBytes;
@@ -33,7 +46,7 @@ struct PacketLayout {
           scalesOffset(headerOffset + headerBytes),
           weightsOffset(Align(scalesOffset + scaleBytes, 32U)),
           // Keep separate tokens on distinct 256 B boundaries for partial writes.
-          slotBytes(Align(weightsOffset + Align(uint64_t(topk) * 4U, 32U) + identityBytes, 256U)),
+          slotBytes(Align(weightsOffset + (Ep16Pair8Shape(h, topk) ? 0U : Align(uint64_t(topk) * 4U, 32U)) + identityBytes, 256U)),
           fragments((slotBytes + 511U) / 512U),
           trailerOffset(slotBytes - identityBytes),
           metadataBytes(slotBytes - headerOffset),
@@ -72,6 +85,9 @@ struct LocalSenderLaunchArgs {
 };
 
 constexpr uint64_t kWindowBytes = 4ULL << 30U;
+// Fixed mailbox outside all Dispatch payloads and both Combine shape stripes.
+constexpr uint64_t kPair8PlanInbox = kWindowBytes / 2U + 2U * kPair8ShapeStripe;
+static_assert(kPair8PlanInbox + kPlanAreaBytes <= kEpServerDedupWindowUsableBytes);
 constexpr uint64_t kGroup4StateOffset = (2ULL << 30U) - (1ULL << 20U);
 constexpr uint32_t kEpochOffset = 32U;
 // Core 0's otherwise unused prefix holds layout-change arrival/initialization records.
@@ -140,7 +156,7 @@ struct ReceiverMemory {
           control(flagMask + 704U),
           totals(control + 1024U),
           rowMeta(totals + Align(uint64_t(experts / 16U) * 8U, 256U)),
-          rowMetaStride(64U + Align(uint64_t(topk) * 8U, 32U)),
+          rowMetaStride(Ep16Pair8Shape(hidden, topk) ? 32U : 64U + Align(uint64_t(topk) * 8U, 32U)),
           bytes(Align(rowMeta + 8U * rowMetaStride + 4096U, 4096U))
     {
     }
@@ -159,8 +175,9 @@ struct Ep16Layout {
     static_assert(HiddenElems > 0U && HiddenElems <= 8192U && HiddenElems % 32U == 0U);
     static_assert(Experts >= kRanks && Experts <= 1024U && Experts % kRanks == 0U);
     static_assert(Topk > 0U && Topk <= 8U && Topk <= Experts);
-    static_assert(Capacity > 0U && Capacity <= 512U);
+    static_assert(Capacity > 0U && Capacity <= kEp16MaxTokens);
 
+    static constexpr bool kPair8 = Ep16Pair8Shape(HiddenElems, Topk);
     static constexpr uint32_t kHiddenElems = HiddenElems;
     static constexpr uint32_t kCapacity = Capacity;
     static constexpr uint32_t kNumExperts = Experts;
@@ -260,7 +277,7 @@ struct Ep16Layout {
     static_assert(kHiddenBytes <= kPacket.headerOffset && kPacket.headerOffset % 512U == 0U);
     static_assert(kPacket.headerOffset + kPacket.headerBytes <= kScalesUbOffset);
     static_assert(kScalesUbOffset + kScaleBytes <= kWeightOffset);
-    static_assert(kWeightOffset + Align(kWeightBytes, 32U) <= Wire::kIdentityTrailerPhysical);
+    static_assert(kWeightOffset + (kPair8 ? 0U : Align(kWeightBytes, 32U)) <= Wire::kIdentityTrailerPhysical);
     static_assert(kSlotBytes % 32U == 0U, "token DMA alignment");
     static_assert(kTokenUbStride >= kSlotBytes && kTokenUbStride % 256U == 0U,
                   "Vector token storage stays aligned independently of the compact wire");
@@ -303,10 +320,12 @@ struct Ep16Layout {
         static constexpr uint32_t maxTasks = uint32_t(memory.maxTasks);
     };
 
+    static_assert(!kPair8 || kSenderMemory.counts + 512U <= ReceiverWorkspace::bytes,
+                  "count producers need one complete UB frame for pair plans");
     static_assert(ReceiverWorkspace::totals + kExpertsPerRank * 8U <= ReceiverWorkspace::rowMeta);
     static_assert(ReceiverWorkspace::sampledMetadataOffset + ReceiverWorkspace::sampledMetadataBytes <=
                   ReceiverWorkspace::flagStride, "the full metadata sample fits each probe row");
-    static_assert(ReceiverWorkspace::sampledWeightsOffset + Align(kWeightBytes, 32U) <=
+    static_assert(kPair8 || ReceiverWorkspace::sampledWeightsOffset + Align(kWeightBytes, 32U) <=
                   ReceiverWorkspace::sampledIdentityOffset, "sampled weights precede identity");
     static_assert(ReceiverWorkspace::sampledIdentityOffset + Wire::kIdentityTrailerBytes ==
                   kTokenSampleBytes, "sampled identity ends at the full metadata tail");

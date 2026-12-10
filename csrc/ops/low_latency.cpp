@@ -164,6 +164,7 @@ void bind_low_latency(py::module_& module)
 {
     if (deepep_ll_core_protocol_version() != deep_ep::kLlCoreProtocolVersion)
         throw std::runtime_error("LL Host/device core protocol mismatch; rebuild and reinstall the complete wheel");
+    module.attr("low_latency_pair8_tag") = deep_ep::kPair8HandleTag;
     module.attr("low_latency_put_route_tag") = deep_ep::kEpServerDedupPutRouteTag;
     module.attr("low_latency_core_protocol") = deep_ep::kLlCoreProtocolVersion;
     module.attr("low_latency_roce_qps_per_peer") = 0;  // actual active physical cores
@@ -290,6 +291,7 @@ void bind_low_latency(py::module_& module)
             try {
                 auto plan = layout(p, b, h, k, e, mode);
                 py::dict result;
+                result["pair8"] = p == 16 && deep_ep::Ep16Pair8Shape(h, k);
                 result["capacity_rows"] = plan.capacityRows;
                 // Smooth INT8 emits one FP32 scale per expanded row; the legacy
                 // per-128 packing only applies to prequantized FP8.
@@ -412,13 +414,14 @@ void bind_low_latency(py::module_& module)
                                        : (fp8 ? get("output_scales", {rows, (h + 127) / 128}, scale_dtype) : nullptr);
         void* expert_token_nums_out = get("expert_recv_counts", {e / session.world()}, "int64");
         void* send_counts_out = get("send_counts", {e}, "int32");
-        void* token_type_out = get("token_type", {c}, "int32");
+        const bool pair8 = session.ll_rdma() && session.world() == 16 && deep_ep::Ep16Pair8Shape(h, k);
+        void* token_type_out = pair8 ? nullptr : get("token_type", {c}, "int32");
         void* destination_index_out = get("destination_index", {c, 3}, "int32");
-        void* relay_read_index_out = get("relay_read_index", {c, k, 2}, "int32");
+        void* relay_read_index_out = pair8 ? get("pair8_plan", {2, b, 16}, "int32") : get("relay_read_index", {c, k, 2}, "int32");
         // Per-rank send metadata is sized by the admitted capacity M, while the
         // kernel only fills the first B rows.
-        void* source_mask_out = get("source_mask", {capacity}, "int32");
-        void* source_weights_out = get("source_weights", {capacity, k}, "float32");
+        void* source_mask_out = pair8 ? nullptr : get("source_mask", {capacity}, "int32");
+        void* source_weights_out = pair8 ? nullptr : get("source_weights", {capacity, k}, "float32");
         // Shared FP32 [1,H] coefficients occupy BF16's unused input-scales slot.
         // Revalidate native calls that bypass Python admission.
         void* smooth_ptr = nullptr;
@@ -446,9 +449,9 @@ void bind_low_latency(py::module_& module)
         if (ep16) {
             if (profile_out != nullptr)
                 throw std::invalid_argument("EP16 Dispatch does not support reference-profile capture");
-            if (cores != 56U || capacity > 512 || h > 8192 || h % 32 ||
-                (!smooth_int8 && (k != 8 || e != 384 || !fp8)))
-                throw std::invalid_argument("EP16 Dispatch requires 56 AIV, H<=8192, M<=512, and FP8 E384 K8 or shared Smooth INT8");
+            if (cores != 56U || capacity > int(deep_ep::kEp16MaxTokens) || h > 8192 || h % 32 ||
+                (!smooth_int8 && (k != 8 || (e != 384 && !(h == 4096 && e == 640)) || !fp8)))
+                throw std::invalid_argument("EP16 Dispatch requires 56 AIV, H<=8192, M<=512, and FP8 K8 with E384 or H4096/E640, or shared Smooth INT8");
             const auto input_mode = smooth_int8 ? deep_ep::Ep16InputMode::SharedSmoothInt8 : deep_ep::Ep16InputMode::Fp8;
             if (deep_ep::WorkspaceBytes(h, capacity, e, k, input_mode) >
                 uint64_t(deep_ep::jit_num_ubuf_bytes_per_vec_core()))
@@ -520,10 +523,13 @@ void bind_low_latency(py::module_& module)
         args.expertOut = get("input", input_shape, dtype.c_str());
         args.destinationIndex = get("destination_index", {c, 3}, "int32");
         args.sendCounts = get("send_counts", {e}, "int32");
-        args.expertScales = get("source_weights", {capacity, k}, "float32");
-        args.tokenType = get("token_type", {c}, "int32");
-        args.relayReadIndex = get("relay_read_index", {c, k, 2}, "int32");
-        args.sourceMask = get("source_mask", {capacity}, "int32");
+        const bool pair8 = session.ll_rdma() && world == 16U && deep_ep::Ep16Pair8Shape(h, k);
+        if (pair8 && (capacity > int(deep_ep::kEp16MaxTokens) || cores != 56U))
+            throw std::invalid_argument("EP16 pair8 Combine requires 56 AIVs and capacity <= 512");
+        args.expertScales = pair8 ? nullptr : get("source_weights", {capacity, k}, "float32");
+        args.tokenType = pair8 ? nullptr : get("token_type", {c}, "int32");
+        args.relayReadIndex = pair8 ? get("pair8_plan", {2, b, 16}, "int32") : get("relay_read_index", {c, k, 2}, "int32");
+        args.sourceMask = pair8 ? nullptr : get("source_mask", {capacity}, "int32");
         args.yOut = get("output", {b, h}, dtype.c_str());
         args.tilingData = get("tiling", {sizeof(CombineDedup::EpServerDedupCombineTilingData)}, "uint8");
         session.workspace();
@@ -531,8 +537,8 @@ void bind_low_latency(py::module_& module)
         session.invalidate_dispatch_controls();
         if (session.ll_rdma()) {
             deep_ep::launch_combine_put(
-                reinterpret_cast<void*>(stream_address), cores, session.world(), capacity, ub_bytes, h, k, e,
-                put_plan, args.commArgs, args.expertOut, args.destinationIndex, args.sendCounts, args.expertScales,
+                reinterpret_cast<void*>(stream_address), cores, session.world(), b, capacity, ub_bytes, h, k, e,
+                dtype == "bfloat16", put_plan, args.commArgs, args.expertOut, args.destinationIndex, args.sendCounts, args.expertScales,
                 args.tokenType, args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData);
         } else {
             combine_server_dedup_kernel_do(reinterpret_cast<void*>(stream_address), &args);

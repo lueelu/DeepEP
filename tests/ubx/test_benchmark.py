@@ -43,6 +43,22 @@ def test_short_run_and_defaults():
     assert (args.warmup, args.iters, args.perf_tail, args.timer) == (5, 100, 50, "profiler")
 
 
+def test_ep16_acceptance_defaults_and_explicit_workload(tmp_path):
+    args = benchmark.parser().parse_args(["--output", str(tmp_path)])
+    benchmark.set_workload_defaults(args, 16)
+    powers = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    assert (args.route, args.capacity) == ("normal", 512)
+    assert [(h, e, b) for h, e, _, b in benchmark.benchmark_cases(args, 16)] == [
+        (h, e, b) for h, e in [(3840, 384), (4096, 640)] for b in powers
+    ]
+    args = benchmark.parser().parse_args(["--output", str(tmp_path), "--hidden", "4096", "--tokens", "3"])
+    benchmark.set_workload_defaults(args, 16)
+    assert benchmark.benchmark_cases(args, 16) == [(4096, 640, tmp_path, 3)]
+    args = benchmark.parser().parse_args(["--output", str(tmp_path)])
+    benchmark.set_workload_defaults(args, 32)
+    assert (args.tokens, args.hidden, args.experts, args.shape) == ([1, 2, 4, 32, 48, 64, 256], 3584, 384, None)
+
+
 def test_combine_profiler_ignores_clock_and_collective_tasks(tmp_path):
     path = tmp_path / "kernel_details.csv"
     path.write_text(
