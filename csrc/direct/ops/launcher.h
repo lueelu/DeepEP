@@ -17,7 +17,7 @@ void LaunchNotifyDispatchKernel(torch::Tensor num_tokens_per_rank, torch::Tensor
                                 torch::Tensor num_recv_tokens, torch::Tensor num_recv_tokens_per_expert,
                                 const c10::optional<torch::Tensor>& dispatch_plan, torch::Tensor send_head,
                                 const ascend_deepep::DispatchTilingData& tiling, void* symmetric_buffer,
-                                uint64_t ffts_addr);
+                                uint64_t ffts_addr, uint64_t symmetric_buffer_bytes);
 
 void LaunchCachedNotifyDispatchKernel(const ascend_deepep::DispatchTilingData& tiling, uint64_t ffts_addr);
 

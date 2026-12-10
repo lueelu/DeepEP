@@ -1,6 +1,10 @@
 #include "launcher.h"
 
 #include <acl/acl.h>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include "common/notify_address_checks.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 
 #include "common/launch.h"
@@ -43,18 +47,98 @@ void LaunchNotifyDispatchKernel(torch::Tensor num_tokens_per_rank, torch::Tensor
                                 torch::Tensor num_recv_tokens, torch::Tensor num_recv_tokens_per_expert,
                                 const c10::optional<torch::Tensor>& dispatch_plan, torch::Tensor send_head,
                                 const ascend_deepep::DispatchTilingData& tiling, void* symmetric_buffer,
-                                uint64_t ffts_addr)
+                                uint64_t ffts_addr, uint64_t symmetric_buffer_bytes)
 {
     TORCH_CHECK(symmetric_buffer != nullptr, "symmetric_buffer must not be null");
 
+    using namespace ascend_deepep::notify_check;
+    Config checks{};
+    const char* enabled = std::getenv("DEEPEP_NOTIFY_ADDRESS_CHECK");
+    TORCH_CHECK(!enabled || std::strcmp(enabled, "0") == 0 || std::strcmp(enabled, "1") == 0,
+                "DEEPEP_NOTIFY_ADDRESS_CHECK must be 0 or 1");
+    if (enabled && std::strcmp(enabled, "1") == 0) {
+        static std::atomic<uint64_t> sequence{0};
+        checks.enabled = 1;
+        checks.rank = tiling.rank;
+        checks.instance = tiling.instance_id;
+        checks.world = tiling.world_size;
+        checks.call = ++sequence;
+        checks.notify_offset = tiling.notify_workspace_offset;
+        checks.allocation = {reinterpret_cast<uint64_t>(symmetric_buffer), symmetric_buffer_bytes};
+        auto require = [&](bool valid, const char* field, uint64_t address, uint64_t bytes, Range allowed) {
+            TORCH_CHECK(valid, "DEEPEP_NOTIFY_ADDRESS_ERROR host rank=", checks.rank,
+                        " instance=", checks.instance, " call=", checks.call, " field=", field,
+                        " address=", address, " bytes=", bytes,
+                        " base=", allowed.base, " capacity=", allowed.bytes);
+        };
+        uint64_t notify_base = 0;
+        require(Add(checks.allocation.base, checks.notify_offset, notify_base) &&
+                    tiling.recv_channel_prefix_offset >= checks.notify_offset,
+                "notify_offset", checks.notify_offset, 0, checks.allocation);
+        checks.regions[Workspace] = {notify_base, tiling.recv_channel_prefix_offset - checks.notify_offset};
+        require(notify_base % 32 == 0 && Contains(checks.allocation, notify_base, checks.regions[Workspace].bytes),
+                "notify_workspace", notify_base, checks.regions[Workspace].bytes, checks.allocation);
+        require(tiling.world_size && tiling.rank < tiling.world_size && tiling.num_channels &&
+                    tiling.block_dim == tiling.num_channels &&
+                    uint64_t(tiling.num_tokens) * tiling.world_size <= INT32_MAX &&
+                    tiling.rank_stride >= tiling.world_size && tiling.rank_stride % 8 == 0 &&
+                    tiling.expert_stride >= tiling.num_experts && tiling.expert_stride % 8 == 0 &&
+                    tiling.channel_stride >= tiling.num_channels && tiling.channel_stride % 8 == 0 &&
+                    tiling.num_experts % tiling.world_size == 0 &&
+                    tiling.num_local_experts == tiling.num_experts / tiling.world_size,
+                "notify_shape", 0, 0, {});
+        // Check the same signed-int32 offset domain used by the kernel before
+        // casting or forming any pointer. All products are widened first.
+        uint64_t prefix = uint64_t(tiling.world_size) * tiling.world_size;
+        uint64_t channels = uint64_t(tiling.world_size) * tiling.channel_stride;
+        uint64_t scratch = uint64_t(tiling.num_channels) * tiling.rank_stride;
+        uint64_t elems = 0, required = 0;
+        const bool layout_valid = Add(prefix, channels, elems) && Add(elems, tiling.rank_stride, elems) &&
+                    Add(elems, tiling.expert_stride, elems) && Add(elems, scratch, elems) &&
+                    elems <= INT32_MAX && Mul(elems, sizeof(int32_t), required) &&
+                    Contains(checks.regions[Workspace], notify_base, required);
+        require(layout_valid, "notify_layout", notify_base, required, checks.regions[Workspace]);
+        auto tensor = [&](Region region, const char* name, const torch::Tensor& value, uint64_t needed) {
+            const auto storage = value.storage();
+            Range allocation{reinterpret_cast<uint64_t>(storage.data_ptr().get()), storage.nbytes()};
+            const uint64_t base = reinterpret_cast<uint64_t>(value.data_ptr());
+            require((base || !needed) && Contains(allocation, base, needed), name, base, needed, allocation);
+            // Respect each contiguous view's logical extent as well as storage.
+            require(value.is_contiguous() && needed <= value.nbytes(), name, base, needed, allocation);
+            checks.regions[region] = {base, value.nbytes()};
+        };
+        tensor(RankCounts, "rank_counts", num_tokens_per_rank, uint64_t(tiling.world_size) * 4);
+        tensor(ExpertCounts, "expert_counts", num_tokens_per_expert, uint64_t(tiling.num_experts) * 4);
+        tensor(Routes, "routes", is_token_in_rank, uint64_t(tiling.num_tokens) * tiling.world_size);
+        tensor(RankPrefix, "rank_prefix", rank_prefix_matrix, prefix * 4);
+        tensor(ChannelPrefix, "channel_prefix", channel_prefix_matrix, uint64_t(tiling.world_size) * tiling.num_channels * 4);
+        tensor(RecvChannelPrefix, "recv_channel_prefix", recv_channel_prefix_matrix, uint64_t(tiling.world_size) * tiling.num_channels * 4);
+        tensor(RecvTotal, "recv_total", num_recv_tokens, 4);
+        tensor(RecvExperts, "recv_experts", num_recv_tokens_per_expert, uint64_t(tiling.num_local_experts) * 4);
+        // PrepareNotifyHostCounts allocated exactly this count before launch.
+        // This describes its contract; it does not validate device registration.
+        if (tiling.notify_host_counts)
+            checks.regions[HostCounts] = {tiling.notify_host_counts, (uint64_t(tiling.num_local_experts) + 1) * 4};
+    }
+
     aclrtStream stream = GetCurrentAclStream();
-    notify_dispatch_plan_kernel_do(
-        tiling.block_dim, stream, BytePtr(num_tokens_per_rank.data_ptr()), BytePtr(num_tokens_per_expert.data_ptr()),
-        BytePtr(is_token_in_rank.data_ptr()), BytePtr(symmetric_buffer), BytePtr(rank_prefix_matrix.data_ptr()),
-        BytePtr(channel_prefix_matrix.data_ptr()), BytePtr(recv_channel_prefix_matrix.data_ptr()),
-        BytePtr(num_recv_tokens.data_ptr()), BytePtr(num_recv_tokens_per_expert.data_ptr()),
-        OptionalTensorPtr(dispatch_plan), BytePtr(send_head.data_ptr()),
-        reinterpret_cast<uint8_t*>(const_cast<ascend_deepep::DispatchTilingData*>(&tiling)), ffts_addr);
+    if (checks.enabled) {
+        notify_dispatch_checked_kernel_do(
+            tiling.block_dim, stream, BytePtr(num_tokens_per_rank.data_ptr()), BytePtr(num_tokens_per_expert.data_ptr()),
+            BytePtr(is_token_in_rank.data_ptr()), BytePtr(symmetric_buffer), BytePtr(rank_prefix_matrix.data_ptr()),
+            BytePtr(channel_prefix_matrix.data_ptr()), BytePtr(recv_channel_prefix_matrix.data_ptr()),
+            BytePtr(num_recv_tokens.data_ptr()), BytePtr(num_recv_tokens_per_expert.data_ptr()),
+            OptionalTensorPtr(dispatch_plan), BytePtr(send_head.data_ptr()),
+            reinterpret_cast<uint8_t*>(const_cast<ascend_deepep::DispatchTilingData*>(&tiling)), ffts_addr, &checks);
+    } else {
+        notify_dispatch_plan_kernel_do(
+            tiling.block_dim, stream, BytePtr(num_tokens_per_rank.data_ptr()), BytePtr(num_tokens_per_expert.data_ptr()),
+            BytePtr(is_token_in_rank.data_ptr()), BytePtr(symmetric_buffer), BytePtr(rank_prefix_matrix.data_ptr()),
+            BytePtr(channel_prefix_matrix.data_ptr()), BytePtr(recv_channel_prefix_matrix.data_ptr()),
+            BytePtr(num_recv_tokens.data_ptr()), BytePtr(num_recv_tokens_per_expert.data_ptr()),
+            OptionalTensorPtr(dispatch_plan), BytePtr(send_head.data_ptr()),
+            reinterpret_cast<uint8_t*>(const_cast<ascend_deepep::DispatchTilingData*>(&tiling)), ffts_addr);
+    }
 }
 
 void LaunchCachedNotifyDispatchKernel(const ascend_deepep::DispatchTilingData& tiling, uint64_t ffts_addr)
