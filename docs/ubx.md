@@ -155,7 +155,15 @@ python -m torch.distributed.run --nnodes=2 --nproc-per-node=16 \
   tests/ubx/test_combine.py --output results/ubx-v2-ep32-01
 ```
 
-默认测试 BS 1、2、4、32、48、64、256，H3584、K8、E384、BF16、容量 256。
+上述 EP32 命令默认测试 BS 1、2、4、32、48、64、256，H3584、K8、E384、BF16、容量 256。
+单机 EP16 使用同一个测试入口，分别测 H3840/E384 和 H4096/E640，默认 normal 路由、K8、容量 512。
+两个 shape 各跑 BS 1、2、4、8、16、32、64、128、256、512。已配置好单机 HCCL 和 SHMEM 时可运行
+
+```bash
+python -m torch.distributed.run --standalone --nproc-per-node=16 \
+  tests/ubx/test_combine.py --clock-lead-us 1000000 --clock-interval-us 16000 --output results/ubx-ep16
+```
+
 同一组进程先完成 HCCL 预热，再初始化一次 SHMEM。每个 BS 运行真实 Dispatch，
 使用独立 CPU 参考检查正负专家输出交替的四次 ACL Graph replay，覆盖双 bank 复用。
 先在图外完成首次静态 kernel 编译和 tiling 上传。

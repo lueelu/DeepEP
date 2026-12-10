@@ -20,10 +20,10 @@ __test__ = False
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
-    result.add_argument("--tokens", type=int, nargs="+", default=[1, 2, 4, 32, 48, 64, 256])
-    result.add_argument("--hidden", type=int, default=3584)
+    result.add_argument("--tokens", type=int, nargs="+", help="EP16 defaults to powers of two through BS512")
+    result.add_argument("--hidden", type=int)
     result.add_argument("--topk", type=int, default=8)
-    result.add_argument("--experts", type=int, default=384)
+    result.add_argument("--experts", type=int)
     result.add_argument("--shape", type=int, nargs=2, action="append", metavar=("HIDDEN", "EXPERTS"),
                         help="Repeat to run multiple shapes on one buffer, overriding --hidden and --experts")
     result.add_argument("--capacity", type=int, help="Fixed Dispatch capacity for every BS (default: max(256, BS) per call)")
@@ -58,6 +58,24 @@ def benchmark_cases(args, world):
         output = args.output / f"h{hidden}-e{experts}" if args.shape else args.output
         cases.extend((hidden, experts, output, bs) for bs in args.tokens)
     return cases
+
+
+def set_workload_defaults(args, world):
+    if args.tokens is None:
+        if world == 16:
+            if args.capacity is None:
+                args.capacity = 512
+            if args.capacity < 1:
+                raise ValueError("Dispatch capacity must be positive")
+            args.tokens = [1 << i for i in range(10) if (1 << i) <= args.capacity]
+        else:
+            args.tokens = [1, 2, 4, 32, 48, 64, 256]
+    if world == 16 and not args.shape and args.hidden is None and args.experts is None:
+        args.shape = [(3840, 384), (4096, 640)]
+    if args.hidden is None:
+        args.hidden = 3584
+    if args.experts is None:
+        args.experts = 640 if world == 16 and args.hidden == 4096 else 384
 
 
 def rank_mean_report(gathered, tail):
@@ -323,6 +341,7 @@ def main(argv=None):
     world, rank, local = (int(os.environ[key]) for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"))
     if int(os.environ["LOCAL_WORLD_SIZE"]) != 16 or world not in (16, 32, 64, 128, 256):
         raise ValueError("Use the Dispatch topology: 16 participating ranks per host")
+    set_workload_defaults(args, world)
     limit = 512 if world == 16 and args.topk == 8 else 256
     session_capacity = args.capacity if args.capacity is not None else max(256, max(args.tokens))
     if min(args.tokens) < 1 or not max(args.tokens) <= session_capacity <= limit:
