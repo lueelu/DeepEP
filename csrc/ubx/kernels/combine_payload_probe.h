@@ -25,10 +25,6 @@ constexpr uint32_t witness = 480, blocksPerSlot = Pair8Layout::mailboxBlocks;
 constexpr uint32_t stride = Pair8Layout::mailboxBytes, footerBlock = blocksPerSlot - 1U;
 constexpr uint32_t escapeReady = 1U << fragments, footer = footerBlock * fragmentBytes + witness;
 static_assert(fragments > 0 && fragments <= footerBlock);
-// Group4 DispatchBank::Fits bounds Dispatch and the legacy Combine reservation
-// to the lower half of each bank. A growing shape must never interpret retired
-// Dispatch payload as ready. This upper slice belongs to the same SHMEM allocation.
-constexpr uint64_t bankOffset = deep_ep::kEpServerDedupWindowBytes / 2U;
 
 // A zeroed SHMEM stripe is empty. Encode only a zero witness as 1. A row
 // containing either 0 or 1 also publishes a 32-byte record with the bitmap of
@@ -78,7 +74,6 @@ __aicore__ inline void Put(const __gm__ UbxDispatch::CommArgs* args, uint32_t pe
                            AscendC::LocalTensor<uint8_t> packet)
 {
     using namespace AscendC;
-    offset += bankOffset;
     UbxTransport::Check(args, peer, offset, stride);
     if (!args->peerMems[peer]) {
         Trap();

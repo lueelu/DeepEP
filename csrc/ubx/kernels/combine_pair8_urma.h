@@ -34,9 +34,9 @@ constexpr uint32_t kScanMaxPerReducer = 2048U;
 constexpr uint32_t kScanCompactStride = 32U;
 constexpr uint32_t kScanChunkRows = 256U;
 
-// Disjoint region inside Bank 0 [3 GiB .. 3.5 GiB) of the 8 GiB SHMEM workspace.
-// PR #101 Dispatch + MEM Combine occupy [0 .. 2 GiB + 256 MiB) in each 4 GiB bank.
-constexpr uint64_t kUrmaBase = 3ULL << 30U;
+// Complete URMA arena follows both MEM banks, before the single 4 MiB flag tail.
+// Its internal ping-pong banks and control offsets are independent of MEM.
+constexpr uint64_t kUrmaBase = deep_ep::kEp16CombineUrmaBase;
 constexpr uint64_t kDirectBankBytes = uint64_t(kMaxTokens) * kSlots * kRowBytes;
 constexpr uint64_t kRelayBankBytes = uint64_t(kMaxTokens) * kSlots * kRowBytes;
 constexpr uint64_t kStageBankBytes = uint64_t(kMaxTokens) * kRowBytes;
@@ -57,7 +57,7 @@ constexpr uint64_t kScanCompactOffset = 492ULL << 20U;
 constexpr uint64_t kScanCompactBankBytes = uint64_t(kRanks) * kReducers * kScanCompactStride * sizeof(uint32_t);
 static_assert(kExpertStageOffset + 2ULL * kExpertStageBankBytes <= kControlOffset);
 static_assert(kScanDataOffset + 2ULL * kScanDataBankBytes <= kScanCompactOffset);
-static_assert(kScanCompactOffset + 2ULL * kScanCompactBankBytes <= (512ULL << 20U));
+static_assert(kScanCompactOffset + 2ULL * kScanCompactBankBytes <= deep_ep::kEp16CombineUrmaBytes);
 
 constexpr uint64_t kEpochCtrl = 0ULL;
 constexpr uint64_t kEpochSrcCtrl = 4096ULL;

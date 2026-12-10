@@ -133,7 +133,8 @@ uint8_t combine_dtype_code(const std::string& dtype)
 void validate_ep16_dispatch(Session& session, int h, int k, int e, int capacity, bool fp8,
                             bool smooth_int8, uint32_t cores)
 {
-    if (!session.ll_rdma() || session.world() != 16 || cores != deep_ep::kCores ||
+    if (!session.ll_rdma() || session.world() != 16 ||
+        cores != deep_ep::kSenderCount + deep_ep::kRelayCount + deep_ep::kReceiverCount ||
         capacity <= 0 || capacity > int(deep_ep::kEp16MaxTokens) ||
         h <= 0 || h > 8192 || h % 32 || e < 16 || e > 1024 || e % 16 || k <= 0 || k > 8 || k > e ||
         (!smooth_int8 && !fp8))
@@ -392,7 +393,7 @@ void bind_low_latency(py::module_& module)
                    auto* local = peer_buffer_base(session, session.rank());
                    auto stream = reinterpret_cast<aclrtStream>(stream_address);
                    py::gil_scoped_release release;
-                   // Session construction already zeroed magic/epoch/count storage.
+                   // Session construction already zeroed epoch/count storage.
                    // Python calls this once before the first EP16 Dispatch.
                    session.invalidate_dispatch_controls();
                    const auto npu_stream = c10_npu::getStreamFromExternal(
@@ -401,17 +402,20 @@ void bind_low_latency(py::module_& module)
                    const auto mode = smooth_int8 ? deep_ep::Ep16InputMode::SharedSmoothInt8
                                                 : deep_ep::Ep16InputMode::Fp8;
                    const deep_ep::PacketLayout packet(h, k, mode);
-                   const int64_t slots = int64_t(deep_ep::kRanks + 1U) * capacity;
                    const int64_t slot_words = packet.slot_bytes / sizeof(uint32_t);
+                    auto seed = [&](uint64_t offset, int64_t slots) {
+                        auto storage = at_npu::native::from_blob(
+                            local + offset, {slots * slot_words}, [](void*) {},
+                            at::TensorOptions().dtype(at::kInt), npu_stream.device());
+                        storage.as_strided({slots, int64_t(packet.fragments), 8},
+                                           {slot_words, 512 / sizeof(uint32_t), 1})
+                            .fill_(int64_t(deep_ep::kEp16TokenSentinel));
+                    };
                    for (uint32_t bank = 0U; bank < 2U; ++bank) {
                        const deep_ep::DispatchBank layout(capacity, h, k, bank, e, mode);
-                       // Session owns the contiguous recv/mirror region; Torch only borrows it.
-                       auto storage = at_npu::native::from_blob(
-                           local + layout.recv, {slots * slot_words}, [](void*) {},
-                           at::TensorOptions().dtype(at::kInt), npu_stream.device());
-                       storage.as_strided({slots, int64_t(packet.fragments), 8},
-                                          {slot_words, 512 / sizeof(uint32_t), 1})
-                           .fill_(int64_t(deep_ep::kEp16TokenSentinel));
+                       // Session owns separate fixed recv and mirror reservations.
+                       seed(layout.recv, int64_t(session.world()) * capacity);
+                       seed(layout.mirror, capacity);
                    }
                    // External streams do not support NPUStream::synchronize.
                    // Drain Torch's task queues and device work before acknowledging

@@ -130,8 +130,9 @@ __aicore__ inline void ep16_read_routes(uint64_t address, __ubuf__ uint32_t* rou
     asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
 }
 
+template <class L>
 __aicore__ inline bool ep16_try_count_flags(__gm__ Ep16CountFrame* slot, uint32_t count,
-                                            __ubuf__ Ep16CountPollUB* scratch, __ubuf__ uint32_t* epoch) {
+                                            __ubuf__ typename L::CountPollUB* scratch, __ubuf__ uint32_t* epoch) {
     const uint32_t words = count * 8U;
     asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID0);
@@ -348,11 +349,6 @@ __simd_vf__ inline void Ep16PairMasksVF(__ubuf__ uint32_t* out, __ubuf__ uint32_
     asc_scatter(out, masks, dest, live);
 }
 
-// Combine also rotates magic; plan mailboxes rotate with the Dispatch epoch.
-__aicore__ inline uint64_t Ep16PlanInbox(uint32_t epoch, uint32_t block) {
-    return uint64_t(epoch & 1U) * kWindowBytes + kPair8PlanInbox + uint64_t(block) * 512U;
-}
-
 template <class L>
 __aicore__ inline void Ep16PublishPairPlans(__gm__ uint8_t* expert_scales, __gm__ uint8_t* pair8_plan,
                                             __gm__ const uint64_t* peer_bases, uint32_t rank, uint32_t worker,
@@ -365,7 +361,7 @@ __aicore__ inline void Ep16PublishPairPlans(__gm__ uint8_t* expert_scales, __gm_
     const uint32_t generation = epoch[0];
     const uint32_t ownFirst = (rank >> 3U) * (L::kNumExperts / 2U);
     auto* words = reinterpret_cast<__ubuf__ uint32_t*>(frame);
-    for (uint32_t block = worker; block * kPlanTokens < bs; block += kRanks) {
+    for (uint32_t block = worker; block * kPlanTokens < bs; block += L::kNumRanks) {
         const uint32_t first = block * kPlanTokens;
         const uint32_t count = math::min(kPlanTokens, bs - first);
         const uint32_t bytes = count * kPlanRecordBytes;
@@ -394,14 +390,15 @@ __aicore__ inline void Ep16PublishPairPlans(__gm__ uint8_t* expert_scales, __gm_
 
 // Collect only after this worker has drained its relay/receiver payload work.
 // A delayed peer plan therefore cannot stall expert reception.
+template <class L>
 __aicore__ inline void Ep16CollectPairPlans(__gm__ uint8_t* pair8_plan, uint64_t local, uint32_t worker,
                                             uint32_t bs, uint32_t generation, __ubuf__ uint8_t* frame,
-                                            __ubuf__ Ep16CountPollUB* scratch, __ubuf__ uint32_t* epoch) {
-    for (uint32_t block = worker; block * kPlanTokens < bs; block += kRanks) {
+                                            __ubuf__ typename L::CountPollUB* scratch, __ubuf__ uint32_t* epoch) {
+    for (uint32_t block = worker; block * kPlanTokens < bs; block += L::kNumRanks) {
         const uint32_t first = block * kPlanTokens;
         const uint32_t bytes = math::min(kPlanTokens, bs - first) * kPlanRecordBytes;
         auto* incoming = reinterpret_cast<__gm__ Ep16CountFrame*>(local + Ep16PlanInbox(generation, block));
-        while (!ep16_try_count_flags(incoming, 1U, scratch, epoch)) {
+        while (!ep16_try_count_flags<L>(incoming, 1U, scratch, epoch)) {
         }
         asc_copy_gm2ub_align(frame, reinterpret_cast<__gm__ uint8_t*>(incoming), 1U, bytes, 0U, 0U, false,
                              asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, bytes);
@@ -446,7 +443,7 @@ __aicore__ inline void ep16_forward_counts(__gm__ const uint64_t* peer_bases, ui
     const uint32_t index = core - kCountProducerEnd, paired = rank ^ kRelayPairedRankBit;
     auto* incoming = mem.get_count_relay_ptr(reinterpret_cast<__gm__ uint8_t*>(local), index);
     auto* frame = reinterpret_cast<__ubuf__ uint8_t*>(&ub->staging.counts.frame);
-    while (!ep16_try_count_flags(incoming, 1U, &ub->control.count, epoch)) {
+    while (!ep16_try_count_flags<L>(incoming, 1U, &ub->control.count, epoch)) {
     }
     asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID0);
     asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID0);
@@ -708,7 +705,7 @@ __aicore__ inline void ep16_relay_packets(__gm__ const uint64_t* peer_bases, uin
     const auto mirror_buffer = mem.get_mirror_buffer(reinterpret_cast<__gm__ uint8_t*>(local));
     // Count production has drained its IO before the workspace union becomes
     // relay storage. Relays can now progress alongside the source senders.
-    while (!ep16_try_count_flags(count_frame, 1U, &ub->state.poll.count, epoch)) {
+    while (!ep16_try_count_flags<L>(count_frame, 1U, &ub->state.poll.count, epoch)) {
     }
     asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID0);
     asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID0);
@@ -820,9 +817,10 @@ __simd_vf__ inline void ep16_build_expert_prefixes_vf(__ubuf__ uint32_t* input, 
         asc_add(carry, carry, broadcast, all);
     }
 }
+template <class L>
 __simd_vf__ inline void ep16_build_source_prefix_vf(__ubuf__ uint32_t* frames, __ubuf__ uint32_t* output) {
     const auto all = asc_create_mask_b32(PAT_ALL);
-    uint32_t ranks = kRanks;
+    uint32_t ranks = L::kNumRanks;
     const auto active = asc_update_mask_b32(ranks);
     vector_int32_t lane = asc_arange(0);
     vector_uint32_t index, values, zero;
@@ -919,7 +917,7 @@ __simd_vf__ inline void ep16_expand_batch_vf(__ubuf__ uint8_t* samples, __ubuf__
     asc_shiftright_scalar(card, card, int16_t(20), all);
     const auto here = asc_eq_scalar(card, rank, valid);
     asc_add_scalar(local, route, 0U - rank * L::kExpertsPerRank, all);
-    asc_mul_scalar(index, local, kRanks, all);
+    asc_mul_scalar(index, local, L::kNumRanks, all);
     asc_add(index, index, source, all);
     asc_add_scalar(index, index, UINT32_MAX, all);
     // The first expert/source has no prior prefix; all masked lanes use a safe index.
@@ -1019,19 +1017,19 @@ __aicore__ inline void ep16_receive_packets(__gm__ uint8_t* expand_x, __gm__ uin
     asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID0);
     asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID0);
     ep16_build_expert_prefixes_vf<L>(reinterpret_cast<__ubuf__ uint32_t*>(ub->staging.received_counts), ub->prefix);
-    ep16_build_source_prefix_vf(reinterpret_cast<__ubuf__ uint32_t*>(ub->staging.received_counts),
-                                ub->source_prefix);
+    ep16_build_source_prefix_vf<L>(reinterpret_cast<__ubuf__ uint32_t*>(ub->staging.received_counts),
+                                   ub->source_prefix);
     asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
     auto* prefix = ub->prefix;
     const uint32_t receiver = core - kReceiverBegin;
-    const uint32_t total = ub->source_prefix[kRanks - 1U];
+    const uint32_t total = ub->source_prefix[L::kNumRanks - 1U];
     const uint32_t first_task = total * receiver / kReceiverCount;
     const uint32_t end_task = total * (receiver + 1U) / kReceiverCount;
     uint32_t num_pending = end_task - first_task, output_first = 0U, source_begin = 0U;
     asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID0);
     asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID0);
-    for (uint32_t source = 0U; source < kRanks; ++source) {
+    for (uint32_t source = 0U; source < L::kNumRanks; ++source) {
         const uint32_t source_end = ub->source_prefix[source];
         const uint32_t overlap_begin = math::max(first_task, source_begin);
         const uint32_t overlap_end = math::min(end_task, source_end);
@@ -1150,20 +1148,20 @@ __aicore__ inline void run_ep16_dispatch(__gm__ uint8_t* x, __gm__ uint8_t* expe
                                          __gm__ uint8_t* input_scales,
                                          __gm__ uint8_t* peer_ptrs, uint32_t rank, uint32_t num_tokens,
                                          uint32_t core_idx) {
-    static_assert(kNumRanks == kRanks && kNumVecCores == kCores && (kPrequantized || kSmoothInt8),
-                  "EP16 Group4 requires FP8 or shared Smooth INT8");
+    static_assert(kNumRanks == 16U, "EP16 Group4 requires 16 ranks");
+    static_assert(kNumVecCores == kSenderCount + kRelayCount + kReceiverCount,
+                  "EP16 Group4 requires 12 sender, 12 relay, and 32 receiver cores");
+    static_assert(kPrequantized || kSmoothInt8, "EP16 Group4 requires FP8 or shared Smooth INT8");
     static_assert(!(kPrequantized && kSmoothInt8), "Smooth INT8 requires BF16 input");
     constexpr uint32_t kNumHiddenElems = kPrequantized ? kNumHiddenBytes : kNumHiddenBytes / sizeof(bfloat16_t);
     constexpr Ep16InputMode kInputMode = kSmoothInt8 ? Ep16InputMode::SharedSmoothInt8 : Ep16InputMode::Fp8;
-    using L = Ep16Layout<kNumHiddenElems, kNumMaxTokensPerRank, kNumExperts, kNumTopk, kInputMode>;
+    using L = Ep16Layout<kNumHiddenElems, kNumMaxTokensPerRank, kNumExperts, kNumTopk, kInputMode, kNumRanks,
+                         kNumVecCores>;
     static_assert(sizeof(typename L::UBLayout) <= kNumUbBytes, "EP16 UB capacity");
 
     const auto* peer_bases = reinterpret_cast<__gm__ const uint64_t*>(peer_ptrs);
     const uint64_t local = peer_bases[rank];
 
-    const uint32_t magic = RotateDispatchServerDedupMagic(reinterpret_cast<__gm__ uint8_t*>(local), core_idx);
-    const uint64_t window_offset = DispatchServerDedupWindowOffset(int64_t(magic));
-    const auto& mem = L::kBanks[window_offset / kWindowBytes];
     auto* ub = reinterpret_cast<__ubuf__ typename L::UBLayout*>(0U);
     auto* epoch = ub->epoch.values;
     const uint64_t epoch_address = local + core_idx * 512U + kEpochOffset;
@@ -1175,6 +1173,8 @@ __aicore__ inline void run_ep16_dispatch(__gm__ uint8_t* x, __gm__ uint8_t* expe
     ep16_prepare_epoch_vf(epoch, ub->epoch.input);
     asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+    // Dispatch data and plan mailboxes use the same private epoch bank.
+    const auto& mem = L::kBanks[epoch[0] & 1U];
     if (is_sender(core_idx)) {
         ep16_send_packets<L>(x, expert_ids, input_scales, peer_bases, rank, core_idx, mem, num_tokens,
                              &ub->workspace.sender, epoch);
@@ -1195,9 +1195,9 @@ __aicore__ inline void run_ep16_dispatch(__gm__ uint8_t* x, __gm__ uint8_t* expe
         }
         if (core_idx < kCountProducerEnd) {
             auto* receiver = &ub->workspace.receiver;
-            Ep16CollectPairPlans(pair8_plan_out, local, core_idx - kSenderCount, num_tokens, epoch[0],
-                                reinterpret_cast<__ubuf__ uint8_t*>(&receiver->staging.counts.frame),
-                                &receiver->control.count, epoch);
+            Ep16CollectPairPlans<L>(pair8_plan_out, local, core_idx - kSenderCount, num_tokens, epoch[0],
+                                    reinterpret_cast<__ubuf__ uint8_t*>(&receiver->staging.counts.frame),
+                                    &receiver->control.count, epoch);
         }
     }
     // Persist only this core's count epoch after draining its IO.
