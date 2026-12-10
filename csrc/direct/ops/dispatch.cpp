@@ -42,14 +42,6 @@ constexpr int64_t kMaxDispatchTopk = 128;
 constexpr int64_t kDispatchUdmaCompletionSignalBytes = ascend_deepep::udma::kSignalBytes;
 constexpr auto kTopkIdxScalarType = c10::CppTypeToScalarType<ascend_deepep::topk_idx_t>::value;
 
-uint32_t DispatchPayloadSges(const char* value)
-{
-    if (!value || std::strcmp(value, "1") == 0) return 1U;
-    if (std::strcmp(value, "4") == 0) return 4U;
-    TORCH_CHECK(std::strcmp(value, "8") == 0, "DEEPEP_CLOS_DISPATCH_PAYLOAD_SGES must be 1, 4 or 8");
-    return 8U;
-}
-
 struct DispatchWorkspaceLayout {
     int64_t recv_channel_prefix_offset;
     int64_t x_buffer_offset;
@@ -412,9 +404,6 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     const int64_t x_element_bytes = static_cast<int64_t>(x.element_size());
     const int64_t hidden_bytes = CheckedMulInt64(hidden, x_element_bytes, "dispatch hidden row");
     TORCH_CHECK(hidden_bytes > 0, "dispatch hidden row must not be empty");
-    const bool peer_dispatch = use_udma && !shmem.TokenSchedule();
-    const uint32_t payload_sges =
-        peer_dispatch ? DispatchPayloadSges(std::getenv("DEEPEP_CLOS_DISPATCH_PAYLOAD_SGES")) : 1U;
     TORCH_CHECK(hidden_bytes <= kDispatchStageBytes, "one dispatch token row requires ", hidden_bytes,
                 " UB bytes, but the dispatch staging area provides ", kDispatchStageBytes, " bytes");
     TORCH_CHECK(num_topk <= kMaxDispatchTopk, "num_topk must not exceed ", kMaxDispatchTopk,
@@ -754,6 +743,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     // environment variable can no longer restore that ordering.
     const bool early_slots = enabled_option("DEEPEP_CLOS_DISPATCH_EARLY_SLOTS", true);
     const bool skip_topk_init = enabled_option("DEEPEP_CLOS_DISPATCH_SKIP_TOPK_INIT", true);
+    const bool peer_dispatch = use_udma && !shmem.TokenSchedule();
     tiling.dispatch_early_slots = peer_dispatch && public_handle != nullptr && early_slots;
     tiling.dispatch_skip_topk_init = peer_dispatch && channel_metadata && skip_topk_init;
     const uint32_t metadata_first =
@@ -828,10 +818,6 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
             flag_bytes <= uint64_t(peer_bytes) - padding)
             tiling.packed_scale_ready = self + padding;
     }
-
-    // The interleaved x/scale path writes two different destination tensors.
-    if (!tiling.has_x_scales || !tiling.num_scales || tiling.packed_peer_scales)
-        tiling.dispatch_payload_sges = payload_sges;
 
     const char* host_poll = std::getenv("DEEPEP_CLOS_NOTIFY_HOST_POLL");
     if (!cached_mode && num_worst_tokens == 0 && !capturing && use_udma &&

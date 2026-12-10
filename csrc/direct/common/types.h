@@ -73,7 +73,7 @@ struct alignas(8) DispatchTilingData {
     uint32_t num_output_tokens;
     uint32_t needs_notify_entry_barrier;
     uint32_t needs_x_scales_pack;
-    uint32_t dispatch_payload_sges = 1; // Maximum source rows per peer UDMA payload WRITE.
+    uint32_t reserved;
     uint64_t scale_token_stride;
     uint64_t scale_hidden_stride;
     uint64_t notify_workspace_offset;

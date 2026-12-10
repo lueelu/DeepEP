@@ -18,12 +18,6 @@ Modified by Joyce_An 2026
 
 HT、LL 入口可以执行设备测量；通用入口当前支持配置规划，其 native 测量适配器未接入。通用协议的 CPU 测试和 dry-run 不产生设备性能结论。
 
-### Global Clos dispatch 的多 SGE 对照
-
-`DEEPEP_CLOS_DISPATCH_PAYLOAD_SGES` 在每次 peer UDMA dispatch 启动时读取，可取 `1`（默认）、`4` 或 `8`。数值表示一个 payload WRITE 最多包含的源 token 行数。fresh 和 cached 均可使用。只有同一 peer、同一 QP、同一发送段内连续的目标行才会合并，短尾按实际行数发送。逐行交错发送 payload 和 scale 的路径保留单 SGE。token 调度、metadata、本卡复制及 combine 沿用现有实现。
-
-例如，在 Global Clos 环境用 `DEEPEP_CLOS_DISPATCH_PAYLOAD_SGES=4 python benchmarks/clos/bench_v2_bandwidth.py --ep-size 8 --aiv 8 --num-tokens 4096 --hidden 1536 --dtypes bf16 --expand 0 --output sge4` 运行精度和带宽测试。对照组使用相同配置和路由，将环境变量改为 `1` 或 `8`，每组使用不同的输出目录。分别比较 fresh 和 cached 的通信 kernel 耗时。如需判断完整 API 收益，另行计时到完成事件，保留所有 rank 的结果。
-
 ## HT kernel 耗时
 
 `test_dispatch.py` 的 `--profile-op notify` 单独测量 Notify kernel；`--profile-op dispatch` 使用已生成的 handle 测量 cached dispatch，不包含 fresh 调用的 Notify。`test_combine.py --profile-op combine` 测量 combine kernel，单独记录 prepare kernel，后者不计入 combine 耗时。
