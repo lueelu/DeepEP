@@ -30,10 +30,30 @@ python -m experiments.ep_gmm_fused.tests.run accuracy --suite generalization --e
 
 ```bash
 python -m pytest tests/runtime/test_ep_gmm_fused_build.py experiments/ep_gmm_fused/tests/test_regressions.py -q
+python -m pytest experiments/ep_gmm_fused/tests/test_cases.py experiments/ep_gmm_fused/tests/test_reverse_schedules.py experiments/ep_gmm_fused/tests/test_export_aggregate.py experiments/ep_gmm_fused/tests/test_multi_node_defaults.py -q
 ```
 
 上述回归也检查 Python 中的 EP8 固定参数、EP4 配置匹配范围、旧五字段兼容和两/三缓冲资源边界；
 已有 C++ 测试直接包含生产校验头文件，检查五/八字段解析与旧配置默认值重置。
+
+专家边界回归检查正向、逆向和组合的 32/33/63/64 专家及 manifest 重放，65 专家作为拒绝边界。
+逆向 round/chunk 测试直接包含生产调度头文件，使用独立区间 oracle 检查空/稀疏专家、
+跨轮部分专家、尾行、chunk 前缀、偏移和 reader 数，另运行固定 seed 的 3000 组随机输入。
+双 QP mock 覆盖 PUT 和 GET 的载荷、空传输、peer 隔离及收尾。上述检查不执行设备同步指令。
+
+新增的大 EP 精度 manifest 必须显式生成，不加入 smoke/model/generalization/all，也不改变默认 tiling：
+
+```bash
+python -m experiments.ep_gmm_fused.tests.large_ep_cases --ep-size 16 --output /tmp/ep16-boundaries.json
+python -m experiments.ep_gmm_fused.tests.run accuracy --cases /tmp/ep16-boundaries.json --dry-run
+```
+
+`--ep-size` 可选 16/32/64/128，每份 18 项，包含两个方向、组合、正向 export 开/关、
+M=255/256/257、32/33/63/64 专家和均衡/随机/热点/空专家路由。
+这些 M 值是输入尾行检查，不代表每种默认配置的 stage 边界。
+设备执行须使用本文多节点启动参数在对应拓扑重放，并分别设置
+`DEEPEP_LARGE_EP_PIPELINE_CHUNKS=0/1/2/4`。生成或 dry-run 成功不等于精度通过；
+真实 GET/PUT 可见性、延迟 rank 和多轮 stage 重用仍需设备压力验收。
 
 smoke 已包含 4 个新增 EP4 固定形状的均衡用例，两个 `alltoallv_gmm` 均导出 AllToAllV 输出。
 重新编译安装后，可用独立 manifest 验证完整调度覆盖：
@@ -92,7 +112,7 @@ JSON 保留 config revision、链接和配置校验和；它是生成器的配�
 
 模型 TopK 路由保证同一 token 的专家互异，并遵守 `n_group/topk_group` 限制；q 个展开副本共享原输入。
 M 档位按 `T=ceil(M_target/q)` 向上取整，实际 M=T×q；梯度累积不乘入单次调用 T。
-正向实现的每卡专家上限仍为 64，逆向为 32；模型集合统一使用≤32是测试策略，不改变接口限制。
+正向、逆向实现的每卡专家上限均为 64；模型集合统一使用≤32是测试策略，不改变接口限制。
 量化/反量化、bias、激活和 TopK 加权归并不在本集合内；gpt-oss 仅覆盖无 bias 的线性投影形状，
 `composition` 的两个 GEMM 也不等价于完整 SwiGLU MoE。每卡 BF16 权重字节数为 `2×e×K×N`，
 另需按最大 R 为输入、输出、工作区及参考缓存预留资源，不能把算子形状覆盖视为完整模型可部署证明。
