@@ -143,10 +143,8 @@ COMBINE_DEDUP_EP_COMBINE_CONSTEXPR uint32_t EpCombineRouteSnapshotBytes(const Ep
                ? layout.scratchBytes - layout.inputOffset
                : 0U;
 }
-template <bool FullRings = false>
-COMBINE_DEDUP_EP_COMBINE_CONSTEXPR EpCombineM45WorkspaceLayout EpCombineM45Layout(uint32_t tokens, uint32_t bs,
-                                                                                  uint32_t h, uint32_t k,
-                                                                                  uint32_t recvCores, uint32_t ubBytes)
+COMBINE_DEDUP_EP_COMBINE_CONSTEXPR EpCombineM45WorkspaceLayout EpCombineM45Layout(
+    uint32_t tokens, uint32_t bs, uint32_t h, uint32_t k, uint32_t recvCores, uint32_t ubBytes)
 {
     EpCombineM45WorkspaceLayout result{};
     if (recvCores == 0U || recvCores > UbxDispatch::kLlMaxRecvCoreNum ||
@@ -168,18 +166,12 @@ COMBINE_DEDUP_EP_COMBINE_CONSTEXPR EpCombineM45WorkspaceLayout EpCombineM45Layou
     const uint64_t fixed = result.residentBytes + computeBuffers * compute + phase;
     const uint32_t input = EpCombineAlign(((h * 2U + 479U) / 480U) * 480U, 128U);
     const uint32_t output = ((h * 2U + 479U) / 480U) * 512U;
-    if constexpr (FullRings) {
-        if (fixed + kEpServerDedupCombineM4MaxInputLanes * input + 8U * output > ubBytes) return result;
-        result.inputLanes = kEpServerDedupCombineM4MaxInputLanes;
-        result.outputLanes = 8U;
-    } else {
-        if (fixed + input + output > ubBytes) return result;
-        const uint32_t reads = uint32_t((ubBytes - fixed - output) / input);
-        result.inputLanes = reads > kEpServerDedupCombineM4MaxInputLanes ? kEpServerDedupCombineM4MaxInputLanes : reads;
-        const uint32_t writes = uint32_t((ubBytes - fixed - result.inputLanes * input) / output);
-        result.outputLanes = writes > 8U ? 8U : writes;
-    }
+    if (fixed + input + output > ubBytes) return result;
     result.scratchBytes = ubBytes - result.residentBytes;
+    const uint32_t reads = uint32_t((ubBytes - fixed - output) / input);
+    result.inputLanes = reads > kEpServerDedupCombineM4MaxInputLanes ? kEpServerDedupCombineM4MaxInputLanes : reads;
+    const uint32_t writes = uint32_t((ubBytes - fixed - result.inputLanes * input) / output);
+    result.outputLanes = writes > 8U ? 8U : writes;
     result.finalOutputLanes = result.outputLanes > kEpServerDedupCombineM5MaxOutputLanes
                                   ? kEpServerDedupCombineM5MaxOutputLanes
                                   : result.outputLanes;
@@ -218,23 +210,6 @@ COMBINE_DEDUP_EP_COMBINE_CONSTEXPR PutRowPlan PlanPutRows(uint32_t rows, uint32_
         if (plan.lanes || rows <= 1U) return plan;
         rows = rows > kPutTileRows ? kPutTileRows : rows / 2U;
     }
-}
-template <bool LocalHierarchy, bool WholeTable, uint32_t UbBytes>
-COMBINE_DEDUP_EP_COMBINE_CONSTEXPR PutRowPlan PlanKernelRows(uint32_t rows, uint32_t bs, uint32_t h, uint32_t k,
-                                                             uint32_t receivers)
-{
-    if constexpr (LocalHierarchy) {
-        // The largest table and batch bound both roles' UB usage. Keep the
-        // exact per-rank offsets even when the ring widths are compile-time constants.
-        constexpr auto bound = FitPutRows(4096U, 512U, 4096U, 8U, 28U, UbBytes);
-        if constexpr (bound.lanes == 8U && bound.receive.inputLanes == kEpServerDedupCombineM4MaxInputLanes &&
-                      bound.receive.outputLanes == 8U) {
-            if (rows <= 4096U && bs > 0U && bs <= 512U && h == 4096U && k == 8U && receivers == 28U)
-                return {rows, 8U, EpCombineM45Layout<true>(rows, bs, h, k, receivers, UbBytes)};
-        }
-    }
-    return WholeTable ? FitPutRows(rows, bs, h, k, receivers, UbBytes)
-                      : PlanPutRows(rows, bs, h, k, receivers, UbBytes);
 }
 // M5 reuses all space after its own metadata except the retained physical
 // output slots. Each input remembers which M4 sends must retire before overwrite.

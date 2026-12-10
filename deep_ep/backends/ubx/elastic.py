@@ -25,7 +25,7 @@ def combine(
     runtime.ensure_alive()
     if handle._buffer_token is not buffer._handle_token or handle.metadata_only:
         raise ValueError("UBX Combine requires this buffer's successful LL Dispatch handle")
-    pair8 = runtime.world_size == 16 and handle.hidden in (3840, 4096) and handle.num_topk == 8
+    pair8 = runtime.world_size == 16
     if getattr(handle, "_put_route_tag", None) != (_PAIR8_ROUTE_TAG if pair8 else _PUT_ROUTE_TAG):
         raise ValueError(f"RoCE Combine requires a matching {'pair8' if pair8 else 'PUT1'} Dispatch handle and wheel")
     if not handle.do_expand or handle.expert_alignment != 1:

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <ubx/kernels/ll_transport.h>
+#include <ubx/kernels/combine_pair8_layout.h>
 #include <deep_ep/common/compiled.hpp>
 #include <c_api/defs/defs.h>
 #include <c_api/reg_compute/compute/reg_arith.h>
@@ -17,16 +18,13 @@
 #include <c_api/reg_compute/store/storealign.h>
 
 namespace UbxCombine::PayloadProbe {
-constexpr uint32_t fragmentBytes = 512, payloadBytes = 2U * DEEPEP_EP16_COMPACT_HIDDEN;
-constexpr uint32_t fragments = payloadBytes / fragmentBytes;
-static_assert(payloadBytes % fragmentBytes == 0U && fragments <= 16U);
-constexpr uint32_t witness = 480, samples = fragments + 1;
-// Keep Dispatch's existing padded GM slot pitch and both bank boundaries.
-constexpr uint32_t blocksPerSlot = (payloadBytes + witness - 1U) / witness;
-constexpr uint32_t stride = blocksPerSlot * fragmentBytes;
-static_assert(samples <= blocksPerSlot);
-constexpr uint32_t escapeReady = 1U << fragments;
-constexpr uint32_t footer = payloadBytes + witness;
+constexpr uint32_t fragmentBytes = Pair8Layout::blockBytes;
+constexpr uint32_t tileWidth = Pair8Layout::TileWidth(DEEPEP_PAIR8_ROW_HIDDEN);
+constexpr uint32_t payloadBytes = 2U * tileWidth, fragments = payloadBytes / fragmentBytes;
+constexpr uint32_t witness = 480, blocksPerSlot = Pair8Layout::mailboxBlocks;
+constexpr uint32_t stride = Pair8Layout::mailboxBytes, footerBlock = blocksPerSlot - 1U;
+constexpr uint32_t escapeReady = 1U << fragments, footer = footerBlock * fragmentBytes + witness;
+static_assert(fragments > 0 && fragments <= footerBlock);
 // Group4 DispatchBank::Fits bounds Dispatch and the legacy Combine reservation
 // to the lower half of each bank. A growing shape must never interpret retired
 // Dispatch payload as ready. This upper slice belongs to the same SHMEM allocation.
@@ -99,10 +97,16 @@ __aicore__ inline void Put(const __gm__ UbxDispatch::CommArgs* args, uint32_t pe
 
 __aicore__ inline void CopyAndPut(const __gm__ UbxDispatch::CommArgs* args, uint32_t peer, uint64_t offset,
                                   AscendC::LocalTensor<uint8_t> packet, AscendC::GlobalTensor<uint16_t> source,
-                                  uint32_t lane)
+                                  uint32_t lane, uint32_t elements)
 {
-    AscendC::DataCopy(packet.ReinterpretCast<uint16_t>(), source, payloadBytes / 2U);
+    AscendC::DataCopy(packet.ReinterpretCast<uint16_t>(), source, elements);
     UbxTransport::Sync<AscendC::HardEvent::MTE2_V>(lane);
+    if constexpr (DEEPEP_PAIR8_ROW_HIDDEN % tileWidth != 0U) {
+        if (elements < tileWidth) {
+            AscendC::Duplicate(packet[elements * 2U].ReinterpretCast<float>(), 0.0f, (tileWidth - elements) / 2U);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+    }
     Put(args, peer, offset, packet);
 }
 
@@ -111,12 +115,12 @@ __aicore__ inline void Load(AscendC::LocalTensor<uint16_t> input, AscendC::Globa
 {
     using namespace AscendC;
     auto data = input.ReinterpretCast<uint8_t>();
-    const auto bitmap = snapshot.ReinterpretCast<uint32_t>().GetValue((row * blocksPerSlot + fragments) * 8U);
+    const auto bitmap = snapshot.ReinterpretCast<uint32_t>().GetValue((row * blocksPerSlot + footerBlock) * 8U);
     DataCopy(data, src, payloadBytes);
     // Read the complete row before resetting its probes. A racing reset would
     // overwrite real BF16 data. Only escaped zero words need a Vector repair.
     UbxTransport::Sync<HardEvent::MTE2_MTE3>(7U);
-    DataCopyPad(src[witness], zeros.ReinterpretCast<uint8_t>(), {uint16_t(samples), 32U, 0U, 480U, 0U});
+    DataCopyPad(src[witness], zeros.ReinterpretCast<uint8_t>(), {uint16_t(blocksPerSlot), 32U, 0U, 480U, 0U});
     if (bitmap & (escapeReady - 1U)) {
         UbxTransport::Sync<HardEvent::MTE2_V>(7U);
         RestoreZeros(reinterpret_cast<__ubuf__ uint32_t*>(data[witness].GetPhyAddr()), bitmap);

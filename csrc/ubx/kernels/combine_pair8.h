@@ -14,15 +14,13 @@
 
 namespace UbxCombine::Pair8 {
 using namespace AscendC;
-constexpr uint32_t hidden = DEEPEP_EP16_COMPACT_HIDDEN, slots = 8;
+constexpr uint32_t rowHidden = DEEPEP_PAIR8_ROW_HIDDEN, hidden = PayloadProbe::tileWidth;
+constexpr uint32_t slots = Pair8Layout::slots, packetBytes = Pair8Layout::PacketBytes(hidden);
+static_assert(rowHidden > 0 && rowHidden <= 8192 && rowHidden % 32U == 0);
 constexpr uint32_t senders = 24, receivers = 32;
 constexpr uint32_t maxTokens = deep_ep::kEp16MaxTokens, fragments = PayloadProbe::blocksPerSlot, wire = PayloadProbe::stride;
 constexpr uint32_t relayRow = maxTokens * slots, partialRow = 2 * relayRow;
-// Each hidden size owns a fixed stripe in the upper half of both SHMEM banks.
-// A partial row must never see payload from a different pitch as a ready word.
-constexpr uint64_t windowBase = PayloadProbe::bankOffset + (hidden == 4096 ? deep_ep::kPair8ShapeStripe : 0);
-static_assert((partialRow + maxTokens) * uint64_t(wire) <= deep_ep::kPair8ShapeStripe);
-static_assert(windowBase + (partialRow + maxTokens) * uint64_t(wire) <= deep_ep::kPair8PlanInbox);
+// A fixed GM row pitch and recovery-word position survive successive shape changes.
 static_assert(DEEPEP_PAIR8_WAVES <= (maxTokens + 31U) / 32U);
 
 // Two input slots alternate while the prior row is consumed by the vector pipe.
@@ -95,12 +93,13 @@ class Kernel {
     // metadata frames, and one shared probe. All offsets are 32-byte aligned.
     static constexpr uint32_t inputs = 4 * hidden * 4;
     static constexpr uint32_t frame = inputs + 2 * hidden * 2;
-    static constexpr uint32_t outputScratch = frame + wire;
+    static constexpr uint32_t outputScratch = frame + packetBytes;
     static constexpr uint32_t meta = outputScratch + hidden * 2;
     static constexpr uint32_t flags = meta + 4 * 512;
     static constexpr uint32_t compare = flags + slots * fragments * 32;
     static constexpr uint32_t zeros = compare + 256;
-    static constexpr uint32_t bytes = zeros + fragments * 32;
+    static constexpr uint32_t bytes = Pair8Layout::ArenaBytes(hidden, kWaves);
+    static_assert(zeros + fragments * 32 <= bytes);
     static_assert(bytes <= 128 * 1024);
     struct Context {
         uint32_t token, remaining;
@@ -130,7 +129,7 @@ public:
         DataCopy(counter, state, 8U);
         asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID7);
         asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID7);
-        base_ = deep_ep::DispatchServerDedupWindowOffset(bank) + windowBase;
+        base_ = deep_ep::DispatchServerDedupWindowOffset(bank) + PayloadProbe::bankOffset;
         args_ = args;
         if (core < senders) {
             GlobalTensor<int32_t> count;
@@ -140,15 +139,29 @@ public:
             UbxTransport::Sync<HardEvent::MTE2_S>(7);
             const uint32_t rows = uint32_t(value.GetValue(0));
             if (rows > rowLimit) { Trap(); return; }  // Protect the expert allocation on a malformed handle.
-            Send(core, expert, destinations, rows);
+            for (uint32_t i = 0; i < Pair8Layout::Tiles(rowHidden); ++i) {
+                column_ = i * hidden;
+                Send(core, expert, destinations, rows);
+                base_ += deep_ep::kPair8ShapeStripe;
+            }
         } else {
             plans_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(plan));
             output_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(output));
-            Receive(core - senders, bs);
+            for (uint32_t i = 0; i < Pair8Layout::Tiles(rowHidden); ++i) {
+                column_ = i * hidden;
+                Receive(core - senders, bs);
+                if (i + 1U < Pair8Layout::Tiles(rowHidden)) PipeBarrier<PIPE_ALL>();
+                base_ += deep_ep::kPair8ShapeStripe;
+            }
         }
         PipeBarrier<PIPE_ALL>();
     }
 private:
+    __aicore__ inline uint32_t ValidWidth() const
+    {
+        if constexpr (rowHidden % hidden == 0) return hidden;
+        return rowHidden - column_ < hidden ? rowHidden - column_ : hidden;
+    }
     __aicore__ inline GM_ADDR Address(uint32_t rank, uint32_t offset) const
     {
         return args_->peerMems[rank] + base_ + offset;
@@ -161,10 +174,10 @@ private:
         const bool relay = classKnown ? classIsMember : (owner / 8 != rank_ / 8);
         const uint32_t peer = relay ? owner ^ 8U : owner;
         const uint32_t row = (relay ? relayRow : 0) + t * slots + k;
-        auto packet = ub_[lane * wire];
+        auto packet = ub_[lane * packetBytes];
         WaitFlag<HardEvent::MTE3_MTE2>(lane);
-        PayloadProbe::CopyAndPut(args_, peer, CompactOffset(row), packet, expert[expertRow*hidden],
-                                 lane);
+        PayloadProbe::CopyAndPut(args_, peer, CompactOffset(row), packet,
+                                 expert[uint64_t(expertRow) * rowHidden + column_], lane, ValidWidth());
         SetFlag<HardEvent::MTE3_MTE2>(lane);
     }
     template <bool classKnown = false>
@@ -188,13 +201,13 @@ private:
         GlobalTensor<int32_t> destinations;
         expert.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(input));
         destinations.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(route));
-        auto table = ub_[2 * wire].ReinterpretCast<int32_t>();
+        auto table = ub_[2 * packetBytes].ReinterpretCast<int32_t>();
         for (uint32_t lane = 0; lane < 2; ++lane) SetFlag<HardEvent::MTE3_MTE2>(lane);
-        constexpr uint32_t tileRows = 128;
-        static_assert(2U * wire + 12U * tileRows + (tileRows / 32U) * maskClasses * 32U <= bytes);
+        constexpr uint32_t tileRows = Pair8Layout::tileRows;
+        static_assert(2U * packetBytes + 12U * tileRows + (tileRows / 32U) * maskClasses * 32U <= bytes);
         constexpr uint32_t activeClasses = kWaves - 1U;
         const uint32_t groupKey = rank_ / 8U;
-        auto bandMasks = ub_[2U * wire + 12U * tileRows].ReinterpretCast<uint32_t>();
+        auto bandMasks = ub_[2U * packetBytes + 12U * tileRows].ReinterpretCast<uint32_t>();
         for (uint32_t tile = begin; tile < end; tile += tileRows) {
             const uint32_t n = end - tile < tileRows ? end - tile : tileRows;
             if (tile != begin) {
@@ -373,7 +386,7 @@ private:
             out = ub_[outputScratch].ReinterpretCast<Pair8Reduce::Element>();
             Cast(out, sum, RoundMode::CAST_RINT, hidden);
             UbxTransport::Sync<HardEvent::V_MTE3>(7);
-            DataCopy(output_[x.token*hidden], out.ReinterpretCast<uint16_t>(), hidden);
+            DataCopy(output_[uint64_t(x.token) * rowHidden + column_], out.ReinterpretCast<uint16_t>(), ValidWidth());
         }
         x.done = true;
     }
@@ -383,6 +396,6 @@ private:
     GlobalTensor<int32_t> plans_;
     GlobalTensor<uint16_t> output_;
     uint64_t base_;
-    uint32_t rank_;
+    uint32_t rank_, column_;
 };
 }

@@ -93,35 +93,18 @@ std::vector<uint64_t> dispatch() {
 #include <vector>
 #include "ubx/v2.hpp"
 #include "ubx/kernels/combine_layout.h"
+#include "ubx/kernels/combine_pair8_layout.h"
 #include "ubx/kernels/combine_return_schedule.h"
 #include "ubx/kernels/ep_memory_server_dedup_combine_tiling.h"
 std::vector<uint64_t> dispatch();
 std::vector<uint64_t> combine();
-template<unsigned Ub>
-void checkLocalPlanner() {
-    using namespace UbxCombine;
-    for (unsigned h : {3584U, 3840U, 4096U})
-        for (unsigned bs : {1U, 32U, 128U, 256U, 512U})
-            for (unsigned receivers : {8U, 28U})
-                for (unsigned rows : {0U, 1U, 2048U, 4095U, 4096U, 4097U, 16384U, 65536U}) {
-                    const auto expected = PlanPutRows(rows, bs, h, 8U, receivers, Ub);
-                    const auto actual = PlanKernelRows<true, false, Ub>(rows, bs, h, 8U, receivers);
-                    assert(actual.rows == expected.rows && actual.lanes == expected.lanes);
-                    assert(std::memcmp(&actual.receive, &expected.receive, sizeof(actual.receive)) == 0);
-                    if (expected.rows == rows) {
-                        const auto whole = PlanKernelRows<true, true, Ub>(rows, bs, h, 8U, receivers);
-                        assert(whole.rows == actual.rows && whole.lanes == actual.lanes);
-                        assert(std::memcmp(&whole.receive, &expected.receive, sizeof(whole.receive)) == 0);
-                    }
-                }
-}
 int main() {
     assert(dispatch() == combine());
     const unsigned maxUb = UbxCombine::kEpServerDedupCombineMaxUbBytes;
     assert(deepep::ubx::combine_ub_bytes(256 * 1024) == maxUb);
     assert(deepep::ubx::combine_ub_bytes(216 * 1024 + 31) == 216 * 1024);
 
-    for (int world : {16, 32, 64, 128, 256})
+    for (int world : {32, 64, 128, 256})
         for (int tokens : {1, 4, 24, 31, 32, 48, 64, 72, 256})
             for (int cores : {16, 28, 56})
                 for (uint8_t dtype : {3, 11}) {
@@ -141,24 +124,22 @@ int main() {
     for (unsigned budgetKiB : {200U, 216U, 240U}) {
         const unsigned ub = deepep::ubx::combine_ub_bytes(budgetKiB * 1024);
         assert(ub == budgetKiB * 1024);
-        // The actual host admission and tiling paths on a 56-vector-core device.
-        for (int bs : {1, 2, 4, 32, 48, 64, 256}) {
-            const auto bytes = deepep::ubx::v2_tiling(16, bs, 3584, 8, 384, 11, 256, 56, 16, ub);
-            UbxCombine::EpServerDedupCombineTilingData td{};
-            std::memcpy(&td, bytes.data(), sizeof(td));
-            assert(td.bs == uint32_t(bs) && td.h == 3584);
-            const auto normal = UbxCombine::PlanPutRows(bs * 8U, bs, 3584, 8, 28, ub);
-            assert(normal.rows == bs * 8U && normal.lanes == 8);
-            const auto shape = deepep::ubx::v2_plan(16, bs, 3584, 8, 384, 56, 16, ub);
-            // A graph selects one kernel for all possible Dispatch routes at this B.
-            for (unsigned rows = 0; rows <= shape.capacityRows; ++rows) {
-                const auto dynamic = UbxCombine::PlanPutRows(rows, bs, 3584, 8, 28, ub);
-                if (shape.wholeTable) {
-                    const auto whole = UbxCombine::FitPutRows(rows, bs, 3584, 8, 28, ub);
-                    assert(whole.rows == rows && whole.lanes && whole.receive.inputLanes);
-                    assert(dynamic.rows == rows && dynamic.lanes == whole.lanes);
+        using namespace UbxCombine::Pair8Layout;
+        for (unsigned h = 32; h <= 8192; h += 32) {
+            const auto width = TileWidth(h);
+            assert(width % 256U == 0 && width <= maxTile && width * Tiles(h) >= h);
+            assert((Tiles(h) - 1) * width < h);
+            assert(ArenaBytes(width, 16) <= ub);
+            for (int k = 1; k <= 8; ++k)
+                for (int bs : {1, 32, 256, 512}) {
+                    const auto plan = deepep::ubx::v2_plan(16, bs, h, k, 640, 56, 16, ub);
+                    assert(plan.capacityRows == unsigned(16 * bs * k));
+                    assert(deepep::ubx::v2_plan(16, bs, h, k, 640, 56, 16, ub, 0).capacityRows == 0);
+                    const auto bytes = deepep::ubx::v2_tiling(16, bs, h, k, 640, 11, 512, 56, 16, ub);
+                    UbxCombine::EpServerDedupCombineTilingData td{};
+                    std::memcpy(&td, bytes.data(), sizeof(td));
+                    assert(td.bs == uint32_t(bs) && td.h == h && td.topK == k);
                 }
-            }
         }
         for (unsigned h : {3584U, 3840U, 4096U}) {
             auto plan = [h, ub](unsigned rows) { return UbxCombine::PlanPutRows(rows, 256, h, 8, 28, ub); };
@@ -221,57 +202,6 @@ int main() {
         }
     }
     using namespace UbxCombine;
-    checkLocalPlanner<192U * 1024U>();
-    checkLocalPlanner<216U * 1024U>();
-    checkLocalPlanner<240U * 1024U>();
-    for (unsigned lanes = 1; lanes <= 8; ++lanes)
-        for (unsigned owned = 0; owned <= 2 * lanes; ++owned) {
-            const unsigned active = std::min(owned, lanes);
-            assert(CombineMemberRing(active, owned, false) == active);
-            const unsigned ring = CombineMemberRing(active, owned, true);
-            assert(ring == (owned >= 3 && owned <= lanes ? 2U : active));
-        }
-    static_assert(CombineSplitLocal(4, 16, true));
-    static_assert(!CombineSplitLocal(4, 16, false) && !CombineSplitLocal(4, 8, true));
-    static_assert(!CombineSplitLocal(16, 32, true) && !CombineSplitLocal(4, 32, true));
-    for (unsigned own = 0; own < 4; ++own) {
-        assert(CombineLocalDirectGroup(own, 0, false) == own);
-        unsigned seen = 1U << own;
-        for (unsigned visit = 0; visit < 3; ++visit)
-            seen |= 1U << CombineLocalDirectGroup(own, visit, true);
-        assert(seen == 15U);
-    }
-    for (unsigned cores = 16; cores <= 64; cores += 2) {
-        const unsigned recv = EpCombineRecvCoreCount(cores), senders = cores - recv;
-        const unsigned fm = CombineFmCores(senders), participants = cores - fm;
-        for (unsigned bs = 1; bs <= 256; ++bs) {
-            std::vector<unsigned> owners(bs);
-            for (unsigned core = fm; core < cores; ++core) {
-                const auto index = CombineLocalFinalIndex(core, senders, recv);
-                assert(index < participants);
-                const auto range = EpCombineSenderRows(bs, index, participants);
-                if (index >= bs) assert(range.count == 0);
-                for (unsigned t = range.start; t < range.start + range.count; ++t) ++owners[t];
-            }
-            for (auto count : owners) assert(count == 1);
-        }
-    }
-    for (unsigned ub : {192U*1024, 216U*1024, maxUb})
-        for (unsigned h : {3584U, 3840U, 4096U})
-            for (unsigned rows : {0U, 8U, 256U, 2048U, 10001U, 16384U, 32768U}) {
-                auto plan = PlanPutRows(rows,256,h,8,28,ub);
-                auto shared = plan.receive;
-                const auto zeros = EpCombineM5FlagBytes(h,8);
-                assert(plan.lanes && shared.totalBytes <= ub);
-                if (rows != plan.rows || zeros > ub - shared.totalBytes) continue;
-                shared.scratchBytes -= zeros;
-                for (unsigned n = 0; n <= shared.outputLanes * 2; ++n) {
-                    const auto m5 = EpCombineM5Layout(shared,n);
-                    assert(m5.inputLanes);
-                    for (unsigned lane = 0; lane < m5.inputLanes; ++lane)
-                        assert(m5.inputOffsets[lane] + shared.inputBytes <= shared.scratchBytes);
-                }
-            }
     // Both orders visit every group exactly once and preserve the relative order
     // of other groups. This includes the interleaved large-world traversal.
     for (unsigned groups : {1U, 2U, 4U, 8U, 16U}) {

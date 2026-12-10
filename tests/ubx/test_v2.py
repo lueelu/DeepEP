@@ -140,11 +140,16 @@ def test_public_rdma_call_uses_dispatch_tensors_and_default_stream_dependency(se
     assert s.runtime.notify_inflight is None
 
 
-@pytest.mark.parametrize("bs,h,e,rows", [(32, 4096, 640, 12), (512, 3840, 384, 0), (512, 4096, 640, 65536)])
-def test_ep16_pair8_passes_only_the_native_plan_and_row_identity(setup, bs, h, e, rows):
+@pytest.mark.parametrize("bs,h,k,e,rows", [
+    (1, 32, 1, 16, 0), (3, 3584, 4, 384, 12), (32, 4096, 8, 640, 12),
+    (512, 3840, 8, 384, 0), (512, 4096, 8, 640, 65536),
+    (511, 4128, 3, 128, 4), (512, 8192, 8, 640, 257),
+])
+def test_ep16_pair8_passes_only_the_native_plan_and_row_identity(setup, bs, h, k, e, rows):
     s = setup
     s.buffer._runtime.world_size, s.handle.hidden, s.handle.num_experts = 16, h, e
     s.handle.num_tokens, s.handle.num_max_tokens_per_rank, s.handle.num_expanded_tokens = bs, 512, rows
+    s.handle.num_topk = k
     s.x.shape = (rows, h)
     with pytest.raises(ValueError, match="pair8"):
         s.buffer.combine(s.x, s.handle)

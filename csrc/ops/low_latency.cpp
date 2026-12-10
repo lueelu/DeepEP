@@ -523,7 +523,9 @@ void bind_low_latency(py::module_& module)
         args.expertOut = get("input", input_shape, dtype.c_str());
         args.destinationIndex = get("destination_index", {c, 3}, "int32");
         args.sendCounts = get("send_counts", {e}, "int32");
-        const bool pair8 = session.ll_rdma() && world == 16U && deep_ep::Ep16Pair8Shape(h, k);
+        const bool pair8 = session.ll_rdma() && world == 16U;
+        if (pair8 && !tensors.contains("pair8_plan"))
+            throw std::invalid_argument("EP16 Combine requires a native pair8 Dispatch handle");
         if (pair8 && (capacity > int(deep_ep::kEp16MaxTokens) || cores != 56U))
             throw std::invalid_argument("EP16 pair8 Combine requires 56 AIVs and capacity <= 512");
         args.expertScales = pair8 ? nullptr : get("source_weights", {capacity, k}, "float32");
@@ -537,7 +539,7 @@ void bind_low_latency(py::module_& module)
         session.invalidate_dispatch_controls();
         if (session.ll_rdma()) {
             deep_ep::launch_combine_put(
-                reinterpret_cast<void*>(stream_address), cores, session.world(), b, capacity, ub_bytes, h, k, e,
+                reinterpret_cast<void*>(stream_address), cores, session.world(), b, ub_bytes, h, k, e,
                 dtype == "bfloat16", put_plan, args.commArgs, args.expertOut, args.destinationIndex, args.sendCounts, args.expertScales,
                 args.tokenType, args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData);
         } else {
