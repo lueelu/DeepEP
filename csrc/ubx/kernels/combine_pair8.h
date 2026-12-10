@@ -2,6 +2,7 @@
 #pragma once
 #include <kernel_operator.h>
 #include <shmem.h>
+#include <deep_ep/layout/ep/dispatch_ep16.hpp>
 #include <ubx/kernels/combine_payload_probe.h>
 #include <ubx/kernels/combine_pair8_reduce.h>
 #include <ubx/kernels/dispatch_server_dedup_magic.h>
@@ -15,13 +16,13 @@ namespace UbxCombine::Pair8 {
 using namespace AscendC;
 constexpr uint32_t hidden = DEEPEP_EP16_COMPACT_HIDDEN, slots = 8;
 constexpr uint32_t senders = 24, receivers = 32;
-constexpr uint32_t maxTokens = 512, fragments = PayloadProbe::blocksPerSlot, wire = PayloadProbe::stride;
+constexpr uint32_t maxTokens = deep_ep::kEp16MaxTokens, fragments = PayloadProbe::blocksPerSlot, wire = PayloadProbe::stride;
 constexpr uint32_t relayRow = maxTokens * slots, partialRow = 2 * relayRow;
 // Each hidden size owns a fixed stripe in the upper half of both SHMEM banks.
 // A partial row must never see payload from a different pitch as a ready word.
-constexpr uint64_t windowBase = PayloadProbe::bankOffset + (hidden == 4096 ? 96ULL << 20U : 0);
-static_assert((partialRow + maxTokens) * uint64_t(wire) <= (96ULL << 20U));
-static_assert(windowBase + (partialRow + maxTokens) * uint64_t(wire) <= deep_ep::kEpServerDedupWindowUsableBytes);
+constexpr uint64_t windowBase = PayloadProbe::bankOffset + (hidden == 4096 ? deep_ep::kPair8ShapeStripe : 0);
+static_assert((partialRow + maxTokens) * uint64_t(wire) <= deep_ep::kPair8ShapeStripe);
+static_assert(windowBase + (partialRow + maxTokens) * uint64_t(wire) <= deep_ep::kPair8PlanInbox);
 static_assert(DEEPEP_PAIR8_WAVES <= (maxTokens + 31U) / 32U);
 
 // Two input slots alternate while the prior row is consumed by the vector pipe.

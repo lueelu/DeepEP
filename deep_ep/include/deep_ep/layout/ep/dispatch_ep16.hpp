@@ -23,9 +23,12 @@ __aicore__ inline constexpr bool Ep16Pair8Shape(uint32_t hidden, uint32_t topk)
     return topk == 8U && (hidden == 3840U || hidden == 4096U);
 }
 
+constexpr uint32_t kEp16MaxTokens = 512U;
+constexpr uint64_t kPair8ShapeStripe = 96ULL << 20U;
+
 // Seven aligned 64-byte plans and an epoch fit in one atomic 512-byte frame.
 constexpr uint32_t kPlanTokens = 7U, kPlanRecordBytes = 64U;
-constexpr uint64_t kPlanAreaBytes = ((512U + kPlanTokens - 1U) / kPlanTokens) * 512U;
+constexpr uint64_t kPlanAreaBytes = ((kEp16MaxTokens + kPlanTokens - 1U) / kPlanTokens) * 512U;
 constexpr uint32_t kPair8HandleTag = 0x50325831U;
 
 struct PacketLayout {
@@ -83,7 +86,7 @@ struct LocalSenderLaunchArgs {
 
 constexpr uint64_t kWindowBytes = 4ULL << 30U;
 // Fixed mailbox outside all Dispatch payloads and both Combine shape stripes.
-constexpr uint64_t kPair8PlanInbox = kWindowBytes / 2U + (192ULL << 20U);
+constexpr uint64_t kPair8PlanInbox = kWindowBytes / 2U + 2U * kPair8ShapeStripe;
 static_assert(kPair8PlanInbox + kPlanAreaBytes <= kEpServerDedupWindowUsableBytes);
 constexpr uint64_t kGroup4StateOffset = (2ULL << 30U) - (1ULL << 20U);
 constexpr uint32_t kEpochOffset = 32U;
@@ -172,7 +175,7 @@ struct Ep16Layout {
     static_assert(HiddenElems > 0U && HiddenElems <= 8192U && HiddenElems % 32U == 0U);
     static_assert(Experts >= kRanks && Experts <= 1024U && Experts % kRanks == 0U);
     static_assert(Topk > 0U && Topk <= 8U && Topk <= Experts);
-    static_assert(Capacity > 0U && Capacity <= 512U);
+    static_assert(Capacity > 0U && Capacity <= kEp16MaxTokens);
 
     static constexpr bool kPair8 = Ep16Pair8Shape(HiddenElems, Topk);
     static constexpr uint32_t kHiddenElems = HiddenElems;

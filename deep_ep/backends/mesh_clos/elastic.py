@@ -770,7 +770,7 @@ class ElasticBuffer:
         Unsupported EP16 RoCE configurations raise before payload launch.
         Other backends retain H <= 7168: BF16 (H divisible by 16) or FP8
         (H divisible by 128, with FP32 [T,H/128] scales),
-        Fresh calls with resolved num_max_tokens_per_rank <= 256 prefer LL;
+        Fresh calls prefer LL up to capacity 512 on EP16 RoCE and 256 elsewhere;
         unsupported LL options use HT only before payload launch. HT supports
         fresh/cached expanded routing with expert_alignment=1, num_qps=0/2,
         and num_compute_units=0/32 for BF16 or 0/64 for FP8. These hints do

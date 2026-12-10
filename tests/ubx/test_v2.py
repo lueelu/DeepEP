@@ -140,15 +140,18 @@ def test_public_rdma_call_uses_dispatch_tensors_and_default_stream_dependency(se
     assert s.runtime.notify_inflight is None
 
 
-def test_ep16_pair8_passes_only_the_native_plan_and_row_identity(setup):
+@pytest.mark.parametrize("bs,h,e,rows", [(32, 4096, 640, 12), (512, 3840, 384, 0), (512, 4096, 640, 65536)])
+def test_ep16_pair8_passes_only_the_native_plan_and_row_identity(setup, bs, h, e, rows):
     s = setup
-    s.buffer._runtime.world_size, s.handle.hidden = 16, 4096
-    s.x.shape = (12, 4096)
+    s.buffer._runtime.world_size, s.handle.hidden, s.handle.num_experts = 16, h, e
+    s.handle.num_tokens, s.handle.num_max_tokens_per_rank, s.handle.num_expanded_tokens = bs, 512, rows
+    s.x.shape = (rows, h)
     with pytest.raises(ValueError, match="pair8"):
         s.buffer.combine(s.x, s.handle)
     s.handle._put_route_tag = ubx._PAIR8_ROUTE_TAG
-    s.handle.pair8_plan = s.Tensor((2, 32, 16))
-    s.buffer.combine(s.x, s.handle)
+    s.handle.pair8_plan = s.Tensor((2, bs, 16))
+    output, _, _ = s.buffer.combine(s.x, s.handle)
+    assert output.shape == (bs, h)
     tensors = next(entry[1] for entry in s.log if entry[0] == "launch")
     assert tensors["pair8_plan"] is s.handle.pair8_plan
     assert tensors["destination_index"] is s.handle.destination_index

@@ -449,7 +449,7 @@ void bind_low_latency(py::module_& module)
         if (ep16) {
             if (profile_out != nullptr)
                 throw std::invalid_argument("EP16 Dispatch does not support reference-profile capture");
-            if (cores != 56U || capacity > 512 || h > 8192 || h % 32 ||
+            if (cores != 56U || capacity > int(deep_ep::kEp16MaxTokens) || h > 8192 || h % 32 ||
                 (!smooth_int8 && (k != 8 || (e != 384 && !(h == 4096 && e == 640)) || !fp8)))
                 throw std::invalid_argument("EP16 Dispatch requires 56 AIV, H<=8192, M<=512, and FP8 K8 with E384 or H4096/E640, or shared Smooth INT8");
             const auto input_mode = smooth_int8 ? deep_ep::Ep16InputMode::SharedSmoothInt8 : deep_ep::Ep16InputMode::Fp8;
@@ -524,7 +524,7 @@ void bind_low_latency(py::module_& module)
         args.destinationIndex = get("destination_index", {c, 3}, "int32");
         args.sendCounts = get("send_counts", {e}, "int32");
         const bool pair8 = session.ll_rdma() && world == 16U && deep_ep::Ep16Pair8Shape(h, k);
-        if (pair8 && (capacity > 512 || cores != 56U))
+        if (pair8 && (capacity > int(deep_ep::kEp16MaxTokens) || cores != 56U))
             throw std::invalid_argument("EP16 pair8 Combine requires 56 AIVs and capacity <= 512");
         args.expertScales = pair8 ? nullptr : get("source_weights", {capacity, k}, "float32");
         args.tokenType = pair8 ? nullptr : get("token_type", {c}, "int32");

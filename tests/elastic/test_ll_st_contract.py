@@ -67,7 +67,15 @@ def test_ep16_m512_layout_fits_both_dispatch_banks(tmp_path):
 template <unsigned H, unsigned E, deep_ep::Ep16InputMode Mode>
 void check() {
     using L = deep_ep::Ep16Layout<H, 512, E, 8, Mode>;
-    static_assert(L::kCapacity == 512);
+    static_assert(L::kCapacity == deep_ep::kEp16MaxTokens);
+    if constexpr (L::kPair8) {
+        constexpr auto recordCount = (L::kCapacity + deep_ep::kPlanTokens - 1) / deep_ep::kPlanTokens;
+        static_assert(recordCount == 74 && recordCount * 512 == deep_ep::kPlanAreaBytes);
+        constexpr uint64_t sourceRows = L::kCapacity * L::kTopK;
+        constexpr uint64_t wire = ((H * 2 + 479U) / 480U) * 512U;
+        static_assert((2 * sourceRows + L::kCapacity) * wire <= deep_ep::kPair8ShapeStripe);
+        static_assert(deep_ep::kPair8PlanInbox + deep_ep::kPlanAreaBytes <= deep_ep::kEpServerDedupWindowUsableBytes);
+    }
     static_assert(L::Wire::kMirrorBitmapBytes * 8 >= L::kCapacity);
     static_assert(deep_ep::WorkspaceBytes(H, 512, E, 8, Mode) <= 192U * 1024U);
     for (unsigned bank : {0U, 1U})
