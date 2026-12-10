@@ -790,3 +790,50 @@ def test_continuous_bs_ramp_up_and_down_reuses_single_plan(backend, monkeypatch,
         np.testing.assert_array_equal(stats.data, [2 * len(ramp), 3 * len(ramp)])
     finally:
         b.destroy()
+
+
+def test_urma_clos_env_validation_and_consensus(backend, monkeypatch):
+    monkeypatch.delenv("DEEPEP_MEGAMOE_URMA_CLOS", raising=False)
+    b0, (w1, w2) = urma_buffer(backend, monkeypatch)
+    try:
+        assert b0._urma_clos is False
+        monkeypatch.setenv("DEEPEP_MEGAMOE_URMA_CLOS", "1")
+        with pytest.raises(ValueError, match="DEEPEP_MEGAMOE_URMA_CLOS"):
+            api.SymmBuffer(b0.group, 32, 128, 2, 256, 256, base=b0)
+        y = Tensor(np.zeros((16, 256)), "bfloat16")
+        with pytest.raises(ValueError, match="DEEPEP_MEGAMOE_URMA_CLOS changed"):
+            api.fp8_fp4_mega_moe(y, w1, w2, b0)
+    finally:
+        b0.destroy()
+
+    monkeypatch.setenv("DEEPEP_MEGAMOE_URMA_CLOS", "0")
+    b_zero, _ = urma_buffer(backend, monkeypatch)
+    try:
+        assert b_zero._urma_clos is False
+    finally:
+        b_zero.destroy()
+
+    monkeypatch.setenv("DEEPEP_MEGAMOE_URMA_CLOS", " 1 ")
+    b1, _ = urma_buffer(backend, monkeypatch)
+    try:
+        assert b1._urma_clos is True
+    finally:
+        b1.destroy()
+
+    monkeypatch.setenv("DEEPEP_MEGAMOE_URMA_CLOS", "invalid")
+    with pytest.raises(ValueError, match="DEEPEP_MEGAMOE_URMA_CLOS must be 0 or 1"):
+        urma_buffer(backend, monkeypatch)
+
+    monkeypatch.setenv("DEEPEP_MEGAMOE_URMA_CLOS", "1")
+    orig_gather = backend.dist.all_gather_object
+
+    def disagree(dest, value, **kwargs):
+        other = (value[0], value[1][:-1] + (False,)) if isinstance(value[1], tuple) else value
+        dest[:] = [value, other] + [value] * (len(dest) - 2)
+
+    backend.dist.all_gather_object = disagree
+    try:
+        with pytest.raises(ValueError, match="ranks disagree"):
+            urma_buffer(backend, monkeypatch)
+    finally:
+        backend.dist.all_gather_object = orig_gather
