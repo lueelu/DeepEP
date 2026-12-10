@@ -321,7 +321,7 @@ void bind_low_latency(py::module_& module)
         args.reserved0 = deep_ep::kNumRanksPerHost;
         args.peerMemBytes = session.capacity();
         args.fftsVal = shmemx_get_ffts_config();
-        if (session.ll_rdma()) {
+        if (session.ll_rdma_qps() != 0U) {
             args.reservedAddresses[0] = static_cast<uint8_t*>(session.workspace());
             args.reservedAddresses[1] = static_cast<uint8_t*>(session.ll_rdma_stage());
             args.reservedConfig[0] = deep_ep::rdma::kBackend;
