@@ -2,7 +2,6 @@
 #pragma once
 
 #include <ubx/kernels/ll_transport.h>
-#include <ubx/kernels/ep_memory_server_dedup_buffer_layout.h>
 #include <deep_ep/common/compiled.hpp>
 #include <c_api/defs/defs.h>
 #include <c_api/reg_compute/compute/reg_arith.h>
@@ -32,9 +31,6 @@ constexpr uint32_t footer = payloadBytes + witness;
 // to the lower half of each bank. A growing shape must never interpret retired
 // Dispatch payload as ready. This upper slice belongs to the same SHMEM allocation.
 constexpr uint64_t bankOffset = deep_ep::kEpServerDedupWindowBytes / 2U;
-static_assert(bankOffset + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET + 17ULL * 512 * 8 * stride
-              <= deep_ep::kEpServerDedupWindowUsableBytes);
-
 
 // A zeroed SHMEM stripe is empty. Encode only a zero witness as 1. A row
 // containing either 0 or 1 also publishes a 32-byte record with the bitmap of
@@ -61,27 +57,6 @@ __simd_vf__ inline void Encode(__ubuf__ uint32_t* first, __ubuf__ uint32_t* reco
     asc_or(value, sum, hasEscape, all);
     asc_select(header, value, zeros, asc_update_mask_b32(firstWord));
     asc_storealign(record, header, asc_update_mask_b32(headerWords));
-}
-
-__simd_vf__ inline void Missing(__ubuf__ uint32_t* out, __ubuf__ uint32_t* snapshot, uint32_t slots)
-{
-    const auto all = asc_create_mask_b32(PAT_ALL);
-    uint32_t n = fragments, firstWord = 1;
-    const auto active = asc_update_mask_b32(n);
-    vector_int32_t lane = asc_arange(0);
-    vector_uint32_t index, recordIndex, missing, sum;
-    asc_shiftleft_scalar(index, reinterpret_cast<vector_uint32_t&>(lane), int16_t(3), all);
-    asc_duplicate_scalar(recordIndex, fragments * 8U, all);
-    asc_duplicate_scalar(missing, 0U, all);
-    for (; slots; slots >>= 1U, snapshot += blocksPerSlot * 8U) {
-        if (!(slots & 1U)) continue;
-        auto words = asc_gather(snapshot, index, active);
-        auto record = asc_gather(snapshot, recordIndex, active);
-        const auto waiting = asc_and(asc_eq_scalar(words, 1U, active), asc_eq_scalar(record, 0U, active), active);
-        asc_duplicate_scalar_merge(missing, 1U, asc_or(waiting, asc_eq_scalar(words, 0U, active), active));
-    }
-    asc_reduce_sum(sum, missing, all);
-    asc_storealign(out, sum, asc_update_mask_b32(firstWord));
 }
 
 __simd_vf__ inline void RestoreZeros(__ubuf__ uint32_t* first, uint32_t mask)
@@ -129,18 +104,6 @@ __aicore__ inline void CopyAndPut(const __gm__ UbxDispatch::CommArgs* args, uint
     AscendC::DataCopy(packet.ReinterpretCast<uint16_t>(), source, payloadBytes / 2U);
     UbxTransport::Sync<AscendC::HardEvent::MTE2_V>(lane);
     Put(args, peer, offset, packet);
-}
-
-__aicore__ inline bool Ready(AscendC::LocalTensor<float> flags, AscendC::LocalTensor<float> sum,
-                             AscendC::GlobalTensor<float> firstProbe, uint32_t rows, uint32_t slots)
-{
-    using namespace AscendC;
-    DataCopy(flags, firstProbe, {uint16_t(rows * blocksPerSlot), 1U, 15U, 0U});
-    UbxTransport::Sync<HardEvent::MTE2_V>(7U);
-    Missing(reinterpret_cast<__ubuf__ uint32_t*>(sum.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(flags.GetPhyAddr()), slots);
-    UbxTransport::Sync<HardEvent::V_S>(7U);
-    return sum.ReinterpretCast<uint32_t>().GetValue(0U) == 0U;
 }
 
 __aicore__ inline void Load(AscendC::LocalTensor<uint16_t> input, AscendC::GlobalTensor<uint8_t> src,

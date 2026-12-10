@@ -140,6 +140,21 @@ def test_public_rdma_call_uses_dispatch_tensors_and_default_stream_dependency(se
     assert s.runtime.notify_inflight is None
 
 
+def test_ep16_pair8_passes_only_the_native_plan_and_row_identity(setup):
+    s = setup
+    s.buffer._runtime.world_size, s.handle.hidden = 16, 4096
+    s.x.shape = (12, 4096)
+    with pytest.raises(ValueError, match="pair8"):
+        s.buffer.combine(s.x, s.handle)
+    s.handle._put_route_tag = ubx._PAIR8_ROUTE_TAG
+    s.handle.pair8_plan = s.Tensor((2, 32, 16))
+    s.buffer.combine(s.x, s.handle)
+    tensors = next(entry[1] for entry in s.log if entry[0] == "launch")
+    assert tensors["pair8_plan"] is s.handle.pair8_plan
+    assert tensors["destination_index"] is s.handle.destination_index
+    assert not {"token_type", "relay_read_index", "source_mask", "source_weights"}.intersection(tensors)
+
+
 def test_async_previous_and_epilogue_events_bias_and_repeated_handle(setup):
     s = setup
     ready, epilogue = events.EventHandle(), events.EventHandle()
