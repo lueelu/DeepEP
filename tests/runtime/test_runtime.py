@@ -364,27 +364,29 @@ def test_debug_collectives_requires_bool_and_group(monkeypatch, debug):
 
 
 @pytest.mark.parametrize(
-    "backend,put_tag,local_flags,peer_flags",
+    "backend,world,put_tag,local_flags,peer_flags",
     [
-        ("rdma", _runtime._PUT_ROUTE_TAG, 32 | 128, 32),
-        ("rdma", None, 32, 32 | 128),
-        ("ep32", _runtime._PUT_ROUTE_TAG, 128 | (3 << 8), 128 | (4 << 8)),
+        ("rdma", 32, _runtime._PUT_ROUTE_TAG, 32 | 128, 32),
+        ("rdma", 16, _runtime._PUT_ROUTE_TAG, 32 | 128 | 256 | 512, 32 | 128 | 256),
+        ("rdma", 32, None, 32, 32 | 128),
+        ("ep32", 32, _runtime._PUT_ROUTE_TAG, 128 | (3 << 8), 128 | (4 << 8)),
     ],
 )
-def test_roce_bootstrap_rejects_incompatible_peer(monkeypatch, backend, put_tag, local_flags, peer_flags):
+def test_roce_bootstrap_rejects_incompatible_peer(monkeypatch, backend, world, put_tag, local_flags, peer_flags):
     native = SimpleNamespace(Runtime=object, create_megamoe_runtime=object, runtime_busy=lambda: False,
-                             megamoe_combine_qps=3, low_latency_put_route_tag=put_tag)
+                             megamoe_combine_qps=3, low_latency_put_route_tag=put_tag,
+                             low_latency_pair8_tag=_runtime._PAIR8_ROUTE_TAG, low_latency_pair8_fixed_pitch=True)
     monkeypatch.setattr(_runtime, "require_native", lambda _: native)
     monkeypatch.setattr(_runtime, "npu_api", lambda: SimpleNamespace(current_device=lambda: 0))
     monkeypatch.setattr(_runtime, "endpoint", lambda: "tcp://127.0.0.1:19091")
     monkeypatch.setenv("DEEPEP_LL_BACKEND", "mte" if backend == "ep32" else "rdma")
     monkeypatch.setenv("DEEPEP_SHMEM_DENSE_QPS", "0")
-    group = _runtime.StoreGroup(None, 0, 32, prefix="test")
+    group = _runtime.StoreGroup(None, 0, world, prefix="test")
 
     def gather(values, label):
         assert label == "runtime configuration"
         assert values[-1] == local_flags
-        return [values] * 31 + [[*values[:-1], peer_flags]]
+        return [values] * (world - 1) + [[*values[:-1], peer_flags]]
 
     monkeypatch.setattr(group, "all_gather", gather)
     if backend == "ep32":
