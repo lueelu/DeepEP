@@ -5,6 +5,9 @@
 #include <deep_ep/layout/ep/dispatch_ep16.hpp>
 #include <ubx/kernels/combine_payload_probe.h>
 #include <ubx/kernels/combine_pair8_reduce.h>
+#ifdef DEEPEP_PAIR8_URMA_STRIPE
+#include <ubx/kernels/combine_urma_payload.h>
+#endif
 #include <ubx/kernels/dispatch_server_dedup_magic.h>
 #include <c_api/reg_compute/compute/reg_arith.h>
 #include <c_api/reg_compute/compute/reg_mask.h>
@@ -17,7 +20,14 @@ using namespace AscendC;
 constexpr uint32_t rowHidden = DEEPEP_PAIR8_ROW_HIDDEN, hidden = PayloadProbe::tileWidth;
 constexpr uint32_t slots = Pair8Layout::slots, packetBytes = Pair8Layout::PacketBytes(hidden);
 static_assert(rowHidden > 0 && rowHidden <= 8192 && rowHidden % 32U == 0);
-constexpr uint32_t senders = 24, receivers = 32;
+#ifdef DEEPEP_PAIR8_RELAY_COUNT
+constexpr uint32_t senders = 24, relays = DEEPEP_PAIR8_RELAY_COUNT, finals = 32 - relays;
+static_assert(relays >= 8 && relays <= 24 && relays % 4U == 0);
+#else
+constexpr uint32_t senders = 24, relays = 16, finals = 16;
+#endif
+static_assert(senders + relays + finals == 56);
+
 constexpr uint32_t maxTokens = deep_ep::kEp16MaxTokens, fragments = PayloadProbe::blocksPerSlot, wire = PayloadProbe::stride;
 constexpr uint32_t relayRow = maxTokens * slots, partialRow = 2 * relayRow;
 // A fixed GM row pitch and recovery-word position survive successive shape changes.
@@ -100,20 +110,26 @@ class Kernel {
     static constexpr uint32_t zeros = compare + 256;
     static constexpr uint32_t bytes = Pair8Layout::ArenaBytes(hidden, kWaves);
     static_assert(zeros + fragments * 32 <= bytes);
-    static_assert(bytes <= 128 * 1024);
+#ifdef DEEPEP_PAIR8_URMA_STRIPE
+    static constexpr uint32_t arena = bytes + UrmaPayload::scratchBytes;
+#else
+    static constexpr uint32_t arena = bytes;
+#endif
+    static_assert(arena <= 128 * 1024);
     struct Context {
         uint32_t token, remaining;
         bool needPartial, done;
     };
 public:
     __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, GM_ADDR counts,
-                               GM_ADDR plan, GM_ADDR output, uint32_t experts, uint32_t bs, uint32_t rowLimit)
+                               GM_ADDR plan, GM_ADDR output, uint32_t experts, uint32_t bs, uint32_t rowLimit,
+                               uint32_t peerBs, uint32_t planPitch)
     {
         const auto* args = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
         rank_ = args->rank;
         util_set_ffts_config(args->fftsVal);
         const uint32_t core = GetBlockIdx();
-        ub_ = LocalTensor<uint8_t>(TPosition::VECCALC, 0U, bytes);
+        ub_ = LocalTensor<uint8_t>(TPosition::VECCALC, 0U, arena);
         // Retire the bank counter write before using the same UB for payloads.
         auto state = ub_.ReinterpretCast<uint32_t>();
         GlobalTensor<uint32_t> counter;
@@ -131,6 +147,15 @@ public:
         asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID7);
         base_ = Pair8Layout::BankOffset(bank);
         args_ = args;
+#ifdef DEEPEP_PAIR8_URMA_STRIPE
+        const uint32_t relayWorker = core - senders;
+        constexpr uint32_t qpStride = 4U;
+        static_assert(relays / qpStride <= 8U);
+        if (relayWorker < relays && relayWorker % qpStride == 0U) {
+            const uint64_t symmetric = reinterpret_cast<uint64_t>(args->peerMems[rank_]) - uint64_t(rank_) * 1024U;
+            writer_.Init(symmetric, core, rank_ ^ 8U, relayWorker / qpStride, ub_[bytes]);
+        }
+#endif
         if (core < senders) {
             GlobalTensor<int32_t> count;
             count.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(counts));
@@ -149,11 +174,14 @@ public:
             output_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(output));
             for (uint32_t i = 0; i < Pair8Layout::Tiles(rowHidden); ++i) {
                 column_ = i * hidden;
-                Receive(core - senders, bs);
+                Receive(core - senders, bs, peerBs, planPitch);
                 if (i + 1U < Pair8Layout::Tiles(rowHidden)) PipeBarrier<PIPE_ALL>();
                 base_ += deep_ep::kPair8ShapeStripe;
             }
         }
+#ifdef DEEPEP_PAIR8_URMA_STRIPE
+        writer_.Drain();
+#endif
         PipeBarrier<PIPE_ALL>();
     }
 private:
@@ -166,6 +194,24 @@ private:
     {
         return args_->peerMems[rank] + base_ + offset;
     }
+#ifdef DEEPEP_PAIR8_PREFETCH
+    struct PendingRow {
+        uint32_t peer, row, lane;
+    };
+    PendingRow pending_;
+    bool hasPending_ = false;
+    uint32_t nextLane_ = 0;
+
+    __aicore__ inline void PutPending()
+    {
+        const auto p = pending_;
+        WaitFlag<HardEvent::MTE2_V>(p.lane);
+        auto packet = ub_[p.lane * packetBytes];
+        PayloadProbe::PadTile(packet, ValidWidth());
+        PayloadProbe::Put(args_, p.peer, CompactOffset(p.row), packet);
+        SetFlag<HardEvent::MTE3_MTE2>(p.lane);
+    }
+#endif
     template <bool classKnown = false>
     __aicore__ inline void IssueExpertRow(LocalTensor<int32_t>& table, GlobalTensor<uint16_t>& expert,
                                           uint32_t index, uint32_t expertRow, uint32_t lane, bool classIsMember = false)
@@ -174,11 +220,25 @@ private:
         const bool relay = classKnown ? classIsMember : (owner / 8 != rank_ / 8);
         const uint32_t peer = relay ? owner ^ 8U : owner;
         const uint32_t row = (relay ? relayRow : 0) + t * slots + k;
+#ifdef DEEPEP_PAIR8_PREFETCH
+        // Issue the next GM read before encoding/storing the previous row. Keep emission
+        // order across class, route-tile and tail boundaries; drain also handles a single row.
+        lane = nextLane_;
+        nextLane_ ^= 1U;
+        WaitFlag<HardEvent::MTE3_MTE2>(lane);
+        DataCopy(ub_[lane * packetBytes].ReinterpretCast<uint16_t>(),
+                 expert[uint64_t(expertRow) * rowHidden + column_], ValidWidth());
+        SetFlag<HardEvent::MTE2_V>(lane);
+        if (hasPending_) PutPending();
+        pending_ = {peer, row, lane};
+        hasPending_ = true;
+#else
         auto packet = ub_[lane * packetBytes];
         WaitFlag<HardEvent::MTE3_MTE2>(lane);
         PayloadProbe::CopyAndPut(args_, peer, CompactOffset(row), packet,
                                  expert[uint64_t(expertRow) * rowHidden + column_], lane, ValidWidth());
         SetFlag<HardEvent::MTE3_MTE2>(lane);
+#endif
     }
     template <bool classKnown = false>
     __aicore__ inline void IssueBandPart(LocalTensor<uint32_t>& bandMasks, LocalTensor<int32_t>& table,
@@ -236,6 +296,10 @@ private:
                 IssueExpertRow(table, expert, i, tile + i, (tile + i - begin) & 1U);
             }
         }
+#ifdef DEEPEP_PAIR8_PREFETCH
+        if (hasPending_) PutPending();
+        hasPending_ = false;
+#endif
         for (uint32_t lane = 0; lane < 2; ++lane) WaitFlag<HardEvent::MTE3_MTE2>(lane);
     }
 
@@ -244,27 +308,32 @@ private:
         return base_ + uint64_t(row) * wire;
     }
 
-    __aicore__ inline void Receive(uint32_t worker, uint32_t bs)
+    __aicore__ inline void Receive(uint32_t worker, uint32_t ownBs, uint32_t peerBs, uint32_t planPitch)
     {
-        constexpr uint32_t perRole = receivers / 2;
-        const bool relayOnly = worker < perRole;
-        worker %= perRole;
+        const bool relayOnly = worker < relays;
+        const uint32_t bs = relayOnly ? peerBs : ownBs;
+        if (!relayOnly) worker -= relays;
         if (worker >= bs) return;
         Duplicate(ub_[zeros].ReinterpretCast<float>(), 0.0f, fragments * 8);
         UbxTransport::Sync<HardEvent::V_MTE3>(7);
         UbxTransport::Sync<HardEvent::V_MTE2>(7);
-        if (relayOnly) ReceiveIndependent<true>(worker, bs);
-        else ReceiveIndependent<false>(worker, bs);
+#ifdef DEEPEP_PAIR8_URMA_STRIPE
+        if (relayOnly && worker % 4U == 0U) ReceiveIndependent<true, true>(worker, bs, planPitch);
+        else
+#endif
+        if (relayOnly) ReceiveIndependent<true>(worker, bs, planPitch);
+        else ReceiveIndependent<false>(worker, bs, planPitch);
         queue_.Drain();
     }
 
     // Four resident contexts share one worker; each token keeps its own accumulator for its lifetime.
-    template <bool relayOnly>
-    __aicore__ inline void ReceiveIndependent(uint32_t worker, uint32_t bs)
+    template <bool relayOnly, bool stripeWriter = false>
+    __aicore__ inline void ReceiveIndependent(uint32_t worker, uint32_t bs, uint32_t planPitch)
     {
+        constexpr uint32_t workers = relayOnly ? relays : finals;
         Context ctx[4];
         for (uint32_t c = 0; c < 4; ++c)
-            ctx[c] = {worker + c * (receivers / 2), 0U, false, true};
+            ctx[c] = {worker + c * workers, 0U, false, true};
         bool pending;
         do {
             pending = false;
@@ -275,7 +344,7 @@ private:
                 if (x.done) {
                     auto record = ub_[meta + c*512].ReinterpretCast<int32_t>();
                     UbxTransport::Sync<HardEvent::S_MTE2>(7);
-                    DataCopy(record, plans_[(x.token + (relay ? bs : 0U)) * 16U], 16);
+                    DataCopy(record, plans_[(x.token + (relay ? planPitch : 0U)) * 16U], 16);
                     Duplicate(ub_[c*hidden*4].ReinterpretCast<float>(), 0.0f, hidden);
                     PipeBarrier<PIPE_V>();
                     UbxTransport::Sync<HardEvent::MTE2_S>(7);
@@ -284,9 +353,9 @@ private:
                     x.needPartial = !relay && (masks >> 8U) != 0;
                     x.done = relay && !x.remaining;
                 }
-                if (!x.done) Advance(x, c, relay);
+                if (!x.done) Advance<stripeWriter>(x, c, relay);
                 if (x.done) {
-                    x.token += 2 * receivers;
+                    x.token += 4U * workers;
                 }
                 pending |= x.token < bs;
             }
@@ -327,6 +396,7 @@ private:
         queue_.Release(lane);
     }
 
+    template <bool stripeWriter>
     __aicore__ inline void Advance(Context& x, uint32_t c, bool relay)
     {
         auto info = ub_[meta + c * 512U];
@@ -380,6 +450,10 @@ private:
         if (relay) {
             Cast(out, sum, RoundMode::CAST_RINT, hidden);
             PipeBarrier<PIPE_V>();
+#ifdef DEEPEP_PAIR8_URMA_STRIPE
+            if constexpr (stripeWriter) writer_.Put(CompactOffset(partialRow + x.token), ub_[frame]);
+            else
+#endif
             PayloadProbe::Put(args_, rank_^8U, CompactOffset(partialRow+x.token), ub_[frame]);
         } else {
             out = ub_[outputScratch].ReinterpretCast<Pair8Reduce::Element>();
@@ -389,6 +463,9 @@ private:
         }
         x.done = true;
     }
+#ifdef DEEPEP_PAIR8_URMA_STRIPE
+    UrmaPayload::Writer writer_;
+#endif
     const __gm__ UbxDispatch::CommArgs* args_;
     Pair8Reduce::RowQueue queue_;
     LocalTensor<uint8_t> ub_;

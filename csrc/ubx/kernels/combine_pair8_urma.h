@@ -15,8 +15,8 @@
 namespace UbxCombine::Pair8Urma {
 using namespace AscendC;
 
-constexpr uint32_t kHidden = DEEPEP_PAIR8_ROW_HIDDEN;
-static_assert(kHidden == PayloadProbe::tileWidth && kHidden <= 4096U && kHidden % 256U == 0U);
+constexpr uint32_t kRowHidden = DEEPEP_PAIR8_ROW_HIDDEN;
+constexpr uint32_t kHidden = PayloadProbe::tileWidth;
 constexpr uint32_t kRowBytes = kHidden * 2U;
 constexpr uint32_t kMaxTokens = deep_ep::kEp16MaxTokens;
 constexpr uint32_t kSlots = 8U;
@@ -37,11 +37,13 @@ constexpr uint32_t kScanChunkRows = 256U;
 // Complete URMA arena follows both MEM banks, before the single 4 MiB flag tail.
 // Its internal ping-pong banks and control offsets are independent of MEM.
 constexpr uint64_t kUrmaBase = deep_ep::kEp16CombineUrmaBase;
-constexpr uint64_t kDirectBankBytes = uint64_t(kMaxTokens) * kSlots * kRowBytes;
-constexpr uint64_t kRelayBankBytes = uint64_t(kMaxTokens) * kSlots * kRowBytes;
-constexpr uint64_t kStageBankBytes = uint64_t(kMaxTokens) * kRowBytes;
-constexpr uint64_t kRetBankBytes = uint64_t(kMaxTokens) * kRowBytes;
-constexpr uint64_t kExpertStageBankBytes = 7ULL * kStageRingRows * kRowBytes;
+// Keep adjacent epochs disjoint even when successive calls change hidden size.
+constexpr uint32_t kMaxRowBytes = Pair8Layout::maxTile * 2U;
+constexpr uint64_t kDirectBankBytes = uint64_t(kMaxTokens) * kSlots * kMaxRowBytes;
+constexpr uint64_t kRelayBankBytes = uint64_t(kMaxTokens) * kSlots * kMaxRowBytes;
+constexpr uint64_t kStageBankBytes = uint64_t(kMaxTokens) * kMaxRowBytes;
+constexpr uint64_t kRetBankBytes = uint64_t(kMaxTokens) * kMaxRowBytes;
+constexpr uint64_t kExpertStageBankBytes = 7ULL * kStageRingRows * kMaxRowBytes;
 
 constexpr uint64_t kDirectOffset = 0ULL;
 constexpr uint64_t kRelayOffset = kDirectOffset + 2ULL * kDirectBankBytes;
@@ -57,7 +59,7 @@ constexpr uint64_t kScanCompactOffset = 492ULL << 20U;
 constexpr uint64_t kScanCompactBankBytes = uint64_t(kRanks) * kReducers * kScanCompactStride * sizeof(uint32_t);
 static_assert(kExpertStageOffset + 2ULL * kExpertStageBankBytes <= kControlOffset);
 static_assert(kScanDataOffset + 2ULL * kScanDataBankBytes <= kScanCompactOffset);
-static_assert(kScanCompactOffset + 2ULL * kScanCompactBankBytes <= deep_ep::kEp16CombineUrmaBytes);
+static_assert(kScanCompactOffset + 2ULL * kScanCompactBankBytes <= Pair8Layout::dafStageOffset);
 
 constexpr uint64_t kEpochCtrl = 0ULL;
 constexpr uint64_t kEpochSrcCtrl = 4096ULL;
@@ -239,9 +241,11 @@ class Kernel {
     static constexpr uint32_t kRedScanCntUb = kRedScanOutUb + kRanks * kScanCompactStride * 4U; // 64 B
     static_assert(kRedScanCntUb + 64U <= kUbBytes);
 
+
 public:
     __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, GM_ADDR counts,
-                               GM_ADDR plan, GM_ADDR output, uint32_t experts, uint32_t bs, uint32_t rowLimit)
+                               GM_ADDR plan, GM_ADDR output, uint32_t experts, uint32_t bs, uint32_t rowLimit,
+                               uint32_t planPitch)
     {
         args_ = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
         rank_ = args_->rank;
@@ -252,11 +256,40 @@ public:
             return;
         }
         // Undo peer_buffer_base()'s per-rank 1024B bias to recover the exact symmetric SHMEM heap base.
-        base_ = reinterpret_cast<uint64_t>(args_->peerMems[rank_]) - uint64_t(rank_) * 1024ULL + kUrmaBase;
+        base_ = PeerUrmaBase(rank_);
         bs_ = bs;
+        planPitch_ = planPitch;
         waves_ = (bs + kWaveTokens - 1U) / kWaveTokens;
         ub_ = LocalTensor<uint8_t>(TPosition::VECCALC, 0U, kUbBytes);
 
+        for (uint32_t tile = 0; tile < Pair8Layout::Tiles(kRowHidden); ++tile) {
+            column_ = tile * kHidden;
+            RunTile(expert, destinations, counts, plan, output, experts, rowLimit);
+        }
+    }
+
+private:
+    __aicore__ inline uint32_t ValidWidth() const
+    {
+        if constexpr (kRowHidden % kHidden == 0U) return kHidden;
+        return kRowHidden - column_ < kHidden ? kRowHidden - column_ : kHidden;
+    }
+
+    __aicore__ inline void ReadExpert(LocalTensor<uint16_t> dst, GlobalTensor<uint16_t>& src, uint32_t row)
+    {
+        DataCopy(dst, src[uint64_t(row) * kRowHidden + column_], ValidWidth());
+        if constexpr (kRowHidden % kHidden != 0) {
+            if (ValidWidth() < kHidden) {
+                Fence<HardEvent::MTE2_V>(EVENT_ID6);
+                Duplicate(dst[ValidWidth()].ReinterpretCast<float>(), 0.0f, (kHidden - ValidWidth()) / 2U);
+                Fence<HardEvent::V_MTE3>(EVENT_ID6);
+            }
+        }
+    }
+
+    __aicore__ inline void RunTile(GM_ADDR expert, GM_ADDR destinations, GM_ADDR counts, GM_ADDR plan,
+                                   GM_ADDR output, uint32_t experts, uint32_t rowLimit)
+    {
         const bool isReducer = (core_ >= 10U && core_ < 42U);
         auto m = ub_[isReducer ? kRedMarkerUb : kMarkerUb].ReinterpretCast<uint64_t>();
         ReadGm(m, base_ + EpochOff(core_), kLine, true);
@@ -285,7 +318,7 @@ public:
             Fence<HardEvent::S_MTE3>(EVENT_ID6);
             for (uint32_t p = 0; p < kRanks; ++p) {
                 if (p != rank_) {
-                    const uint64_t dst = reinterpret_cast<uint64_t>(args_->peerMems[p]) - uint64_t(p) * 1024ULL + kUrmaBase + CreditOff(rank_, bank_);
+                    const uint64_t dst = PeerUrmaBase(p) + CreditOff(rank_, bank_);
                     DataCopy(Gm<uint64_t>(dst, true), cm, 4U);
                 }
             }
@@ -294,7 +327,6 @@ public:
         PipeBarrier<PIPE_ALL>();
     }
 
-private:
     __aicore__ static constexpr uint64_t DirectOff(uint32_t bank, uint32_t t, uint32_t k)
     {
         return kDirectOffset + uint64_t(bank) * kDirectBankBytes + (uint64_t(t) * kSlots + k) * kRowBytes;
@@ -408,6 +440,14 @@ private:
             if (ok) return;
         }
     }
+
+    __aicore__ inline uint64_t PeerUrmaBase(uint32_t peer) const
+    {
+        return reinterpret_cast<uint64_t>(args_->peerMems[peer]) - uint64_t(peer) * 1024ULL + kUrmaBase;
+    }
+
+    // Sender IDs 0..2 address the three other ranks in the local four-card group.
+    __aicore__ static constexpr bool FmDirectOnly(uint32_t senderCore) { return senderCore < 3U; }
 
     __aicore__ inline uint32_t PeerForSender(uint32_t senderCore) const
     {
@@ -541,7 +581,7 @@ private:
             const uint32_t ubBase = kPayloadUb + ping * 4U * kRowBytes;
             for (uint32_t c = 0; c < chunk; ++c) {
                 auto buf = ub_[ubBase + c * kRowBytes].ReinterpretCast<uint16_t>();
-                DataCopy(buf, expertGm[uint64_t(expRows[c]) * kHidden], kHidden);
+                ReadExpert(buf, expertGm, expRows[c]);
             }
             SetFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
             WaitFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
@@ -577,7 +617,7 @@ private:
         }
         for (uint32_t c = 0; c < chunk; ++c) {
             auto buf = ub_[kPayloadUb + c * kRowBytes].ReinterpretCast<uint16_t>();
-            DataCopy(buf, expertGm[uint64_t(expRows[c]) * kHidden], kHidden);
+            ReadExpert(buf, expertGm, expRows[c]);
         }
         Fence<HardEvent::MTE2_MTE3>(EVENT_ID0);
         for (uint32_t c = 0; c < chunk; ++c) {
@@ -592,11 +632,75 @@ private:
         }
     }
 
+    __aicore__ inline void CopyDirectWaves(GM_ADDR expertAddr, uint32_t peer, uint64_t inbox, uint32_t first, uint32_t step)
+    {
+        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
+        uint16_t lhead[2U * kMaxWaves];
+        uint16_t lcount[2U * kMaxWaves];
+        CollectOwnerBuckets(peer, 1U, lhead, lcount, 0U);
+        auto* mp = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
+        auto* np = reinterpret_cast<__ubuf__ const uint16_t*>(ub_[kNextUb].GetPhyAddr());
+        GlobalTensor<uint16_t> expertGm;
+        expertGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
+        for (uint32_t w = first; w < waves_; w += step) {
+            uint16_t cur = lhead[2U * w + 1U];
+            uint32_t ping = 0U;
+            bool inFlight[2]{false, false};
+            while (cur != 0xFFFFU) {
+                if (inFlight[ping]) {
+                    WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(ping));
+                    inFlight[ping] = false;
+                }
+                uint32_t expRows[4];
+                uint64_t dsts[4];
+                uint32_t chunk = 0U;
+                while (cur != 0xFFFFU && chunk < 4U) {
+                    const uint32_t packed = mp[cur];
+                    expRows[chunk] = packed >> 12U;
+                    const uint32_t tok = (packed >> 3U) & 511U;
+                    const uint32_t k = packed & 7U;
+                    dsts[chunk] = inbox + DirectOff(bank_, tok, k);
+                    ++chunk;
+                    cur = np[cur];
+                }
+                const uint32_t ubBase = kPayloadUb + ping * 4U * kRowBytes;
+                for (uint32_t c = 0; c < chunk; ++c) {
+                    auto buf = ub_[ubBase + c * kRowBytes].ReinterpretCast<uint16_t>();
+                    ReadExpert(buf, expertGm, expRows[c]);
+                }
+                SetFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
+                WaitFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
+                for (uint32_t c = 0; c < chunk; ++c) {
+                    auto buf = ub_[ubBase + c * kRowBytes].ReinterpretCast<uint16_t>();
+                    DataCopy(Gm<uint16_t>(dsts[c], true), buf, kHidden);
+                }
+                SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(ping));
+                inFlight[ping] = true;
+                ping ^= 1U;
+            }
+            for (uint32_t p = 0; p < 2U; ++p) {
+                if (inFlight[p]) WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(p));
+            }
+            Fence<HardEvent::MTE3_S>(EVENT_ID6);
+            WriteMarker(m, inbox + WaveDirectOff(bank_, rank_, w), epoch_);
+        }
+    }
+
     __aicore__ inline void RunStage0Stager(GM_ADDR expertAddr)
     {
         const uint32_t idx = core_ - 42U;
         const uint32_t senderCore = idx >> 1U;
         const uint32_t myPhase = idx & 1U;  // 0 = Relay buckets, 1 = Direct buckets
+        const bool directOnly = FmDirectOnly(senderCore);
+        if (directOnly && myPhase == 1U) {
+            WaitScanDoneAndReadCounts();
+            const uint32_t peer = PeerForSender(senderCore);
+            WaitCredit(peer);
+            CopyDirectWaves(expertAddr, peer, PeerUrmaBase(peer), 0U, 1U);
+            auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
+            WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+            return;
+        }
         const uint32_t myPeer = PeerForSender(senderCore);
         const uint32_t relayOwner = myPeer ^ 8U;
         const uint32_t directOwner = myPeer;
@@ -604,7 +708,7 @@ private:
 
         WaitScanDoneAndReadCounts();
         const uint32_t relayTotal = SumOwnerCount(relayOwner);
-        const uint32_t directTotal = SumOwnerCount(directOwner);
+        const uint32_t directTotal = directOnly ? 0U : SumOwnerCount(directOwner);
         auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
         if (relayTotal + directTotal <= kStageRingRows) {
             uint16_t head[2U * kMaxWaves];
@@ -632,55 +736,7 @@ private:
         }
         // Core 42 (FM peer 0 Relay stager) finishes early and helps core 9 copy odd Local Direct waves.
         if (core_ == 42U) {
-            uint16_t lhead[2U * kMaxWaves];
-            uint16_t lcount[2U * kMaxWaves];
-            CollectOwnerBuckets(rank_, 1U, lhead, lcount, 0U);
-            auto* mp = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
-            auto* np = reinterpret_cast<__ubuf__ const uint16_t*>(ub_[kNextUb].GetPhyAddr());
-            GlobalTensor<uint16_t> expertGm;
-            expertGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
-            for (uint32_t w = 1U; w < waves_; w += 2U) {
-                uint16_t cur = lhead[2U * w + 1U];
-                uint32_t ping = 0U;
-                bool inFlight[2]{false, false};
-                while (cur != 0xFFFFU) {
-                    if (inFlight[ping]) {
-                        WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(ping));
-                        inFlight[ping] = false;
-                    }
-                    uint32_t expRows[4];
-                    uint64_t dsts[4];
-                    uint32_t chunk = 0U;
-                    while (cur != 0xFFFFU && chunk < 4U) {
-                        const uint32_t packed = mp[cur];
-                        expRows[chunk] = packed >> 12U;
-                        const uint32_t tok = (packed >> 3U) & 511U;
-                        const uint32_t k = packed & 7U;
-                        dsts[chunk] = base_ + DirectOff(bank_, tok, k);
-                        ++chunk;
-                        cur = np[cur];
-                    }
-                    const uint32_t ubBase = kPayloadUb + ping * 4U * kRowBytes;
-                    for (uint32_t c = 0; c < chunk; ++c) {
-                        auto buf = ub_[ubBase + c * kRowBytes].ReinterpretCast<uint16_t>();
-                        DataCopy(buf, expertGm[uint64_t(expRows[c]) * kHidden], kHidden);
-                    }
-                    SetFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
-                    WaitFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
-                    for (uint32_t c = 0; c < chunk; ++c) {
-                        auto buf = ub_[ubBase + c * kRowBytes].ReinterpretCast<uint16_t>();
-                        DataCopy(Gm<uint16_t>(dsts[c], true), buf, kHidden);
-                    }
-                    SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(ping));
-                    inFlight[ping] = true;
-                    ping ^= 1U;
-                }
-                for (uint32_t p = 0; p < 2U; ++p) {
-                    if (inFlight[p]) WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(p));
-                }
-                Fence<HardEvent::MTE3_S>(EVENT_ID6);
-                WriteMarker(m, base_ + WaveDirectOff(bank_, rank_, w), epoch_);
-            }
+            CopyDirectWaves(expertAddr, rank_, base_, 1U, 2U);
         }
         WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
     }
@@ -694,7 +750,8 @@ private:
         const uint32_t directOwner = myPeer;
 
         WaitScanDoneAndReadCounts();
-        const uint32_t directTotal = SumOwnerCount(directOwner);
+        const bool directOnly = FmDirectOnly(core_);
+        const uint32_t directTotal = directOnly ? 0U : SumOwnerCount(directOwner);
         uint16_t head[2U * kMaxWaves];
         uint16_t count[2U * kMaxWaves];
         // Collect Relay routes immediately; defer Direct route read until after Relay phase.
@@ -708,8 +765,9 @@ private:
 
         if (isLocal) {
             auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
-            // True Relay-First: all Relay waves first, then even Direct waves (core 42 handles odd Direct waves).
-            for (uint32_t phase = 0; phase < 2U; ++phase) {
+            // Core 42 handles odd self DIRECT waves. Each remote peer has exactly one payload/marker writer.
+            constexpr uint32_t phases = 2U;
+            for (uint32_t phase = 0; phase < phases; ++phase) {
                 if (phase == 1U) {
                     CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
                 }
@@ -738,7 +796,7 @@ private:
                         const uint32_t ubBase = kPayloadUb + ping * 4U * kRowBytes;
                         for (uint32_t c = 0; c < chunk; ++c) {
                             auto buf = ub_[ubBase + c * kRowBytes].ReinterpretCast<uint16_t>();
-                            DataCopy(buf, expertGm[uint64_t(expRows[c]) * kHidden], kHidden);
+                            ReadExpert(buf, expertGm, expRows[c]);
                         }
                         SetFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
                         WaitFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
@@ -812,28 +870,31 @@ private:
                 }
                 batch.PublishWave(myPeer, WaveRelayOff(bank_, rank_, w));
             }
-            // Now collect Direct routes (overlaps with Relay waves in flight on the wire).
-            CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
-            slot = relayTotal;
-            for (uint32_t w = 0; w < waves_; ++w) {
-                const uint32_t b = 2U * w + 1U;
-                const uint64_t rAddr = base_ + StageReadyOff(bank_, core_, b);
-                do {
-                    ReadGm(m, rAddr, kLine, true);
-                } while (m.GetValue(0U) < epoch_);
-                for (uint16_t cur = head[b]; cur != 0xFFFFU; cur = np[cur], ++slot) {
-                    const uint32_t packed = mp[cur];
-                    const uint32_t tok = (packed >> 3U) & 511U;
-                    const uint32_t k = packed & 7U;
-                    batch.EnqueuePut(myPeer, DirectOff(bank_, tok, k), base_ + ExpertStageOff(bank_, core_, slot), kRowBytes);
+            if (!directOnly) {
+                // Now collect Direct routes (overlaps with Relay waves in flight on the wire).
+                CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
+                slot = relayTotal;
+                for (uint32_t w = 0; w < waves_; ++w) {
+                    const uint32_t b = 2U * w + 1U;
+                    const uint64_t rAddr = base_ + StageReadyOff(bank_, core_, b);
+                    do {
+                        ReadGm(m, rAddr, kLine, true);
+                    } while (m.GetValue(0U) < epoch_);
+                    for (uint16_t cur = head[b]; cur != 0xFFFFU; cur = np[cur], ++slot) {
+                        const uint32_t packed = mp[cur];
+                        const uint32_t tok = (packed >> 3U) & 511U;
+                        const uint32_t k = packed & 7U;
+                        batch.EnqueuePut(myPeer, DirectOff(bank_, tok, k), base_ + ExpertStageOff(bank_, core_, slot), kRowBytes);
+                    }
+                    batch.PublishWave(myPeer, WaveDirectOff(bank_, rank_, w));
                 }
-                batch.PublishWave(myPeer, WaveDirectOff(bank_, rank_, w));
             }
         } else {
             // Skew fallback (>2048 rows to one peer): inline pipelined staging with ring wrap.
-            CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
+            if (!directOnly) CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
             uint32_t ringSlot = 0U;
-            for (uint32_t phase = 0; phase < 2U; ++phase) {
+            const uint32_t phases = directOnly ? 1U : 2U;
+            for (uint32_t phase = 0; phase < phases; ++phase) {
                 for (uint32_t w = 0; w < waves_; ++w) {
                     uint16_t cur = head[2U * w + phase];
                     while (cur != 0xFFFFU) {
@@ -857,7 +918,7 @@ private:
                         }
                         for (uint32_t c = 0; c < chunk; ++c) {
                             auto buf = ub_[kPayloadUb + c * kRowBytes].ReinterpretCast<uint16_t>();
-                            DataCopy(buf, expertGm[uint64_t(expRows[c]) * kHidden], kHidden);
+                            ReadExpert(buf, expertGm, expRows[c]);
                         }
                         Fence<HardEvent::MTE2_MTE3>(EVENT_ID0);
                         for (uint32_t c = 0; c < chunk; ++c) {
@@ -895,9 +956,10 @@ private:
 
         for (uint32_t w = 0; w < waves_; ++w) {
             const uint32_t t0 = w * kWaveTokens;
-            const uint32_t n = (bs_ - t0 < kWaveTokens) ? (bs_ - t0) : kWaveTokens;
+            const uint32_t left = bs_ - t0;
+            const uint32_t n = left < kWaveTokens ? left : kWaveTokens;
             Fence<HardEvent::S_MTE2>(EVENT_ID6);
-            DataCopy(planBuf.ReinterpretCast<int32_t>(), plansGm[(bs_ + t0) * 16U], n * 16U);
+            DataCopy(planBuf.ReinterpretCast<int32_t>(), plansGm[(planPitch_ + t0) * 16U], n * 16U);
             Fence<HardEvent::MTE2_S>(EVENT_ID6);
 
             const uint64_t readyAddr = base_ + PartialWaveReadyOff(bank_, w);
@@ -1121,7 +1183,7 @@ private:
                         const uint32_t tok = partialW * kWaveTokens + sub * kReducers + r;
                         if (tok < bs_) {
                             Fence<HardEvent::S_MTE2>(EVENT_ID6);
-                            DataCopy(planBuf, plansGm[(bs_ + tok) * 16U], 16U);
+                            DataCopy(planBuf, plansGm[(planPitch_ + tok) * 16U], 16U);
                             Duplicate(accum, 0.0f, kHidden);
                             PipeBarrier<PIPE_V>();
                             Fence<HardEvent::MTE2_S>(EVENT_ID6);
@@ -1176,7 +1238,7 @@ private:
                             }
                             Cast(outEl, accum, RoundMode::CAST_RINT, kHidden);
                             Fence<HardEvent::V_MTE3>(EVENT_ID6);
-                            DataCopy(outputGm[uint64_t(tok) * kHidden], outEl.ReinterpretCast<uint16_t>(), kHidden);
+                            DataCopy(outputGm[uint64_t(tok) * kRowHidden + column_], outEl.ReinterpretCast<uint16_t>(), ValidWidth());
                             Fence<HardEvent::MTE3_S>(EVENT_ID6);
                         }
                     }
@@ -1191,9 +1253,11 @@ private:
     }
 
     const __gm__ UbxDispatch::CommArgs* args_ = nullptr;
+    uint32_t column_ = 0;
     Pair8Reduce::RowQueue queue_;
     LocalTensor<uint8_t> ub_;
     uint64_t base_ = 0ULL;
+    uint32_t planPitch_ = 0;
     uint64_t epoch_ = 0ULL;
     uint32_t rank_ = 0U, core_ = 0U, bank_ = 0U, bs_ = 0U, waves_ = 0U;
 };

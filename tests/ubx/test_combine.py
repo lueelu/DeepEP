@@ -20,6 +20,8 @@ __test__ = False
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
+    result.add_argument("--rank-lengths", type=int, nargs=16, metavar="N", action="append",
+                        help="EP16 logical token count per rank. Repeat for multiple distributions in one session.")
     result.add_argument("--tokens", type=int, nargs="+", help="EP16 defaults to powers of two through BS512")
     result.add_argument("--hidden", type=int)
     result.add_argument("--topk", type=int, default=8)
@@ -287,7 +289,7 @@ def reference_output(torch, reference, tokens, rank, hidden, experts, w):
     return out.bfloat16()
 
 
-def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash, samples):
+def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash, samples, sizes=None):
     rank_dir = args.output / f"rank-{rank}"
     capacity = args.capacity if args.capacity is not None else max(256, bs)
     correctness = dict(
@@ -295,6 +297,8 @@ def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash,
         handle_format=args.handle_format, capacity=capacity,
         received_rows=rows, expert_storage_rows=storage_rows, dtype=args.dtype, exact_rows=args.exact_rows,
     )
+    if sizes is not None:
+        correctness.update(rank_lengths=sizes, local_output_rows=sizes[rank])
     (rank_dir / f"bs-{bs}-correctness.json").write_text(json.dumps(correctness) + "\n")
     if args.check_only:
         return
@@ -303,6 +307,8 @@ def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash,
         report = rank_mean_report(gathered, args.perf_tail)
         row = dict(bs=bs, capacity=capacity, timer=args.timer, route=args.route, handle_format=args.handle_format, world=world, route_sha256=route_hash, clock_quality=args.clock_quality,
                    **{key: value for key, value in report.items() if key != "iterations_us"})
+        if sizes is not None:
+            row["rank_lengths"] = sizes
         (args.output / f"bs-{bs}-rank-mean.json").write_text(
             json.dumps(dict(row, iterations_us=report["iterations_us"], samples_by_rank=gathered), indent=2))
         summary = args.output / "summary.csv"
@@ -326,14 +332,29 @@ def main(argv=None):
     world, rank, local = (int(os.environ[key]) for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"))
     if int(os.environ["LOCAL_WORLD_SIZE"]) != 16 or world not in (16, 32, 64, 128, 256):
         raise ValueError("Use the Dispatch topology: 16 participating ranks per host")
+    lengths = args.rank_lengths or []
+    equal_tokens = args.tokens
+    if lengths:
+        if world != 16 or any(n < 0 or n > 512 for sizes in lengths for n in sizes):
+            raise ValueError("--rank-lengths requires EP16 and lengths in [0,512]")
+        if len({tuple(sizes) for sizes in lengths}) != len(lengths):
+            raise ValueError("Duplicate rank-length distribution")
+        args.tokens = sorted(set(equal_tokens or []) | {max(1, max(sizes)) for sizes in lengths})
     set_workload_defaults(args, world)
-    limit = 512 if world == 16 and args.topk == 8 else 256
+    limit = 512 if world == 16 else 256
     session_capacity = args.capacity if args.capacity is not None else max(256, max(args.tokens))
     if min(args.tokens) < 1 or not max(args.tokens) <= session_capacity <= limit:
         raise ValueError(f"Require 1 <= tokens <= capacity <= {limit}")
-    if world == 16 and (args.dtype != "bf16" or args.topk != 8):
-        raise ValueError("EP16 uses FP8 Dispatch and BF16 Combine with K8")
-    cases = [(*case, args.route) for case in benchmark_cases(args, world)]
+    if world == 16 and (args.dtype != "bf16" or not 1 <= args.topk <= 8):
+        raise ValueError("EP16 uses FP8 Dispatch and BF16 Combine with K in [1,8]")
+    cases = []
+    for h, e, out, bs in benchmark_cases(args, world):
+        if not lengths or bs in (equal_tokens or []):
+            cases.append((h, e, out, bs, None))
+        for sizes in lengths:
+            if bs == max(1, max(sizes)):
+                label = "lengths-" + "-".join(map(str, sizes))
+                cases.append((h, e, out / label, bs, sizes))
     if not os.environ.get("DEEPEP_SHMEM_ENDPOINT"):
         raise ValueError("Set DEEPEP_SHMEM_ENDPOINT to this job's bootstrap endpoint")
 
@@ -355,7 +376,7 @@ def main(argv=None):
     from deep_ep._native import require_native
     native = require_native("Combine benchmark")
     args.handle_format = "put1-dispatch"
-    options = dict(vars(args), output=str(args.output), cases=[(h, e, bs, name) for h, e, _, bs, name in cases])
+    options = dict(vars(args), output=str(args.output), cases=[(h, e, bs, sizes) for h, e, _, bs, sizes in cases])
     peer_options = [None] * world
     dist.all_gather_object(peer_options, options)
     if any(value != options for value in peer_options):
@@ -385,7 +406,7 @@ def main(argv=None):
         )
     dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16
     with torch.no_grad():
-        for args.case_id, (args.hidden, args.experts, args.output, bs, args.route) in enumerate(cases):
+        for args.case_id, (args.hidden, args.experts, args.output, bs, sizes) in enumerate(cases):
             rank_dir = args.output / f"rank-{rank}"
             if args.shape and rank == 0 and bs == args.tokens[0]:
                 print(f"H={args.hidden} E={args.experts}", flush=True)
@@ -395,6 +416,10 @@ def main(argv=None):
                 routes = [[list(range(args.topk)) for _ in range(bs)] for _ in range(world)]
             else:
                 routes = reference.make_routes(world, bs, args.topk, args.experts, args.seed)
+            if sizes is not None:
+                for owner_rows, length in zip(routes, sizes):
+                    for token in range(length, bs):
+                        owner_rows[token] = [-1] * args.topk
             route_hash = route_digest(routes)
             entries = reference.expert_entries(routes, args.experts, world, rank)
             x = reference.payload([rank] * bs, range(bs), args.hidden, torch.bfloat16).npu()
@@ -441,9 +466,12 @@ def main(argv=None):
                 expected = reference.expected_combine(routes, rank, args.hidden, dtype)
             torch.npu.synchronize()
 
+            if sizes is not None:
+                handle = handle.with_token_lengths(sizes)
+                expected = expected[:handle.num_tokens]
             samples = benchmark_graph(buffer, expert, handle, expected, args, reference, rank,
                                       rank_dir / f"bs-{bs}-profile")
-            write_case(args, reference, rank, world, bs, rows, expert.shape[0], route_hash, samples)
+            write_case(args, reference, rank, world, bs, rows, expert.shape[0], route_hash, samples, sizes)
     buffer.destroy()
     # Release the benchmark's closure cell and cyclic references while the
     # backend modules and process group are still alive.

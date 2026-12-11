@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 import os
+from copy import copy
 
 from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 from ..._native import _unavailable, npu_api, require_native
-from ..._runtime import Runtime, rank_and_world, runtime_of, warn_unclosed
+from ..._runtime import _PAIR8_ROUTE_TAG, Runtime, rank_and_world, runtime_of, warn_unclosed
 from ..._machine import HandleSelector
 from ..._compat import public_keywords
 from ._elastic_layout import (
@@ -163,6 +164,25 @@ class EPHandle(metaclass=HandleSelector):
         self._gather_stride = None
         self._combine_layout_cache = None
         self._dispatch_layout_cache = {}
+
+    def with_token_lengths(self, lengths):
+        """Return a Combine view of a padded EP16 Pair8 Dispatch handle.
+
+        Pass the same 16 logical lengths, in rank order, on every rank before
+        graph capture. All routes past each logical length must have been masked
+        in Dispatch. The plan and expert rows remain shared with the original handle.
+        """
+        if self.world_size != 16 or getattr(self, "_put_route_tag", None) != _PAIR8_ROUTE_TAG:
+            raise ValueError("Token lengths require an EP16 Pair8 Dispatch handle")
+        sizes = tuple(lengths)
+        pitch = self.pair8_plan.shape[1]
+        if (len(sizes) != 16 or not 1 <= pitch <= self.num_max_tokens_per_rank or
+                any(type(n) is not int or not 0 <= n <= pitch for n in sizes)):
+            raise ValueError("Expected 16 integer token lengths within the Pair8 plan pitch")
+        view = copy(self)
+        view.num_tokens = sizes[self.rank]
+        view._pair8_lengths = (sizes[self.rank ^ 8], pitch, min(sizes), max(sizes))
+        return view
 
     @property
     def num_sms(self):
