@@ -10,39 +10,56 @@ namespace deep_ep {
 inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uint32_t bs, uint32_t ub_bytes,
                                int h, int k, int e, bool bf16, const deepep::ubx::PutLaunchPlan& plan, void* comm, void* expert,
                                void* destination, void* counts, void* weights, void* types, void* relay, void* mask,
-                               void* output, void* tiling)
+                               void* output, void* tiling, uint32_t peerBs, uint32_t pitch, uint32_t minBs, uint32_t maxBs)
 {
     const auto group = LlGroupForWorld(world);
     std::string source;
     const bool pair8 = world == 16U;
-    const bool pair8Urma = pair8 && bs > 256U && k == 8 && h <= 4096 && (h % 256 == 0);
+    // The wave kernel has a 128 KiB per-AIV arena. The compact protocol also
+    // works on a smaller uniform device UB budget with its ordinary MTE writers.
+    const bool fullArena = ub_bytes >= 128U * 1024U;
+    const bool pair8Urma = pair8 && minBs == maxBs && maxBs > 256U && fullArena;
     if (pair8Urma) {
         source = std::format(R"(
 #define DEEPEP_PAIR8_ROW_HIDDEN {}
 #define DEEPEP_PAIR8_FP16 {}
 #include <ubx/kernels/combine_pair8_urma.h>
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_put_jit(
-    GM_ADDR comm, GM_ADDR expert, GM_ADDR destination, GM_ADDR counts, GM_ADDR plan, GM_ADDR output, uint32_t bs, uint32_t rowLimit)
+    GM_ADDR comm, GM_ADDR expert, GM_ADDR destination, GM_ADDR counts, GM_ADDR plan, GM_ADDR output, uint32_t bs, uint32_t rowLimit, uint32_t pitch)
 {{
     UbxCombine::Pair8Urma::Kernel kernel;
-    kernel.Run(comm, expert, destination, counts, plan, output, {}, bs, rowLimit);
+    kernel.Run(comm, expert, destination, counts, plan, output, {}, bs, rowLimit, pitch);
 }}
 static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
 )", h, int(!bf16), e);
     } else if (pair8) {
+        // Every rank uses the compact inbox for unequal lengths. Only the worker
+        // split and the transport that publishes a subtotal vary between peers.
+        std::string defines;
+        if (maxBs > 256U) {
+            defines = "#define DEEPEP_PAIR8_PREFETCH 1\n";
+            if (minBs * 2U <= maxBs) {
+                uint32_t relays = 16U;
+                if (peerBs > bs && peerBs >= 2U * bs) relays = 24U;
+                else if (bs > peerBs && bs >= 2U * peerBs) relays = 8U;
+                else if (bs >= 256U && peerBs >= 256U) relays = 20U;
+                defines += std::format("#define DEEPEP_PAIR8_RELAY_COUNT {}\n", relays);
+                if (bs > 256U && fullArena) defines += "#define DEEPEP_PAIR8_URMA_STRIPE 1\n";
+            }
+        }
         source = std::format(R"(
-#define DEEPEP_PAIR8_ROW_HIDDEN {}
+{}#define DEEPEP_PAIR8_ROW_HIDDEN {}
 #define DEEPEP_PAIR8_WAVES {}
 #define DEEPEP_PAIR8_FP16 {}
 #include <ubx/kernels/combine_pair8.h>
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_put_jit(
-    GM_ADDR comm, GM_ADDR expert, GM_ADDR destination, GM_ADDR counts, GM_ADDR plan, GM_ADDR output, uint32_t bs, uint32_t rowLimit)
+    GM_ADDR comm, GM_ADDR expert, GM_ADDR destination, GM_ADDR counts, GM_ADDR plan, GM_ADDR output, uint32_t bs, uint32_t rowLimit, uint32_t peerBs, uint32_t pitch)
 {{
     UbxCombine::Pair8::Kernel kernel;
-    kernel.Run(comm, expert, destination, counts, plan, output, {}, bs, rowLimit);
+    kernel.Run(comm, expert, destination, counts, plan, output, {}, bs, rowLimit, peerBs, pitch);
 }}
 static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
-)", h, bs == 1U ? 0U : (bs + 31U) / 32U, int(!bf16), e);
+)", defines, h, maxBs <= 1U ? 0U : (maxBs + 31U) / 32U, int(!bf16), e);
     } else {
         source = std::format(R"(
 #include <ubx/kernels/combine_entry.h>
@@ -66,8 +83,12 @@ static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
     launch.stream = static_cast<aclrtStream>(stream);
     launch.num_blocks = cores;
     launch.num_ubuf_bytes = ub_bytes;
+    if (pair8Urma) {
+        jit->launch(kernel, launch, comm, expert, destination, counts, relay, output, bs, plan.capacityRows, pitch);
+        return;
+    }
     if (pair8) {
-        jit->launch(kernel, launch, comm, expert, destination, counts, relay, output, bs, plan.capacityRows);
+        jit->launch(kernel, launch, comm, expert, destination, counts, relay, output, bs, plan.capacityRows, peerBs, pitch);
         return;
     }
     jit->launch(kernel, launch, comm, expert, destination, counts, weights, types, relay, mask, output, tiling,

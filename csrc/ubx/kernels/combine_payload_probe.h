@@ -90,18 +90,23 @@ __aicore__ inline void Put(const __gm__ UbxDispatch::CommArgs* args, uint32_t pe
     if (escaped) DataCopy(dst[footer], packet[payloadBytes], 32U);
 }
 
-__aicore__ inline void CopyAndPut(const __gm__ UbxDispatch::CommArgs* args, uint32_t peer, uint64_t offset,
-                                  AscendC::LocalTensor<uint8_t> packet, AscendC::GlobalTensor<uint16_t> source,
-                                  uint32_t lane, uint32_t elements)
+__aicore__ inline void PadTile(AscendC::LocalTensor<uint8_t> packet, uint32_t elements)
 {
-    AscendC::DataCopy(packet.ReinterpretCast<uint16_t>(), source, elements);
-    UbxTransport::Sync<AscendC::HardEvent::MTE2_V>(lane);
     if constexpr (DEEPEP_PAIR8_ROW_HIDDEN % tileWidth != 0U) {
         if (elements < tileWidth) {
             AscendC::Duplicate(packet[elements * 2U].ReinterpretCast<float>(), 0.0f, (tileWidth - elements) / 2U);
             AscendC::PipeBarrier<PIPE_V>();
         }
     }
+}
+
+__aicore__ inline void CopyAndPut(const __gm__ UbxDispatch::CommArgs* args, uint32_t peer, uint64_t offset,
+                                  AscendC::LocalTensor<uint8_t> packet, AscendC::GlobalTensor<uint16_t> source,
+                                  uint32_t lane, uint32_t elements)
+{
+    AscendC::DataCopy(packet.ReinterpretCast<uint16_t>(), source, elements);
+    UbxTransport::Sync<AscendC::HardEvent::MTE2_V>(lane);
+    PadTile(packet, elements);
     Put(args, peer, offset, packet);
 }
 

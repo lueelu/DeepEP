@@ -71,7 +71,10 @@ def combine(
     if type(num_qps) is not int or num_qps not in (0, cores):
         raise ValueError("UBX Combine uses one QP per active physical AIV")
     dtype = str(x.dtype).removeprefix("torch.")
-    key = (runtime.world_size, b, h, k, e, dtype, handle.num_max_tokens_per_rank, cores)
+    # Optional Dispatch metadata: partner token count, physical plan pitch, group min and max.
+    lengths = getattr(handle, "_pair8_lengths", None)
+    plan_pitch = b if lengths is None else lengths[1]
+    key = (runtime.world_size, plan_pitch, h, k, e, dtype, handle.num_max_tokens_per_rank, cores)
     with runtime.notify_lock:
         if runtime.notify_failed:
             raise RuntimeError("A previous communication launch failed; restart the distributed job")
@@ -110,6 +113,8 @@ def combine(
                     if not isinstance(value, torch.Tensor):
                         raise ValueError("LL handle is missing a required tensor")
                     value.record_stream(runtime.stream)
+                if lengths is not None:
+                    tensors["pair8_lengths"] = lengths
                 native.combine_low_latency(
                     runtime.native, tensors, b, h, k, e, handle.num_max_tokens_per_rank, dtype,
                     runtime.stream.npu_stream
