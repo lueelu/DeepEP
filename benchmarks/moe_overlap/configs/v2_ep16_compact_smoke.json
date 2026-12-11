@@ -1,0 +1,16 @@
+{
+  "api": "v2_elastic",
+  "ep": 16,
+  "tokens": 128,
+  "hidden": 512,
+  "experts": 32,
+  "topk": 2,
+  "width": 128,
+  "shared_width": 128,
+  "num_sms": 0,
+  "do_expand": false,
+  "recompute_experts": true,
+  "warmup": 1,
+  "iterations": 2,
+  "repeats": 2
+}

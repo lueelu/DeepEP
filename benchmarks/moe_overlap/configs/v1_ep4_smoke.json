@@ -1,0 +1,14 @@
+{
+  "api": "v1_global_clos",
+  "ep": 4,
+  "tokens": 32,
+  "hidden": 256,
+  "experts": 8,
+  "topk": 2,
+  "width": 64,
+  "shared_width": 64,
+  "num_sms": 32,
+  "warmup": 1,
+  "iterations": 2,
+  "repeats": 2
+}
