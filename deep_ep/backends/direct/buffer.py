@@ -9,6 +9,7 @@ from threading import RLock
 from typing import Any, List, Optional, Tuple, Union
 
 from deep_ep._backend_lock import LOCK as _BOOTSTRAP_LOCK
+from deep_ep.utils.api_statistics import initialize_api_statistics, record_native
 
 from deep_ep.errors import NotifyWaitAborted
 
@@ -269,6 +270,7 @@ class Buffer(BufferLifecycle):
         # session. The native runtime owns the symmetric workspace itself.
         self._slot = Slot(0, owner=self, native_resources=self._native)
         self._communication_stream = get_global_comm_stream()
+        initialize_api_statistics()
 
     @property
     def udma_auto_policy(self):
@@ -470,7 +472,13 @@ class Buffer(BufferLifecycle):
                 num_tokens_per_rdma_rank,
                 num_tokens_per_expert,
                 is_token_in_rank,
-            ) = self._native.get_dispatch_layout(topk_idx, num_experts, allocation_stream_id)
+            ) = record_native(
+                "get_dispatch_layout",
+                self._native.get_dispatch_layout,
+                topk_idx,
+                num_experts,
+                allocation_stream_id,
+            )
         _record_recv_outputs_on_current_stream(
             num_tokens_per_rank,
             num_tokens_per_rdma_rank,
@@ -595,7 +603,9 @@ class Buffer(BufferLifecycle):
                         _recv_src_idx,
                         _send_head,
                         dispatch_plan,
-                    ) = self._native.intranode_dispatch_with_plan(
+                    ) = record_native(
+                        "intranode_dispatch",
+                        self._native.intranode_dispatch_with_plan,
                         x_tensor,
                         x_scales,
                         None,
@@ -657,7 +667,9 @@ class Buffer(BufferLifecycle):
                     recv_src_idx,
                     send_head,
                     dispatch_plan,
-                ) = self._native.intranode_dispatch_with_plan(
+                ) = record_native(
+                    "intranode_dispatch",
+                    self._native.intranode_dispatch_with_plan,
                     x_tensor,
                     x_scales,
                     topk_idx,
@@ -769,7 +781,9 @@ class Buffer(BufferLifecycle):
         bias_0, bias_1 = self._unpack_bias(bias)
 
         with _use_comm_stream_after_dependency(self._communication_stream, previous_event):
-            recv_x, recv_topk_weights = self._native.intranode_combine(
+            recv_x, recv_topk_weights = record_native(
+                "intranode_combine",
+                self._native.intranode_combine,
                 x,
                 topk_weights,
                 bias_0,
