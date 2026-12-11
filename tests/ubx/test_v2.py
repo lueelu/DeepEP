@@ -160,32 +160,31 @@ def test_ep16_pair8_passes_only_the_native_plan_and_row_identity(setup, bs, h, k
     tensors = next(entry[1] for entry in s.log if entry[0] == "launch")
     assert tensors["pair8_plan"] is s.handle.pair8_plan
     assert tensors["destination_index"] is s.handle.destination_index
+    assert "pair8_lengths" not in tensors
     assert not {"token_type", "relay_read_index", "source_mask", "source_weights"}.intersection(tensors)
 
 
-@pytest.mark.parametrize("rank,sizes,pitch", [
-    (0, [128] * 8 + [512] * 8, 512), (8, [128] * 8 + [512] * 8, 512),
-    (2, [256, 257] * 8, 512), (9, [0] * 16, 1),
-    (3, [257] * 16, 512),
+@pytest.mark.parametrize("local_bs,lengths", [
+    (128, (512, 512, 128, 512)), (512, (128, 512, 128, 512)),
+    (256, (257, 512, 256, 257)), (0, (0, 1, 0, 0)),
+    (0, (512, 512, 0, 512)), (257, (257, 512, 257, 257)),
 ])
-def test_pair8_logical_lengths_keep_physical_expert_rows_and_pitch(setup, rank, sizes, pitch):
+def test_pair8_reads_dispatch_length_metadata(setup, local_bs, lengths):
     s = setup
     s.runtime.world_size = s.handle.world_size = 16
-    s.handle.rank, s.handle._put_route_tag = rank, ubx._PAIR8_ROUTE_TAG
-    s.handle.num_tokens = pitch
+    s.handle._put_route_tag = ubx._PAIR8_ROUTE_TAG
+    s.handle.num_tokens = local_bs
     s.handle.num_max_tokens_per_rank = 512
-    s.handle.pair8_plan = s.Tensor((2, pitch, 16))
-    view = s.handle.with_token_lengths(sizes)
-    out, _, _ = s.buffer.combine(s.x, view)
-    assert out.shape == (sizes[rank], s.handle.hidden)
+    s.handle.pair8_plan = s.Tensor((2, lengths[1], 16))
+    s.handle._pair8_lengths = lengths
+    out, _, _ = s.buffer.combine(s.x, s.handle)
+    assert out.shape == (local_bs, s.handle.hidden)
     tensors = next(entry[1] for entry in s.log if entry[0] == "launch")
     assert tensors["pair8_plan"] is s.handle.pair8_plan
-    assert tensors["pair8_lengths"] == (sizes[rank ^ 8], pitch, min(sizes), max(sizes))
-    assert s.handle.num_tokens == pitch and s.x.shape[0] == view.num_expanded_tokens
-    with pytest.raises(ValueError):
-        s.handle.with_token_lengths(sizes[:-1])
-    with pytest.raises(ValueError):
-        s.handle.with_token_lengths([pitch + 1] * 16)
+    assert tensors["pair8_lengths"] == lengths
+    assert tensors["input"].shape[0] == s.handle.num_expanded_tokens
+    tiling = next(entry[1] for entry in s.log if entry[0] == "tiling")
+    assert tiling[1] == lengths[1]
 
 
 def test_async_previous_and_epilogue_events_bias_and_repeated_handle(setup):

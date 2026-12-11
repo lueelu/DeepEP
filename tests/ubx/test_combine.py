@@ -467,7 +467,9 @@ def main(argv=None):
             torch.npu.synchronize()
 
             if sizes is not None:
-                handle = handle.with_token_lengths(sizes)
+                # Emulate a length-aware Dispatch handle after routing the masked, padded input.
+                handle.num_tokens = sizes[rank]
+                handle._pair8_lengths = (sizes[rank ^ 8], handle.pair8_plan.shape[1], min(sizes), max(sizes))
                 expected = expected[:handle.num_tokens]
             samples = benchmark_graph(buffer, expert, handle, expected, args, reference, rank,
                                       rank_dir / f"bs-{bs}-profile")

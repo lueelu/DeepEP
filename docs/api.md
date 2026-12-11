@@ -120,14 +120,3 @@ HT 的 `async_with_compute_stream=True` 不在返回前为计算流添加输出�
 - 配置、拓扑及调优查询只在实际实现的范围内可用；保留签名的方法可能报 `NotImplementedError`。V1 通信和内置 autograd 不在本版本支持范围内。HT 的手动反向通信接线见 [Elastic 接口](elastic.md#前向与反向通信)；LL 暂不支持该流程。
 
 API 契约和导入测试、资源/事件测试、设备通信测试分别运行，入口见[测试说明](../tests/README.md)。
-
-### Unequal token counts in EP16 Pair8 Combine
-
-On the RoCE backend, all 16 ranks can share one padded Dispatch shape while returning different numbers of Combine output rows. Before Dispatch, mask all TopK indices past each rank's logical length with `-1`. Pass the same host-side sequence of 16 lengths (rank order, each from zero through the plan pitch) to the handle on every rank. An all-empty batch uses a physical Dispatch pitch of at least one.
-
-```python
-combine_handle = dispatch_handle.with_token_lengths(lengths_by_rank)
-output, _, event = buffer.combine(expert_output, combine_handle)
-```
-
-Create the view before graph capture. The output has `lengths_by_rank[rank]` rows. Even a rank with zero local tokens still sends all expert rows it received and can reduce for its partner. The view shares the Dispatch plan and row storage and performs no collective. With an ordinary equal-length handle, the existing `buffer.combine(expert_output, dispatch_handle)` call selects the equal-length path directly.

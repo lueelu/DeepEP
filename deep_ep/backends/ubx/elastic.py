@@ -71,9 +71,10 @@ def combine(
     if type(num_qps) is not int or num_qps not in (0, cores):
         raise ValueError("UBX Combine uses one QP per active physical AIV")
     dtype = str(x.dtype).removeprefix("torch.")
+    # Optional Dispatch metadata: partner token count, physical plan pitch, group min and max.
     lengths = getattr(handle, "_pair8_lengths", None)
-    group_bs = b if lengths is None else lengths[1]
-    key = (runtime.world_size, group_bs, h, k, e, dtype, handle.num_max_tokens_per_rank, cores)
+    plan_pitch = b if lengths is None else lengths[1]
+    key = (runtime.world_size, plan_pitch, h, k, e, dtype, handle.num_max_tokens_per_rank, cores)
     with runtime.notify_lock:
         if runtime.notify_failed:
             raise RuntimeError("A previous communication launch failed; restart the distributed job")
