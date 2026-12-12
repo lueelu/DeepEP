@@ -336,10 +336,10 @@ def _assert_equal(name: str, actual: Any, expected: Any) -> None:
         )
 
 
-def _assert_recv_storage(name: str, tensor: DispatchX, buffer: Buffer, zero_copy: bool) -> None:
+def _assert_recv_storage(name: str, tensor: DispatchX, buffer: Buffer) -> None:
     if isinstance(tensor, tuple):
-        _assert_recv_storage(f"{name}.x", tensor[0], buffer, zero_copy)
-        _assert_recv_storage(f"{name}.x_scales", tensor[1], buffer, zero_copy)
+        _assert_recv_storage(f"{name}.x", tensor[0], buffer)
+        _assert_recv_storage(f"{name}.x_scales", tensor[1], buffer)
         return
     if not tensor.is_contiguous():
         raise AssertionError(f"{name} receive output must be contiguous")
@@ -349,11 +349,10 @@ def _assert_recv_storage(name: str, tensor: DispatchX, buffer: Buffer, zero_copy
     workspace_end = workspace_begin + buffer.num_nvl_bytes
     tensor_begin = tensor.data_ptr()
     tensor_end = tensor_begin + tensor.numel() * tensor.element_size()
-    in_workspace = workspace_begin <= tensor_begin and tensor_end <= workspace_end
     overlaps_workspace = tensor_begin < workspace_end and workspace_begin < tensor_end
-    if (zero_copy and not in_workspace) or (not zero_copy and overlaps_workspace):
+    if overlaps_workspace:
         raise AssertionError(
-            f"{name} storage mismatch (zero_copy={zero_copy}): "
+            f"{name} aliases the communication workspace: "
             f"tensor=[{tensor_begin}, {tensor_end}), "
             f"workspace=[{workspace_begin}, {workspace_end})"
         )

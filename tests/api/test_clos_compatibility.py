@@ -49,13 +49,14 @@ def test_multi_buffer_bootstrap_uses_fresh_uid_and_capacity_independent_identity
     """)
 
 
-def test_v2_workspace_hint_retains_combine_and_scale_capacity():
+def test_direct_workspace_hints_retain_combine_and_scale_capacity():
     run_host("""
-        from deep_ep import _machine
+        from deep_ep import Config, _machine
+        from deep_ep.backends.direct import config
         from deep_ep.buffers import elastic as public
         from deep_ep.backends.direct import elastic as direct
         direct._resolve_group_or_comm = lambda world, comm: (0, world, None)
-        direct.topk_idx_bytes = 8
+        config.topk_idx_bytes = 8
         public.require_native = lambda name: None
         _machine.select = lambda machine, **kwargs: dict(machine_type=machine)
         # Values are MiB per rank for T=4096 and int64 top-k. The FP8
@@ -69,6 +70,9 @@ def test_v2_workspace_hint_retains_combine_and_scale_capacity():
                 size = public.ElasticBuffer.get_buffer_size_hint(world, 4096, hidden, topk, fp8, machine_type=machine)
                 assert size == expected << 20, (machine, world, hidden, topk, fp8, size)
                 assert size >= world * 4096 * (hidden * 2 + (topk or 128) * 4)
+                assert Config(8).get_nvl_buffer_size_hint(hidden * (1 if fp8 else 2), world, 4096,
+                    num_topk=topk, use_fp8_dispatch=fp8, machine_type=machine) == size
+                assert Config(32).get_scaleup_buffer_size_hint(hidden * 2, world, 4096) >= size
     """)
 
 
@@ -1577,6 +1581,14 @@ def test_dispatch_cancellation_without_operation_lock(api):
             v1._use_comm_stream_after_dependency = lambda *a: nullcontext()
             options = dict(config=Config(8), num_tokens_per_rank=object(),
                            num_tokens_per_expert=object(), is_token_in_rank=object())
+            for handle in (None, object()):
+                try:
+                    b.dispatch(x, handle=handle, zero_copy=True, **options)
+                except ValueError as exc:
+                    assert 'zero_copy=True' in str(exc)
+                else:
+                    raise AssertionError('retired SHMEM views accepted')
+            assert not calls
         else:
             b.num_max_tokens_per_rank = 16
             os.environ['DEEPEP_CLOS_DISPATCH_HOST_ENTRY'] = '1' if {api!r} == 'v2_host_entry' else '0'
@@ -1605,6 +1617,9 @@ def test_dispatch_cancellation_without_operation_lock(api):
         else:
             raise AssertionError('ordinary native failure swallowed')
         assert len(calls) == 1 and not b._host_wait_aborted
+        if {api!r} == 'v1':
+            assert calls[0][15] is False
+            options['zero_copy'] = False
         error = RuntimeError('[DEEPEP_NOTIFY_WAIT_ABORTED] cancelled')
         try:
             b.dispatch(x, **options)
@@ -1613,6 +1628,8 @@ def test_dispatch_cancellation_without_operation_lock(api):
         else:
             raise AssertionError('native cancellation was not translated')
         assert len(calls) == 2 and b._host_wait_aborted
+        if {api!r} == 'v1':
+            assert calls[1][15] is False
         try:
             b.dispatch(x, **options)
         except NotifyWaitAborted:

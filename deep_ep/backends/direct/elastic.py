@@ -25,24 +25,14 @@ from .buffer import (
     _validate_udma_peer_order,
     _validate_shmem_init_timeout,
 )
-from .config import Config
-from .config import (
-    _MAX_LOCAL_EXPERTS_FOR_SIZE_HINT,
-    _MAX_NUM_AIV,
-    _MAX_SCALES_FOR_SIZE_HINT,
-)
-from .dtypes import topk_idx_bytes, topk_idx_t
+from .config import Config, _direct_buffer_size_hint, _MAX_NUM_AIV
+from .dtypes import topk_idx_t
 from .event import EventHandle, EventOverlap
 from .udma_policy import resolve_udma_policy
 
 
 _ELASTIC_BUFFER_ALIGNMENT = 2 * 1024 * 1024
-_ROW_ALIGNMENT = 32
-_NOTIFY_ALIGNMENT = 512
-_COUNT_ALIGNMENT_ELEMS = 8
 _DEFAULT_HCCS_GBS = 200.0
-_INT_BYTES = 4
-_FLOAT_BYTES = 4
 _BF16_BYTES = 2
 _INT64_MAX = (1 << 63) - 1
 _MAX_SHMEM_INTRANODE_RANKS = 1024
@@ -439,7 +429,7 @@ class ElasticBuffer(BufferLifecycle):
         An unspecified top-k reserves 128 entries. The estimate reserves up
         to 1024 local experts per rank and 128 FP8 scale columns per token.
         It reserves metadata for all supported AIVs, including explicit
-        64-AIV launches on Ascend950. UDMA V2 receives payload in owned GM.
+        64-AIV launches on Ascend950. UDMA receives payload in owned GM.
         Its SHMEM workspace still covers BF16 combine partials.
         """
 
@@ -455,102 +445,15 @@ class ElasticBuffer(BufferLifecycle):
         if not allow_multiple_reduction:
             raise NotImplementedError("combine without multiple reduction is not implemented")
 
-        if num_topk > _MAX_TOPK:
-            raise ValueError(f"num_topk must not exceed {_MAX_TOPK}")
-        effective_topk = _MAX_TOPK if num_topk == 0 else num_topk
-        hidden_row_bytes = _checked_align(
-            _checked_mul(hidden, 1 if use_fp8_dispatch else _BF16_BYTES, "token row"),
-            _ROW_ALIGNMENT,
-            "token row",
+        return _direct_buffer_size_hint(
+            num_ranks,
+            num_max_tokens_per_rank,
+            hidden * (1 if use_fp8_dispatch else _BF16_BYTES),
+            hidden * _BF16_BYTES,
+            num_topk,
+            reserve_scales=use_fp8_dispatch,
+            compact_dispatch_workspace=compact_dispatch_workspace,
         )
-        topk_idx_row_bytes = _checked_align(
-            _checked_mul(effective_topk, topk_idx_bytes, "top-k index row"),
-            _ROW_ALIGNMENT,
-            "top-k index row",
-        )
-        topk_weight_row_bytes = _checked_align(
-            _checked_mul(effective_topk, _FLOAT_BYTES, "top-k weight row"),
-            _ROW_ALIGNMENT,
-            "top-k weight row",
-        )
-        scale_row_bytes = (
-            _checked_align(
-                _checked_mul(_MAX_SCALES_FOR_SIZE_HINT, _FLOAT_BYTES, "FP8 scale row"),
-                _ROW_ALIGNMENT,
-                "FP8 scale row",
-            )
-            if use_fp8_dispatch
-            else 0
-        )
-
-        num_channels = _MAX_NUM_AIV
-        rank_stride = _align_up(num_ranks, _COUNT_ALIGNMENT_ELEMS)
-        channel_stride = _align_up(num_channels, _COUNT_ALIGNMENT_ELEMS)
-        expert_stride = _align_up(
-            _checked_mul(num_ranks, _MAX_LOCAL_EXPERTS_FOR_SIZE_HINT, "expert count"),
-            _COUNT_ALIGNMENT_ELEMS,
-        )
-        notify_elems = _checked_add(
-            _checked_mul(num_ranks, num_ranks, "rank-prefix matrix"),
-            _checked_mul(num_ranks, channel_stride, "channel-prefix matrix"),
-            rank_stride,
-            expert_stride,
-            _checked_mul(num_channels, rank_stride, "notify channel counters"),
-            name="notify metadata",
-        )
-        notify_bytes = _checked_align(
-            _checked_mul(notify_elems, _INT_BYTES, "notify metadata"),
-            _NOTIFY_ALIGNMENT,
-            "notify metadata",
-        )
-
-        recv_slots = _checked_mul(num_max_tokens_per_rank, num_ranks, "dispatch receive slots")
-        dispatch_row_bytes = _checked_add(
-            0 if compact_dispatch_workspace else hidden_row_bytes,
-            _INT_BYTES,
-            topk_idx_row_bytes,
-            topk_weight_row_bytes,
-            scale_row_bytes,
-            name="dispatch slot row",
-        )
-        dispatch_body = _checked_add(
-            _checked_mul(
-                num_ranks,
-                _checked_mul(num_channels, _INT_BYTES, "recv channel row"),
-                "recv channel prefixes",
-            ),
-            _checked_mul(recv_slots, dispatch_row_bytes, "dispatch slots"),
-            _checked_mul(
-                num_max_tokens_per_rank,
-                scale_row_bytes,
-                "dispatch input scale staging",
-            ),
-            name="dispatch workspace",
-        )
-
-        # Shared fixed header, before notify and either operator's payload.
-        # Each source owns a 512-byte array of worker/QP completion markers.
-        control_bytes = _checked_mul(num_ranks, 512, "UDMA control header")
-
-        # Combine reserves one partial for each source rank and original token.
-        combine_slots = _checked_mul(num_max_tokens_per_rank, num_ranks, "combine partial slots")
-        combine_partial_row = _checked_add(
-            _checked_align(
-                _checked_mul(hidden, _BF16_BYTES, "combine BF16 row"),
-                _ROW_ALIGNMENT,
-                "combine BF16 row",
-            ),
-            topk_weight_row_bytes,
-            name="combine partial row",
-        )
-        combine_body = _checked_mul(combine_slots, combine_partial_row, "combine partials")
-        total = _checked_add(
-            control_bytes,
-            notify_bytes,
-            max(dispatch_body, combine_body),
-            name="elastic buffer",
-        )
-        return _checked_align(total, _ELASTIC_BUFFER_ALIGNMENT, "elastic buffer")
 
     def _destroy_for_reinitialize(self) -> None:
         self._destroy_runtime()
@@ -1699,29 +1602,6 @@ def _value_or(value: Optional[Any], default: Any) -> Any:
 
 def _align_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
-
-
-def _checked_mul(lhs: int, rhs: int, name: str) -> int:
-    if lhs < 0 or rhs < 0:
-        raise ValueError(f"{name} factors must be nonnegative")
-    if lhs and rhs > _INT64_MAX // lhs:
-        raise OverflowError(f"{name} exceeds int64")
-    return lhs * rhs
-
-
-def _checked_add(*values: int, name: str) -> int:
-    total = 0
-    for value in values:
-        if value < 0 or total > _INT64_MAX - value:
-            raise OverflowError(f"{name} exceeds int64")
-        total += value
-    return total
-
-
-def _checked_align(value: int, alignment: int, name: str) -> int:
-    if value > _INT64_MAX - (alignment - 1):
-        raise OverflowError(f"aligned {name} exceeds int64")
-    return _align_up(value, alignment)
 
 
 __all__ = ["ElasticBuffer", "EPHandle"]

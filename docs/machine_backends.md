@@ -122,16 +122,21 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 
 ```python
 config = deep_ep.Config(num_sms=32)
-num_bytes = config.get_nvl_buffer_size_hint(6144 * 2, ep_group.size(), 8192)
+num_bytes = config.get_nvl_buffer_size_hint(
+    6144 * 2, ep_group.size(), 8192, num_topk=8, use_fp8_dispatch=False, machine_type="global_clos",
+)
 buffer = deep_ep.Buffer(
     ep_group, num_nvl_bytes=num_bytes, explicitly_destroy=True,
     machine_type="global_clos",
 )
-# 原 V1 get_dispatch_layout -> dispatch -> combine 调用和返回语义保持不变。
 ```
 
-V2 的 `get_buffer_size_hint(..., machine_type=...)` 也须选择同一后端；容量查询是
-非 collective，不增加跨 rank 同步。直接让构造函数按 shape 计算可避免选错 hint。
+Direct V1 和 V2 使用相同的容量计算。V1 指明 dtype 时传 dispatch 的实际行字节数，例如
+FP8 用 `hidden`，BF16 用 `2 * hidden`。沿用 V1 三参数调用时，传所有操作中的最大行字节数，
+例如 BF16 combine 用 `2 * hidden`。这种调用会为两种传输和可选的 top-k、scale 预留容量。
+V2 的 `get_buffer_size_hint(..., machine_type=...)` 同样选择 Buffer 使用的后端。
+Global Clos UDMA 的 payload 直接写最终 GM，Mesh+PCIe MTE 保留接收中转区，两者都为 BF16 combine
+留出空间。容量查询在本地完成。V2 还可在构造时直接按 shape 计算。
 Mesh+Clos 保留其 endpoint/MPI bootstrap；Clos 保留默认 UID 与显式 `shmem_ip_port` 方式。
 
 ## 全 Clos 超时配置

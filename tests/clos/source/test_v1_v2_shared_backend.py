@@ -139,16 +139,14 @@ def run_rank(rank, args):
     num_experts = args.ep_size * args.experts_per_rank
     group = dist.group.WORLD
     buffer_type, elastic_type, engine_options = buffer_entrypoints(args, group)
-    # The same workspace capacity for both APIs avoids allocation-size confounds.
-    capacity = max(
-        config.get_nvl_buffer_size_hint(args.hidden * 2, args.ep_size, args.num_tokens),
-        elastic_type.get_buffer_size_hint(
-            group,
-            args.num_tokens,
-            args.hidden,
-            args.num_topk,
-            **({"machine_type": "global_clos"} if args.public_clos else {}),
-        ),
+    machine = "mesh_pcie" if engine_options.get("transport") == "mte" else "global_clos"
+    capacity = config.get_nvl_buffer_size_hint(
+        args.hidden * 2,
+        args.ep_size,
+        args.num_tokens,
+        num_topk=args.num_topk,
+        use_fp8_dispatch=False,
+        machine_type=machine,
     )
     common = dict(
         explicitly_destroy=True,
@@ -222,9 +220,7 @@ def run_rank(rank, args):
                 async_with_compute_stream=True,
                 allocate_on_comm_stream=args.allocate_on_comm_stream,
             )
-        kwargs = dict(
-            config=config, async_finish=True, zero_copy=False, allocate_on_comm_stream=args.allocate_on_comm_stream
-        )
+        kwargs = dict(config=config, async_finish=True, allocate_on_comm_stream=args.allocate_on_comm_stream)
         if handle is not None:
             out = buffer.dispatch(value, handle=handle, **kwargs)
             return out[0], out[1], out[2], handle, out[-1]
@@ -326,7 +322,6 @@ def run_rank(rank, args):
             hidden=args.hidden,
             topk=args.num_topk,
             seed=args.seed,
-            zero_copy=False,
             num_bytes=capacity,
             peer_counts=membership.sum(0).tolist(),
             topk_sha256=hashlib.sha256(idx_cpu.numpy().tobytes()).hexdigest(),

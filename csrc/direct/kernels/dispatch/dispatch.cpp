@@ -441,7 +441,6 @@ __aicore__ inline void DispatchMteKernelImpl(
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
 
     // Materialize each AIV's disjoint receive interval after transport completion.
-    // Equal output/SHMEM pointers preserve the zero-copy path without a copy.
     ascend_deepep::CopyDispatchRecvToGm(
         recv_x, symmetric_buffer, tiling.x_buffer_offset,
         static_cast<uint64_t>(recv_token_begin) * hidden_bytes,
@@ -487,7 +486,7 @@ __aicore__ inline void DispatchMteKernelImpl(
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
     }
 
-    // Padding belongs to the returned storage, whether owned GM or a SHMEM view.
+    // Initialize padding in the returned GM tensors.
     const int32_t padding_tokens = num_output_tokens - recv_tokens_to_copy;
     const int32_t padding_tokens_per_worker = padding_tokens / core_num;
     const int32_t padding_extra_tokens = padding_tokens % core_num;

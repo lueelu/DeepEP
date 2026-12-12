@@ -38,7 +38,7 @@ def dispatch(buffer, args, rank, delta=0.0, handle=None):
     x = golden._to_npu(golden._make_dispatch_x(rank, args, delta))
     kwargs = dict(allocate_on_comm_stream=args.allocate_on_comm_stream)
     if args.api == "v1":
-        kwargs.update(config=Config(args.num_aiv), async_finish=True, zero_copy=False)
+        kwargs.update(config=Config(args.num_aiv), async_finish=True)
     else:
         kwargs.update(num_sms=args.num_aiv, async_with_compute_stream=True, do_expand=args.expand)
     if handle is not None:
@@ -129,20 +129,24 @@ def run_rank(local_rank, args):
     args.num_channels = 32 if args.api == "v2" else args.num_aiv
     small = copy(args)
     small.num_tokens = args.small_tokens
-    size_hint = max(
-        Config(args.num_aiv).get_nvl_buffer_size_hint(args.hidden * 2, args.ep_size, args.num_tokens),
-        ElasticBuffer.get_buffer_size_hint(
-            group, args.num_tokens, args.hidden, args.num_topk, machine_type="global_clos"
-        ),
+    fp8 = args.dtype == "fp8"
+    size_hint = Config(args.num_aiv).get_nvl_buffer_size_hint(
+        args.hidden * (1 if fp8 else 2),
+        args.ep_size,
+        args.num_tokens,
+        num_topk=args.num_topk,
+        use_fp8_dispatch=fp8,
+        machine_type="global_clos",
+    )
+    assert size_hint == ElasticBuffer.get_buffer_size_hint(
+        group, args.num_tokens, args.hidden, args.num_topk, fp8, machine_type="global_clos"
     )
 
     def create(capacity, shape):
         kw = dict(machine_type="global_clos", explicitly_destroy=True, num_max_tokens_per_rank=shape.num_tokens)
         if args.api == "v1":
             return Buffer(group, num_nvl_bytes=capacity, **kw)
-        return ElasticBuffer(
-            group, capacity, hidden=args.hidden, num_topk=args.num_topk, use_fp8_dispatch=args.dtype == "fp8", **kw
-        )
+        return ElasticBuffer(group, capacity, hidden=args.hidden, num_topk=args.num_topk, use_fp8_dispatch=fp8, **kw)
 
     print(f"MULTI_BUFFER_STAGE rank={rank} pid={os.getpid()} stage=create_old", flush=True)
     old = create(size_hint, small)

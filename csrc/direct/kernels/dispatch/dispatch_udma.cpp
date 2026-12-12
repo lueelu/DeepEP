@@ -313,7 +313,7 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     }
 
     trace.Mark(Trace::HandleDone);
-    // Padding belongs to the returned storage, whether owned GM or a SHMEM view.
+    // Initialize padding in the returned GM tensors.
     const int32_t padding_tokens = num_output_tokens - recv_tokens_to_copy;
     const int32_t padding_tokens_per_worker = padding_tokens / core_num;
     const int32_t padding_extra_tokens = padding_tokens % core_num;
