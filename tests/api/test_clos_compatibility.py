@@ -1544,6 +1544,42 @@ def test_notify_abort_and_collective_reinitialize(api):
     """)
 
 
+def test_v1_zero_copy_values_use_the_same_native_dispatch():
+    run_host("""
+        from contextlib import nullcontext
+        from deep_ep.backends.direct import buffer as v1
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        v1._is_capturing = lambda: False
+        v1._get_allocation_stream_id = lambda *_: None
+        v1._use_comm_stream_after_dependency = lambda *_: nullcontext()
+        v1._record_recv_outputs_on_current_stream = lambda *_: None
+        x = SimpleNamespace(size=lambda dim: (16, 1536)[dim], element_size=lambda: 1)
+        scales, recv, recv_scales = object(), object(), object()
+        calls = []
+        def native(*args):
+            calls.append(args)
+            return recv, recv_scales, None, None, [], None, None, None, x, None, None
+        buf = SimpleNamespace(_ensure_alive=lambda: None, _communication_stream=None,
+            num_max_tokens_per_rank=16, rank=0, _finish_comm_event=lambda *_: None,
+            _udma_auto_policy=resolve_udma_policy(True, 8, 'udma', None, None, None, None, None),
+            _native=SimpleNamespace(intranode_dispatch_with_plan=native))
+        layout = dict(num_tokens_per_rank=object(), num_tokens_per_expert=object(), is_token_in_rank=object())
+        for kwargs in ({}, {'zero_copy': False}, {'zero_copy': True}):
+            fresh = v1.Buffer.dispatch(buf, (x, scales), **layout, **kwargs)
+            cached = v1.Buffer.dispatch(buf, (x, scales), handle=fresh[4], **kwargs)
+            assert fresh[0] == cached[0] == (recv, recv_scales)
+        assert len(calls) == 6
+        assert calls[:2] == calls[2:4] == calls[4:]
+        try:
+            v1.Buffer.dispatch(buf, (x, scales), zero_copy=1, **layout)
+        except TypeError as exc:
+            assert 'zero_copy' in str(exc)
+        else:
+            raise AssertionError('non-boolean zero_copy accepted')
+        assert len(calls) == 6
+    """)
+
+
 @pytest.mark.parametrize("api", ["v1", "v2_host_entry", "v2_with_handle"])
 def test_dispatch_cancellation_without_operation_lock(api):
     run_host(f"""
@@ -1581,14 +1617,6 @@ def test_dispatch_cancellation_without_operation_lock(api):
             v1._use_comm_stream_after_dependency = lambda *a: nullcontext()
             options = dict(config=Config(8), num_tokens_per_rank=object(),
                            num_tokens_per_expert=object(), is_token_in_rank=object())
-            for handle in (None, object()):
-                try:
-                    b.dispatch(x, handle=handle, zero_copy=True, **options)
-                except ValueError as exc:
-                    assert 'zero_copy=True' in str(exc)
-                else:
-                    raise AssertionError('retired SHMEM views accepted')
-            assert not calls
         else:
             b.num_max_tokens_per_rank = 16
             os.environ['DEEPEP_CLOS_DISPATCH_HOST_ENTRY'] = '1' if {api!r} == 'v2_host_entry' else '0'
@@ -1617,9 +1645,6 @@ def test_dispatch_cancellation_without_operation_lock(api):
         else:
             raise AssertionError('ordinary native failure swallowed')
         assert len(calls) == 1 and not b._host_wait_aborted
-        if {api!r} == 'v1':
-            assert calls[0][15] is False
-            options['zero_copy'] = False
         error = RuntimeError('[DEEPEP_NOTIFY_WAIT_ABORTED] cancelled')
         try:
             b.dispatch(x, **options)
@@ -1628,8 +1653,6 @@ def test_dispatch_cancellation_without_operation_lock(api):
         else:
             raise AssertionError('native cancellation was not translated')
         assert len(calls) == 2 and b._host_wait_aborted
-        if {api!r} == 'v1':
-            assert calls[1][15] is False
         try:
             b.dispatch(x, **options)
         except NotifyWaitAborted:

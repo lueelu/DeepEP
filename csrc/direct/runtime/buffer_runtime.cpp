@@ -411,12 +411,11 @@ BufferRuntime::IntranodeDispatchWithPlan(
     torch::Tensor is_token_in_rank, c10::optional<torch::Tensor> num_tokens_per_expert, int64_t cached_num_recv_tokens,
     c10::optional<torch::Tensor> cached_rank_prefix_matrix, c10::optional<torch::Tensor> cached_channel_prefix_matrix,
     int64_t expert_alignment, int64_t num_worst_tokens, int64_t num_aiv, int64_t num_max_nvl_chunked_send_tokens,
-    int64_t num_max_nvl_chunked_recv_tokens, bool zero_copy, c10::optional<int64_t> allocation_stream_id,
+    int64_t num_max_nvl_chunked_recv_tokens, bool /*zero_copy*/, c10::optional<int64_t> allocation_stream_id,
     c10::optional<int64_t> num_max_tokens_per_rank, int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit,
     c10::optional<torch::Tensor> cached_dispatch_plan, const std::vector<int64_t>& launch_plan,
     c10::optional<torch::Tensor> cached_send_head, bool allow_omit_topk_output, int64_t notify_num_aiv)
 {
-    TORCH_CHECK(!zero_copy, "Direct dispatch returns owned tensors; remove zero_copy=True");
     TORCH_CHECK(notify_num_aiv >= 0 && notify_num_aiv <= num_device_aiv_,
                 "notify_num_aiv must be zero or within the device AIV core count");
     TORCH_CHECK((num_aiv == 0 || num_aiv >= 8) && num_aiv <= num_device_aiv_,
@@ -446,12 +445,11 @@ BufferRuntime::IntranodeDispatchWithHandle(
     torch::Tensor is_token_in_rank, c10::optional<torch::Tensor> num_tokens_per_expert, int64_t cached_num_recv_tokens,
     c10::optional<torch::Tensor> cached_rank_prefix_matrix, c10::optional<torch::Tensor> cached_channel_prefix_matrix,
     int64_t expert_alignment, int64_t num_worst_tokens, int64_t num_aiv, int64_t num_max_nvl_chunked_send_tokens,
-    int64_t num_max_nvl_chunked_recv_tokens, bool zero_copy, c10::optional<int64_t> allocation_stream_id,
+    int64_t num_max_nvl_chunked_recv_tokens, bool /*zero_copy*/, c10::optional<int64_t> allocation_stream_id,
     c10::optional<int64_t> num_max_tokens_per_rank, int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit,
     c10::optional<torch::Tensor> cached_dispatch_plan, bool defer_public_expert_prefix,
     const std::vector<int64_t>& launch_plan, int64_t notify_num_aiv)
 {
-    TORCH_CHECK(!zero_copy, "Direct dispatch returns owned tensors; remove zero_copy=True");
     TORCH_CHECK(notify_num_aiv >= 0 && notify_num_aiv <= num_device_aiv_,
                 "notify_num_aiv must be zero or within the device AIV core count");
     TORCH_CHECK((num_aiv == 0 || num_aiv >= 8) && num_aiv <= num_device_aiv_,

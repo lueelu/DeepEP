@@ -524,7 +524,8 @@ class Buffer(BufferLifecycle):
         """Dispatch tokens with the DeepEP V1 Python signature.
 
         Fresh and cached dispatch return independently owned GM tensors.
-        The legacy zero_copy argument accepts False for compatibility.
+        Both values of the legacy zero_copy argument use the same dispatch path.
+        UDMA writes payloads directly into the output tensors.
         Non-cached fixed output requires num_worst_tokens == group_size * C,
         where C is num_max_tokens_per_rank (or local T with the equal-T default).
         A smaller bound is rejected before any communication is launched.
@@ -533,8 +534,6 @@ class Buffer(BufferLifecycle):
         self._ensure_alive()
         if not isinstance(zero_copy, bool):
             raise TypeError("zero_copy must be a bool")
-        if zero_copy:
-            raise ValueError("Direct dispatch returns owned tensors; remove zero_copy=True")
         _validate_operation_flags(async_finish, allocate_on_comm_stream)
         allocation_stream_id = _get_allocation_stream_id(allocate_on_comm_stream)
         _validate_previous_event(previous_event)

@@ -220,7 +220,9 @@ def run_rank(rank, args):
                 async_with_compute_stream=True,
                 allocate_on_comm_stream=args.allocate_on_comm_stream,
             )
-        kwargs = dict(config=config, async_finish=True, allocate_on_comm_stream=args.allocate_on_comm_stream)
+        kwargs = dict(
+            config=config, async_finish=True, allocate_on_comm_stream=args.allocate_on_comm_stream, zero_copy=True
+        )
         if handle is not None:
             out = buffer.dispatch(value, handle=handle, **kwargs)
             return out[0], out[1], out[2], handle, out[-1]
