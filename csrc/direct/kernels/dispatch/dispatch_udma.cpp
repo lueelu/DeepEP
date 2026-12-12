@@ -96,29 +96,13 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     local_shmem_gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(symmetric_buffer));
 
     const bool overlap_scales = tiling.packed_scale_ready != 0;
-    if (tiling.has_x_scales && tiling.needs_x_scales_pack) {
+    if (tiling.has_x_scales && tiling.needs_x_scales_pack && !tiling.packed_peer_scales) {
         dispatch_scales = symmetric_buffer + tiling.x_scales_input_buffer_offset;
-        if (!overlap_scales) {
-            asc_vf_call<ascend_deepep::PackDispatchScalesSimtVf>(
-                dim3(128), reinterpret_cast<const __gm__ uint32_t*>(x_scales),
-                reinterpret_cast<__gm__ uint32_t*>(dispatch_scales), tiling.num_tokens, tiling.num_scales,
-                tiling.scale_token_stride, tiling.scale_hidden_stride, uint32_t(core_idx), uint32_t(core_num));
-            AscendC::SyncAll<true>();
-        }
-    }
-    if (tiling.packed_peer_scales && !overlap_scales) {
-        const uint32_t channel_tokens = (tiling.num_tokens + tiling.num_channels - 1U) / tiling.num_channels;
-        asc_vf_call<ascend_deepep::PackDispatchPeerScalesVf>(dim3(128),
-            reinterpret_cast<const __gm__ uint32_t*>(dispatch_scales),
-            reinterpret_cast<__gm__ uint32_t*>(tiling.packed_peer_scales),
-            reinterpret_cast<const __gm__ int32_t*>(dispatch_plan),
-            reinterpret_cast<const __gm__ int32_t*>(channel_prefix_matrix),
-            tiling.rank, tiling.world_size, tiling.num_channels, (channel_tokens + 7U) / 8U * 8U,
-            tiling.num_tokens, tiling.num_scales, tiling.num_scales, 1U,
-            uint32_t(core_idx), uint32_t(core_num));
-        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
-        // Existing Begin joins all producers before senders can read staging.
+        asc_vf_call<ascend_deepep::PackDispatchScalesSimtVf>(
+            dim3(128), reinterpret_cast<const __gm__ uint32_t*>(x_scales),
+            reinterpret_cast<__gm__ uint32_t*>(dispatch_scales), tiling.num_tokens, tiling.num_scales,
+            tiling.scale_token_stride, tiling.scale_hidden_stride, uint32_t(core_idx), uint32_t(core_num));
+        AscendC::SyncAll<true>();
     }
     const uint32_t staging_capacity = kDispatchStageBytes;
     const int32_t staging_buffer_mask = staging_buffer_stride * 2U <= staging_capacity ? 1 : 0;
@@ -160,30 +144,18 @@ __aicore__ inline void DispatchUdmaKernelImpl(
             core_num, tiling.udma_peer_order, tiling.udma_ranks_per_group, tiling.udma_workers_per_peer);
         if (uint32_t(core_idx) >= first) {
             const uint32_t worker = uint32_t(core_idx) - first, workers = uint32_t(core_num) - first;
-            // Both producers read immutable original input independently. No
-            // normalization-to-peer-pack barrier is needed on this path.
-            if (tiling.needs_x_scales_pack) {
-                asc_vf_call<ascend_deepep::PackDispatchScalesSimtVf>(dim3(128),
-                    reinterpret_cast<const __gm__ uint32_t*>(x_scales),
-                    reinterpret_cast<__gm__ uint32_t*>(dispatch_scales), tiling.num_tokens, tiling.num_scales,
-                    tiling.scale_token_stride, tiling.scale_hidden_stride, worker, workers);
-                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
-                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
-            }
             const uint32_t channel_tokens = (tiling.num_tokens + tiling.num_channels - 1U) / tiling.num_channels;
             asc_vf_call<ascend_deepep::PackDispatchPeerScalesVf>(dim3(128),
                 reinterpret_cast<const __gm__ uint32_t*>(x_scales),
                 reinterpret_cast<__gm__ uint32_t*>(tiling.packed_peer_scales),
                 reinterpret_cast<const __gm__ int32_t*>(dispatch_plan),
                 reinterpret_cast<const __gm__ int32_t*>(channel_prefix_matrix),
-                tiling.rank, tiling.world_size, tiling.num_channels, (channel_tokens + 7U) / 8U * 8U,
+                tiling.rank, tiling.num_channels, (channel_tokens + 7U) / 8U * 8U,
                 tiling.num_tokens, tiling.num_scales, tiling.scale_token_stride, tiling.scale_hidden_stride,
-                worker, workers);
+                worker, tiling.world_size * tiling.num_channels, workers);
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
             ascend_deepep::udma::StorePackedScaleReady(resource, tiling, uint32_t(core_idx), 1U);
-            // Self-copy metadata reads normalized rows from every producer.
-            ascend_deepep::udma::WaitPackedScaleReady(tiling, uint32_t(core_idx), uint32_t(core_num));
         }
     }
 
@@ -472,7 +444,7 @@ extern "C" ASCEND_DEEPEP_EXPORT void direct_dispatch_udma_plan_kernel_do(
     }
 }
 
-extern "C" ASCEND_DEEPEP_EXPORT uint64_t direct_multi_instance_abi_4() {
+extern "C" ASCEND_DEEPEP_EXPORT uint64_t direct_multi_instance_abi_5() {
     return (uint64_t(sizeof(ascend_deepep::DispatchTilingData)) << 32) |
            uint64_t(sizeof(ascend_deepep::CombineTilingData));
 }

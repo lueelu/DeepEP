@@ -271,6 +271,7 @@ class ElasticBuffer(BufferLifecycle):
                 use_fp8_dispatch,
                 allow_hybrid_mode,
                 allow_multiple_reduction,
+                transport == "udma",
             )
 
         # SHMEM capacity and routing capacity are symmetric properties. Check
@@ -340,6 +341,7 @@ class ElasticBuffer(BufferLifecycle):
                 combine_notify=combine_notify,
                 shmem_init_timeout_secs=shmem_init_timeout_secs,
                 fused_layout_notify=fused_layout_notify,
+                compact_dispatch_workspace=transport == "udma",
                 **(
                     {"udma_auto_options": self._udma_auto_policy.signature()}
                     if self._udma_auto_policy is not None
@@ -365,6 +367,7 @@ class ElasticBuffer(BufferLifecycle):
                 combine_notify,
                 fused_layout_notify,
                 shmem_init_timeout_secs,
+                transport == "udma",
             )
             mapping_check = getattr(self, "_validate_native_mappings", None)
             if mapping_check is not None:
@@ -429,13 +432,15 @@ class ElasticBuffer(BufferLifecycle):
         use_fp8_dispatch: bool = False,
         allow_hybrid_mode: bool = True,
         allow_multiple_reduction: bool = True,
+        compact_dispatch_workspace: bool = False,
     ) -> int:
         """Estimate 2-MiB-aligned intranode dispatch/combine SHMEM capacity.
 
         An unspecified top-k reserves 128 entries. The estimate reserves up
         to 1024 local experts per rank and 128 FP8 scale columns per token.
         It reserves metadata for all supported AIVs, including explicit
-        64-AIV launches on Ascend950. The cached dispatch plan is separate GM.
+        64-AIV launches on Ascend950. UDMA V2 receives payload in owned GM.
+        Its SHMEM workspace still covers BF16 combine partials.
         """
 
         _, num_ranks, _ = _resolve_group_or_comm(group, None)
@@ -501,7 +506,7 @@ class ElasticBuffer(BufferLifecycle):
 
         recv_slots = _checked_mul(num_max_tokens_per_rank, num_ranks, "dispatch receive slots")
         dispatch_row_bytes = _checked_add(
-            hidden_row_bytes,
+            0 if compact_dispatch_workspace else hidden_row_bytes,
             _INT_BYTES,
             topk_idx_row_bytes,
             topk_weight_row_bytes,
@@ -825,6 +830,7 @@ class ElasticBuffer(BufferLifecycle):
             self.use_fp8_dispatch,
             self.allow_hybrid_mode,
             True,
+            self.transport == "udma",
         )
         if self.num_bytes < required_num_bytes:
             raise RuntimeError(

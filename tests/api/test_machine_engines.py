@@ -9,7 +9,7 @@ from deep_ep import _machine
 
 
 @pytest.fixture
-def public_runtime(monkeypatch):
+def public_runtime(monkeypatch, api):
     pytest.importorskip("torch")
     import deep_ep
     from deep_ep.backends import mesh_pcie as _card_adapter
@@ -32,7 +32,10 @@ def public_runtime(monkeypatch):
 
     class Native:
         def __init__(self, *args):
-            assert len(args) == 22
+            if api == "ElasticBuffer":
+                assert len(args) == 23 and args[22] is (args[3] == "udma")
+            else:
+                assert len(args) == 22
             assert args[20] is False
             assert args[21] == 600
             assert args[19] is False
@@ -51,6 +54,7 @@ def public_runtime(monkeypatch):
 
     def bootstrap(*args, **kwargs):
         calls.append(("bootstrap", args[5]))
+        assert kwargs.get("compact_dispatch_workspace", False) is (api == "ElasticBuffer" and args[5] == "udma")
         if args[5] == "udma":
             assert kwargs["udma_auto_options"][0] == "clos-v6"
         return [], "test"

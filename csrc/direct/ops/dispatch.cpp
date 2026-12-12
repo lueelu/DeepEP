@@ -93,15 +93,16 @@ torch::Tensor MakeShmemTensor(void* symmetric_buffer, int64_t byte_offset, std::
 }
 
 DispatchWorkspaceLayout MakeDispatchWorkspaceLayout(int64_t base_offset, int64_t world_size, int64_t num_channels,
-                                                    int64_t recv_buffer_tokens, int64_t hidden_bytes, int64_t num_topk,
-                                                    bool has_topk_idx, bool has_topk_weights, int64_t scale_row_bytes,
-                                                    int64_t scale_input_buffer_bytes, bool use_udma)
+                                                    int64_t recv_buffer_tokens, int64_t shmem_payload_row_bytes,
+                                                    int64_t num_topk, bool has_topk_idx, bool has_topk_weights,
+                                                    int64_t scale_row_bytes, int64_t scale_input_buffer_bytes,
+                                                    bool use_udma)
 {
     DispatchWorkspaceLayout layout{};
     int64_t cursor = base_offset;
 
     // Reserved for layout compatibility; Notify now writes the prefix
-    // directly to owned GM. Keep payload offsets and size hints unchanged.
+    // directly to owned GM.
     layout.recv_channel_prefix_offset = cursor;
     const int64_t channel_prefix_row_bytes =
         CheckedMulInt64(num_channels, static_cast<int64_t>(sizeof(int32_t)), "recv_channel_prefix row");
@@ -109,8 +110,8 @@ DispatchWorkspaceLayout MakeDispatchWorkspaceLayout(int64_t base_offset, int64_t
                                    "recv_channel_prefix");
 
     layout.x_buffer_offset = cursor;
-    cursor = AppendWorkspaceRegion(cursor, CheckedMulInt64(recv_buffer_tokens, hidden_bytes, "dispatch x buffer"),
-                                   "dispatch x buffer");
+    cursor = AppendWorkspaceRegion(
+        cursor, CheckedMulInt64(recv_buffer_tokens, shmem_payload_row_bytes, "dispatch x buffer"), "dispatch x buffer");
 
     layout.src_idx_buffer_offset = cursor;
     // Source indices use the same compact receive slots as x. Global-memory
@@ -297,7 +298,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
          c10::optional<torch::Tensor> cached_dispatch_plan, std::vector<torch::Tensor>* public_handle,
          bool defer_public_expert_prefix, void* dispatch_output_control, const std::vector<int64_t>& launch_plan,
          c10::optional<torch::Tensor> cached_send_head, bool allow_omit_topk_output, bool layout_inputs_prepared,
-         int64_t notify_num_aiv)
+         int64_t notify_num_aiv, bool compact_dispatch_workspace)
 {
     DispatchHostTiming host_timing;
     const auto udma_launch =
@@ -307,6 +308,8 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     StreamAllocator allocator(allocation_stream_id);
     TORCH_CHECK(!use_udma || dispatch_output_control != nullptr,
                 "UDMA dispatch requires its Buffer-owned output address control");
+    TORCH_CHECK(!compact_dispatch_workspace || (use_udma && !zero_copy),
+                "direct dispatch payload workspace requires owned UDMA outputs");
     allocator.Record({x, x_scales, topk_weights, cached_rank_prefix_matrix, cached_channel_prefix_matrix,
                       cached_dispatch_plan, cached_send_head});
     // Only the composed Host entry can prove these inputs were prepared and
@@ -521,8 +524,8 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         std::max(previous_notify_workspace_bytes, required_aligned_notify_bytes);
     const DispatchWorkspaceLayout dispatch_workspace = MakeDispatchWorkspaceLayout(
         CheckedAddInt64(control_bytes, reserved_notify_workspace_bytes, "dispatch workspace base"), world_size,
-        num_channels, recv_buffer_tokens, hidden_bytes, num_topk, topk_idx.has_value(), topk_weights.has_value(),
-        scale_row_bytes,
+        num_channels, recv_buffer_tokens, compact_dispatch_workspace ? 0 : hidden_bytes, num_topk, topk_idx.has_value(),
+        topk_weights.has_value(), scale_row_bytes,
         CheckedMulInt64(
             // Reserve from capacity, including ranks with T=0.
             token_capacity, scale_row_bytes, "dispatch input scale staging buffer"),
@@ -750,7 +753,6 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         peer_dispatch ? ascend_deepep::udma::MetadataFirst(world_size, udma_peers_per_worker, resolved_num_aiv,
                                                            udma_launch.order, udma_launch.group, udma_launch.workers)
                       : resolved_num_aiv;
-    // Scale normalization/packing remains a producer dependency before sends.
     // Local copy can reuse released WQE staging after final publication if the
     // private suffix cannot hold a row; UB pressure must not select copy-first.
     tiling.dispatch_self_after_submit = peer_dispatch && metadata_first == 0;
@@ -781,40 +783,39 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     tiling.udma_output_control = use_udma ? reinterpret_cast<uint64_t>(dispatch_output_control) : 0;
     tiling.dispatch_workspace_bytes = static_cast<uint64_t>(dispatch_workspace.total_bytes);
     // Owned mailbox outputs leave the symmetric receive-scale region unused.
-    // Reuse it as immutable peer-ordered send staging for wide FP8 rows. Other
-    // layouts keep per-row scale transport, including graph/zero-copy calls.
-    bool packed_scales = use_udma && !shmem.TokenSchedule() && x_scales.has_value() && num_scales &&
-                         x_element_bytes == 1 && scale_element_bytes == sizeof(uint32_t) && hidden_bytes >= 4096 &&
-                         hidden_bytes + scale_row_bytes <= 8192 && resolved_num_aiv >= 32 && !zero_copy && !capturing &&
-                         dispatch_output_control && shmem.Use1gHugePages() && symmetric_buffer == shmem.WorkspacePtr();
+    // Reuse it as immutable peer-ordered send staging on either SHMEM page size.
+    // The published receive pointers are independent of this local staging.
+    bool packed_scales =
+        peer_dispatch && x_scales.has_value() && num_tokens > 0 && num_scales > 0 && x_element_bytes == 1 &&
+        scale_element_bytes == sizeof(uint32_t) && hidden_bytes + scale_row_bytes <= 8192 && !zero_copy && !capturing &&
+        symmetric_buffer != nullptr && num_tokens <= std::numeric_limits<uint32_t>::max() / scale_row_bytes;
     const auto workspace_base = reinterpret_cast<uintptr_t>(symmetric_buffer);
     if (packed_scales) {
         // Workspace-backed inputs may alias this otherwise unused region.
         for (const auto& input :
              {c10::optional<torch::Tensor>(x), x_scales, topk_idx, topk_weights, num_tokens_per_rank,
               c10::optional<torch::Tensor>(is_token_in_rank), num_tokens_per_expert, cached_rank_prefix_matrix,
-              cached_channel_prefix_matrix, cached_dispatch_plan}) {
+              cached_channel_prefix_matrix, cached_dispatch_plan, cached_send_head}) {
             if (!input.has_value() || input->numel() == 0) continue;
             const auto address = reinterpret_cast<uintptr_t>(input->data_ptr());
-            if (address >= workspace_base && address - workspace_base < symmetric_buffer_bytes) packed_scales = false;
+            if (address >= workspace_base && address - workspace_base < symmetric_buffer_bytes) {
+                packed_scales = false;
+                break;
+            }
         }
     }
     if (packed_scales) {
         const int64_t peer_bytes = CheckedMulInt64(num_tokens, scale_row_bytes, "packed peer scale bytes");
         const int64_t bytes = CheckedMulInt64(world_size, peer_bytes, "packed scale bytes");
-        TORCH_CHECK(peer_bytes <= std::numeric_limits<uint32_t>::max(), "Packed scale interval exceeds WQE size");
         TORCH_CHECK(bytes <= CheckedMulInt64(recv_buffer_tokens, scale_row_bytes, "scale staging capacity"),
                     "Packed scales exceed symmetric scale capacity");
         tiling.packed_peer_scales = workspace_base + dispatch_workspace.x_scales_buffer_offset;
-        const uint32_t first =
-            ascend_deepep::udma::MetadataFirst(world_size, udma_peers_per_worker, resolved_num_aiv, udma_launch.order,
-                                               udma_launch.group, udma_launch.workers);
         // Self scales go straight to owned output; their unused packed interval
-        // holds one cache-isolated flag per AIV. Otherwise pack serially.
+        // holds one cache-isolated flag per AIV when helper cores are available.
         const uint64_t self = tiling.packed_peer_scales + uint64_t(rank) * uint64_t(peer_bytes);
         const uint64_t padding = (512U - self % 512U) % 512U;
         const uint64_t flag_bytes = uint64_t(resolved_num_aiv) * 512U;
-        if (first && first < resolved_num_aiv && padding <= uint64_t(peer_bytes) &&
+        if (metadata_first && metadata_first < resolved_num_aiv && padding <= uint64_t(peer_bytes) &&
             flag_bytes <= uint64_t(peer_bytes) - padding)
             tiling.packed_scale_ready = self + padding;
     }

@@ -28,7 +28,7 @@
 #include "shmem.h"
 #include "tiling/platform/platform_ascendc.h"
 
-extern "C" uint64_t direct_multi_instance_abi_4();
+extern "C" uint64_t direct_multi_instance_abi_5();
 
 namespace ascend_deepep::runtime {
 namespace {
@@ -133,7 +133,7 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
                              int64_t udma_ranks_per_group, int64_t udma_peers_per_group_per_worker,
                              int64_t udma_workers_per_peer, int64_t udma_qps_per_worker, bool auto_resources,
                              std::string auto_qp_plans, bool combine_notify, bool fused_layout_notify,
-                             int64_t shmem_init_timeout_secs)
+                             int64_t shmem_init_timeout_secs, bool compact_dispatch_workspace)
     : rank_(rank),
       num_ranks_(num_ranks),
       num_bytes_(num_bytes),
@@ -142,6 +142,7 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
       data_op_engine_type_(ResolveDataOpEngineType(transport)),
       low_latency_mode_(low_latency_mode),
       use_1g_huge_pages_(use_1g_huge_pages),
+      compact_dispatch_workspace_(compact_dispatch_workspace),
       shmem_(std::make_shared<ShmemInstance>(
           rank, num_ranks, ip_port, data_op_engine_type_, use_1g_huge_pages, unique_id, bootstrap_key, shared_jetty,
           token_schedule, udma_dispatch_peer_order, udma_combine_peer_order, udma_ranks_per_group,
@@ -149,7 +150,9 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
           combine_notify, fused_layout_notify, shmem_init_timeout_secs)),
       notify_host_wait_(shmem_->HostWaitControl())
 {
-    TORCH_CHECK(direct_multi_instance_abi_4() == ((uint64_t(sizeof(ascend_deepep::DispatchTilingData)) << 32) |
+    TORCH_CHECK(!compact_dispatch_workspace_ || (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA),
+                "direct dispatch payload workspace requires UDMA");
+    TORCH_CHECK(direct_multi_instance_abi_5() == ((uint64_t(sizeof(ascend_deepep::DispatchTilingData)) << 32) |
                                                   uint64_t(sizeof(ascend_deepep::CombineTilingData))),
                 "Kernel/native tiling ABI mismatch; rebuild and install with scripts/build.sh");
 
@@ -370,7 +373,7 @@ BufferRuntime::FreshDispatchHostResult BufferRuntime::IntranodeDispatchFromTopk(
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
         KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
         c10::nullopt, &public_handle, defer_public_expert_prefix, dispatch_output_control_, launch_plan, c10::nullopt,
-        false, true, notify_num_aiv);
+        false, true, notify_num_aiv, compact_dispatch_workspace_);
     symmetric_workspace_active_ = true;
     return {result, public_handle, std::get<3>(layout)};
 }
@@ -427,7 +430,7 @@ BufferRuntime::IntranodeDispatchWithPlan(
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
         KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
         cached_dispatch_plan, nullptr, false, dispatch_output_control_, launch_plan, cached_send_head,
-        allow_omit_topk_output, false, notify_num_aiv);
+        allow_omit_topk_output, false, notify_num_aiv, compact_dispatch_workspace_);
     symmetric_workspace_active_ = true;
     return result;
 }
@@ -462,7 +465,7 @@ BufferRuntime::IntranodeDispatchWithHandle(
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
         KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
         cached_dispatch_plan, &public_handle, defer_public_expert_prefix, dispatch_output_control_, launch_plan,
-        c10::nullopt, false, false, notify_num_aiv);
+        c10::nullopt, false, false, notify_num_aiv, compact_dispatch_workspace_);
     symmetric_workspace_active_ = true;
     return {result, public_handle};
 }

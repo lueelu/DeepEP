@@ -1318,6 +1318,7 @@ def _prepare_shmem_bootstrap(
     combine_notify=False,
     fused_layout_notify=False,
     shmem_init_timeout_secs=600,
+    compact_dispatch_workspace=False,
 ):
     native = load_native_module()
     options = (
@@ -1329,6 +1330,7 @@ def _prepare_shmem_bootstrap(
         num_max_tokens_per_rank,
         udma_schedule,
         udma_peer_options,
+        compact_dispatch_workspace,
         combine_notify,
         fused_layout_notify,
         shmem_init_timeout_secs,

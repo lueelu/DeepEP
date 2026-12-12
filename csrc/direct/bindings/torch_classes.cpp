@@ -27,7 +27,7 @@ static auto buffer_runtime_registry =
     torch::jit::class_<BufferRuntime>("AscendDeepEP", "BufferRuntime")
         .def(torch::jit::init<int64_t, int64_t, int64_t, std::string, bool, std::string, bool, std::vector<int64_t>,
                               std::string, bool, bool, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool,
-                              std::string, bool, bool, int64_t>(),
+                              std::string, bool, bool, int64_t, bool>(),
              "",
              {torch::arg("rank"),
               torch::arg("num_ranks"),
@@ -50,7 +50,8 @@ static auto buffer_runtime_registry =
               torch::arg("auto_qp_plans") = "",
               torch::arg("combine_notify") = false,
               torch::arg("fused_layout_notify") = false,
-              torch::arg("shmem_init_timeout_secs") = 600})
+              torch::arg("shmem_init_timeout_secs") = 600,
+              torch::arg("compact_dispatch_workspace") = false})
         .def("is_initialized", &BufferRuntime::IsInitialized)
         .def("_configure_tuning", &BufferRuntime::ConfigureTuning)
         .def("barrier", &BufferRuntime::Barrier)

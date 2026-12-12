@@ -34,7 +34,8 @@ class ElasticBuffer(_mesh_clos.ElasticBuffer, metaclass=MachineSelector):
         require_native("ElasticBuffer.get_buffer_size_hint")
         from .._machine import select
 
-        if select(machine_type, rootinfo_path=rootinfo_path)["machine_type"] in ("global_clos", "mesh_pcie"):
+        machine = select(machine_type, rootinfo_path=rootinfo_path)["machine_type"]
+        if machine in ("global_clos", "mesh_pcie"):
             from ..backends.direct.api import ElasticBuffer as DirectElasticBuffer
 
             if world_size is not None:
@@ -47,6 +48,7 @@ class ElasticBuffer(_mesh_clos.ElasticBuffer, metaclass=MachineSelector):
                 use_fp8_dispatch,
                 allow_hybrid_mode,
                 allow_multiple_reduction,
+                machine == "global_clos",
             )
         return _mesh_clos.ElasticBuffer.get_buffer_size_hint(
             group,

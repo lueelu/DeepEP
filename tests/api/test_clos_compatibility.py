@@ -49,6 +49,29 @@ def test_multi_buffer_bootstrap_uses_fresh_uid_and_capacity_independent_identity
     """)
 
 
+def test_v2_workspace_hint_retains_combine_and_scale_capacity():
+    run_host("""
+        from deep_ep import _machine
+        from deep_ep.buffers import elastic as public
+        from deep_ep.backends.direct import elastic as direct
+        direct._resolve_group_or_comm = lambda world, comm: (0, world, None)
+        direct.topk_idx_bytes = 8
+        public.require_native = lambda name: None
+        _machine.select = lambda machine, **kwargs: dict(machine_type=machine)
+        # Values are MiB per rank for T=4096 and int64 top-k. The FP8
+        # H128 case is limited by dispatch metadata, H1536 by BF16 combine.
+        for world, hidden, topk, fp8, mte, udma in [
+            (8, 1536, 8, False, 100, 98), (8, 1536, 8, True, 98, 98),
+            (64, 1536, 8, False, 794, 778), (64, 1536, 8, True, 778, 778),
+            (64, 128, 8, True, 188, 156), (64, 1536, 0, True, 900, 898),
+        ]:
+            for machine, expected in [('mesh_pcie', mte), ('global_clos', udma)]:
+                size = public.ElasticBuffer.get_buffer_size_hint(world, 4096, hidden, topk, fp8, machine_type=machine)
+                assert size == expected << 20, (machine, world, hidden, topk, fp8, size)
+                assert size >= world * 4096 * (hidden * 2 + (topk or 128) * 4)
+    """)
+
+
 @pytest.mark.parametrize("peer_state", [-1, 7])
 def test_multi_buffer_bootstrap_rejects_incompatible_or_divergent_ids_before_uid(peer_state):
     run_host(f"""
@@ -1262,7 +1285,8 @@ def test_fused_layout_is_buffer_local_and_forwarded_to_native(fused):
         b._destroyed = True
         assert b.fused_layout_notify is {fused!r}
         assert calls[0]['fused_layout_notify'] is {fused!r}
-        assert len(calls[1]) == 22 and calls[1][20] is {fused!r}
+        assert calls[1][20] is {fused!r}
+        assert calls[0]['compact_dispatch_workspace'] is True and calls[1][22] is True
         try:
             b.fused_layout_notify = not {fused!r}
         except AttributeError:
@@ -1317,7 +1341,7 @@ def test_shmem_init_timeout_constructor_forwarding_and_validation(api, timeout):
         m._prepare_shmem_bootstrap = bootstrap
         class Native:
             def __init__(self, *args):
-                calls.append(args[-1])
+                calls.append(args[21])
             def num_device_aiv(self):
                 return 64
         m.get_native_class = lambda _: Native

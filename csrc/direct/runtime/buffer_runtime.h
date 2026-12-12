@@ -33,7 +33,8 @@ public:
                   int64_t udma_combine_peer_order = 0, int64_t udma_ranks_per_group = 0,
                   int64_t udma_peers_per_group_per_worker = 0, int64_t udma_workers_per_peer = 1,
                   int64_t udma_qps_per_worker = 1, bool auto_resources = false, std::string auto_qp_plans = {},
-                  bool combine_notify = false, bool fused_layout_notify = false, int64_t shmem_init_timeout_secs = 600);
+                  bool combine_notify = false, bool fused_layout_notify = false, int64_t shmem_init_timeout_secs = 600,
+                  bool compact_dispatch_workspace = false);
 
     ~BufferRuntime() noexcept;
 
@@ -190,6 +191,7 @@ private:
     int64_t data_op_engine_type_;
     bool low_latency_mode_;
     bool use_1g_huge_pages_;
+    const bool compact_dispatch_workspace_;
     bool initialized_{false};
     int64_t num_device_aiv_{0};
     std::size_t notify_workspace_bytes_{0};
