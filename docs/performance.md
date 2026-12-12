@@ -46,6 +46,38 @@ dispatch 和 combine 分别采集 profiler 记录，combine 所需的 dispatch �
 
 LL ST 不直接输出逻辑带宽，也不测量完整专家计算。不得将其 kernel 时间标为端到端时延，或把独立测量的 dispatch/combine 简单相加当作实测 roundtrip。
 
+### LL 逐轮设备时钟对齐
+
+从当前提交重新构建并安装 wheel，确保所有 rank 加载同一版本。默认关闭对齐，开启时只影响正式采样。先用下面的命令检查 EP16 参数，不需要 Torch 或设备。
+
+```bash
+python tests/elastic/test_ep_low_latency.py --plan --num-processes 8 --num-nodes 2 \
+  --num-tokens 16 --hidden 7168 --num-topk 8 --num-experts 128 --dtype bf16 \
+  --do-cpu-sync 0 1 --clock-align --num-iters 5
+```
+
+在两台各 8 卡的主机上，按[LL 测试说明](../tests/README.md)配置相同的 `MASTER_ADDR`、`MASTER_PORT`、`DEEPEP_SHMEM_ENDPOINT`，分别设置 `NODE_RANK=0` 和 `NODE_RANK=1`。将上面的 `--plan` 换成 `--node-rank "$NODE_RANK"` 即可运行。先加 `--dispatch-only` 检查 Dispatch，再去掉它验证 Dispatch 和 Combine。用相同参数去掉 `--clock-align` 做对照。保留正确性检查。JSON 配置使用同名下划线字段，如 `"clock_align": true`。
+
+| 参数 | 默认值 | 含义 |
+| --- | ---: | --- |
+| `--clock-align-samples` | 64 | 每窗正式交换 8–256 组四时间戳，至少 75% 有效，取最小往返时延样本 |
+| `--clock-align-warmup-samples` | 8 | 每窗预热 0–32 组，不参与拟合 |
+| `--clock-align-calibration-windows` | 3 | 3–16 个窗口，最后一窗独立验证，前面各窗拟合频率比和偏移 |
+| `--clock-align-calibration-gap-secs` | 5 | 拟合窗口间隔 0–120 秒，跨度过短可能无法分辨频率差 |
+| `--clock-align-model-max-age-secs` | 60 | 任一 rank 的频率模型到期或新锚点残差越界时，全组重新拟合 |
+| `--clock-align-lead-us` | 200000 | 从本轮最新公共时钟锚点预留的提前量，包含主机调度和 LL 输入准备时间 |
+| `--clock-align-interval-us` | 1000 | 相邻目标的最小间隔。逐轮同步和首轮 Exp 延迟可能拉长实际间隔 |
+| `--clock-align-timeout-secs` | 10 | 每次设备轮询超时，范围 1–60 秒 |
+| `--clock-align-max-pair-error-ns` | 未设 | 启动前校验同一轮最大的两个 deadline 误差界之和。未设置时只报告 |
+
+每个操作预热后，在现有 8 GiB 对称工作区的第一个窗口中使用 1536–1584 KiB 的控制槽。通过已有 MTE 映射与 rank 0 交换设备时间戳。模型沿用 [A 分支的有理数拟合](https://github.com/lueelu/DeepEP/blob/3424383ed406730d97bbd2a8518c2db1490e367c/deep_ep/utils/ll_clock_model.py)，v1 约定设备计数器为 1 GHz。校准失败、模型失效且重校失败或超出门限会终止测试。
+
+每轮完成 NPU 同步、rank barrier、再次同步后，采集新窗口并更新锚点。公共目标取「最新参考时间加提前量」与「上一目标加最小间隔」的较大值，反算本地 deadline 时向上取整。计数、索引转换和 tiling 上传完成提交后，直接在 LL 通信流上依次提交等待和目标 kernel。每轮结束仍同步、释放输出。Profiler 按本地起点检查等待和 LL 任务交替出现，剔除校准及等待耗时。若导出文件缺少 Stream ID，`samples.json` 中的 `profiler.stream_verified` 为 false，需用 trace 另核对流。
+
+运行目录的 `clock_alignment.json` 按 case 和操作保存各 rank 的模型、原始校准行、逐轮锚点、目标、deadline、实际释放计数和误差界。用 `calibration` 索引找到该轮模型，`reanchored` 为真时应用该轮 `anchors`。释放偏差按同轮换算后的最大值减最小值计算，迟到量按各 rank 释放时间减公共目标计算。两者均汇总全部正式轮次的 P50、P95、P99 和最大值，单位为 ns。检查迟到量以识别提交过晚的轮次，必要时增加提前量。模型界不覆盖非对称传输和后续 kernel 发射延迟。实际 LL 首指令的跨卡偏差仍需独立设备证据。
+
+`summary.json` 的 `environment` 保存测试检出提交、wheel 源码指纹、CANN 和 SHMEM 信息、库路径及哈希、设备和 rank 映射。区分 LL 编译使用的 AIV 数与设备暴露的核数，无法读取的属性记为 null。检查 `rounds.csv` 与各 rank 的 `samples.json` 对应列最大值一致，再按 `--perf-tail` 核对汇总。
+
 ## 通用 benchmark 协议
 
 以下定义对应现有通用计时与结果代码，便于解释 dry-run 的计划及协议测试，不表示 CLI 已能执行 native 测量。
