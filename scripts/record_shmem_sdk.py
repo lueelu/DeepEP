@@ -14,15 +14,13 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from build_support import shmem_sdk_inputs, validate_shmem_headers, validate_shmem_sdk
+from build_support import shmem_lock_for_revision, shmem_sdk_inputs, validate_shmem_headers, validate_shmem_sdk
 
 
 def record(sdk, revision, *, build_info=None):
     sdk = Path(sdk).resolve()
     lock = json.loads((Path(__file__).resolve().parents[1] / "dependencies.lock.json").read_text())
-    expected = lock["shmem"]
-    if revision != expected["revision"]:
-        raise ValueError("SDK source revision must match dependencies.lock.json")
+    expected = shmem_lock_for_revision(lock, revision)
     metadata_mode = validate_shmem_headers(sdk, expected)
     if build_info is not None and build_info.get("metadata_mode", metadata_mode) != metadata_mode:
         raise ValueError("Installed SHMEM metadata mode differs from requested build")
@@ -45,8 +43,9 @@ def record(sdk, revision, *, build_info=None):
 def check(sdk):
     """Validate an existing SDK identity without changing its files."""
     sdk = Path(sdk).resolve()
-    lock = json.loads((Path(__file__).resolve().parents[1] / "dependencies.lock.json").read_text())["shmem"]
+    lock = json.loads((Path(__file__).resolve().parents[1] / "dependencies.lock.json").read_text())
     manifest = sdk / "deepep-sdk.json"
+    lock = shmem_lock_for_revision(lock, json.loads(manifest.read_text())["revision"])
     recorded = validate_shmem_sdk(sdk, lock)
     required = {"lib/libshmem.so", *("include/" + name for name in lock["header_sha256_lf"])}
     if not required.issubset(recorded["sha256"]):

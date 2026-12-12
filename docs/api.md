@@ -150,7 +150,9 @@ buffer.destroy()
 
 上述容量仅为示例；实际容量仍按 shape 查询 size hint。同一时刻存活的对象须使用相同设备、EP 进程组与传输/QP 配置；各 rank 按相同顺序构造和销毁。默认 UID 初始化会为每个对象建立独立会话。显式 endpoint 须由调用方为每个存活实例分配独立端口。
 
-V1 路由 handle 和 V2 `EPHandle` 会保留所属 Buffer 的引用；替换外部变量不会让旧实例提前析构。handle 只能交回其原 Buffer，不能交给新对象。显式 `destroy()` 后，旧 handle 不再可用于通信；独立分配的 GM 输出仍由 Tensor 引用管理，zero-copy 视图不在此保证内。
+V1 路由 handle 和 V2 `EPHandle` 都会保留所属 Buffer 的引用。handle 只能交回其原 Buffer，显式 `destroy()` 会使旧 handle 失效。Direct V1/V2 的 fresh 和 cached dispatch 输出拥有独立 GM 存储。通信完成后，只要保留输出 Tensor 的引用，复用或销毁原 Buffer 都不会覆盖输出。
+
+V1 保留布尔参数 `zero_copy` 以兼容已有调用。省略、传 `True` 或传 `False` 都走同一实现。Global Clos UDMA 把 payload 直接写入接收方的输出 Tensor，Mesh+PCIe MTE 使用中转区。
 
 同一进程、同一设备上的 Direct V1/V2 Buffer 共用一条通信 stream，SHMEM 实例及存储仍各自独立。销毁一个 Buffer 不会销毁共享 stream。计算 stream 可以不同，输入就绪和输出完成仍通过事件衔接；异步调用允许通信与计算重叠，不表示两个 Buffer 的通信 kernel 同时执行。
 

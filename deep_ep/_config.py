@@ -44,8 +44,25 @@ class Config:
             object.__getattribute__(self, "_impl"), name.replace("scaleup", "nvl").replace("scaleout", "rdma")
         )
 
-    def get_nvl_buffer_size_hint(self, hidden_bytes: int, num_ranks: int, num_tokens: int = 8192) -> int:
-        return self._impl.get_nvl_buffer_size_hint(hidden_bytes, num_ranks, num_tokens)
+    def get_nvl_buffer_size_hint(
+        self,
+        hidden_bytes: int,
+        num_ranks: int,
+        num_tokens: int = 8192,
+        *,
+        num_topk: int = 0,
+        use_fp8_dispatch: bool | None = None,
+        machine_type: str | None = None,
+    ) -> int:
+        """Size the Direct workspace for the selected machine and dispatch dtype."""
+        return self._impl.get_nvl_buffer_size_hint(
+            hidden_bytes,
+            num_ranks,
+            num_tokens,
+            num_topk=num_topk,
+            use_fp8_dispatch=use_fp8_dispatch,
+            machine_type=machine_type,
+        )
 
     def get_rdma_buffer_size_hint(self, hidden_bytes: int, num_ranks: int, /) -> int:
         return self._impl.get_rdma_buffer_size_hint(hidden_bytes, num_ranks)

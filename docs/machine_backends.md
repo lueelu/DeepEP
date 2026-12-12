@@ -122,16 +122,21 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 
 ```python
 config = deep_ep.Config(num_sms=32)
-num_bytes = config.get_nvl_buffer_size_hint(6144 * 2, ep_group.size(), 8192)
+num_bytes = config.get_nvl_buffer_size_hint(
+    6144 * 2, ep_group.size(), 8192, num_topk=8, use_fp8_dispatch=False, machine_type="global_clos",
+)
 buffer = deep_ep.Buffer(
     ep_group, num_nvl_bytes=num_bytes, explicitly_destroy=True,
     machine_type="global_clos",
 )
-# 原 V1 get_dispatch_layout -> dispatch -> combine 调用和返回语义保持不变。
 ```
 
-V2 的 `get_buffer_size_hint(..., machine_type=...)` 也须选择同一后端；容量查询是
-非 collective，不增加跨 rank 同步。直接让构造函数按 shape 计算可避免选错 hint。
+Direct V1 和 V2 使用相同的容量计算。V1 指明 dtype 时传 dispatch 的实际行字节数，例如
+FP8 用 `hidden`，BF16 用 `2 * hidden`。沿用 V1 三参数调用时，传所有操作中的最大行字节数，
+例如 BF16 combine 用 `2 * hidden`。这种调用会为两种传输和可选的 top-k、scale 预留容量。
+V2 的 `get_buffer_size_hint(..., machine_type=...)` 同样选择 Buffer 使用的后端。
+Global Clos UDMA 的 payload 直接写最终 GM，Mesh+PCIe MTE 保留接收中转区，两者都为 BF16 combine
+留出空间。容量查询在本地完成。V2 还可在构造时直接按 shape 计算。
 Mesh+Clos 保留其 endpoint/MPI bootstrap；Clos 保留默认 UID 与显式 `shmem_ip_port` 方式。
 
 ## 全 Clos 超时配置
@@ -240,6 +245,13 @@ UDMA peer 路径的 fresh dispatch 默认使用32个 notify AIV 和32个逻辑 c
 通信与独立 layout 的核数仍由 `num_sms` 决定，permute 可通过 `permute_num_sms` 独立指定。融合 layout/notify 时整个融合
 kernel 使用 notify 核数；发送 P/W/Q、visit 和 QP 分配仍按通信核数选择。
 
+Global Clos 的 UDMA peer 自动策略按 EP 大小选取 rank 发送方案，同一 EP 的不同布卡共用一套规则。
+自动模式下 `udma_ranks_per_group` 是传给原生接口的逻辑值，EP4、EP8 分别取 4、8，EP16/32/64/128/256 取 16。
+V2 BF16 的 `do_expand=0/1` 共用 P/W/Q、visit 和发送核分工。固定 EP、通信核数
+和算子后，`hidden <= 2816` 沿用 H2816 的发送方案。唯一的例外是 EP8 的
+32 核及以上 dispatch，`hidden <= 2048` 用 P1/W2/Q1，更宽的行用 P1/W1/Q1，两者均为
+visit16。展开路径在 dispatch 通信后 permute，在 combine 通信前 unpermute，按实际行宽传输。
+
 ```python
 recv_x, recv_topk, recv_weights, handle, event = buffer.dispatch(
     x, topk_idx=topk_idx, topk_weights=topk_weights, num_experts=256,
@@ -307,9 +319,9 @@ SDK 初始化状态，禁止覆盖另一后端的 QP/heap 配置。必须在整�
 后端专用测试也可直接导入 `deep_ep.backends.direct`。
 导入、CPU 契约检查、编译成功都不等于 NPU 精度或性能验证通过。
 
-### 中断 notify 主机等待与正常重建
+### 中断 notify 主机等待、单边释放与重建
 
-Direct 后端（Global Clos 的 V1/V2）增加 `abort_host_wait()` 和 `reinitialize()`：
+Direct 后端（Global Clos 的 V1/V2）提供以下故障恢复接口。
 
 - `abort_host_wait()` 可由另一个 Python 线程调用，仅设置当前 Buffer 的原子取消标志，
   不获取通信操作锁，不执行设备同步。正在轮询映射内存的 notify 计数等待抛出
@@ -321,7 +333,7 @@ Direct 后端（Global Clos 的 V1/V2）增加 `abort_host_wait()` 和 `reinitia
   `barrier()` 仍可用于设备任务能够正常结束时的集合收尾。调用方须停止提交，
   等待正在执行的 Python 调用退出，并确认设备任务能够正常结束后再进行集合销毁。
   **host 取消返回不代表设备已停止；如果某些 rank 未提交后续通信，不能直接假设
-  正常销毁会成功。**本接口不提供设备故障恢复或失联对端下的单边释放。
+  正常销毁会成功。** 设备停止与单边释放的前提见下文。
 - `reinitialize()` 在同一组所有 rank 上以相同顺序调用，使用原构造参数先销毁旧对象的
   native 资源，再返回新的同后端 Buffer。必须接收返回值；旧对象保持 destroyed，
   旧 handle、图捕获及 SHMEM-backed Tensor 不能用于新对象。新 UID 使用原初始化流程生成，
@@ -339,10 +351,30 @@ kernel 强制终止或设备 reset 不同。如果设备 kernel 在 SHMEM 同步
 
 设备同步返回错误不等于通信已安全结束；即使本地任务已停止，也不能据此证明远端访问已结束。
 SHMEM finalize 内部的 Host control barrier 只协调清理进度，不修复设备侧同步状态。
-当前 `reinitialize()` 仍走正常设备同步、barrier 和 SHMEM finalize 路径，
-不绕过这些步骤强行释放资源。因此 **CPU 取消与正常 Buffer 重建是两个独立能力，
-不是强制停止 kernel 后的完整恢复协议**。强制停止、死对端或成员替换后的可靠清理和重建，
-需要 SHMEM 与设备运行时提供相应支持，本接口暂不保证。
+当旧 EP 有成员失联时，使用默认固定地址 SDK 的存活进程可调用 `buffer.abort_local()`。
+故障恢复框架须先停止旧任务提交、join 所有旧 Host 调用，并在旧 SHMEM 域之外确认
+本地 kernel 已停止且所有对端（含在途 DMA）都不能再访问此实例。调用线程应切回创建
+Buffer 的 ACL 设备上下文，退出图捕获，并停用旧 handle、图及 SHMEM 内存视图。
+已完成的 Direct dispatch 输出由 Tensor 独立持有，本地释放后仍可读取。
+
+`abort_local()` 选择本进程内该 Buffer 的 instance ID，调用 SHMEM 单边释放。
+它跳过旧域的 Buffer barrier 和集合式内存释放；成功后再次调用可直接返回。
+同进程内其他 Buffer 各自持有独立的 SHMEM 实例。SHMEM abort 返回错误后，DeepEP
+保留实例编号和外部大页内存，阻止集合式销毁和重建。排除本地故障后可在原对象上重试
+`abort_local()`。若 SDK 已成功释放，仅重试剩余的本地内存清理。若 SDK 已移除实例
+且仍报告失败，保留错误并由框架重启该进程。动态 metadata 旧 SDK
+缺少单边释放接口，调用会在销毁前报错。
+
+新一轮由框架建立可用的 process group，所有新成员共同调用 Buffer 构造函数，
+获得新的堆、链路和 handle。`reinitialize()` 用于旧成员均健康的集合式重建。
+若进程中还保留其他旧域实例，构造仍会校验组身份和各 rank 的可用实例编号。不要
+通过忽略这些校验将替换进程接入旧域。
+
+可在四卡环境运行多实例回归，依次释放两组 rank，并校验存活 Buffer 的 dispatch 和 combine：
+
+```bash
+python tests/clos/source/test_multi_buffer.py --api v2 --ep-size 4 --cycles 1 --abort-local
+```
 
 ```python
 from deep_ep import NotifyWaitAborted

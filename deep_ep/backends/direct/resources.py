@@ -74,6 +74,14 @@ class Slot:
         with self._lock:
             return self._held_resources
 
+    def _discard(self) -> None:
+        """Invalidate handles after the owner has released its heap."""
+        with self._lock:
+            self._generation += 1
+            self._state = SlotState.FREE
+            self._native_resources = None
+            self._held_resources = ()
+
     def acquire(self) -> int:
         with self._lock:
             if self._state is not SlotState.FREE:

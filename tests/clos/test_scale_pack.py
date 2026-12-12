@@ -269,20 +269,20 @@ def test_peer_scale_pack_preserves_bits_strides_and_empty_channels(tmp_path):
         pytest.skip("a C++17 compiler is required")
     root = Path(__file__).resolve().parents[2]
     source = (root / "csrc/direct/kernels/dispatch/dispatch_scale_pack.h").read_text()
-    kernel = cpp_functions(source, "PackDispatchPeerScalesVf")
+    kernel = cpp_functions(source, "GatherDispatchScaleRows", "CopyDispatchSelfScalesVf", "PackDispatchPeerScalesVf")
     harness = (
         r"""
 #include <cassert>
 #include <cstdint>
-#include <stdexcept>
 #include <vector>
+#define __simt_callee__
 #define __simt_vf__
 #define __launch_bounds__(...)
 #define __gm__
 struct { uint32_t x; } threadIdx;
 constexpr uint32_t kDispatchScalePackThreads = 128;
 void asc_threadfence() {}
-namespace __asc_simt_vf { void __trap() { throw std::runtime_error("invalid plan"); } }
+namespace __asc_simt_vf { bool trapped = false; void __trap() { trapped = true; } }
 """
         + kernel
         + r"""
@@ -290,18 +290,16 @@ int main() {
     for (uint32_t tokens : {0U, 1U, 37U, 257U})
     for (uint32_t channels : {2U, 8U, 32U})
     for (uint32_t workers : {1U, 3U, 48U})
-    for (bool column_major : {false, true}) {
+    for (uint32_t layout : {0U, 1U, 2U, 3U, 4U}) {
         const uint32_t world = 8, rank = 3, scales = 56;
         const uint32_t chunk = (tokens + channels - 1) / channels;
         const uint32_t stride = (chunk + 7) / 8 * 8;
-        const uint64_t ts = column_major ? 1 : scales + 3;
-        const uint64_t ss = column_major ? tokens + 5 : 1;
+        const uint64_t ts = layout == 1 ? 1 : layout == 2 ? 0 : layout == 4 ? scales : scales + 3;
+        const uint64_t ss = layout == 1 ? tokens + 5 : layout == 3 ? 0 : 1;
         std::vector<uint32_t> input((uint64_t(tokens) + 1) * ts + scales * ss, 0);
-        for (uint32_t t = 0; t < tokens; ++t)
-            for (uint32_t c = 0; c < scales; ++c)
-                input[t * ts + c * ss] = 0x7f800001U ^ (t * 131U + c * 65537U);
         const uint32_t untouched = 0xdeadbeefU;
         std::vector<uint32_t> output(uint64_t(world) * tokens * scales, untouched);
+        std::vector<uint32_t> self_output((tokens + 2) * scales, untouched);
         std::vector<int32_t> plan(world * channels * stride, -1), prefix(world * channels, 0);
         for (uint32_t p = 0; p < world; ++p) {
             uint32_t total = 0;
@@ -315,35 +313,72 @@ int main() {
                 prefix[p * channels + ch] = total;
             }
         }
-        for (uint32_t worker = 0; worker < workers; ++worker)
-            for (threadIdx.x = 0; threadIdx.x < 128; ++threadIdx.x)
-                PackDispatchPeerScalesVf(input.data(), output.data(), plan.data(), prefix.data(),
-                    rank, world, channels, stride, tokens, scales, ts, ss, worker, workers);
-        for (uint32_t p = 0; p < world; ++p) {
-            uint32_t row = 0;
-            if (p != rank && p != 0)
-                for (uint32_t t = 0; t < tokens; ++t)
-                    if ((t + p) % 3 != 0) {
-                        for (uint32_t c = 0; c < scales; ++c)
-                            assert(output[(uint64_t(p) * tokens + row) * scales + c] ==
-                                   (0x7f800001U ^ (t * 131U + c * 65537U)));
-                        ++row;
-                    }
-            for (; row < tokens; ++row)
+        // Reuse the same plan and outputs with different input bits. Exercise
+        // both the helper partition and the peer/channel sender partition.
+        for (bool sender_owned : {false, true}) {
+            for (uint32_t t = 0; t < tokens; ++t)
                 for (uint32_t c = 0; c < scales; ++c)
-                    assert(output[(uint64_t(p) * tokens + row) * scales + c] == untouched);
+                    input[t * ts + c * ss] = (sender_owned ? 0x80000000U : 0x7f800001U) ^ (t * 131U + c * 65537U);
+            auto pack = [&](uint32_t first, uint32_t end, uint32_t step) {
+                for (threadIdx.x = 0; threadIdx.x < kDispatchScalePackThreads; ++threadIdx.x)
+                    PackDispatchPeerScalesVf(input.data(), output.data(), plan.data(), prefix.data(),
+                        rank, channels, stride, tokens, scales, ts, ss, first, end, step);
+            };
+            for (uint32_t worker = 0; worker < workers; ++worker) {
+                if (sender_owned) {
+                    for (uint32_t p = 0; p < world; ++p)
+                        if (p != rank) pack(p * channels + worker, (p + 1) * channels, workers);
+                } else {
+                    pack(worker, world * channels, workers);
+                }
+            }
+            for (uint32_t ch = 0; ch < channels; ++ch) {
+                const uint32_t task = rank * channels + ch;
+                const uint32_t begin = ch ? prefix[task - 1] : 0, count = prefix[task] - begin;
+                if (!count) continue;
+                for (threadIdx.x = 0; threadIdx.x < kDispatchScalePackThreads; ++threadIdx.x)
+                    CopyDispatchSelfScalesVf(input.data(), self_output.data() + (1 + begin) * scales,
+                        plan.data() + task * stride, count, tokens, scales, ts, ss);
+            }
+            for (uint32_t p = 0; p < world; ++p) {
+                uint32_t row = 0;
+                if (p != rank && p != 0)
+                    for (uint32_t t = 0; t < tokens; ++t)
+                        if ((t + p) % 3 != 0) {
+                            for (uint32_t c = 0; c < scales; ++c)
+                                assert(output[(uint64_t(p) * tokens + row) * scales + c] ==
+                                       input[t * ts + c * ss]);
+                            ++row;
+                        }
+                for (; row < tokens; ++row)
+                    for (uint32_t c = 0; c < scales; ++c)
+                        assert(output[(uint64_t(p) * tokens + row) * scales + c] == untouched);
+            }
+            uint32_t self_row = 1;
+            for (uint32_t t = 0; t < tokens; ++t)
+                if ((t + rank) % 3 != 0) {
+                    for (uint32_t c = 0; c < scales; ++c)
+                        assert(self_output[self_row * scales + c] == input[t * ts + c * ss]);
+                    ++self_row;
+                }
+            assert(!__asc_simt_vf::trapped);
+            for (uint32_t c = 0; c < scales; ++c) assert(self_output[c] == untouched);
+            for (uint32_t i = self_row * scales; i < self_output.size(); ++i) assert(self_output[i] == untouched);
         }
         // A producer must reject corrupt routing before reading beyond input.
         if (tokens) {
             prefix[channels] = 1;
             plan[channels * stride] = tokens;
             threadIdx.x = 0;
-            bool failed = false;
-            try {
-                PackDispatchPeerScalesVf(input.data(), output.data(), plan.data(), prefix.data(),
-                    rank, world, channels, stride, tokens, scales, ts, ss, 0, 1);
-            } catch (const std::runtime_error&) { failed = true; }
-            assert(failed);
+            PackDispatchPeerScalesVf(input.data(), output.data(), plan.data(), prefix.data(),
+                rank, channels, stride, tokens, scales, ts, ss, 0, world * channels, 1);
+            assert(__asc_simt_vf::trapped);
+            __asc_simt_vf::trapped = false;
+            prefix[channels] = tokens + 1;
+            PackDispatchPeerScalesVf(input.data(), output.data(), plan.data(), prefix.data(),
+                rank, channels, stride, tokens, scales, ts, ss, channels, channels + 1, 1);
+            assert(__asc_simt_vf::trapped);
+            __asc_simt_vf::trapped = false;
         }
     }
 }

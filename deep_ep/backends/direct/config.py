@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from ._build_config import CATLASS_ARCH as _BUILD_CATLASS_ARCH
@@ -10,7 +11,6 @@ from .dtypes import topk_idx_bytes
 from .utils import align_up
 
 
-_DEFAULT_NUM_AIV_FOR_SIZE_HINT = 32
 _KERNEL_PLATFORM_CONFIG = Path(__file__).resolve().parent / "lib" / "platform_config.txt"
 if _KERNEL_PLATFORM_CONFIG.exists():
     _platform_values = dict(
@@ -29,8 +29,8 @@ _DEFAULT_NUM_TOKENS_FOR_SIZE_HINT = 8192
 _MAX_SHMEM_INTRANODE_RANKS = 1024
 _MAX_LOCAL_EXPERTS_FOR_SIZE_HINT = 1024
 _MAX_TOPK_FOR_SIZE_HINT = 128
+_MAX_CHANNEL_METADATA_RANKS = 256
 _MAX_SCALES_FOR_SIZE_HINT = 128
-_TOPK_IDX_BYTES = topk_idx_bytes
 _INT_BYTES = 4
 _FLOAT_BYTES = 4
 _COUNT_ALIGNMENT_ELEMS = 8
@@ -166,74 +166,41 @@ class Config:
         hidden_bytes: int,
         num_ranks: int,
         num_tokens: int = _DEFAULT_NUM_TOKENS_FOR_SIZE_HINT,
+        *,
+        num_topk: int = 0,
+        use_fp8_dispatch: bool | None = None,
+        machine_type: str | None = None,
     ) -> int:
-        """Estimate the full-capacity intra-node workspace.
+        """Estimate Direct dispatch and combine capacity in bytes per rank.
 
-        ``hidden_bytes`` is the byte width of one token and ``num_tokens`` is
-        the maximum number of source tokens on each rank. The default reserves
-        capacity for 8192 tokens per rank. Top-k indices, weights and scales
-        use the V1 maximum widths so optional payloads cannot under-size the
-        symmetric workspace. The returned size satisfies the 2 MiB CANN SHMEM
-        allocation alignment and can be passed directly to ``Buffer``.
+        With a known dispatch dtype, hidden_bytes is its actual row width.
+        For the legacy dtype-independent call, pass the largest payload row
+        width across dispatch and combine (2 * hidden for BF16 combine).
+        An unspecified dtype reserves FP8 scales and an unspecified top-k
+        reserves 128 columns. Omit machine_type for a portable upper bound,
+        or match the Buffer's machine_type for transport-specific sizing.
         """
-
         _validate_size_hint_inputs(hidden_bytes, num_ranks)
         _validate_positive_int("num_tokens", num_tokens)
-        num_aiv = self.num_aiv or _DEFAULT_NUM_AIV_FOR_SIZE_HINT
-        num_channels = num_aiv
+        if use_fp8_dispatch is not None and not isinstance(use_fp8_dispatch, bool):
+            raise TypeError("use_fp8_dispatch must be a bool")
+        compact = None
+        if machine_type is not None:
+            from deep_ep._machine import select
 
-        rank_stride = align_up(num_ranks, _COUNT_ALIGNMENT_ELEMS)
-        channel_stride = align_up(num_channels, _COUNT_ALIGNMENT_ELEMS)
-        expert_stride = align_up(
-            num_ranks * _MAX_LOCAL_EXPERTS_FOR_SIZE_HINT,
-            _COUNT_ALIGNMENT_ELEMS,
+            machine = select(machine_type)["machine_type"]
+            if machine not in ("global_clos", "mesh_pcie"):
+                raise ValueError("Direct workspace sizing requires global_clos or mesh_pcie")
+            compact = machine == "global_clos"
+        return _direct_buffer_size_hint(
+            num_ranks,
+            num_tokens,
+            hidden_bytes,
+            hidden_bytes * (2 if use_fp8_dispatch else 1),
+            num_topk,
+            reserve_scales=use_fp8_dispatch is not False,
+            compact_dispatch_workspace=compact,
         )
-        persistent_notify_elems = num_ranks * num_ranks + num_ranks * channel_stride
-        normal_notify_elems = persistent_notify_elems + rank_stride + expert_stride + num_channels * rank_stride
-        num_bytes = align_up(
-            normal_notify_elems * _INT_BYTES,
-            _NOTIFY_WORKSPACE_ALIGNMENT,
-        )
-        # Fixed UDMA header: one 512-byte worker/QP marker array per source.
-        # Also covers MTE, which does not consume this header.
-        num_bytes += num_ranks * _UDMA_COMPLETION_SIGNAL_BYTES
-
-        channel_prefix_row_bytes = num_channels * _INT_BYTES
-        num_bytes = align_up(
-            num_bytes + num_ranks * channel_prefix_row_bytes,
-            _WORKSPACE_ALIGNMENT,
-        )
-
-        recv_buffer_tokens = num_tokens * num_ranks
-        num_bytes = align_up(
-            num_bytes + recv_buffer_tokens * hidden_bytes,
-            _WORKSPACE_ALIGNMENT,
-        )
-        # Source indices share x's compact receive-slot order. GM does not
-        # require each channel segment to start at a 32-byte boundary.
-        src_idx_bytes = recv_buffer_tokens * _INT_BYTES
-        num_bytes = align_up(
-            num_bytes + src_idx_bytes,
-            _WORKSPACE_ALIGNMENT,
-        )
-        optional_row_bytes = (
-            _MAX_TOPK_FOR_SIZE_HINT * _TOPK_IDX_BYTES,
-            _MAX_TOPK_FOR_SIZE_HINT * _FLOAT_BYTES,
-            _MAX_SCALES_FOR_SIZE_HINT * _FLOAT_BYTES,
-        )
-        for row_bytes in optional_row_bytes:
-            num_bytes = align_up(
-                num_bytes + recv_buffer_tokens * row_bytes,
-                _WORKSPACE_ALIGNMENT,
-            )
-        # Non-contiguous FP8 scale views are normalized into a compact local
-        # source region before MTE/UDMA sends. The region is reserved for every
-        # FP8 dispatch so all ranks retain identical SHMEM offsets.
-        num_bytes = align_up(
-            num_bytes + num_tokens * _MAX_SCALES_FOR_SIZE_HINT * _FLOAT_BYTES,
-            _WORKSPACE_ALIGNMENT,
-        )
-        return align_up(num_bytes, _SHMEM_ALLOCATION_ALIGNMENT)
 
     def get_rdma_buffer_size_hint(self, hidden_bytes: int, num_ranks: int) -> int:
         """Return the reserved RDMA workspace requirement.
@@ -277,6 +244,66 @@ def _validate_positive_int(name: str, value: int) -> None:
         raise TypeError(f"{name} must be an integer")
     if value <= 0:
         raise ValueError(f"{name} must be greater than zero")
+
+
+@lru_cache(maxsize=128)
+def _max_packed_rows_per_rank(num_tokens: int, max_channels: int) -> int:
+    # Every channel owns ceil(T / channels) rows rounded up to eight.
+    # The largest padded footprint can occur at an intermediate channel count.
+    return max(align_up(num_tokens, channels * 8) for channels in range(8, max_channels + 1, 2))
+
+
+def _direct_buffer_size_hint(
+    num_ranks: int,
+    num_tokens: int,
+    dispatch_row_bytes: int,
+    combine_row_bytes: int,
+    num_topk: int,
+    *,
+    reserve_scales: bool,
+    compact_dispatch_workspace: bool | None,
+    reserve_cached_pack: bool = True,
+) -> int:
+    _validate_nonnegative_int("num_topk", num_topk)
+    if num_topk > _MAX_TOPK_FOR_SIZE_HINT:
+        raise ValueError(f"num_topk must not exceed {_MAX_TOPK_FOR_SIZE_HINT}")
+    topk = num_topk or _MAX_TOPK_FOR_SIZE_HINT
+    # A Buffer may be reused with any supported communication/notify core count.
+    channels = _MAX_NUM_AIV
+    rank_stride = align_up(num_ranks, _COUNT_ALIGNMENT_ELEMS)
+    expert_stride = align_up(num_ranks * _MAX_LOCAL_EXPERTS_FOR_SIZE_HINT, _COUNT_ALIGNMENT_ELEMS)
+    notify_elems = (
+        num_ranks * num_ranks
+        + num_ranks * align_up(channels, _COUNT_ALIGNMENT_ELEMS)
+        + rank_stride
+        + expert_stride
+        + channels * rank_stride
+    )
+    header = num_ranks * _UDMA_COMPLETION_SIGNAL_BYTES
+    notify = align_up(notify_elems * _INT_BYTES, _NOTIFY_WORKSPACE_ALIGNMENT)
+
+    slots = num_tokens * num_ranks
+    weight_row = align_up(topk * _FLOAT_BYTES, _WORKSPACE_ALIGNMENT)
+    index_row = align_up(topk * topk_idx_bytes, _WORKSPACE_ALIGNMENT)
+    scale_row = _MAX_SCALES_FOR_SIZE_HINT * _FLOAT_BYTES if reserve_scales else 0
+    payload_bytes = 0 if compact_dispatch_workspace else slots * align_up(dispatch_row_bytes, _WORKSPACE_ALIGNMENT)
+    packed_bytes = 0
+    if reserve_cached_pack and compact_dispatch_workspace is not False and num_ranks <= _MAX_CHANNEL_METADATA_RANKS:
+        packed_rows = num_ranks * _max_packed_rows_per_rank(num_tokens, channels)
+        packed_bytes = packed_rows * topk * (topk_idx_bytes + _FLOAT_BYTES)
+    dispatch = (
+        align_up(num_ranks * channels * _INT_BYTES, _WORKSPACE_ALIGNMENT)
+        + align_up(slots * _INT_BYTES, _WORKSPACE_ALIGNMENT)
+        + slots * (index_row + weight_row + scale_row)
+        + max(payload_bytes, packed_bytes)
+        + num_tokens * scale_row
+    )
+    # Dispatch and combine reuse the same region after the fixed header and notify.
+    combine = slots * (align_up(combine_row_bytes, _WORKSPACE_ALIGNMENT) + weight_row)
+    total = align_up(header + notify + max(dispatch, combine), _SHMEM_ALLOCATION_ALIGNMENT)
+    if total > (1 << 63) - 1:
+        raise OverflowError("Direct workspace exceeds int64")
+    return total
 
 
 def _validate_size_hint_inputs(hidden_bytes: int, num_ranks: int) -> None:

@@ -113,7 +113,7 @@ def arguments(argv=None, *, description=None):
     p.add_argument(
         "--huge-pages",
         action="store_true",
-        help="request 1 GiB SHMEM pages; eligible FP8 dispatches also use packed scale staging",
+        help="request 1 GiB pages for the SHMEM workspace",
     )
     p.add_argument(
         "--output", type=Path, default=Path("bandwidth_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))

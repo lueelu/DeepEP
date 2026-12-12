@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/dispatch/dispatch_device_trace.h"
+#include "kernels/dispatch/dispatch_scale_pack.h"
 #include "kernels/common/v2_handle.h"
 #include "common/platform.h"
 #include "device_simt/shmem_device_simt_instance.h"
@@ -257,11 +258,22 @@ __aicore__ inline void DispatchMetadata(
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
         const uint32_t previous = ch ? channels.GetValue(td.rank * td.num_channels + ch - 1) : 0;
         const uint32_t count = channels.GetValue(td.rank * td.num_channels + ch) - previous;
-        if (td.udma_output_control && (row > td.num_output_tokens || count > td.num_output_tokens - row))
+        const bool gather_self_scales = td.packed_peer_scales && td.needs_x_scales_pack;
+        if ((gather_self_scales && count > plan_stride) ||
+            (td.udma_output_control && (row > td.num_output_tokens || count > td.num_output_tokens - row)))
             trap();
         if (td.channel_metadata)
             CopySelfChannelMetadata(resource, plan, workspace, td, ch, row, count, plan_stride, scratch_offset);
         const uint64_t list_base = (uint64_t(td.rank) * td.num_channels + ch) * plan_stride;
+        if (gather_self_scales && count) {
+            asc_vf_call<CopyDispatchSelfScalesVf>(dim3(kDispatchScalePackThreads),
+                reinterpret_cast<const __gm__ uint32_t*>(scales),
+                reinterpret_cast<__gm__ uint32_t*>(recv_scales) + uint64_t(row) * td.num_scales,
+                reinterpret_cast<const __gm__ int32_t*>(plan) + list_base, count, td.num_tokens, td.num_scales,
+                td.scale_token_stride, td.scale_hidden_stride);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
+        }
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t token = plan_gm.GetValue(list_base + i);
             const auto x_event = slot == 0 ? EVENT_ID0 : EVENT_ID1;
@@ -274,7 +286,7 @@ __aicore__ inline void DispatchMetadata(
             AscendC::DataCopyPad(output_x[uint64_t(row) * x_bytes], staging, copy);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(x_event);
             slot = (slot + 1) & slot_mask;
-            if (td.has_x_scales && scale_bytes) {
+            if (td.has_x_scales && scale_bytes && !gather_self_scales) {
                 const auto event = slot == 0 ? EVENT_ID0 : EVENT_ID1;
                 staging = staging_ub[slot * stride];
                 AscendC::DataCopyExtParams scale_copy{1, scale_bytes, 0, 0, 0};
