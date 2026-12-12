@@ -20,6 +20,7 @@
 #include <torch/extension.h>
 
 #include "runtime/shmem_instance.h"
+#include "runtime/kernel_trace.h"
 #include "ops/combine.h"
 
 namespace ascend_deepep::runtime {
@@ -198,6 +199,7 @@ private:
     std::shared_ptr<ShmemInstance> shmem_;
     // Kept independently of shmem_: abort never dereferences a released runtime.
     const std::shared_ptr<NotifyHostWait> notify_host_wait_;
+    std::shared_ptr<trace::KernelTrace> kernel_trace_;
     void* comm_meta_ptr_{nullptr};
     void* workspace_ptr_{nullptr};
     void* dispatch_output_control_{nullptr};

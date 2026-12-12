@@ -1,6 +1,7 @@
 #include "shmem_instance.h"
 #include "runtime/instances.hpp"
 #include "runtime/instance_endpoint.hpp"
+#include "runtime/kernel_trace.h"
 
 #include <algorithm>
 #include <charconv>
@@ -714,9 +715,28 @@ void* ShmemInstance::PrepareNotifyHostCounts(std::size_t count)
 
 std::vector<int32_t> ShmemInstance::WaitNotifyHostCounts(std::size_t count, int64_t* total_observed_ns)
 {
+    auto* probe = ascend_deepep::trace::CurrentHostDispatchProbe();
+    using ProbePoint = ascend_deepep::trace::DispatchProbePoint;
+    using Stage = ascend_deepep::runtime::NotifyHostWait::Stage;
     TORCH_CHECK(notify_host_pending_ && count <= notify_count_capacity_, "Notify host counts were not prepared");
-    auto counts = notify_host_wait_->Wait(static_cast<const uint32_t*>(notify_host_counts_), count,
-                                          notify_host_timeout_seconds_, rank_, instance_id_, total_observed_ns);
+    const auto* slots = static_cast<const uint32_t*>(notify_host_counts_);
+    const auto observe = [probe](Stage stage) {
+        switch (stage) {
+            case Stage::Pending:
+                if (!probe->Has(ProbePoint::FirstPending)) probe->Mark(ProbePoint::FirstPending);
+                break;
+            case Stage::FirstReady:
+                probe->Mark(ProbePoint::FirstCountReady);
+                break;
+            case Stage::AllReady:
+                probe->Mark(ProbePoint::AllCountsReady);
+                break;
+        }
+    };
+    auto counts = probe ? notify_host_wait_->Wait(slots, count, notify_host_timeout_seconds_, rank_, instance_id_,
+                                                  total_observed_ns, observe)
+                        : notify_host_wait_->Wait(slots, count, notify_host_timeout_seconds_, rank_, instance_id_,
+                                                  total_observed_ns);
     notify_host_pending_ = false;
     return counts;
 }

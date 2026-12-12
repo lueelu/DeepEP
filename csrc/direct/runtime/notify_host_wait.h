@@ -16,6 +16,8 @@ namespace ascend_deepep::runtime {
 // frees memory: the device may still be writing after the host wait returns.
 class NotifyHostWait {
 public:
+    enum class Stage { Pending, FirstReady, AllReady };
+
     void Abort() noexcept
     {
         aborted_.store(true, std::memory_order_release);
@@ -33,14 +35,22 @@ public:
     std::vector<int32_t> Wait(const uint32_t* slots, std::size_t count, uint32_t timeout_seconds, int rank,
                               uint32_t instance_id, int64_t* total_observed_ns = nullptr) const
     {
+        return Wait(slots, count, timeout_seconds, rank, instance_id, total_observed_ns, [](Stage) {});
+    }
+
+    template <typename Observe>
+    std::vector<int32_t> Wait(const uint32_t* slots, std::size_t count, uint32_t timeout_seconds, int rank,
+                              uint32_t instance_id, int64_t* total_observed_ns, Observe observe) const
+    {
         Check();
         const auto start = std::chrono::steady_clock::now();
         const auto timeout = std::chrono::seconds(timeout_seconds);
         std::vector<int32_t> counts(count);
         for (std::size_t i = 0; i < count; ++i) {
-            uint32_t value;
             Check();
-            while ((value = __atomic_load_n(slots + i, __ATOMIC_ACQUIRE)) == 0) {
+            auto value = __atomic_load_n(slots + i, __ATOMIC_ACQUIRE);
+            if (value == 0) observe(Stage::Pending);
+            while (value == 0) {
                 Check();
                 const auto elapsed = std::chrono::steady_clock::now() - start;
                 if (elapsed >= timeout) {
@@ -57,6 +67,7 @@ public:
                                              std::to_string(rank) + " at slot " + std::to_string(i) + " after " +
                                              std::to_string(timeout_seconds) + " seconds");
                 }
+                value = __atomic_load_n(slots + i, __ATOMIC_ACQUIRE);
             }
             if (value - 1U > uint32_t(std::numeric_limits<int32_t>::max()))
                 throw std::runtime_error("invalid Notify host count");
@@ -66,8 +77,10 @@ public:
                                          std::chrono::steady_clock::now().time_since_epoch())
                                          .count();
             }
+            if (i == 0) observe(Stage::FirstReady);
         }
         Check();
+        observe(Stage::AllReady);
         return counts;
     }
 
