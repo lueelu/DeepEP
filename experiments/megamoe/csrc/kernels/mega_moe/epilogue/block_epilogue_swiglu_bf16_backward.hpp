@@ -609,7 +609,7 @@ private:
                             AscendC::Reg::Mul(da, dh, b, mask);  // da = dH * B
                         }
                         AscendC::Reg::Mul(prodFp, dFp, hpFp, mask);  // product = dHp * H, no route weight
-                        AscendC::Reg::Mul(hpFp, hpFp, pFp, mask);  // Hp = R(H * p) rounds once
+                        AscendC::Reg::Mul(hpFp, hpFp, pFp, mask);    // Hp = R(H * p) rounds once
                         SituGateGradFp32(dGateFp, da, t1, gFp, oneReg, neg, ex, den, sig, inner, term, mask,
                                          situ.betaGate);
                         AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(rb, dGateFp, mask);
@@ -986,8 +986,8 @@ private:
         }
         constexpr uint16_t lanes = 256U / sizeof(float);
         const float limit = params_.activationBeta1;
-        const bool limitEnabled = params_.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU &&
-                                  limit != kMegaMoeSwigluLimitDisabled;
+        const bool limitEnabled =
+            params_.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU && limit != kMegaMoeSwigluLimitDisabled;
         auto* dHp = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
         auto* gate = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
         auto* up = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();
@@ -1265,8 +1265,8 @@ private:
             Ops::Base::CeilDiv(static_cast<uint64_t>(vectorColumns), static_cast<uint64_t>(kElementsPerRepeat)));
         constexpr float kOne = 1.0F;
         const float limit = params_.activationBeta1;
-        const bool limitEnabled = params_.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU &&
-                                  limit != kMegaMoeSwigluLimitDisabled;
+        const bool limitEnabled =
+            params_.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU && limit != kMegaMoeSwigluLimitDisabled;
         __ubuf__ bfloat16_t* dHp = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
         __ubuf__ bfloat16_t* gate = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
         __ubuf__ bfloat16_t* up = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();
@@ -1389,8 +1389,8 @@ private:
     {
         constexpr float kOne = 1.0F;
         const float limit = params_.activationBeta1;
-        const bool limitEnabled = params_.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU &&
-                                  limit != kMegaMoeSwigluLimitDisabled;
+        const bool limitEnabled =
+            params_.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU && limit != kMegaMoeSwigluLimitDisabled;
         auto* dGate = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
         auto* dUp = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
         auto* hp = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();
@@ -1578,9 +1578,9 @@ private:
                         SituTanhRegIntrinsicFp32(t1, t1, neg, den, ex, sig, den, mask);
                         SituGateActFp32(a, t1, gFp, oneReg, neg, ex, den, sig, mask, situ.betaGate);
                         if (situ.linearUp) {
-                            AscendC::Reg::Mul(hFp, a, uFp, mask);  // H = A * u
+                            AscendC::Reg::Mul(hFp, a, uFp, mask);   // H = A * u
                             AscendC::Reg::Mul(dUpFp, dh, a, mask);  // dUp = dH * A
-                            AscendC::Reg::Mul(da, dh, uFp, mask);  // da = dH * u
+                            AscendC::Reg::Mul(da, dh, uFp, mask);   // da = dH * u
                         } else {
                             AscendC::Reg::Muls(t2, uFp, situ.recipBetaUp, mask);
                             SituTanhRegIntrinsicFp32(t2, t2, neg, den, ex, sig, den, mask);
@@ -1662,8 +1662,8 @@ private:
             Ops::Base::CeilDiv(static_cast<uint64_t>(nSize), static_cast<uint64_t>(kElementsPerRepeat)));
         constexpr float kOne = 1.0F;
         const float limit = params_.activationBeta1;
-        const bool limitEnabled = params_.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU &&
-                                  limit != kMegaMoeSwigluLimitDisabled;
+        const bool limitEnabled =
+            params_.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU && limit != kMegaMoeSwigluLimitDisabled;
         __ubuf__ bfloat16_t* gate = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
         __ubuf__ bfloat16_t* up = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
         __ubuf__ bfloat16_t* h = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();

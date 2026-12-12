@@ -204,8 +204,9 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
             capture = getattr(b, "_timer_capture", None)
             if capture is not None:
                 capture.claim()
-            result = plan.forward(y, x, ids, p, w1, w2, config.max_recv, beta1, mode, capture is not None, False,
-                                  activation, beta2)
+            result = plan.forward(
+                y, x, ids, p, w1, w2, config.max_recv, beta1, mode, capture is not None, False, activation, beta2
+            )
             if capture is not None:
                 capture.forward = result.timer
             counts = result.counts

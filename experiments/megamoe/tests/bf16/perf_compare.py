@@ -298,8 +298,9 @@ def baseline_chain():
             with torch.enable_grad():
                 replay = gate_up.detach().requires_grad_(True)
                 replay_gate, replay_up = clip_gate_up(*torch.chunk(replay, 2, dim=-1), plan.swiglu_limit)
-                (grad_gate_up,) = torch.autograd.grad(plan_activation(replay_gate, replay_up, plan), replay,
-                                                      grad_activation)
+                (grad_gate_up,) = torch.autograd.grad(
+                    plan_activation(replay_gate, replay_up, plan), replay, grad_activation
+                )
             grad_x = _grouped_matmul(grad_gate_up, weight1_transposed, counts)
             grad_w1 = _grouped_wgrad(global_x, grad_gate_up, counts)
             grad_w1 = grad_w1.reshape(plan.weight1.shape).transpose(1, 2).contiguous()
@@ -317,8 +318,22 @@ def baseline_chain():
     return _BASELINE_CHAIN
 
 
-def fused_forward(op, x, ids, weights, w1, w2, capacity, *, save_gmm1_output, swiglu_limit, api,
-                  activation="swiglu", activation_clamp=None, collect_counts=True):
+def fused_forward(
+    op,
+    x,
+    ids,
+    weights,
+    w1,
+    w2,
+    capacity,
+    *,
+    save_gmm1_output,
+    swiglu_limit,
+    api,
+    activation="swiglu",
+    activation_clamp=None,
+    collect_counts=True,
+):
     """Test adapter for the unified in-place interface."""
     import torch
     from deep_ep_experimental.megamoe import bf16_mega_moe
@@ -331,14 +346,16 @@ def fused_forward(op, x, ids, weights, w1, w2, capacity, *, save_gmm1_output, sw
     # SwiGLU reuses swiglu_limit as the dsv4 clamp; SiTU-GLU takes the
     # (beta_gate, beta_up) tuple the caller resolved.
     clamp = swiglu_limit if activation == "swiglu" else activation_clamp
-    bf16_mega_moe(y, w1, w2, op, cumulative_local_expert_recv_stats=counts, activation=activation,
-                  activation_clamp=clamp)
+    bf16_mega_moe(
+        y, w1, w2, op, cumulative_local_expert_recv_stats=counts, activation=activation, activation_clamp=clamp
+    )
     return y, counts
 
 
 def plan_activation(gate, up, plan):
     """Small-op baseline activation; autograd differentiates both families."""
     import torch
+
     if getattr(plan, "activation", "swiglu") == "situglu":
         a = plan.beta_gate * torch.tanh(gate / plan.beta_gate) * torch.sigmoid(gate)
         b = plan.beta_up * torch.tanh(up / plan.beta_up) if plan.beta_up > 0 else up

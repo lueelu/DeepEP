@@ -61,11 +61,10 @@ __aicore__ inline SituParams MakeSituParams(float betaGate, float betaUp)
 
 // sigmoid(g) = 1 / (1 + e^-g) with the accurate division. The saturating
 // vector Exp mirrors the swiglu epilogues (large negative g saturates to 0).
-__simd_callee__ inline void SituSigmoidFp32(AscendC::Reg::RegTensor<float>& sigOut,
-                                            AscendC::Reg::RegTensor<float>& gFp,
-                                            AscendC::Reg::RegTensor<float>& oneReg,
-                                            AscendC::Reg::RegTensor<float>& neg, AscendC::Reg::RegTensor<float>& ex,
-                                            AscendC::Reg::RegTensor<float>& den, AscendC::Reg::MaskReg& mask)
+__simd_callee__ inline void SituSigmoidFp32(AscendC::Reg::RegTensor<float>& sigOut, AscendC::Reg::RegTensor<float>& gFp,
+                                            AscendC::Reg::RegTensor<float>& oneReg, AscendC::Reg::RegTensor<float>& neg,
+                                            AscendC::Reg::RegTensor<float>& ex, AscendC::Reg::RegTensor<float>& den,
+                                            AscendC::Reg::MaskReg& mask)
 {
     AscendC::Reg::Muls(neg, gFp, -1.0F, mask);
     AscendC::Reg::Exp(ex, neg, mask);
@@ -75,11 +74,11 @@ __simd_callee__ inline void SituSigmoidFp32(AscendC::Reg::RegTensor<float>& sigO
 
 // A(g) = betaGate * t1 * sigmoid(g); t1 comes from the tanh leg (mode
 // table at the top of this file).
-__simd_callee__ inline void SituGateActFp32(
-    AscendC::Reg::RegTensor<float>& aOut, AscendC::Reg::RegTensor<float>& t1, AscendC::Reg::RegTensor<float>& gFp,
-    AscendC::Reg::RegTensor<float>& oneReg, AscendC::Reg::RegTensor<float>& neg, AscendC::Reg::RegTensor<float>& ex,
-    AscendC::Reg::RegTensor<float>& den, AscendC::Reg::RegTensor<float>& sig, AscendC::Reg::MaskReg& mask,
-    float betaGate)
+__simd_callee__ inline void SituGateActFp32(AscendC::Reg::RegTensor<float>& aOut, AscendC::Reg::RegTensor<float>& t1,
+                                            AscendC::Reg::RegTensor<float>& gFp, AscendC::Reg::RegTensor<float>& oneReg,
+                                            AscendC::Reg::RegTensor<float>& neg, AscendC::Reg::RegTensor<float>& ex,
+                                            AscendC::Reg::RegTensor<float>& den, AscendC::Reg::RegTensor<float>& sig,
+                                            AscendC::Reg::MaskReg& mask, float betaGate)
 {
     SituSigmoidFp32(sig, gFp, oneReg, neg, ex, den, mask);
     AscendC::Reg::Muls(aOut, t1, betaGate, mask);
@@ -117,10 +116,10 @@ __simd_callee__ inline void SituGateGradFp32(
 
 // Up-branch derivative: dUp = dA * B'(u) = dA * A(g) * (1 - t2^2); dA is dH
 // and aVal is A(g). tmp doubles as scratch.
-__simd_callee__ inline void SituUpGradFp32(AscendC::Reg::RegTensor<float>& dUpOut,
-                                           AscendC::Reg::RegTensor<float>& dA, AscendC::Reg::RegTensor<float>& t2,
-                                           AscendC::Reg::RegTensor<float>& aVal, AscendC::Reg::RegTensor<float>& tmp,
-                                           AscendC::Reg::RegTensor<float>& oneReg, AscendC::Reg::MaskReg& mask)
+__simd_callee__ inline void SituUpGradFp32(AscendC::Reg::RegTensor<float>& dUpOut, AscendC::Reg::RegTensor<float>& dA,
+                                           AscendC::Reg::RegTensor<float>& t2, AscendC::Reg::RegTensor<float>& aVal,
+                                           AscendC::Reg::RegTensor<float>& tmp, AscendC::Reg::RegTensor<float>& oneReg,
+                                           AscendC::Reg::MaskReg& mask)
 {
     AscendC::Reg::Mul(dUpOut, dA, aVal, mask);
     AscendC::Reg::Mul(tmp, t2, t2, mask);
@@ -159,10 +158,9 @@ __simd_callee__ inline void SituUpGradFp32(AscendC::Reg::RegTensor<float>& dUpOu
  * e^u + 1 denominator -- arg is dead once Exp has run).
  */
 __simd_callee__ inline void SituTanhRegIntrinsicFp32(
-    AscendC::Reg::RegTensor<float>& tOut, AscendC::Reg::RegTensor<float>& x,
-    AscendC::Reg::RegTensor<float>& clampReg, AscendC::Reg::RegTensor<float>& argReg,
-    AscendC::Reg::RegTensor<float>& exReg, AscendC::Reg::RegTensor<float>& numReg,
-    AscendC::Reg::RegTensor<float>& denReg, AscendC::Reg::MaskReg& mask)
+    AscendC::Reg::RegTensor<float>& tOut, AscendC::Reg::RegTensor<float>& x, AscendC::Reg::RegTensor<float>& clampReg,
+    AscendC::Reg::RegTensor<float>& argReg, AscendC::Reg::RegTensor<float>& exReg,
+    AscendC::Reg::RegTensor<float>& numReg, AscendC::Reg::RegTensor<float>& denReg, AscendC::Reg::MaskReg& mask)
 {
     AscendC::Reg::Mins(clampReg, x, 8.8F, mask);
     AscendC::Reg::Maxs(clampReg, clampReg, -8.8F, mask);

@@ -174,6 +174,7 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
     try {
         AllocateCommMeta();
         AllocateWorkspace();
+        if (transport_ == "udma") kernel_trace_ = trace::KernelTrace::Open();
     } catch (...) {
         DestroyNoThrow();
         throw;
@@ -248,6 +249,7 @@ void BufferRuntime::ReleaseResources(bool synchronize)
     if (shmem_ == nullptr) return;
     if (initialized_) {
         if (synchronize) shmem_->Barrier();
+        kernel_trace_.reset();
         FreeResources();
         initialized_ = false;
     }
@@ -370,7 +372,7 @@ BufferRuntime::FreshDispatchHostResult BufferRuntime::IntranodeDispatchFromTopk(
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
         KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
         c10::nullopt, &public_handle, defer_public_expert_prefix, dispatch_output_control_, launch_plan, c10::nullopt,
-        false, true, notify_num_aiv);
+        false, true, notify_num_aiv, kernel_trace_.get());
     symmetric_workspace_active_ = true;
     return {result, public_handle, std::get<3>(layout)};
 }
@@ -427,7 +429,7 @@ BufferRuntime::IntranodeDispatchWithPlan(
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
         KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
         cached_dispatch_plan, nullptr, false, dispatch_output_control_, launch_plan, cached_send_head,
-        allow_omit_topk_output, false, notify_num_aiv);
+        allow_omit_topk_output, false, notify_num_aiv, kernel_trace_.get());
     symmetric_workspace_active_ = true;
     return result;
 }
@@ -462,7 +464,7 @@ BufferRuntime::IntranodeDispatchWithHandle(
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
         KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
         cached_dispatch_plan, &public_handle, defer_public_expert_prefix, dispatch_output_control_, launch_plan,
-        c10::nullopt, false, false, notify_num_aiv);
+        c10::nullopt, false, false, notify_num_aiv, kernel_trace_.get());
     symmetric_workspace_active_ = true;
     return {result, public_handle};
 }
@@ -484,7 +486,8 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> BufferRuntime::Intranode
         static_cast<int>(num_ranks_), static_cast<std::size_t>(num_bytes_ > 0 ? num_bytes_ : kCommMetaBytes),
         notify_workspace_bytes_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(), KernelWorkspace(),
         allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit, nullptr,
-        c10::nullopt, c10::nullopt, {}, c10::nullopt, c10::nullopt, 0, 0, launch_plan);
+        c10::nullopt, c10::nullopt, {}, c10::nullopt, c10::nullopt, 0, 0, launch_plan, c10::nullopt,
+        kernel_trace_.get());
     symmetric_workspace_active_ = true;
     return result;
 }
@@ -536,7 +539,7 @@ c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BufferRuntime::BeginComb
         allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit, &epilogue,
         expanded_x, single_source_slots, unpermute, pipeline_chunk_tokens ? early_unpermute_map : c10::nullopt,
         pipeline_chunk_tokens ? original_values : c10::nullopt, pipeline_chunk_tokens, reduce_num_aiv, launch_plan,
-        send_channel_prefix_matrix);
+        send_channel_prefix_matrix, kernel_trace_.get());
     symmetric_workspace_active_ = true;
     epilogue->SetOwner(c10::intrusive_ptr<BufferRuntime>::reclaim_copy(this));
     return epilogue;

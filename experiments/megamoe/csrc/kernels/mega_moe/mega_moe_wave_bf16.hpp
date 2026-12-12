@@ -1085,9 +1085,9 @@ __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::SituTileWaitSafe(const S
 
 template <typename TopkWeightT>
 template <uint32_t SaveMode, class Epilogue>
-__aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::StepSituOddTile(
-    SituEpiState& st, Epilogue& epilogue, AscendC::LocalTensor<int32_t>& savePrefix, const WaveRange& dispatch,
-    bool& advanced)
+__aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::StepSituOddTile(SituEpiState& st, Epilogue& epilogue,
+                                                                        AscendC::LocalTensor<int32_t>& savePrefix,
+                                                                        const WaveRange& dispatch, bool& advanced)
 {
     // AIV1 half of the SiTU dual-AIV plan. The blocking tile wait below is
     // safe only under the caller's guards: Dispatch must have covered
@@ -1114,10 +1114,9 @@ __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::StepSituOddTile(
             }
             const auto scratchRow = scratch_.Row(st.range.begin.wave, st.range.begin.packed, st.slice.packed);
             const auto hpRow = scratch_.HpRow(scratchRow, st.slice.packed);
-            epilogue.UpdateGlobalAddr({static_cast<int64_t>(hpRow * f), 0, st.slice.expert,
-                                       static_cast<int64_t>(st.slice.packed), 0,
-                                       static_cast<int64_t>(ReadySlot(st.slice.packed - st.slice.row, st.slice.expert,
-                                                                      st.slice.row))});
+            epilogue.UpdateGlobalAddr(
+                {static_cast<int64_t>(hpRow * f), 0, st.slice.expert, static_cast<int64_t>(st.slice.packed), 0,
+                 static_cast<int64_t>(ReadySlot(st.slice.packed - st.slice.row, st.slice.expert, st.slice.row))});
             WaveBlockScheduler scheduler({st.slice.rows, f, k_}, Catlass::MakeCoord(kGmm1Rows, kPairedColumns));
             st.tasks = scheduler.GetCoreLoops();
             st.task = MegaMoeImpl::GetGmmFirstOwnedTile(blockIdx_, blockNum_, st.startBlock);
@@ -1149,15 +1148,15 @@ __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::StepSituOddTile(
                         // Same row mapping as SwigluWave's save, but with a
                         // private prefix table: the waveCumsum_ member carries
                         // the Dispatch/Combine view on this lane.
-                        const PeerRowLayout<UbPeerPrefix> layout{{savePrefix},        {},
-                                                                 worldSize_,          expertPerRank_,
-                                                                 rankId_,             params_.tilingData->dispatchRanksPerNode};
+                        const PeerRowLayout<UbPeerPrefix> layout{
+                            {savePrefix},   {},      worldSize_,
+                            expertPerRank_, rankId_, params_.tilingData->dispatchRanksPerNode};
                         const uint64_t first = st.slice.packed + m;
                         layout.ForEachSpan(st.slice, first, first + shape.m(), savePeerLimits_,
                                            [&](const PeerTransfer& t, uint64_t packed) __aicore__ {
-                                               epilogue.template SaveRows<SaveMode>(static_cast<uint32_t>(packed - first),
-                                                                                    t.rowCount, shape.n(),
-                                                                                    layout.SavedRow(st.slice, t) * f + n);
+                                               epilogue.template SaveRows<SaveMode>(
+                                                   static_cast<uint32_t>(packed - first), t.rowCount, shape.n(),
+                                                   layout.SavedRow(st.slice, t) * f + n);
                                            });
                     }
                     epilogue.Run({shape.m(), shape.n(), 0, 0}, {static_cast<int64_t>(m) * f + n, 0, 0, 0, 0, 0});
@@ -1386,13 +1385,25 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                                 DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0});
                     SyncFunc<HardEvent::MTE2_S>();
                 }
-                situEpilogue.Init({params_.workspaceInfo.ptrA2, params_.workspaceInfo.ptrA2Scale, waveReadyBase_,
-                                   waveWeights_, nullptr, nullptr, nullptr, kGmm1Rows, kPairedColumns,
-                                   params_.tilingData->actMode, params_.tilingData->activationBeta1,
-                                   params_.tilingData->activationBeta2, params_.workspaceInfo.ptrSavedGate,
-                                   params_.workspaceInfo.ptrSavedUp, params_.workspaceInfo.ptrSavedGateScale,
-                                   params_.workspaceInfo.ptrSavedUpScale, params_.workspaceInfo.ptrSavedGateHigh,
-                                   params_.workspaceInfo.ptrSavedUpLow, params_.workspaceInfo.ptrSavedUpHigh,
+                situEpilogue.Init({params_.workspaceInfo.ptrA2,
+                                   params_.workspaceInfo.ptrA2Scale,
+                                   waveReadyBase_,
+                                   waveWeights_,
+                                   nullptr,
+                                   nullptr,
+                                   nullptr,
+                                   kGmm1Rows,
+                                   kPairedColumns,
+                                   params_.tilingData->actMode,
+                                   params_.tilingData->activationBeta1,
+                                   params_.tilingData->activationBeta2,
+                                   params_.workspaceInfo.ptrSavedGate,
+                                   params_.workspaceInfo.ptrSavedUp,
+                                   params_.workspaceInfo.ptrSavedGateScale,
+                                   params_.workspaceInfo.ptrSavedUpScale,
+                                   params_.workspaceInfo.ptrSavedGateHigh,
+                                   params_.workspaceInfo.ptrSavedUpLow,
+                                   params_.workspaceInfo.ptrSavedUpHigh,
                                    params_.tilingData->routeWeightBeforeGmm2 != 0U});
                 situEpilogue.UpdateNextProblem({0, f, k_, 0});
             }
@@ -1509,13 +1520,26 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 DataCopyPad(waveCumsum_, cumsumInWorkSpace_, copy, DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0});
                 SyncFunc<HardEvent::MTE2_S>();
             }
-            epilogue.Init({params_.workspaceInfo.ptrA2, params_.workspaceInfo.ptrA2Scale, waveReadyBase_, waveWeights_,
-                           nullptr, nullptr, nullptr, kGmm1Rows, kPairedColumns, params_.tilingData->actMode,
-                           params_.tilingData->activationBeta1, params_.tilingData->activationBeta2,
-                           params_.workspaceInfo.ptrSavedGate, params_.workspaceInfo.ptrSavedUp,
-                           params_.workspaceInfo.ptrSavedGateScale, params_.workspaceInfo.ptrSavedUpScale,
-                           params_.workspaceInfo.ptrSavedGateHigh, params_.workspaceInfo.ptrSavedUpLow,
-                           params_.workspaceInfo.ptrSavedUpHigh, params_.tilingData->routeWeightBeforeGmm2 != 0U});
+            epilogue.Init({params_.workspaceInfo.ptrA2,
+                           params_.workspaceInfo.ptrA2Scale,
+                           waveReadyBase_,
+                           waveWeights_,
+                           nullptr,
+                           nullptr,
+                           nullptr,
+                           kGmm1Rows,
+                           kPairedColumns,
+                           params_.tilingData->actMode,
+                           params_.tilingData->activationBeta1,
+                           params_.tilingData->activationBeta2,
+                           params_.workspaceInfo.ptrSavedGate,
+                           params_.workspaceInfo.ptrSavedUp,
+                           params_.workspaceInfo.ptrSavedGateScale,
+                           params_.workspaceInfo.ptrSavedUpScale,
+                           params_.workspaceInfo.ptrSavedGateHigh,
+                           params_.workspaceInfo.ptrSavedUpLow,
+                           params_.workspaceInfo.ptrSavedUpHigh,
+                           params_.tilingData->routeWeightBeforeGmm2 != 0U});
             epilogue.UpdateNextProblem({0, f, k_, 0});
             auto current = first;
             uint32_t startBlock = 0, sequence = 0;

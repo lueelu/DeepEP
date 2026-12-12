@@ -20,6 +20,7 @@
 #include "ops/dispatch_channel_metadata.h"
 #include "common/dispatch_channel_metadata.h"
 #include "torch_npu/csrc/core/npu/NPUGraphsUtils.h"
+#include "runtime/kernel_trace.h"
 #include "runtime/shmem_instance.h"
 
 namespace {
@@ -297,9 +298,12 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
          c10::optional<torch::Tensor> cached_dispatch_plan, std::vector<torch::Tensor>* public_handle,
          bool defer_public_expert_prefix, void* dispatch_output_control, const std::vector<int64_t>& launch_plan,
          c10::optional<torch::Tensor> cached_send_head, bool allow_omit_topk_output, bool layout_inputs_prepared,
-         int64_t notify_num_aiv)
+         int64_t notify_num_aiv, trace::KernelTrace* trace_sink)
 {
     DispatchHostTiming host_timing;
+    trace::HostDispatchProbe probe(rank,
+                                   cached_rank_prefix_matrix.has_value() || cached_channel_prefix_matrix.has_value());
+    using ProbePoint = trace::DispatchProbePoint;
     const auto udma_launch =
         shmem.ResolveLaunch(launch_plan, false, udma_peers_per_worker, udma_wqes_per_visit, num_aiv);
     udma_peers_per_worker = udma_launch.peers;
@@ -824,14 +828,20 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         (!host_poll || std::strcmp(host_poll, "1") == 0)) {
         tiling.notify_host_counts = reinterpret_cast<uint64_t>(shmem.PrepareNotifyHostCounts(1 + num_local_experts));
     }
+    if (tiling.notify_host_counts) {
+        tiling.notify_probe_slot = probe.NotifyAddress();
+        tiling.notify_probe_seq = probe.NotifySequence();
+    }
     host_timing.Value(MappedCounts, tiling.notify_host_counts != 0);
     // One notify/plan AIV owns each logical channel. Dispatch still launches
     // block_dim communication AIVs and consumes every channel in this layout.
     auto notify_tiling = tiling;
     notify_tiling.block_dim = static_cast<uint32_t>(num_channels);
     host_timing.Mark(NotifySubmitBegin);
+    probe.Mark(ProbePoint::NotifyBegin);
+    auto* active_trace = !capturing && use_udma ? trace_sink : nullptr;
     if (cached_mode) {
-        LaunchCachedNotifyDispatchKernel(tiling, shmem.FftsAddr());
+        LaunchCachedNotifyDispatchKernel(tiling, shmem.FftsAddr(), active_trace);
         if (rebuild_cached_plan)
             LaunchCachedDispatchPlanKernel(is_token_in_rank, *dispatch_plan, send_head, notify_tiling,
                                            shmem.FftsAddr());
@@ -839,8 +849,9 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         LaunchNotifyDispatchKernel(*num_tokens_per_rank, *num_tokens_per_expert, is_token_in_rank, rank_prefix_matrix,
                                    channel_prefix_matrix, recv_channel_prefix_matrix, notify_num_recv_tokens,
                                    notify_num_recv_tokens_per_expert, dispatch_plan, send_head, notify_tiling,
-                                   symmetric_buffer, shmem.FftsAddr());
+                                   symmetric_buffer, shmem.FftsAddr(), active_trace);
     }
+    probe.Mark(ProbePoint::NotifyEnd);
     host_timing.Mark(NotifySubmitted);
     // Notify never reads dst_slots. Allocate owned payload metadata while its
     // count generation runs, then update only the later dispatch launch tiling.
@@ -852,8 +863,10 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     int64_t num_recv_tokens = 0;
     std::vector<int64_t> num_recv_tokens_per_expert_list;
     if (cached_mode) {
+        probe.SetWaitPath(4);
         num_recv_tokens = cached_num_recv_tokens;
     } else if (num_worst_tokens > 0) {
+        probe.SetWaitPath(3);
         num_recv_tokens = num_worst_tokens;
     } else {
         // Mapped publication waits for counts only; the fallback copies both
@@ -861,6 +874,8 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         torch::Tensor recv_counts_cpu;
         std::vector<int32_t> published_counts;
         const int32_t* recv_counts;
+        probe.SetWaitPath(tiling.notify_host_counts ? 1 : 2);
+        probe.Mark(ProbePoint::WaitBegin);
         if (tiling.notify_host_counts) {
             published_counts = shmem.WaitNotifyHostCounts(1 + num_local_experts, host_timing.TotalSlot());
             recv_counts = published_counts.data();
@@ -869,6 +884,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
             host_timing.Mark(TotalObserved);
             recv_counts = recv_counts_cpu.data_ptr<int32_t>();
         }
+        probe.Mark(ProbePoint::WaitEnd);
         host_timing.Mark(CountsObserved);
         num_recv_tokens = static_cast<int64_t>(recv_counts[0]);
         TORCH_CHECK(num_recv_tokens >= 0, "notify_dispatch returned a negative receive count");
@@ -890,6 +906,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
                 " token slots, but the symmetric workspace reserves ", recv_buffer_tokens);
     tiling.num_output_tokens = static_cast<uint32_t>(num_recv_tokens);
 
+    probe.Mark(ProbePoint::OutputsBegin);
     if (public_handle != nullptr) {
         (*public_handle)[3] = allocator.Empty({num_recv_tokens, num_topk + 2}, int_options);
         tiling.v2_src_metadata = reinterpret_cast<uint64_t>((*public_handle)[3].data_ptr());
@@ -930,14 +947,18 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         tiling.metadata_weight_output =
             recv_topk_weights.has_value() ? reinterpret_cast<uint64_t>(recv_topk_weights->data_ptr()) : 0;
     }
+    probe.Mark(ProbePoint::OutputsEnd);
     host_timing.Mark(OutputReady);
     host_timing.Mark(CommSubmitBegin);
+    probe.Mark(ProbePoint::DispatchBegin);
     LaunchDispatchKernel(x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank,
                          num_tokens_per_expert, recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights,
                          rank_prefix_matrix, channel_prefix_matrix, recv_channel_prefix_matrix, recv_src_idx, send_head,
-                         dispatch_plan, tiling, symmetric_buffer, shmem.FftsAddr(), use_udma);
+                         dispatch_plan, tiling, symmetric_buffer, shmem.FftsAddr(), use_udma, active_trace);
+    probe.Mark(ProbePoint::DispatchEnd);
     host_timing.Mark(CommSubmitted);
     host_timing.Finish();
+    probe.Finish();
     return {recv_x,
             recv_x_scales,
             recv_topk_idx,

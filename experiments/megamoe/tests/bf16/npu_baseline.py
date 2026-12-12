@@ -110,7 +110,7 @@ def _swiglu_backward_fp32(grad_h, gate_up, limit, raw=None):
 
 
 def _situ_fp32(gate_up, beta_gate, beta_up):
-    """SiTU-GLU FP32-through: A(g)=softcap(g,bg)*sigmoid(g), B(u)=softcap(u,bu)|u."""
+    """SiTU-GLU FP32-through: A(g)=softcap(g,beta_gate)*sigmoid(g), B(u)=softcap(u,beta_up)|u."""
     gate, up = gate_up.float().chunk(2, dim=-1)
     a = beta_gate * torch.tanh(gate / beta_gate) * torch.sigmoid(gate)
     b = beta_up * torch.tanh(up / beta_up) if beta_up > 0 else up
@@ -118,7 +118,7 @@ def _situ_fp32(gate_up, beta_gate, beta_up):
 
 
 def _situ_backward_fp32(grad_h, gate_up, beta_gate, beta_up):
-    """A'(g)=(1-t1^2)*sig+bg*t1*sig*(1-sig); B'(u)=1-tanh(u/bu)^2 or 1 (linear)."""
+    """A'(g)=(1-t1^2)*sig+beta_gate*t1*sig*(1-sig); B'(u)=1-tanh(u/beta_up)^2 or 1 (linear)."""
     gate, up = gate_up.float().chunk(2, dim=-1)
     t1 = torch.tanh(gate / beta_gate)
     sig = torch.sigmoid(gate)

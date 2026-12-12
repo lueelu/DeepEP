@@ -15,8 +15,17 @@ import torch.nn.functional as F
 
 
 @torch.enable_grad()
-def run_reference(inputs, expert_start, chunk_rows=256, swiglu_limit=0.0, *, forward_only=False,
-                  activation="swiglu", beta_gate=0.0, beta_up=0.0):
+def run_reference(
+    inputs,
+    expert_start,
+    chunk_rows=256,
+    swiglu_limit=0.0,
+    *,
+    forward_only=False,
+    activation="swiglu",
+    beta_gate=0.0,
+    beta_up=0.0,
+):
     """Return owned expert contributions; the runner reduces token results.
 
     Inputs are CPU Tensor snapshots with canonical w1=[E,2F,H], w2=[E,H,F].

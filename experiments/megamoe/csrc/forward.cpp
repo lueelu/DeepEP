@@ -321,10 +321,9 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     const int64_t expertPerRank = weight1.size(0);
     const auto weightLayout = ResolveWeightLayout(weight1, weight2, k);
     const int64_t n = weightLayout.n;
-    const auto tiling =
-        TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, activationBeta1,
-                      weight_before_gmm2_ ? save_gmm1_output : "none", topkWeightType, weightLayout.transW,
-                      activation, activationBeta2);
+    const auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, activationBeta1,
+                                      weight_before_gmm2_ ? save_gmm1_output : "none", topkWeightType,
+                                      weightLayout.transW, activation, activationBeta2);
 
     const auto savedStateLayout = MakeSavedStateLayout(tiling, k, n, maxRecvTokens);
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);

@@ -141,8 +141,8 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
     if (saveMode == kSaveMxFp8) {
         const uint64_t quantUbBytes =
             (act.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU && SaveGateUpClipMasks(act.beta1, saveMode))
-                                          ? SavedGateUpQuantUbLayout::totalBytesWithClipMasks
-                                          : SavedGateUpQuantUbLayout::totalBytes;
+                ? SavedGateUpQuantUbLayout::totalBytesWithClipMasks
+                : SavedGateUpQuantUbLayout::totalBytes;
         const uint64_t ubBudget = std::min<uint64_t>(ub_size, 248ULL * 1024ULL);
         TORCH_CHECK(quantUbBytes <= ubBudget, "MegaMoe BF16 saved MXFP8 epilogue requires ", quantUbBytes,
                     " UB bytes, have ", ubBudget);
@@ -368,8 +368,7 @@ int64_t buffer_size(int64_t max_tokens, int64_t hidden, int64_t intermediate, in
     MegaMoeBf16TilingData tiling{};
     tiling.routeWeightBeforeGmm2 = need_grad ? 1U : 0U;
     const auto host = MakeBf16Tiling(tiling, max_tokens, hidden, intermediate, topk, world, local_experts, max_recv, 0,
-                                     0.0, "bf16", MegaMoeBF16Impl::kTopkWeightFp32, "swiglu", 0.0,
-                                     GetPlatformInfo());
+                                     0.0, "bf16", MegaMoeBF16Impl::kTopkWeightFp32, "swiglu", 0.0, GetPlatformInfo());
     const uint64_t total = host.peer_bytes;
     TORCH_CHECK(total <= uint64_t(std::numeric_limits<int64_t>::max()) - kDeviceLargePageBytes,
                 "BF16 symmetric capacity overflow");
@@ -387,11 +386,10 @@ void BF16Plan::prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t lo
     tiling.routeWeightBeforeGmm2 = weight_before_gmm2_ ? 1U : 0U;
     tiling.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node_);
     tiling.forwardSchedule = weight_before_gmm2_ ? DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE : 0U;
-    const auto host =
-        MakeBf16Tiling(tiling, m, h, f, topk, world_size_, local_experts, max_recv, rank_, limit,
-                       weight_before_gmm2_ ? save_type : "none",
-                       fp32_p ? MegaMoeBF16Impl::kTopkWeightFp32 : MegaMoeBF16Impl::kTopkWeightBf16, activation,
-                       activation_beta2, platform_);
+    const auto host = MakeBf16Tiling(tiling, m, h, f, topk, world_size_, local_experts, max_recv, rank_, limit,
+                                     weight_before_gmm2_ ? save_type : "none",
+                                     fp32_p ? MegaMoeBF16Impl::kTopkWeightFp32 : MegaMoeBF16Impl::kTopkWeightBf16,
+                                     activation, activation_beta2, platform_);
     TORCH_CHECK(host.peer_bytes <= SymmetricBufferBytes(), "BF16 symmetric window is too small");
     const auto savedStateLayout = MakeSavedStateLayout(tiling, h, tiling.n, max_recv);
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(
