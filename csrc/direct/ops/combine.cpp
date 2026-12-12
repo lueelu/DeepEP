@@ -1,5 +1,6 @@
 #include "ops/combine.h"
 #include "ops/dispatch_device_timing.h"
+#include "runtime/kernel_trace.h"
 #include "torch_npu/csrc/core/npu/NPUGraphsUtils.h"
 
 #include <cstdint>
@@ -168,7 +169,8 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     c10::optional<torch::Tensor> expanded_x, c10::optional<torch::Tensor> single_source_slots,
     std::function<void()> unpermute, c10::optional<torch::Tensor> pipeline_mapping,
     c10::optional<torch::Tensor> pipeline_values, int64_t pipeline_chunk_tokens, int64_t reduce_num_aiv,
-    const std::vector<int64_t>& launch_plan, c10::optional<torch::Tensor> send_channel_prefix_matrix)
+    const std::vector<int64_t>& launch_plan, c10::optional<torch::Tensor> send_channel_prefix_matrix,
+    trace::KernelTrace* trace_sink)
 {
     const auto udma_launch =
         shmem.ResolveLaunch(launch_plan, true, udma_peers_per_worker, udma_wqes_per_visit, num_aiv);
@@ -508,9 +510,13 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
                            static_cast<uint32_t>(reduce_aivs),
                            tiling.combine_compact_weights,
                            tiling.combine_direct_self};
+    const bool separate_notify = shmem.CombineNotify();
+    if (trace_sink && (!use_udma || c10_npu::currentStreamCaptureStatusMayInitCtx() != c10_npu::CaptureStatus::None)) {
+        trace_sink = nullptr;
+    }
     // Capture the prepared tensors/tiling by value once; no recomputation or
     // allocation between communication and reduction, and no host synchronize.
-    const bool separate_notify = shmem.CombineNotify();
+    const auto trace_metadata = trace_sink ? trace::CurrentTraceMetadata() : trace::TraceMetadataSnapshot{};
     auto launch = [=](CombinePhase phase) {
         (void)combine_trace;
         // Explicit odr-use retains GM source owners, not just tiling addresses.
@@ -521,12 +527,20 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
         (void)pipeline_ready;
         (void)send_channel_prefix_matrix;
         auto phase_tiling = tiling;
+        auto* phase_trace_sink = trace_sink;
+        auto phase_trace_metadata = trace_metadata;
         if (phase == CombinePhase::Reduction) {
             phase_tiling.block_dim = static_cast<uint32_t>(reduce_aivs);
+            // An eager begin may be followed by reduction on a captured stream.
+            if (phase_trace_sink && c10_npu::currentStreamCaptureStatusMayInitCtx() != c10_npu::CaptureStatus::None) {
+                phase_trace_sink = nullptr;
+                phase_trace_metadata.reset();
+            }
         }
+        trace::ScopedTraceMetadata trace_scope(std::move(phase_trace_metadata));
         LaunchCombineKernel(x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix,
                             send_head, recv_x, recv_topk_weights, phase_tiling, symmetric_buffer, ffts_addr, use_udma,
-                            phase, separate_notify);
+                            phase, separate_notify, phase_trace_sink);
 
         return CombineResult{recv_x, recv_topk_weights};
     };
