@@ -175,6 +175,7 @@ public:
                                   Catlass::Arch::PositionGM{});
         auto tb = tla::MakeTensor(b, tla::MakeLayout<bfloat16_t, WeightLayout>(h, 2U * f), Catlass::Arch::PositionGM{});
         bool ready = false;
+        const bool situDual = params.tilingData->actMode == MegaMoeImpl::MegaMoeActMode::SITU;
         ForEachGateUpTile<WaveBlockScheduler>(
             slice.rows, f, h, core, cores, startBlock, [&](uint32_t m, uint32_t n, const auto& shape) __aicore__ {
                 if (!ready) {
@@ -187,7 +188,17 @@ public:
                 }
                 MegaMoeTrainTimerPassiveScope tile(params.timer, MegaMoeTrainTimer::AIC_GMM1, slice.expert,
                                                    slice.row + m, shape.m(), n, kRows, kPairedColumns, h, f);
-                GateUpCompletion::Acquire(sequence);
+                const bool situOdd = situDual && ((sequence & 1U) != 0U);
+                if (situOdd) {
+                    // SiTU dual-AIV: this odd tile belongs to AIV1, which the
+                    // intra GateUp bank cannot reach — the odd channel runs on
+                    // CrossCore flags routed by the lane bit instead. One
+                    // credit mirrors the per-slot reuse depth of the even
+                    // channel (GM slot 1 alternates two odd tiles apart).
+                    MegaMoeImpl::WaitForVector(kSituOddFlag + kSituOddLaneBit);
+                } else {
+                    GateUpCompletion::Acquire(sequence);
+                }
                 auto tileA = tla::GetTile(ta, tla::MakeCoord(m, 0U), tla::MakeShape(shape.m(), shape.k()));
                 auto tileB = tla::GetTile(tb, tla::MakeCoord(0U, 2U * n), tla::MakeShape(shape.k(), 2U * shape.n()));
                 WaveGateUpWeight<decltype(tileB)> pairedWeight(tileB);
@@ -204,7 +215,14 @@ public:
                 auto tileUp = tla::GetTile(tu, tla::MakeCoord(0U, 0U), tla::MakeShape(shape.m(), shape.n()));
                 WaveGateUpOutput<decltype(tileGate)> output(tileGate, tileUp);
                 blockMmad(tileA, pairedWeight, output, Catlass::GemmCoord{shape.m(), 2U * shape.n(), shape.k()});
-                GateUpCompletion::Publish(sequence++);
+                if (situOdd) {
+                    // Data-ready for AIV1, issued after the GM staging writes
+                    // (same position as the intra Publish).
+                    MegaMoeImpl::NotifyVector(kSituOddFlag + kSituOddLaneBit);
+                    ++sequence;
+                } else {
+                    GateUpCompletion::Publish(sequence++);
+                }
             });
     }
 

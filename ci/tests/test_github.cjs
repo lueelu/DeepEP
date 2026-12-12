@@ -267,6 +267,26 @@ test('report the failed stage while preserving completed diagnostics', async () 
   }
 });
 
+test('reports NPU selection failure and keeps the verified package successful', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-npu-wait-'));
+  try {
+    fs.mkdirSync(path.join(workspace, 'reports'));
+    const result = report();
+    result.status = 'failure';
+    result.stages = result.stages.slice(0, 2);
+    result.device_selection_failed = true;
+    writeArtifacts(workspace, result);
+    const m = mocks();
+    m.env = { ...env, CI_A5_RESULT: 'failure', GITHUB_WORKSPACE: workspace };
+    await finalize(m);
+    assert.equal(m.statuses[0].state, 'success');
+    assert.equal(m.statuses.at(-1).state, 'failure');
+    assert.match(m.statuses.at(-1).description, /need two OK or WARNING devices in one CPU locality/);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
 test('auto results stay separate from the required NPU gate', async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-auto-'));
   try {
