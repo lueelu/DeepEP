@@ -48,6 +48,40 @@ def wait(result):
     return result
 
 
+def check_cached_weight_replay(buffer, handle, x, weights, ref, args):
+    from deep_ep.backends.direct._native import load_native_module
+
+    static_x = x.clone()
+    static_weights = weights.clone()
+
+    def dispatch():
+        return buffer.dispatch(
+            static_x,
+            handle=handle,
+            topk_weights=static_weights,
+            num_sms=args.num_aiv,
+            async_with_compute_stream=False,
+            allocate_on_comm_stream=args.allocate_on_comm_stream,
+        )
+
+    dispatch()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    caller = torch.npu.Stream()
+    with torch.npu.graph(graph, stream=caller):
+        recv_x, _, recv_weights, _, _ = dispatch()
+    assert load_native_module().last_dispatch_metadata_options() & 1, "capture did not use cached weight packing"
+    count = ref["recv_src_idx"].numel()
+    for factor in (2.0, 0.5, 4.0, 1.0):
+        with torch.npu.stream(caller):
+            static_x.copy_(x * factor)
+            static_weights.copy_(weights * factor)
+            graph.replay()
+        caller.synchronize()
+        golden._assert_equal("replayed cached payload", recv_x[:count], ref["recv_x"] * factor)
+        golden._assert_equal("replayed cached weights", recv_weights[:count], ref["recv_topk_weights"] * factor)
+
+
 def check_combine_events(buffer, owned, handle, recv_weights, bias0, bias1, rank, args, config):
     """Independent producer/consumer streams, using the existing CPU golden.
 
@@ -310,6 +344,8 @@ def run_rank(rank, args):
         cached_ref = golden._dispatch_reference(rank, args, delta=1.0)
         golden._assert_equal("cached payload", cached[:count], cached_ref["recv_x"])
         golden._assert_equal("original retained", recv[:count], ref["recv_x"])
+        if args.check_cached_weight_replay:
+            check_cached_weight_replay(buffer, handle, x, weights, ref, args)
         if args.check_events:
             check_combine_events(buffer, owned, handle, recv_weights, bias0, bias1, rank, args, config)
         print(
@@ -377,7 +413,10 @@ def main():
     p.add_argument("--fixed-capacity", action="store_true")
     p.add_argument("--inject-error", action="store_true")
     p.add_argument("--check-events", action="store_true")
+    p.add_argument("--check-cached-weight-replay", action="store_true")
     args = p.parse_args()
+    if args.check_cached_weight_replay and (args.api != "v2" or args.transport == "mte"):
+        p.error("cached weight replay requires V2 peer UDMA")
     if args.api != "v2" and (args.combine_num_sms or args.reduce_num_sms):
         p.error("independent combine/reduce cores require --api v2")
     if (args.public_auto or args.public_clos) and args.transport is not None:

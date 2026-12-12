@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from ._build_config import CATLASS_ARCH as _BUILD_CATLASS_ARCH
@@ -28,6 +29,7 @@ _DEFAULT_NUM_TOKENS_FOR_SIZE_HINT = 8192
 _MAX_SHMEM_INTRANODE_RANKS = 1024
 _MAX_LOCAL_EXPERTS_FOR_SIZE_HINT = 1024
 _MAX_TOPK_FOR_SIZE_HINT = 128
+_MAX_CHANNEL_METADATA_RANKS = 256
 _MAX_SCALES_FOR_SIZE_HINT = 128
 _INT_BYTES = 4
 _FLOAT_BYTES = 4
@@ -182,7 +184,7 @@ class Config:
         _validate_positive_int("num_tokens", num_tokens)
         if use_fp8_dispatch is not None and not isinstance(use_fp8_dispatch, bool):
             raise TypeError("use_fp8_dispatch must be a bool")
-        compact = False
+        compact = None
         if machine_type is not None:
             from deep_ep._machine import select
 
@@ -244,6 +246,13 @@ def _validate_positive_int(name: str, value: int) -> None:
         raise ValueError(f"{name} must be greater than zero")
 
 
+@lru_cache(maxsize=128)
+def _max_packed_rows_per_rank(num_tokens: int, max_channels: int) -> int:
+    # Every channel owns ceil(T / channels) rows rounded up to eight.
+    # The largest padded footprint can occur at an intermediate channel count.
+    return max(align_up(num_tokens, channels * 8) for channels in range(8, max_channels + 1, 2))
+
+
 def _direct_buffer_size_hint(
     num_ranks: int,
     num_tokens: int,
@@ -252,7 +261,8 @@ def _direct_buffer_size_hint(
     num_topk: int,
     *,
     reserve_scales: bool,
-    compact_dispatch_workspace: bool,
+    compact_dispatch_workspace: bool | None,
+    reserve_cached_pack: bool = True,
 ) -> int:
     _validate_nonnegative_int("num_topk", num_topk)
     if num_topk > _MAX_TOPK_FOR_SIZE_HINT:
@@ -276,11 +286,16 @@ def _direct_buffer_size_hint(
     weight_row = align_up(topk * _FLOAT_BYTES, _WORKSPACE_ALIGNMENT)
     index_row = align_up(topk * topk_idx_bytes, _WORKSPACE_ALIGNMENT)
     scale_row = _MAX_SCALES_FOR_SIZE_HINT * _FLOAT_BYTES if reserve_scales else 0
-    payload_row = 0 if compact_dispatch_workspace else align_up(dispatch_row_bytes, _WORKSPACE_ALIGNMENT)
+    payload_bytes = 0 if compact_dispatch_workspace else slots * align_up(dispatch_row_bytes, _WORKSPACE_ALIGNMENT)
+    packed_bytes = 0
+    if reserve_cached_pack and compact_dispatch_workspace is not False and num_ranks <= _MAX_CHANNEL_METADATA_RANKS:
+        packed_rows = num_ranks * _max_packed_rows_per_rank(num_tokens, channels)
+        packed_bytes = packed_rows * topk * (topk_idx_bytes + _FLOAT_BYTES)
     dispatch = (
         align_up(num_ranks * channels * _INT_BYTES, _WORKSPACE_ALIGNMENT)
         + align_up(slots * _INT_BYTES, _WORKSPACE_ALIGNMENT)
-        + slots * (payload_row + index_row + weight_row + scale_row)
+        + slots * (index_row + weight_row + scale_row)
+        + max(payload_bytes, packed_bytes)
         + num_tokens * scale_row
     )
     # Dispatch and combine reuse the same region after the fixed header and notify.

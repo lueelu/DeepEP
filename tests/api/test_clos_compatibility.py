@@ -64,7 +64,7 @@ def test_direct_workspace_hints_retain_combine_and_scale_capacity():
         for world, hidden, topk, fp8, mte, udma in [
             (8, 1536, 8, False, 100, 98), (8, 1536, 8, True, 98, 98),
             (64, 1536, 8, False, 794, 778), (64, 1536, 8, True, 778, 778),
-            (64, 128, 8, True, 188, 156), (64, 1536, 0, True, 900, 898),
+            (64, 128, 8, True, 188, 182), (64, 1536, 0, True, 900, 936 if config._MAX_NUM_AIV == 64 else 930),
         ]:
             for machine, expected in [('mesh_pcie', mte), ('global_clos', udma)]:
                 size = public.ElasticBuffer.get_buffer_size_hint(world, 4096, hidden, topk, fp8, machine_type=machine)
@@ -73,6 +73,40 @@ def test_direct_workspace_hints_retain_combine_and_scale_capacity():
                 assert Config(8).get_nvl_buffer_size_hint(hidden * (1 if fp8 else 2), world, 4096,
                     num_topk=topk, use_fp8_dispatch=fp8, machine_type=machine) == size
                 assert Config(32).get_scaleup_buffer_size_hint(hidden * 2, world, 4096) >= size
+    """)
+
+
+def test_cached_workspace_covers_channel_padding_and_both_index_widths():
+    run_host("""
+        from deep_ep.backends.direct import config as c
+        world, topk = 128, 16
+        for index_bytes in (4, 8):
+            c.topk_idx_bytes = index_bytes
+            for max_channels in (48, 64):
+                c._MAX_NUM_AIV = max_channels
+                for tokens in (1, 7, 17, 65, 513, 4096):
+                    def hint(compact):
+                        return c._direct_buffer_size_hint(world, tokens, 32, 32, topk,
+                            reserve_scales=False, compact_dispatch_workspace=compact)
+                    udma = hint(True)
+                    assert hint(None) == max(udma, hint(False))
+                    # Match the native slot address for the last peer/channel.
+                    # The final index row and weight row must both fit.
+                    highest = 0
+                    for channels in range(8, max_channels + 1, 2):
+                        channel_tokens = (tokens + channels - 1) // channels
+                        stride = (channel_tokens + 7) // 8 * 8
+                        rows = world * channels * stride
+                        highest = max(highest, channels * stride)
+                        packed = rows * topk * (index_bytes + 4)
+                        channel_stride = (channels + 7) // 8 * 8
+                        notify = 4 * (world**2 + world * channel_stride + world + world * 1024 + channels * world)
+                        reserved = world * 512 + (notify + 511) // 512 * 512
+                        live = reserved + world * channels * 4 + world * tokens * (4 + topk * (index_bytes + 4))
+                        assert live + packed <= udma, (tokens, channels, index_bytes)
+                    assert c._max_packed_rows_per_rank(tokens, max_channels) == highest
+                    if tokens == 4096 and max_channels == 64:
+                        assert highest > tokens  # 64 channels alone would underestimate the hint.
     """)
 
 

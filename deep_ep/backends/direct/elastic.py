@@ -422,7 +422,7 @@ class ElasticBuffer(BufferLifecycle):
         use_fp8_dispatch: bool = False,
         allow_hybrid_mode: bool = True,
         allow_multiple_reduction: bool = True,
-        compact_dispatch_workspace: bool = False,
+        compact_dispatch_workspace: Optional[bool] = None,
     ) -> int:
         """Estimate 2-MiB-aligned intranode dispatch/combine SHMEM capacity.
 
@@ -430,7 +430,7 @@ class ElasticBuffer(BufferLifecycle):
         to 1024 local experts per rank and 128 FP8 scale columns per token.
         It reserves metadata for all supported AIVs, including explicit
         64-AIV launches on Ascend950. UDMA receives payload in owned GM.
-        Its SHMEM workspace still covers BF16 combine partials.
+        Its SHMEM workspace covers cached packed indices/weights and BF16 combine partials.
         """
 
         _, num_ranks, _ = _resolve_group_or_comm(group, None)
@@ -629,6 +629,8 @@ class ElasticBuffer(BufferLifecycle):
         synchronization-only notify kernel follows the resolved num_sms.
         Cached UDMA peer calls may override num_sms without modifying the
         handle's default core count or logical channels. Zero reuses that default.
+        Graph replay of cached weight packing uses the Buffer workspace and the
+        handle's saved routing plan. Keep both alive until the last replay completes.
         """
 
         host_timing = None
@@ -740,6 +742,21 @@ class ElasticBuffer(BufferLifecycle):
             True,
             self.transport == "udma",
         )
+        if self.num_bytes < required_num_bytes and self.transport == "udma":
+            # Explicitly sized Buffers can fit this call without fitting every
+            # possible channel count. Native dispatch checks its exact packed
+            # tail before launching cached notify. Keep the other reservations.
+            hidden = int(x_tensor.size(1))
+            required_num_bytes = _direct_buffer_size_hint(
+                self.num_ranks,
+                resolved_capacity,
+                hidden * (1 if self.use_fp8_dispatch else _BF16_BYTES),
+                hidden * _BF16_BYTES,
+                int(resolved_topk_idx.size(1)),
+                reserve_scales=self.use_fp8_dispatch,
+                compact_dispatch_workspace=True,
+                reserve_cached_pack=False,
+            )
         if self.num_bytes < required_num_bytes:
             raise RuntimeError(
                 "elastic dispatch requires at least "
