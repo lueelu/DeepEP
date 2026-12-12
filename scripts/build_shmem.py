@@ -71,8 +71,9 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
     if Path(git("rev-parse", "--show-toplevel")).resolve() != source:
         raise RuntimeError("third-party/shmem must be its own initialized Git submodule")
     revision = git("rev-parse", "HEAD")
-    if revision != lock["shmem"]["revision"]:
-        raise RuntimeError("SHMEM revision differs from dependencies.lock.json; do not build a moving branch")
+    expected = lock["shmem_dynamic" if enable_device_symbol else "shmem"]
+    if revision != expected["revision"]:
+        raise RuntimeError(f"SHMEM revision differs from dependencies.lock.json; expected {expected['revision']}")
     patches = source_patches(source)
     if patches and not allow_local_changes:
         raise RuntimeError(
@@ -111,7 +112,7 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
         sys.path.insert(0, str(ROOT))
         from build_support import validate_shmem_sdk
 
-        validate_shmem_sdk(manifest.parent, lock["shmem"])
+        validate_shmem_sdk(manifest.parent, expected)
         print(f"[SHMEM] Reusing validated SDK: {manifest.parent}", flush=True)
         return manifest
     if not rebuild and any((source / name).exists() for name in ("build", "install")):

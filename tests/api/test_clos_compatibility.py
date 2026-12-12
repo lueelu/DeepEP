@@ -1580,6 +1580,82 @@ def test_v1_zero_copy_values_use_the_same_native_dispatch():
     """)
 
 
+@pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])
+def test_local_abort_is_instance_scoped_and_skips_collectives(api):
+    run_host(f"""
+        import pytest
+        from deep_ep.backends.direct import api as public, buffer as v1
+        from deep_ep.backends.direct.resources import Slot, SlotState
+
+        class Native:
+            def __init__(self):
+                self.calls = 0
+                self.live = True
+                self.fail = None
+            def abort_local(self):
+                self.calls += 1
+                if self.fail == 'preflight':
+                    raise RuntimeError('unsupported SDK or wrong context')
+                self.live = False
+                if self.fail:
+                    raise RuntimeError('local teardown incomplete')
+            def local_abort_started(self):
+                return not self.live
+            def destroy(self):
+                raise AssertionError('collective teardown was called')
+
+        def create():
+            b = object.__new__(getattr(public, {api!r}))
+            b._native = Native()
+            b._destroyed = False
+            b.explicitly_destroy = True
+            b._communication_stream = object()  # no synchronize method
+            if {api!r} == 'Buffer':
+                from threading import RLock
+                b._lock = RLock()
+                b._slot = Slot(owner=b, native_resources=b._native)
+                b._slot.acquire()
+                b._slot.hold(object())
+                b._failed_event_tensors = (object(),)
+            else:
+                b.runtime = b._native
+            return b
+
+        v1._is_capturing = lambda: False
+        a, b = create(), create()
+        first, second = a._native, b._native
+        first.fail = 'preflight'
+        with pytest.raises(RuntimeError, match='wrong context'):
+            a.abort_local()
+        assert not a._destroyed and a._native is first
+        first.fail = None
+        a.abort_local()
+        a.abort_local()
+        assert first.calls == 2 and second.calls == 0 and second.live
+        assert a._destroyed and a._native is a._communication_stream is None
+        if {api!r} == 'Buffer':
+            assert a._slot.state is SlotState.FREE and not a._slot.held_resources
+        else:
+            assert a.runtime is None
+        with pytest.raises(RuntimeError, match='recovered group'):
+            a.reinitialize()
+        with pytest.raises(RuntimeError, match='destroyed'):
+            a.get_comm_stream()
+
+        second.fail = 'cleanup'
+        with pytest.raises(RuntimeError, match='teardown incomplete'):
+            b.abort_local()
+        assert b._destroyed and b._native is second
+        with pytest.raises(RuntimeError, match='incomplete local abort'):
+            b.destroy()
+        with pytest.raises(RuntimeError, match='recovered group'):
+            b.reinitialize()
+        second.fail = None
+        b.abort_local()
+        assert second.calls == 2 and b._native is None
+    """)
+
+
 @pytest.mark.parametrize("api", ["v1", "v2_host_entry", "v2_with_handle"])
 def test_dispatch_cancellation_without_operation_lock(api):
     run_host(f"""

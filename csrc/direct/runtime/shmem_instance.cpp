@@ -400,33 +400,35 @@ void ShmemInstance::AllocateHugePageWorkspace()
 
 void ShmemInstance::ReleaseHugePageWorkspace()
 {
-    std::ostringstream errors;
     if (workspace_source_mapped_) {
-        const auto status = aclrtUnmapMem(workspace_source_ptr_);
-        if (status != ACL_SUCCESS) {
-            errors << "aclrtUnmapMem status=" << status << "; ";
-        }
+        ASCEND_DEEPEP_CHECK_ACL(aclrtUnmapMem(workspace_source_ptr_));
         workspace_source_mapped_ = false;
     }
     if (workspace_source_ptr_ != nullptr) {
-        const auto status = aclrtReleaseMemAddress(workspace_source_ptr_);
-        if (status != ACL_SUCCESS) {
-            errors << "aclrtReleaseMemAddress status=" << status << "; ";
-        }
+        ASCEND_DEEPEP_CHECK_ACL(aclrtReleaseMemAddress(workspace_source_ptr_));
         workspace_source_ptr_ = nullptr;
     }
     if (workspace_handle_ != nullptr) {
-        const auto status = aclrtFreePhysical(workspace_handle_);
-        if (status != ACL_SUCCESS) {
-            errors << "aclrtFreePhysical status=" << status << "; ";
-        }
+        ASCEND_DEEPEP_CHECK_ACL(aclrtFreePhysical(workspace_handle_));
         workspace_handle_ = nullptr;
     }
     workspace_ptr_ = nullptr;
     workspace_allocation_size_ = 0;
-    if (!errors.str().empty()) {
-        throw std::runtime_error("failed to release 1 GiB huge-page workspace: " + errors.str());
-    }
+}
+
+std::vector<uint64_t> ShmemInstance::PeerQpMasks() const
+{
+    if (!qp_reservation_.Masks().empty()) return qp_reservation_.Masks();
+    std::vector<uint64_t> masks(world_size_);
+    for (int peer = 0; peer < world_size_; ++peer)
+        masks[peer] = (tuning_session_ || auto_resources_)
+                          ? ascend_deepep::udma::TuningPeerMask(rank_, peer, world_size_, ranks_per_group_)
+                      : token_schedule_
+                          ? ascend_deepep::udma::TokenPeerMask(rank_, peer)
+                          : ascend_deepep::udma::PeerMask(
+                                rank_, peer, world_size_, dispatch_peer_order_, combine_peer_order_, ranks_per_group_,
+                                peers_per_group_per_worker_, workers_per_peer_ * qps_per_worker_);
+    return masks;
 }
 
 void ShmemInstance::InitRuntime()
@@ -436,6 +438,7 @@ void ShmemInstance::InitRuntime()
     }
 
     deepep::InstanceLock lock(deepep::instance_mutex());
+    ASCEND_DEEPEP_CHECK_ACL(aclrtGetCurrentContext(&device_context_));
     int32_t device = -1;
     ASCEND_DEEPEP_CHECK_ACL(aclrtGetDevice(&device));
     std::ostringstream config;
@@ -445,61 +448,28 @@ void ShmemInstance::InitRuntime()
            << qps_per_worker_ << ':' << tuning_session_ << ':' << auto_resources_ << ':' << bootstrap_key_
            << ":qp_plans=" << qp_plan_spec_;
     const bool first = !deepep_has_instances();
+    TORCH_CHECK(!LocalAbortStarted(), "locally aborted instance cannot be reinitialized");
     instance_id_ = deepep_reserve_instance(config.str().c_str());
+    sdk_released_ = false;
     bool runtime_started = false;
     try {
-        if (first) {
-            if ((data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0) {
-                if (shared_jetty_) {
-                    if (world_size_ > static_cast<int>(ascend_deepep::udma::kQpCount * 8 + 1))
-                        throw std::invalid_argument("shared Jetty supports at most 257 ranks");
-                    // Refuse the SDK's independent-queue fallback on older HCOMM.
-                    void* hcomm = dlopen("libhcomm.so", RTLD_NOW | RTLD_LOCAL);
-                    if (!hcomm) throw std::runtime_error("shared Jetty requires libhcomm.so");
-                    const char* missing = nullptr;
-                    for (const char* symbol : {"HcommChannelConfigCreate", "HcommChannelConfigDestroy",
-                                               "HcommChannelConfigSetInt", "HcommChannelCreateWithConfig"}) {
-                        if (!dlsym(hcomm, symbol)) missing = symbol;
-                    }
-                    dlclose(hcomm);
-                    if (missing) throw std::runtime_error(std::string("shared Jetty requires HCOMM symbol ") + missing);
-                }
-                ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_qp_num(
-                    ACLSHMEM_DATA_OP_UDMA, shared_jetty_ ? ascend_deepep::udma::kQpCount : kUdmaQpCount));
-#ifndef shmem_config_state_t
-                ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_shared_jetty(ACLSHMEM_DATA_OP_UDMA, shared_jetty_));
-#endif
-                if (shared_jetty_) {
-                    std::vector<uint64_t> masks(world_size_);
-                    for (int peer = 0; peer < world_size_; ++peer)
-                        masks[peer] =
-                            !qp_reservation_.Masks().empty() ? qp_reservation_.Masks()[peer]
-                            : (tuning_session_ || auto_resources_)
-                                ? ascend_deepep::udma::TuningPeerMask(rank_, peer, world_size_, ranks_per_group_)
-                            : token_schedule_ ? ascend_deepep::udma::TokenPeerMask(rank_, peer)
-                                              : ascend_deepep::udma::PeerMask(
-                                                    rank_, peer, world_size_, dispatch_peer_order_, combine_peer_order_,
-                                                    ranks_per_group_, peers_per_group_per_worker_,
-                                                    workers_per_peer_ * qps_per_worker_);
-#ifndef shmem_config_state_t
-                    ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_udma_peer_qp_masks(masks.data(), masks.size()));
-                } else {
-                    ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_udma_peer_qp_masks(nullptr, 0));
-                }
-#else
-                    (void)masks;
-                }
-#endif
+        const bool udma = (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0;
+        if (first && shared_jetty_) {
+            if (world_size_ > static_cast<int>(ascend_deepep::udma::kQpCount * 8 + 1))
+                throw std::invalid_argument("shared Jetty supports at most 257 ranks");
+            // Refuse the SDK's independent-queue fallback on older HCOMM.
+            void* hcomm = dlopen("libhcomm.so", RTLD_NOW | RTLD_LOCAL);
+            if (!hcomm) throw std::runtime_error("shared Jetty requires libhcomm.so");
+            const char* missing = nullptr;
+            for (const char* symbol : {"HcommChannelConfigCreate", "HcommChannelConfigDestroy",
+                                       "HcommChannelConfigSetInt", "HcommChannelCreateWithConfig"}) {
+                if (!dlsym(hcomm, symbol)) missing = symbol;
             }
+            dlclose(hcomm);
+            if (missing) throw std::runtime_error(std::string("shared Jetty requires HCOMM symbol ") + missing);
         }
         aclshmemx_init_attr_t attributes{};
         FillInitAttributes(rank_, world_size_, local_mem_size_, ip_port_, data_op_engine_type_, &attributes);
-#ifdef shmem_config_state_t
-        if ((data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0) {
-            attributes.runtime_config.udma_shared_jetty =
-                shared_jetty_ ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DISABLED;
-        }
-#endif
         // Keep an aligned, rank-local copy alive throughout both initialization paths.
         aclshmemx_uniqueid_t uid{};
         auto init_flags = ACLSHMEMX_INIT_WITH_DEFAULT;
@@ -515,8 +485,42 @@ void ShmemInstance::InitRuntime()
         attributes.option_attr.shm_init_timeout = shmem_init_timeout_secs_;
         attributes.option_attr.shm_create_timeout = shmem_init_timeout_secs_;
         attributes.option_attr.control_operation_timeout = shmem_init_timeout_secs_;
-#ifdef ACLSHMEM_SYNC_TIMEOUT_MAX_US
+#ifdef shmemx_abort
+        attributes.timeout_config.sync_timeout_us = shmem_sync_timeout_us_;
+#elif defined(ACLSHMEM_SYNC_TIMEOUT_MAX_US)
         attributes.runtime_config.sync_timeout_us = shmem_sync_timeout_us_;
+#endif
+        const auto qp_count = shared_jetty_ ? ascend_deepep::udma::kQpCount : kUdmaQpCount;
+#ifdef shmemx_abort
+        // The SDK borrows both the table and its descriptor until init returns.
+        std::vector<uint64_t> masks;
+        aclshmem_udma_qp_config_t qp_config{};
+        if (udma) {
+            attributes.runtime_config.udma_qp_num = qp_count;
+            if (shared_jetty_) {
+                masks = PeerQpMasks();
+                qp_config.peer_count = world_size_;
+                qp_config.words_per_peer = 1;
+                qp_config.qp_bitmap = masks.data();
+                attributes.runtime_config.udma_qp_config = &qp_config;
+            }
+        }
+#else
+        if (first && udma) {
+            ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, qp_count));
+#ifndef shmem_config_state_t
+            ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_shared_jetty(ACLSHMEM_DATA_OP_UDMA, shared_jetty_));
+            auto masks = shared_jetty_ ? PeerQpMasks() : std::vector<uint64_t>{};
+            ASCEND_DEEPEP_CHECK_SHMEM(
+                aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
+#endif
+        }
+#endif
+#ifdef shmem_config_state_t
+        if (udma) {
+            attributes.runtime_config.udma_shared_jetty =
+                shared_jetty_ ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DISABLED;
+        }
 #endif
         attributes.instance_id = instance_id_;
         deepep::InstanceEndpoint endpoint(attributes);
@@ -594,8 +598,50 @@ void ShmemInstance::DestroyAfterBarrier()
     DestroyImpl(false);
 }
 
+void ShmemInstance::ReleaseNotifyHostCounts()
+{
+    if (!notify_host_counts_) return;
+    if (notify_device_counts_) {
+        ASCEND_DEEPEP_CHECK_ACL(aclrtHostUnregister(notify_host_counts_));
+        notify_device_counts_ = nullptr;
+    }
+    ASCEND_DEEPEP_CHECK_ACL(aclrtFreeHost(notify_host_counts_));
+    notify_host_counts_ = nullptr;
+    notify_count_capacity_ = 0;
+    notify_host_pending_ = false;
+}
+
+void ShmemInstance::AbortLocal()
+{
+#ifdef shmemx_abort
+    deepep::InstanceLock lock(deepep::instance_mutex());
+    if (!acquired_global_runtime_) return;
+    aclrtContext current = nullptr;
+    ASCEND_DEEPEP_CHECK_ACL(aclrtGetCurrentContext(&current));
+    TORCH_CHECK(current && current == device_context_, "abort_local requires the original Buffer device context");
+    // An earlier attempt may have removed the context before returning an error.
+    // Resolve the reserved ID again so a retry cannot abort the fallback instance.
+    if (!sdk_released_) deepep::select_instance(instance_id_);
+    local_abort_started_ = true;
+    initialized_ = false;
+    if (!sdk_released_) {
+        ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_abort());
+        sdk_released_ = true;
+    }
+    ReleaseNotifyHostCounts();
+    ReleaseHugePageWorkspace();
+    bootstrap_keys.erase(instance_id_);
+    deepep_release_instance(instance_id_);
+    acquired_global_runtime_ = false;
+    ffts_addr_ = 0;
+#else
+    throw std::runtime_error("abort_local requires a SHMEM SDK with aclshmemx_abort");
+#endif
+}
+
 void ShmemInstance::DestroyImpl(bool synchronize)
 {
+    TORCH_CHECK(!LocalAbortStarted(), "cannot collectively destroy a locally aborted SHMEM instance");
     if (!initialized_ && !acquired_global_runtime_ && workspace_source_ptr_ == nullptr &&
         workspace_handle_ == nullptr) {
         return;
@@ -608,29 +654,27 @@ void ShmemInstance::DestroyImpl(bool synchronize)
     if (notify_host_counts_ != nullptr) {
         // A failed polling call may leave a writer running. Never unmap its target.
         ASCEND_DEEPEP_CHECK_ACL(aclrtSynchronizeDevice());
-        ASCEND_DEEPEP_CHECK_ACL(aclrtHostUnregister(notify_host_counts_));
-        ASCEND_DEEPEP_CHECK_ACL(aclrtFreeHost(notify_host_counts_));
-        notify_host_counts_ = nullptr;
-        notify_device_counts_ = nullptr;
-        notify_count_capacity_ = 0;
-        notify_host_pending_ = false;
+        ReleaseNotifyHostCounts();
     }
 
     deepep::InstanceLock lock(deepep::instance_mutex());
-    if (acquired_global_runtime_) {
+    if (acquired_global_runtime_ && !sdk_released_) {
         ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_finalize(instance_id_));
-        ReleaseHugePageWorkspace();
-        bootstrap_keys.erase(instance_id_);
-        deepep_release_instance(instance_id_);
-        acquired_global_runtime_ = false;
+        sdk_released_ = true;
     }
     initialized_ = false;
     ffts_addr_ = 0;
     ReleaseHugePageWorkspace();
+    if (acquired_global_runtime_) {
+        bootstrap_keys.erase(instance_id_);
+        deepep_release_instance(instance_id_);
+        acquired_global_runtime_ = false;
+    }
 }
 
 void ShmemInstance::DestroyNoThrow() noexcept
 {
+    if (LocalAbortStarted()) return;
     try {
         DestroyImpl(false);
     } catch (...) {

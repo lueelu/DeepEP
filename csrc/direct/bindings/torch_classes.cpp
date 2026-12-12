@@ -58,6 +58,8 @@ static auto buffer_runtime_registry =
         .def("destroy", &BufferRuntime::Destroy)
         .def("abort_initialization", &BufferRuntime::AbortInitialization)
         .def("abort_host_wait", &BufferRuntime::AbortHostWait)
+        .def("abort_local", &BufferRuntime::AbortLocal)
+        .def("local_abort_started", &BufferRuntime::LocalAbortStarted)
         .def("mte_mapping_errors", &BufferRuntime::MteMappingErrors)
         .def("get_comm_meta_ptr", &BufferRuntime::CommMetaPtr)
         .def("get_workspace_ptr", &BufferRuntime::WorkspacePtr)

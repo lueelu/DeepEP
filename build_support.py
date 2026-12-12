@@ -200,6 +200,13 @@ def shmem_sdk_inputs(root):
     return sorted(set(files))
 
 
+def shmem_lock_for_revision(lock, revision):
+    for key in ("shmem", "shmem_dynamic", "shmem_urma"):
+        if key in lock and lock[key]["revision"] == revision:
+            return lock[key]
+    raise ValueError("SDK source revision must match dependencies.lock.json")
+
+
 def validate_shmem_headers(root, expected):
     mode = shmem_metadata_mode(root)
     headers = dict(expected["header_sha256_lf"])
@@ -320,11 +327,7 @@ def build_configuration(environment=None):
         sdk = json.loads(manifest.read_text(encoding="utf-8"))
         if not isinstance(sdk, dict):
             raise ValueError("Invalid SHMEM SDK manifest")
-        expected_shmem = (
-            lock["shmem_urma"]
-            if "shmem_urma" in lock and sdk.get("revision") == lock["shmem_urma"]["revision"]
-            else lock["shmem"]
-        )
+        expected_shmem = shmem_lock_for_revision(lock, sdk.get("revision"))
         validate_shmem_sdk(manifest.parent, expected_shmem)
     except (OSError, ValueError, TypeError, RuntimeError) as exc:
         if megamoe_enabled or shmem_metadata_mode(manifest.parent) == "dynamic":
@@ -440,7 +443,7 @@ def build_configuration(environment=None):
             torch=torch.__version__,
             torch_npu=torch_npu.__version__,
             torch_cxx11_abi=bool(torch._C._GLIBCXX_USE_CXX11_ABI),
-            shmem_revision=lock["shmem"]["revision"],
+            shmem_revision=result["shmem"]["revision"],
         )
         source = Path(env.get("SHMEM_SOURCE_PATH", ROOT / "third-party/shmem"))
         result["ep_gmm_fused_paths"] = {

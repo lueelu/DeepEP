@@ -187,6 +187,13 @@ void Plan::warmup_jit(uint32_t shared_mode)
     }
 }
 
+void Plan::release_urma_channels() noexcept
+{
+    if (urma_plan_) {
+        urma_plan_->release_direct_channels();
+    }
+}
+
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
@@ -308,14 +315,14 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
 int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
                             int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
                             bool route_weight_before_quant, bool variable_token_counts, bool include_urma,
-                            int64_t shared_intermediate)
+                            int64_t shared_intermediate, bool include_mte)
 {
     const PlatformInfo platform = GetPlatformInfo();
     int64_t max_bytes = 0;
     const bool mte_supported = hidden >= 1024 && hidden <= 8192 && hidden % 64 == 0 && intermediate >= 256 &&
                                intermediate <= 4096 && intermediate % 128 == 0 && shared_experts >= 0 &&
                                shared_experts <= 8 && max_tokens <= 65536;
-    if (mte_supported) {
+    if (include_mte && mte_supported) {
         MegaMoeTilingData tiling = MakeTiling(max_tokens, hidden, intermediate * 2, topk, experts, world, max_tokens,
                                               is_a8w4, shared_experts, platform);
         tiling.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
@@ -333,9 +340,10 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
     }
     if (include_urma &&
         urma_shape_supported(world, experts, max_tokens, topk, hidden, intermediate, is_a8w4, shared_experts)) {
-        max_bytes = std::max(max_bytes,
-                             urma_workspace_bytes(world, intermediate, topk, max_tokens, hidden, shared_experts,
-                                                  shared_intermediate, experts, route_weight_before_quant, platform));
+        max_bytes =
+            std::max(max_bytes, urma_workspace_bytes(world, intermediate, topk, max_tokens, hidden, shared_experts,
+                                                     shared_intermediate, experts, route_weight_before_quant, platform,
+                                                     is_pod_direct_urma_machine()));
     }
     return max_bytes;
 }

@@ -377,6 +377,10 @@ class Buffer(BufferLifecycle):
         self._ensure_alive(allow_aborted=True)
         self._native.barrier()
 
+    def _release_local_references(self) -> None:
+        self._slot._discard()
+        self._failed_event_tensors = None
+
     def _destroy_for_reinitialize(self) -> None:
         self.destroy()
 
@@ -387,6 +391,8 @@ class Buffer(BufferLifecycle):
         if _is_capturing():
             raise RuntimeError("destroy Buffer outside NPU graph capture")
         with _BOOTSTRAP_LOCK, self._lock:
+            if self._local_abort_incomplete():
+                raise RuntimeError("Cannot collectively destroy a Buffer with incomplete local abort")
             if self._destroyed:
                 return
             if self._slot.state is not SlotState.FREE:

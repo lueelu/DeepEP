@@ -14,8 +14,10 @@
 #include "jit/mega_moe_jit.hpp"
 #include "shmem.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
+#include "torch_npu/csrc/core/npu/NPUGraphsUtils.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "tiling/platform/platform_ascendc.h"
+#include "urma_dual_path.hpp"
 #include "kernels/mega_moe_urma/common/mega_moe_route_plan.hpp"
 
 namespace deepep::megamoe {
@@ -85,9 +87,10 @@ Config UrmaLayout(int64_t world, int64_t max_tokens, int64_t topk, int64_t hidde
 }
 
 uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared_bf16_x_addr, uint64_t base,
-                                  int64_t world, int64_t intermediate, int64_t topk, int64_t max_tokens, int64_t hidden,
-                                  int64_t shared_experts, int64_t shared_intermediate, int64_t local_experts,
-                                  uint32_t topk_weights_type, const PlatformInfo& platform)
+                                  int64_t world, int64_t rank, int64_t intermediate, int64_t topk, int64_t max_tokens,
+                                  int64_t hidden, int64_t shared_experts, int64_t shared_intermediate,
+                                  int64_t local_experts, uint32_t topk_weights_type, const PlatformInfo& platform,
+                                  bool use_direct_urma)
 {
     const int64_t workspace_cv = world == 16 ? 128 : 256;
     const int64_t max_recv_rows = world * max_tokens * topk;
@@ -95,75 +98,128 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
     const Config layout = UrmaLayout(world, max_tokens, topk, hidden, max_recv_rows, workspace_cv, topk_weights_type);
     const uint64_t expanded_rows = static_cast<uint64_t>(max_tokens) * topk;
     const uint64_t groups = MegaMoeUrma::RouteGroupCapacity(max_recv_rows, static_cast<uint32_t>(local_experts));
+    constexpr uint32_t kActRingGroups = 64U;
+    constexpr uint32_t kGmm2RingCvs = 16U;
+    const bool use_act_ring =
+        static_cast<uint64_t>(max_recv_rows) > static_cast<uint64_t>(kActRingGroups) * MegaMoeUrma::kComputeTileM;
+    const bool use_gmm2_ring =
+        use_direct_urma && (world > 1) &&
+        (static_cast<uint64_t>(max_recv_rows) > static_cast<uint64_t>(world - 1) * kGmm2RingCvs * 256ULL);
+    args.activationRingGroups = use_act_ring ? kActRingGroups : 0U;
+    args.gmm2RingCvs = use_gmm2_ring ? kGmm2RingCvs : 0U;
+    const uint64_t act_rows = use_act_ring ? (static_cast<uint64_t>(kActRingGroups) * MegaMoeUrma::kComputeTileM)
+                                           : static_cast<uint64_t>(max_recv_rows);
     const uint64_t chunks = static_cast<uint64_t>(world) * layout.maxPeerChunks;
-
+    // When linear gmm2Output is used (e.g. small BS or SHMEM fallback), sub-allocate inside its untouched self-hole.
+    const uint64_t hole_bytes = !use_gmm2_ring ? (expanded_rows * static_cast<uint64_t>(hidden) * 2ULL) : 0ULL;
+    uint64_t hole_used = 0;
     uint64_t offset = 0;
+    std::vector<std::pair<uint64_t*, uint64_t>> regions;
+    std::vector<std::pair<uint64_t*, uint64_t>> hole_regions;
+    regions.reserve(48);
+    hole_regions.reserve(24);
     auto reserve = [&](uint64_t& slot, uint64_t bytes) {
-        slot = base + offset;
+        regions.emplace_back(&slot, offset);
         offset += Align(std::max<uint64_t>(bytes, kAlignment));
     };
+    auto reserve_reusable = [&](uint64_t& slot, uint64_t bytes) {
+        const uint64_t aligned = Align(std::max<uint64_t>(bytes, kAlignment));
+        if (hole_bytes > 0 && bytes > 0 && hole_used + aligned <= hole_bytes) {
+            hole_regions.emplace_back(&slot, hole_used);
+            hole_used += aligned;
+        } else {
+            regions.emplace_back(&slot, offset);
+            offset += aligned;
+        }
+    };
 
+    const uint64_t gmm2_out_bytes =
+        use_gmm2_ring
+            ? (static_cast<uint64_t>(world - 1) * kGmm2RingCvs * 256ULL * static_cast<uint64_t>(hidden) * 2ULL)
+            : (static_cast<uint64_t>(max_recv_rows) * static_cast<uint64_t>(hidden) * 2ULL);
+    reserve(args.gmm2Output, gmm2_out_bytes);
+    if (use_gmm2_ring) {
+        reserve(args.gmm2SlotFree, static_cast<uint64_t>(MegaMoeUrma::kWorld) * kGmm2RingCvs * MegaMoeUrma::kFlagBytes);
+    } else {
+        args.gmm2SlotFree = 0;
+    }
+    reserve_reusable(args.expandedX, expanded_rows * static_cast<uint64_t>(hidden));
+    reserve_reusable(args.expandedScale, expanded_rows * layout.dispatchScaleStride);
+    reserve_reusable(args.expertRoutes, static_cast<uint64_t>(num_experts) * expanded_rows * sizeof(int32_t));
     if (shared_experts > 0) {
         const uint64_t si = static_cast<uint64_t>(shared_intermediate);
         const uint64_t shared_groups = (static_cast<uint64_t>(max_tokens) + 255U) / 256U;
-        reserve(args.sharedGmm1, static_cast<uint64_t>(max_tokens) * si * 4U);
-        reserve(args.sharedActivation, static_cast<uint64_t>(max_tokens) * si * 2U);
-        reserve(args.sharedActivationScale, static_cast<uint64_t>(max_tokens) * (si / 32U));
-        reserve(args.sharedOutput, static_cast<uint64_t>(max_tokens) * hidden * 2U);
-        reserve(args.sharedRoutedOutput, static_cast<uint64_t>(max_tokens) * hidden * 4U);
-        reserve(shared_bf16_x_addr, static_cast<uint64_t>(max_tokens) * hidden * 2U);
-        reserve(args.sharedGmm1Done, shared_groups * (si / 256U) * MegaMoeUrma::kFlagBytes);
-        reserve(args.sharedActivationDone, shared_groups * MegaMoeUrma::kFlagBytes);
-    } else {
-        shared_bf16_x_addr = 0;
+        reserve_reusable(args.sharedOutput, static_cast<uint64_t>(max_tokens) * static_cast<uint64_t>(hidden) * 2ULL);
+        reserve_reusable(args.sharedGmm1, static_cast<uint64_t>(max_tokens) * si * 4ULL);
+        // Allocate 2 bytes per element so both FP8 (1B) and BF16 (2B) shared activations fit.
+        reserve_reusable(args.sharedActivation, static_cast<uint64_t>(max_tokens) * si * 2ULL);
+        reserve_reusable(args.sharedActivationScale, static_cast<uint64_t>(max_tokens) * (si / 32ULL));
+        // Fused Reduce+SharedAdd only uses per-M256-group completion flags at the head of sharedRoutedOutput.
+        reserve_reusable(args.sharedRoutedOutput, shared_groups * MegaMoeUrma::kFlagBytes);
+        reserve_reusable(args.sharedGmm1Done, shared_groups * (si / 256ULL) * MegaMoeUrma::kFlagBytes);
+        reserve_reusable(args.sharedActivationDone, shared_groups * MegaMoeUrma::kFlagBytes);
     }
-    reserve(args.expandedX, expanded_rows * hidden);
-    reserve(args.expandedScale, expanded_rows * layout.dispatchScaleStride);
-    reserve(args.gatheredInputScale, static_cast<uint64_t>(max_recv_rows) * (hidden / 32U));
-    reserve(args.gatheredRouteWeights, topk_weights_type ? static_cast<uint64_t>(max_recv_rows) * 32U : 0U);
+    reserve_reusable(args.quantX, static_cast<uint64_t>(max_tokens) * static_cast<uint64_t>(hidden));
+    reserve_reusable(args.quantXScale, static_cast<uint64_t>(max_tokens) * (static_cast<uint64_t>(hidden) / 32ULL));
+    reserve_reusable(args.gatheredInputScale, act_rows * (static_cast<uint64_t>(hidden) / 32ULL));
+    reserve(args.gatheredRouteWeights, topk_weights_type ? act_rows * 32ULL : 0ULL);
     reserve(args.gmm1Output, 0);
-    reserve(args.activation, static_cast<uint64_t>(max_recv_rows) * intermediate);
-    reserve(args.activationScale, static_cast<uint64_t>(max_recv_rows) * (intermediate / 32U));
-    reserve(args.gmm2Output, static_cast<uint64_t>(max_recv_rows) * hidden * 2U);
+    reserve(args.activation, act_rows * static_cast<uint64_t>(intermediate));
+    reserve_reusable(args.activationScale, act_rows * (static_cast<uint64_t>(intermediate) / 32ULL));
     reserve(args.fragments, 0);
     reserve(args.segments, 0);
-    reserve(args.computeBatches, groups * sizeof(MegaMoeUrma::ComputeBatch));
-    reserve(args.computeTasks, 2U * groups * sizeof(MegaMoeUrma::ComputeBatchTask));
+    reserve_reusable(args.computeBatches, groups * sizeof(MegaMoeUrma::ComputeBatch));
+    reserve_reusable(args.computeTasks, 2ULL * groups * sizeof(MegaMoeUrma::ComputeBatchTask));
     reserve(args.chunkGroupIndices, 0);
     reserve(args.sendChunks, 0);
     reserve(args.recvChunks, 0);
     reserve(args.packRounds, 0);
-    reserve(args.packReady, chunks * MegaMoeUrma::kFlagBytes);
+    reserve_reusable(args.packReady, chunks * MegaMoeUrma::kFlagBytes);
     reserve(args.gmm1Done, 0);
-    reserve(args.inputScaleDone, groups * MegaMoeUrma::kFlagBytes);
-    reserve(args.activationDone, groups * MegaMoeUrma::kFlagBytes);
-    reserve(args.gmm2Done, groups * MegaMoeUrma::kFlagBytes);
+    reserve_reusable(args.inputScaleDone, groups * MegaMoeUrma::kFlagBytes);
+    reserve_reusable(args.activationDone, groups * MegaMoeUrma::kFlagBytes);
+    reserve_reusable(args.gmm2Done, groups * MegaMoeUrma::kFlagBytes);
     reserve(args.order, 0);
-    reserve(args.reduceIndex, expanded_rows * sizeof(int64_t));
+    reserve_reusable(args.reduceIndex, expanded_rows * sizeof(int64_t));
     reserve(args.reduceDependencies, 0);
-    reserve(args.expertRoutes, static_cast<uint64_t>(num_experts) * expanded_rows * sizeof(int32_t));
-    reserve(args.routeCounts, static_cast<uint64_t>(num_experts) * sizeof(int64_t));
-    reserve(args.routeOffsets, static_cast<uint64_t>(num_experts + 1) * sizeof(int64_t));
-    reserve(args.routeHistogram, static_cast<uint64_t>(num_experts) * sizeof(uint32_t));
-    reserve(args.routeInfo, Align(sizeof(MegaMoeUrma::DeviceRouteInfo)));
-    reserve(args.routeConfig, Align(sizeof(Config)));
+    reserve_reusable(args.routeCounts, static_cast<uint64_t>(num_experts) * sizeof(int64_t));
+    reserve_reusable(args.routeOffsets, static_cast<uint64_t>(num_experts + 1) * sizeof(int64_t));
+    reserve_reusable(args.routeHistogram, static_cast<uint64_t>(num_experts) * sizeof(uint32_t));
+    reserve_reusable(args.routeInfo, Align(sizeof(MegaMoeUrma::DeviceRouteInfo)));
+    reserve_reusable(args.routeConfig, Align(sizeof(Config)));
     reserve(args.gmm2Contiguous, 0);
     reserve(args.peerReorderRanges, 0);
     reserve(args.peerReorderSpans, 0);
-    reserve(args.quantX, static_cast<uint64_t>(max_tokens) * hidden);
-    reserve(args.quantXScale, static_cast<uint64_t>(max_tokens) * (hidden / 32U));
     reserve(args.localFlags,
             (shared_experts ? MegaMoeUrma::SharedLocalFlagCount(platform.aic) : 16U) * MegaMoeUrma::kFlagBytes);
+    const uint64_t direct_epoch_bytes = MegaMoeUrma::kWorld * 8ULL * MegaMoeUrma::kFlagBytes;
+    reserve(args.directUrmaEpoch, direct_epoch_bytes);
     reserve(args.gmmIssued, platform.aic * MegaMoeUrma::kFlagBytes);
     reserve(args.systemWorkspace, platform.system_workspace + (2ULL << 20));
     args.gmm2MatmulDone = 0;
+
+    for (const auto& [slot, region_offset] : regions) {
+        *slot = base + region_offset;
+    }
+    if (hole_bytes > 0) {
+        const uint64_t hole_base = args.gmm2Output + static_cast<uint64_t>(rank) * hole_bytes;
+        for (const auto& [slot, region_offset] : hole_regions) {
+            *slot = hole_base + region_offset;
+        }
+    }
+    if (shared_experts > 0) {
+        // Disjoint temporal reuse: shared_bf16_x is only read by SharedGmm1 (before RunCubeAndPrologue),
+        // whereas sharedOutput is only written by SharedGmm2 (after RunCubeAndPrologue).
+        shared_bf16_x_addr = args.sharedOutput;
+    } else {
+        shared_bf16_x_addr = 0;
+    }
     return offset;
 }
 
 int64_t DefaultReservedSharedIntermediate(int64_t intermediate, int64_t shared_intermediate)
 {
-    if (shared_intermediate > 0) return shared_intermediate;
-    return std::min<int64_t>(16384, std::max<int64_t>(intermediate * 2, 4096));
+    return shared_intermediate > 0 ? shared_intermediate : intermediate;
 }
 
 }  // namespace
@@ -199,17 +255,24 @@ int64_t urma_buffer_size(int64_t world, int64_t local_experts, int64_t max_token
         UrmaLayout(world, max_tokens, topk, hidden, world * max_tokens * topk, 128, weights_type).symmetricBytes);
 }
 
+bool is_pod_direct_urma_machine()
+{
+    EndpointDesc desc{};
+    EndpointDescInit(&desc, 1U);
+    return DirectUrmaContext::FindLocalPodWidestEndpoint(desc);
+}
+
 int64_t urma_workspace_bytes(int64_t world, int64_t intermediate, int64_t topk, int64_t max_tokens, int64_t hidden,
                              int64_t shared_experts, int64_t shared_intermediate, int64_t local_experts,
-                             bool route_weight_before_quant, const PlatformInfo& platform)
+                             bool route_weight_before_quant, const PlatformInfo& platform, bool use_direct_urma)
 {
     MegaMoeUrma::Arguments dummy{};
     uint64_t bf16_x = 0;
     const int64_t reserved_si =
         shared_experts > 0 ? DefaultReservedSharedIntermediate(intermediate, shared_intermediate) : 0;
-    const uint64_t bytes =
-        BuildUrmaWorkspaceLayout(dummy, bf16_x, 0, world, intermediate, topk, max_tokens, hidden, shared_experts,
-                                 reserved_si, local_experts, route_weight_before_quant ? 1U : 0U, platform);
+    const uint64_t bytes = BuildUrmaWorkspaceLayout(dummy, bf16_x, 0, world, 0, intermediate, topk, max_tokens, hidden,
+                                                    shared_experts, reserved_si, local_experts,
+                                                    route_weight_before_quant ? 1U : 0U, platform, use_direct_urma);
     TORCH_CHECK(bytes <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()), "URMA workspace size overflow");
     return static_cast<int64_t>(bytes);
 }
@@ -269,28 +332,58 @@ UrmaPlan::UrmaPlan(torch::Tensor example, int64_t bs, int64_t intermediate, int6
     rank_ = aclshmem_my_pe();
     TORCH_CHECK(rank_ >= 0 && rank_ < world, "Invalid SHMEM rank: ", rank_);
 
-    const int64_t needed_bytes =
-        urma_workspace_bytes(world, intermediate, topk, max_tokens, hidden_, shared_experts,
-                             reserved_shared_intermediate_, local_experts, route_weight_before_quant, platform_);
     if (workspace_hint.has_value()) {
         CheckTensor(*workspace_hint, 1, "workspace_hint");
         TORCH_CHECK(workspace_hint->device() == example.device() && workspace_hint->scalar_type() == torch::kUInt8,
                     "workspace_hint must be uint8 on the plan device");
     }
-    workspace_ = (workspace_hint.has_value() && workspace_hint->numel() >= needed_bytes)
-                     ? *workspace_hint
-                     : torch::empty({needed_bytes}, example.options().dtype(torch::kUInt8));
 
-    bind_workspace_regions(shared_experts > 0 ? intermediate : 0);
+    direct_urma_channels_ = GetOrCreateDirectUrmaChannels(static_cast<uint32_t>(rank_), static_cast<uint32_t>(world_),
+                                                          symmetric_address_, static_cast<uint64_t>(symmetric_bytes));
+    direct_urma_acquired_ = true;
+    try {
+        const int64_t needed_bytes = urma_workspace_bytes(
+            world, intermediate, topk, max_tokens, hidden_, shared_experts, reserved_shared_intermediate_,
+            local_experts, route_weight_before_quant, platform_, direct_urma_channels_ != 0U);
+        const bool reused_hint = workspace_hint.has_value() && workspace_hint->numel() >= needed_bytes;
+        workspace_ =
+            reused_hint ? *workspace_hint : torch::empty({needed_bytes}, example.options().dtype(torch::kUInt8));
+
+        bind_workspace_regions(shared_experts > 0 ? reserved_shared_intermediate_ : 0);
+        if (!reused_hint && base_args_.directUrmaEpoch != 0) {
+            constexpr uint64_t kDirectEpochBytes = MegaMoeUrma::kWorld * 8ULL * MegaMoeUrma::kFlagBytes;
+            const auto stream = c10_npu::getCurrentNPUStream();
+            ASCEND_DEEPEP_CHECK_ACL(aclrtMemsetAsync(reinterpret_cast<void*>(base_args_.directUrmaEpoch),
+                                                     kDirectEpochBytes, 0, kDirectEpochBytes, stream.stream()));
+        }
+    } catch (...) {
+        release_direct_channels();
+        throw;
+    }
+}
+
+void UrmaPlan::release_direct_channels() noexcept
+{
+    if (!direct_urma_acquired_) return;
+    direct_urma_acquired_ = false;
+    if (symmetric_address_ != 0 && world_ > 1) {
+        ReleaseDirectUrmaChannels(static_cast<uint32_t>(world_), symmetric_address_);
+    }
+}
+
+UrmaPlan::~UrmaPlan()
+{
+    release_direct_channels();
 }
 
 void UrmaPlan::bind_workspace_regions(int64_t shared_intermediate)
 {
     TORCH_CHECK(shared_intermediate <= reserved_shared_intermediate_, "Shared intermediate hidden ",
                 shared_intermediate, " exceeds reserved workspace capacity ", reserved_shared_intermediate_);
-    BuildUrmaWorkspaceLayout(base_args_, shared_bf16_x_addr_, Address(workspace_), world_, intermediate_, topk_,
-                             max_tokens_, hidden_, shared_experts_, shared_experts_ > 0 ? shared_intermediate : 0,
-                             local_experts_, topk_weights_type_, platform_);
+    BuildUrmaWorkspaceLayout(base_args_, shared_bf16_x_addr_, Address(workspace_), world_, rank_, intermediate_, topk_,
+                             max_tokens_, hidden_, shared_experts_,
+                             shared_experts_ > 0 ? reserved_shared_intermediate_ : 0, local_experts_,
+                             topk_weights_type_, platform_, direct_urma_channels_ != 0U);
     // Select CV from (world_, max_tokens_) and keep maxPeerChunks anchored to
     // max_tokens_ (from UrmaLayout) so cross-rank dispatchReady/combineReady flag
     // strides and cvRows always match when ranks run with different active BS values.
@@ -308,6 +401,7 @@ void UrmaPlan::bind_workspace_regions(int64_t shared_intermediate)
     base_args_.sharedIntermediate = shared_experts_ > 0 ? static_cast<uint32_t>(shared_intermediate) : 0U;
     base_args_.symmetric = symmetric_address_;
     base_args_.ffts = ffts_;
+    base_args_.directUrmaChannels = direct_urma_channels_;
 }
 
 void UrmaPlan::warmup_jit(uint32_t shared_mode)
@@ -417,6 +511,17 @@ std::tuple<torch::Tensor, torch::Tensor> UrmaPlan::forward(
                 "Invalid URMA shared weight scales");
         }
         if (shared_i != static_cast<int64_t>(base_args_.sharedIntermediate)) {
+            if (shared_i > reserved_shared_intermediate_) {
+                TORCH_CHECK(c10_npu::currentStreamCaptureStatusMayInitCtx() == c10_npu::CaptureStatus::None,
+                            "Prime or prepare URMA plan with the target shared_intermediate before graph capture");
+                reserved_shared_intermediate_ = shared_i;
+                const int64_t needed_bytes = urma_workspace_bytes(
+                    world_, intermediate_, topk_, max_tokens_, hidden_, shared_experts_, reserved_shared_intermediate_,
+                    local_experts_, topk_weights_type_ != 0U, platform_, direct_urma_channels_ != 0U);
+                if (workspace_.numel() < needed_bytes) {
+                    workspace_ = torch::empty({needed_bytes}, x.options().dtype(torch::kUInt8));
+                }
+            }
             bind_workspace_regions(shared_i);
         }
     } else {

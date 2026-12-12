@@ -334,12 +334,17 @@ struct Arguments {
     uint64_t topkIds, routeHistogram, routeInfo, routeConfig, routeCounts, routeOffsets;
     uint64_t expertCountsOutput;
     uint32_t topkIdBytes;
-    uint64_t sharedRoutedOutput;  // S1 FP32 routed sum; round only after adding shared result.
-    uint64_t gmmIssued;           // per-AIC monotonic routed output submission count
-    uint64_t expertRoutes;        // int32 [384, sourceRowCapacity], one owner per expert
-    uint64_t rawBf16X;            // BF16 [BS, H] input (original x when inputIsBf16, or dequantized for BF16 shared)
-    uint64_t quantX;              // workspace FP8 E4M3 [maxTokens, H] for on-the-fly quantization
-    uint64_t quantXScale;         // workspace E8M0 [maxTokens, H/32] for on-the-fly quantization
+    uint64_t sharedRoutedOutput;    // S1 FP32 routed sum; round only after adding shared result.
+    uint64_t gmmIssued;             // per-AIC monotonic routed output submission count
+    uint64_t expertRoutes;          // int32 [384, sourceRowCapacity], one owner per expert
+    uint64_t rawBf16X;              // BF16 [BS, H] input (original x when inputIsBf16, or dequantized for BF16 shared)
+    uint64_t quantX;                // workspace FP8 E4M3 [maxTokens, H] for on-the-fly quantization
+    uint64_t quantXScale;           // workspace E8M0 [maxTokens, H/32] for on-the-fly quantization
+    uint64_t directUrmaChannels;    // device ChannelHandle table[world] for widest UBC_CTP plane
+    uint64_t directUrmaEpoch;       // per-worker contiguous 8*128B epoch template for multi-CV publish
+    uint64_t gmm2SlotFree;          // per-(remotePeer, ringSlot) CQE-retired CV counter (128B slots)
+    uint32_t activationRingGroups;  // 0=linear, 64=M-group ring window for activation & gathered scales
+    uint32_t gmm2RingCvs;           // 0=linear, 16=per-peer CQE-recycled CV ring for gmm2Output
 };
 static_assert(sizeof(Fragment) == 40);
 static_assert(sizeof(RowSegment) == 40);
