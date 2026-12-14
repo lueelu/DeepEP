@@ -534,14 +534,23 @@ void bind_low_latency(py::module_& module)
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
         ubx::PutLaunchPlan put_plan{};
         const bool has_lengths = tensors.contains("pair8_lengths");
-        const auto [peer_bs, pitch, min_bs, max_bs] = has_lengths
+        const bool device_lengths = tensors.contains("pair8_lengths_device");
+        auto [peer_bs, pitch, min_bs, max_bs] = has_lengths
             ? tensors["pair8_lengths"].cast<std::array<int, 4>>() : std::array<int, 4>{b, b, b, b};
+        if (device_lengths) {
+            if (has_lengths || session.world() != 16 || !session.ll_rdma() || !tensors.contains("pair8_plan"))
+                throw std::invalid_argument("Device lengths require an EP16 Pair8 plan without Host lengths");
+            const auto shape = tensors["pair8_plan"].attr("shape").cast<Shape>();
+            if (shape.size() != 3 || shape[1] < 1 || shape[1] > capacity || b < 0 || b > shape[1])
+                throw std::invalid_argument("Invalid EP16 Combine plan pitch");
+            pitch = int(shape[1]);
+        }
         if (has_lengths && (session.world() != 16 || !session.ll_rdma() || pitch < 1 || pitch > capacity ||
                             min_bs < 0 || max_bs > pitch || b < min_bs || b > max_bs ||
                             peer_bs < min_bs || peer_bs > max_bs))
             throw std::invalid_argument("Invalid EP16 Combine token lengths");
         if (!stream_address || session.capacity() != deep_ep::kEpServerDedupPeerBytes ||
-            (dtype != "bfloat16" && dtype != "float16") || (!has_lengths && b <= 0) || capacity < b) {
+            (dtype != "bfloat16" && dtype != "float16") || (!has_lengths && !device_lengths && b <= 0) || capacity < b) {
             throw std::invalid_argument("Invalid LL combine dtype, shape, workspace or stream");
         }
         const auto input_shape = tensors["input"].attr("shape").cast<Shape>();
@@ -592,6 +601,7 @@ void bind_low_latency(py::module_& module)
         args.expertScales = pair8 ? nullptr : get("source_weights", {capacity, k}, "float32");
         args.tokenType = pair8 ? nullptr : get("token_type", {c}, "int32");
         args.relayReadIndex = pair8 ? get("pair8_plan", {2, pitch, 16}, "int32") : get("relay_read_index", {c, k, 2}, "int32");
+        auto* lengths = device_lengths ? get("pair8_lengths_device", {4}, "int32") : nullptr;
         args.sourceMask = pair8 ? nullptr : get("source_mask", {capacity}, "int32");
         args.yOut = get("output", {b, h}, dtype.c_str());
         args.tilingData = get("tiling", {sizeof(CombineDedup::EpServerDedupCombineTilingData)}, "uint8");
@@ -602,7 +612,7 @@ void bind_low_latency(py::module_& module)
             deep_ep::launch_combine_put(
                 reinterpret_cast<void*>(stream_address), cores, session.world(), b, ub_bytes, h, k, e,
                 dtype == "bfloat16", put_plan, args.commArgs, args.expertOut, args.destinationIndex, args.sendCounts, args.expertScales,
-                args.tokenType, args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData, peer_bs, pitch, min_bs, max_bs);
+                args.tokenType, args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData, peer_bs, pitch, min_bs, max_bs, lengths);
         } else {
             combine_server_dedup_kernel_do(reinterpret_cast<void*>(stream_address), &args);
         }

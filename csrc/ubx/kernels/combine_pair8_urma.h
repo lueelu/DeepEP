@@ -529,11 +529,11 @@ private:
             auto cm = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
             for (uint32_t i = 0; i < 4U; ++i) cm.SetValue(i, epoch_);
             Fence<HardEvent::S_MTE3>(EVENT_ID6);
-            for (uint32_t p = 0; p < kRanks; ++p) {
-                if (p != rank_) {
-                    const uint64_t dst = PeerUrmaBase(p) + CreditOff(rank_, bank_);
-                    DataCopy(Gm<uint64_t>(dst, true), cm, 4U);
-                }
+            // Only the seven other senders in our half and the paired
+            // subtotal writer wait for this bank, even for empty waves.
+            for (uint32_t delta = 1U; delta <= 8U; ++delta) {
+                const uint64_t dst = PeerUrmaBase(rank_ ^ delta) + CreditOff(rank_, bank_);
+                DataCopy(Gm<uint64_t>(dst, true), cm, 4U);
             }
             Fence<HardEvent::MTE3_S>(EVENT_ID6);
         }

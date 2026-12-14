@@ -71,9 +71,17 @@ def combine(
     if type(num_qps) is not int or num_qps not in (0, cores):
         raise ValueError("UBX Combine uses one QP per active physical AIV")
     dtype = str(x.dtype).removeprefix("torch.")
-    # Optional Dispatch metadata: partner token count, physical plan pitch, group min and max.
-    lengths = getattr(handle, "_pair8_lengths", None)
-    plan_pitch = b if lengths is None else lengths[1]
+    # A captured graph owns the plan shape. Dispatch rewrites its lengths on
+    # the device at replay time, so never specialize the graph on their values.
+    device_lengths = getattr(handle, "pair8_lengths_device", None) if pair8 else None
+    lengths = getattr(handle, "_pair8_lengths", None) if device_lengths is None else None
+    if device_lengths is not None:
+        plan = handle.pair8_plan
+        if not isinstance(plan, torch.Tensor) or len(plan.shape) != 3:
+            raise ValueError("EP16 Combine requires a [2, pitch, 16] plan")
+        plan_pitch = plan.shape[1]
+    else:
+        plan_pitch = b if lengths is None else lengths[1]
     key = (runtime.world_size, plan_pitch, h, k, e, dtype, handle.num_max_tokens_per_rank, cores)
     with runtime.notify_lock:
         if runtime.notify_failed:
@@ -104,6 +112,8 @@ def combine(
                 }
                 if pair8:
                     tensors["pair8_plan"] = handle.pair8_plan
+                    if device_lengths is not None:
+                        tensors["pair8_lengths_device"] = device_lengths
                 else:
                     for name in ("source_weights", "token_type", "relay_read_index", "source_mask"):
                         tensors[name] = getattr(handle, name)

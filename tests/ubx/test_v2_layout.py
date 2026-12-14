@@ -121,6 +121,24 @@ int main() {
                     assert(td.dtype == dtype && td.numMaxTokensPerRank == 256 && td.quantMode == 0);
                     assert(td.tilingKey == (world <= 16 ? 4 : 16));
                 }
+    using UbxCombine::Pair8Layout::MakeSchedule;
+    for (unsigned own = 0; own <= 512; ++own) {
+        for (unsigned peer = 0; peer <= 512; ++peer) {
+            const unsigned low = std::min(own, peer), high = std::max(own, peer);
+            for (auto range : {std::pair{low, high}, std::pair{0U, 512U}}) {
+                auto s = MakeSchedule(own, peer, range.first, range.second, true);
+                assert(s.waveMailbox == (range.first == range.second && range.second > 416));
+                assert(s.waves <= 16 && (range.second <= 1 || s.waves * 32 >= range.second));
+                assert(peer <= s.relays * 32 && own <= (32 - s.relays) * 32);
+                assert(s.relays % 4 == 0 && s.relays >= 8 && s.relays <= 24);
+                assert(!s.stripe || (s.prefetch && own > 256 && !s.waveMailbox));
+            }
+        }
+    }
+    assert(!MakeSchedule(512, 512, 512, 512, false).waveMailbox);
+    assert(MakeSchedule(64, 128, 64, 128, true).waves == 4);
+    assert(MakeSchedule(128, 512, 128, 512, true).relays == 24);
+    assert(MakeSchedule(512, 128, 128, 512, true).relays == 8);
     for (unsigned budgetKiB : {200U, 216U, 240U}) {
         const unsigned ub = deepep::ubx::combine_ub_bytes(budgetKiB * 1024);
         assert(ub == budgetKiB * 1024);

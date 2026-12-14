@@ -187,6 +187,26 @@ def test_pair8_reads_dispatch_length_metadata(setup, local_bs, lengths):
     assert tiling[1] == lengths[1]
 
 
+@pytest.mark.parametrize("local_bs", [0, 1, 64, 128, 417, 512])
+def test_pair8_device_lengths_follow_the_plan_without_host_reads(setup, local_bs):
+    s = setup
+    s.runtime.world_size = s.handle.world_size = 16
+    s.handle._put_route_tag = ubx._PAIR8_ROUTE_TAG
+    s.handle.num_tokens, s.handle.num_max_tokens_per_rank = local_bs, 512
+    s.handle.pair8_plan = s.Tensor((2, 512, 16))
+    # Device lengths take precedence over any stale Host metadata.
+    s.handle._pair8_lengths = (32, 32, 32, 32)
+    for _ in range(2):
+        lengths = s.Tensor((4,), "torch.int32")
+        s.handle.pair8_lengths_device = lengths
+        out, _, _ = s.buffer.combine(s.x, s.handle)
+        assert out.shape == (local_bs, s.handle.hidden)
+        tensors = next(entry[1] for entry in reversed(s.log) if entry[0] == "launch")
+        assert tensors["pair8_lengths_device"] is lengths and "pair8_lengths" not in tensors
+        assert ("use", lengths, s.comm) in s.log
+    assert [entry[1][1] for entry in s.log if entry[0] == "tiling"] == [512]
+
+
 def test_async_previous_and_epilogue_events_bias_and_repeated_handle(setup):
     s = setup
     ready, epilogue = events.EventHandle(), events.EventHandle()
