@@ -8,6 +8,40 @@ constexpr uint32_t udmaScratchBytes = 256U;  // Up to three 64 B WQEs in the dat
 constexpr uint64_t dafStageOffset = deep_ep::kEp16CombineUrmaBytes - (16ULL << 20U);
 constexpr uint32_t maxTile = 4096, slots = 8, contexts = 4;
 constexpr uint32_t txLanes = 4U;
+constexpr uint32_t compactTokenLimit = 13U * 32U;
+constexpr uint32_t waveTokens = 64U;
+
+__aicore__ inline constexpr uint32_t WaveCount(uint32_t tokens)
+{
+    return (tokens + waveTokens - 1U) / waveTokens;
+}
+
+struct Schedule {
+    uint32_t waves, relays;
+    bool waveMailbox, prefetch, stripe;
+};
+
+// Only group-wide inputs may select the mailbox. Each rank may tune the
+// division of its 32 receive workers independently within the compact layout.
+__aicore__ inline constexpr Schedule MakeSchedule(uint32_t bs, uint32_t peer, uint32_t low, uint32_t high,
+                                                  bool fullArena)
+{
+    // Every source has the same number of nonempty 64-token ranges.
+    // Only the number of valid records in the final range can differ.
+    const bool wave = fullArena && low > compactTokenLimit && WaveCount(low) == WaveCount(high);
+    const bool prefetch = !wave && low != high && high > 256U;
+    const bool skew = prefetch && low * 2U <= high;
+    uint32_t relays = 16U;
+    if (skew) {
+        if (peer > bs && peer >= 2U * bs) relays = 24U;
+        else if (bs > peer && bs >= 2U * peer) relays = 8U;
+        // Twelve final workers can cache at most 384 plans. Above that
+        // keep the even split rather than fetching records on every retry.
+        else if (bs >= 256U && bs <= 12U * 32U && peer >= 256U) relays = 20U;
+    }
+    return {high <= 1U ? 0U : (high + 31U) / 32U, relays, wave, prefetch, skew && bs > 256U && fullArena};
+}
+
 constexpr uint32_t blockBytes = 512, markerBytes = 32, tileRows = 128;
 constexpr uint32_t mailboxBlocks = maxTile * 2 / blockBytes + 1;
 constexpr uint32_t mailboxBytes = mailboxBlocks * blockBytes;
