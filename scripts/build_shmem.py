@@ -71,7 +71,7 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
     if Path(git("rev-parse", "--show-toplevel")).resolve() != source:
         raise RuntimeError("third-party/shmem must be its own initialized Git submodule")
     revision = git("rev-parse", "HEAD")
-    expected = lock["shmem_dynamic" if enable_device_symbol else "shmem"]
+    expected = lock["shmem"]
     if revision != expected["revision"]:
         raise RuntimeError(f"SHMEM revision differs from dependencies.lock.json; expected {expected['revision']}")
     patches = source_patches(source)

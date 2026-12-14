@@ -201,7 +201,7 @@ def shmem_sdk_inputs(root):
 
 
 def shmem_lock_for_revision(lock, revision):
-    for key in ("shmem", "shmem_dynamic", "shmem_urma"):
+    for key in ("shmem", "shmem_urma"):
         if key in lock and lock[key]["revision"] == revision:
             return lock[key]
     raise ValueError("SDK source revision must match dependencies.lock.json")

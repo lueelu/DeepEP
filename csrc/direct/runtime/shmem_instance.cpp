@@ -510,10 +510,16 @@ void ShmemInstance::InitRuntime()
             ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, qp_count));
 #ifndef shmem_config_state_t
             ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_shared_jetty(ACLSHMEM_DATA_OP_UDMA, shared_jetty_));
-            auto masks = shared_jetty_ ? PeerQpMasks() : std::vector<uint64_t>{};
-            ASCEND_DEEPEP_CHECK_SHMEM(
-                aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
 #endif
+            // The dev SDK configures shared Jetty in runtime_config, but still
+            // copies peer masks through the process-wide setter before first init.
+            // Older SDKs without this setter retain their dense channel layout.
+            using SetPeerQpMasks = int (*)(const uint64_t*, uint32_t);
+            auto set_masks = reinterpret_cast<SetPeerQpMasks>(dlsym(RTLD_DEFAULT, "aclshmemx_set_udma_peer_qp_masks"));
+            if (set_masks) {
+                const auto masks = shared_jetty_ ? PeerQpMasks() : std::vector<uint64_t>{};
+                ASCEND_DEEPEP_CHECK_SHMEM(set_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
+            }
         }
 #endif
 #ifdef shmem_config_state_t
@@ -613,9 +619,12 @@ void ShmemInstance::ReleaseNotifyHostCounts()
 
 void ShmemInstance::AbortLocal()
 {
-#ifdef shmemx_abort
     deepep::InstanceLock lock(deepep::instance_mutex());
     if (!acquired_global_runtime_) return;
+    // The dev SDK exports aclshmemx_abort without the shmemx_abort alias.
+    // Check support before changing the active instance or its lifecycle.
+    auto abort_instance = reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "aclshmemx_abort"));
+    TORCH_CHECK(abort_instance != nullptr, "abort_local requires a SHMEM SDK with aclshmemx_abort");
     aclrtContext current = nullptr;
     ASCEND_DEEPEP_CHECK_ACL(aclrtGetCurrentContext(&current));
     TORCH_CHECK(current && current == device_context_, "abort_local requires the original Buffer device context");
@@ -625,7 +634,7 @@ void ShmemInstance::AbortLocal()
     local_abort_started_ = true;
     initialized_ = false;
     if (!sdk_released_) {
-        ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_abort());
+        ASCEND_DEEPEP_CHECK_SHMEM(abort_instance());
         sdk_released_ = true;
     }
     ReleaseNotifyHostCounts();
@@ -634,9 +643,6 @@ void ShmemInstance::AbortLocal()
     deepep_release_instance(instance_id_);
     acquired_global_runtime_ = false;
     ffts_addr_ = 0;
-#else
-    throw std::runtime_error("abort_local requires a SHMEM SDK with aclshmemx_abort");
-#endif
 }
 
 void ShmemInstance::DestroyImpl(bool synchronize)

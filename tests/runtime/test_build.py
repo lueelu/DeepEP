@@ -334,6 +334,27 @@ def test_lock_declares_operators_without_claiming_device_qualification():
     ]
     assert len(lock["shmem"]["revision"]) == 40
     assert len(lock["shmem"]["header_sha256_lf"]) == 6
+    assert set(lock["shmem"]["dynamic_header_sha256_lf"]) == {"host_device/shmem_common_macros.h"}
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_pinned_shmem_source_supports_both_metadata_modes(build, tmp_path, dynamic):
+    source = ROOT / "third-party/shmem"
+    if not (source / ".git").exists():
+        pytest.skip("SHMEM submodule not initialized")
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    lock = json.loads((ROOT / "dependencies.lock.json").read_text())
+    pinned = build.shmem_lock_for_revision(lock, revision)
+    assert pinned == lock["shmem"]
+    for header in pinned["header_sha256_lf"]:
+        data = (source / "include" / header).read_bytes()
+        if dynamic and header == "host_device/shmem_common_macros.h":
+            # The SDK presets this macro when installing the device-symbol build.
+            data = data.replace(b"#define ACLSHMEM_DYNAMIC_META 0", b"#define ACLSHMEM_DYNAMIC_META 1")
+        installed = tmp_path / "include" / header
+        installed.parent.mkdir(parents=True, exist_ok=True)
+        installed.write_bytes(data)
+    assert build.validate_shmem_headers(tmp_path, pinned) == ("dynamic" if dynamic else "fixed")
 
 
 @pytest.mark.parametrize(
