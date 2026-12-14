@@ -198,10 +198,13 @@ export DEEPEP_BUILD_TYPE=RelWithDebInfo  # Release / RelWithDebInfo / Debug
 
 排查 Global Clos dispatch 或 UDMA 发送异常时，可在构建前执行
 `export DEEPEP_CLOS_DEBUG=ON`，然后重新构建并安装。此开关独立于
-`DEEPEP_BUILD_TYPE`，可在 Release 下开启。开启后，设备端会检查本卡和远端
-metadata 打包窗口内的 token 索引是否严格递增，并在相关 trap 前打印定位信息。
+`DEEPEP_BUILD_TYPE`，可在 Release 下开启。开启后，设备端会额外检查
+metadata 打包窗口的 token 范围和顺序、channel 前缀与发送计数、本卡复制索引、
+SIMT 元数据写入范围及 scale 的 channel 跨度，并在相关 trap 前打印定位信息。
 同一 SIMT warp 中同时触发同一检查的线程只打印一次。
-默认值为 `OFF`，仍保留访存边界检查、trap 和通信超时日志。
+默认值为 `OFF`，跳过上述额外检查。请保持路由、前缀及缓存 plan 一致，
+不要修改 handle 内部张量。WQE 源和目标、接收输出容量、scale 前缀和 token
+范围等基础检查及通信超时日志在两种构建下均保留。
 可通过 `_build_info.json` 的 `clos_debug` 字段核实实际构建选项。
 
 支持 Ninja、Unix Makefiles 等单配置生成器。不同构建模式保留各自的缓存。

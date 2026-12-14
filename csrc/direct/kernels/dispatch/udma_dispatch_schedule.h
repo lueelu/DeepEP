@@ -229,6 +229,7 @@ __aicore__ inline void DispatchRemoteImpl(
             const uint32_t previous = prefixes.First(p, ch);
             const uint32_t last = prefixes.End(p, ch);
             const uint32_t base = prefixes.RankBase(peer);
+#if DEEPEP_CLOS_DEBUG
             if (!ValidDispatchChannel(begin, end, previous, last, base, td.num_max_tokens_per_rank)) {
                 DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=send_prefix rank=%u core=%u peer=%u channel=%u "
                                 "begin=%u end=%u previous=%u last=%u base=%u capacity=%u\n",
@@ -236,6 +237,7 @@ __aicore__ inline void DispatchRemoteImpl(
                 trap();
                 return;
             }
+#endif
             total[p] = last - previous;
             row[p] = base + previous;
         }
@@ -288,8 +290,9 @@ __aicore__ inline void DispatchRemoteImpl(
                         loaded_count[p] - offset, start + size);
                     remaining += counts[p];
                     consumed[p] += counts[p];
+#if DEEPEP_CLOS_DEBUG
                     // Negative padding compares above the tile's upper bound.
-                    // Never publish a channel with a silently skipped suffix.
+                    // Diagnose a skipped suffix before publishing the channel.
                     if (start + size == end && consumed[p] != total[p]) {
                         DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=channel_drain rank=%u core=%u peer=%u channel=%u "
                                         "cached=%u begin=%u end=%u consumed=%u expected=%u\n",
@@ -297,6 +300,7 @@ __aicore__ inline void DispatchRemoteImpl(
                         trap();
                         return;
                     }
+#endif
                 }
                 trace.Add(DispatchDeviceTrace::ListCycles, list_started);
             }

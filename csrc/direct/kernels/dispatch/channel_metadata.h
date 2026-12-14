@@ -13,18 +13,21 @@ namespace ascend_deepep {
 __simt_vf__ __launch_bounds__(128) inline void PackPlanMetadataVf(
     const __ubuf__ int32_t* tokens, const __ubuf__ topk_idx_t* indices, const __ubuf__ float* weights,
     __gm__ topk_idx_t* output_indices, __gm__ float* output_weights, __gm__ int32_t* output_src, uint32_t rows,
-    uint32_t input_begin, uint32_t input_count, uint32_t topk, uint32_t peer, uint32_t experts_per_rank,
-    uint32_t has_weights)
+    uint32_t input_begin,
+#if DEEPEP_CLOS_DEBUG
+    uint32_t input_count,
+#endif
+    uint32_t topk, uint32_t peer, uint32_t experts_per_rank, uint32_t has_weights)
 {
     for (uint32_t item = threadIdx.x; item < rows * topk; item += 128U) {
         const uint32_t row = item / topk, k = item % topk;
         const uint32_t token = uint32_t(tokens[row]);
+#if DEEPEP_CLOS_DEBUG
         if (token - input_begin >= input_count) {
             DEEPEP_DISPATCH_SIMT_TRAP("stage=plan_metadata peer=%u row=%u token=%d input_begin=%u input_count=%u",
                                       peer, row, int32_t(token), input_begin, input_count);
             return;
         }
-#if DEEPEP_CLOS_DEBUG
         // The first slot checks the sorted, deduplicated plan inside this UB window.
         if (k == 0 && row && uint32_t(tokens[row - 1U]) >= token) {
             DEEPEP_DISPATCH_SIMT_TRAP("stage=plan_order peer=%u row=%u previous=%d token=%d",
@@ -46,7 +49,9 @@ __simt_vf__ __launch_bounds__(128) inline void PackPlanMetadataVf(
 struct PlanMetadataWindow {
     uint32_t rows;
     uint32_t input_begin;
+#if DEEPEP_CLOS_DEBUG
     uint32_t input_count;
+#endif
 };
 
 // Batch the sender's peers in one VF and reuse the input token window.
@@ -55,8 +60,11 @@ struct PlanMetadataWindow {
 __simt_vf__ __launch_bounds__(128) inline void PackRemoteMetadataVf(
     const __ubuf__ int32_t* plans, const __ubuf__ uint32_t* descriptors, const __ubuf__ topk_idx_t* indices,
     const __ubuf__ float* weights, __gm__ topk_idx_t* output_indices, __gm__ float* output_weights, uint32_t peers,
-    uint32_t tile_tokens, uint32_t input_begin, uint32_t input_count, uint32_t topk, uint32_t experts_per_rank,
-    uint32_t channels, uint32_t channel, uint32_t stride, uint32_t has_weights)
+    uint32_t tile_tokens, uint32_t input_begin,
+#if DEEPEP_CLOS_DEBUG
+    uint32_t input_count,
+#endif
+    uint32_t topk, uint32_t experts_per_rank, uint32_t channels, uint32_t channel, uint32_t stride, uint32_t has_weights)
 {
     for (uint32_t p = 0; p < peers; ++p) {
         const uint32_t peer = descriptors[p * 4U], rows = descriptors[p * 4U + 1U];
@@ -64,13 +72,13 @@ __simt_vf__ __launch_bounds__(128) inline void PackRemoteMetadataVf(
         const uint64_t base = ((uint64_t(peer) * channels + channel) * stride + descriptors[p * 4U + 2U]) * topk;
         for (uint32_t item = threadIdx.x; item < rows * topk; item += 128U) {
             const uint32_t token = uint32_t(plans[p * tile_tokens + cursor + item / topk]);
+#if DEEPEP_CLOS_DEBUG
             if (token - input_begin >= input_count) {
                 DEEPEP_DISPATCH_SIMT_TRAP("stage=remote_metadata peer=%u channel=%u row=%u token=%d "
                                           "input_begin=%u input_count=%u",
                                           peer, channel, cursor + item / topk, int32_t(token), input_begin, input_count);
                 return;
             }
-#if DEEPEP_CLOS_DEBUG
             const uint32_t row = item / topk;
             const uint32_t index = p * tile_tokens + cursor + row;
             if (item % topk == 0 && row && uint32_t(plans[index - 1U]) >= token) {
@@ -231,8 +239,10 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
                 reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr()),
                 reinterpret_cast<__gm__ topk_idx_t*>(td.packed_channel_indices),
                 reinterpret_cast<__gm__ float*>(td.packed_channel_weights), sender.Count(), cached.plan_tokens, start,
-                end - start < tile.tokens ? end - start : tile.tokens, td.num_topk, td.num_experts / td.world_size,
-                td.num_channels, ch, stride, td.has_topk_weights);
+#if DEEPEP_CLOS_DEBUG
+                end - start < tile.tokens ? end - start : tile.tokens,
+#endif
+                td.num_topk, td.num_experts / td.world_size, td.num_channels, ch, stride, td.has_topk_weights);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(event);
             AscendC::SetFlag<AscendC::HardEvent::V_S>(event);
             pending[slot] = true;
@@ -308,6 +318,7 @@ __aicore__ inline PlanMetadataWindow LoadPlanMetadataWindow(Resource& resource, 
             high = middle;
     }
     const uint32_t last = uint32_t(tokens.GetValue(low - 1U));
+#if DEEPEP_CLOS_DEBUG
     if (!ValidMetadataSpan(begin, last, td.num_tokens, tile.tokens)) {
         DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=metadata_span rank=%u plan_row=%llu begin=%d last=%d "
                         "tokens=%u tile_tokens=%u\n",
@@ -316,6 +327,7 @@ __aicore__ inline PlanMetadataWindow LoadPlanMetadataWindow(Resource& resource, 
         trap();
         return {};
     }
+#endif
     const uint32_t span = last - begin + 1U;
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(event);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(event);
@@ -327,7 +339,11 @@ __aicore__ inline PlanMetadataWindow LoadPlanMetadataWindow(Resource& resource, 
                              AscendC::DataCopyExtParams{1, span * td.num_topk * 4U, 0, 0, 0},
                              AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0});
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(event);
+#if DEEPEP_CLOS_DEBUG
     return {low, begin, span};
+#else
+    return {low, begin};
+#endif
 }
 
 // Each peer/channel has exactly one existing owner. Remote destinations are
@@ -377,7 +393,10 @@ __aicore__ inline void PackPeerChannelMetadata(Resource& resource, GM_ADDR plan,
             td.has_topk_weights ? reinterpret_cast<__gm__ float*>(output_weights) + uint64_t(row) * td.num_topk
                                 : nullptr,
             output_src ? reinterpret_cast<__gm__ int32_t*>(output_src) + row : nullptr, window.rows, window.input_begin,
-            window.input_count, td.num_topk, peer, td.num_experts / td.world_size, td.has_topk_weights);
+#if DEEPEP_CLOS_DEBUG
+            window.input_count,
+#endif
+            td.num_topk, peer, td.num_experts / td.world_size, td.has_topk_weights);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(event);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(event);
         pending[slot] = true;

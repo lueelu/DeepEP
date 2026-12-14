@@ -340,8 +340,12 @@ struct MetadataLane {
         + kernel
         + r"""
 };
-// A constexpr evaluation fails on an out-of-bounds read. Only the two
-// loaded tokens may be indexed, even if the UB allocation is larger.
+// The extra bound is absent from the regular VF argument list.
+#if DEEPEP_CLOS_DEBUG
+#define INPUT_WINDOW(begin, count) begin, count
+#else
+#define INPUT_WINDOW(begin, count) begin
+#endif
 constexpr bool check(int32_t token, int expected) {
     MetadataLane lane{{0}};
     int32_t plan[] = {token};
@@ -350,15 +354,18 @@ constexpr bool check(int32_t token, int expected) {
     topk_idx_t local[] = {-2};
     float local_weight[] = {0};
     uint32_t peer[] = {1, 1, 0, 0};
-    lane.PackPlanMetadataVf(plan, topk, weights, local, local_weight, nullptr, 1, 7, 2, 1, 1, 4, 1);
+    lane.PackPlanMetadataVf(plan, topk, weights, local, local_weight, nullptr, 1, INPUT_WINDOW(7, 2), 1, 1, 4, 1);
     topk_idx_t packed[] = {-2,-2};
     float packed_weights[] = {0,0};
-    lane.PackRemoteMetadataVf(plan, peer, topk, weights, packed, packed_weights, 1, 1, 7, 2, 1, 4, 1, 0, 1, 1);
+    lane.PackRemoteMetadataVf(plan, peer, topk, weights, packed, packed_weights, 1, 1, INPUT_WINDOW(7, 2), 1, 4, 1, 0, 1, 1);
     return local[0] == expected && packed[1] == expected &&
            local_weight[0] == (expected < 0 ? 0 : expected + 1) && packed_weights[1] == local_weight[0];
 }
 static_assert(check(7,0) && check(8,1));
+#if DEEPEP_CLOS_DEBUG
+// Any read beyond the two loaded tokens fails constant evaluation.
 static_assert(check(-1,-2) && check(6,-2) && check(9,-2));
+#endif
 
 // One lane owns one TopK8 slot. Only slot zero writes the source token.
 constexpr bool check_topk8_lane(uint32_t slot) {
@@ -369,8 +376,8 @@ constexpr bool check_topk8_lane(uint32_t slot) {
     topk_idx_t out[16]{}, remote[32]{};
     for (auto& value : out) value = -2;
     for (auto& value : remote) value = -2;
-    lane.PackPlanMetadataVf(plan+1, input, nullptr, out, nullptr, src, 2, 7, 2, 8, 1, 4, 0);
-    lane.PackRemoteMetadataVf(plan, peer, input, nullptr, remote, nullptr, 1, 3, 7, 2, 8, 4, 1, 0, 2, 0);
+    lane.PackPlanMetadataVf(plan+1, input, nullptr, out, nullptr, src, 2, INPUT_WINDOW(7, 2), 8, 1, 4, 0);
+    lane.PackRemoteMetadataVf(plan, peer, input, nullptr, remote, nullptr, 1, 3, INPUT_WINDOW(7, 2), 8, 4, 1, 0, 2, 0);
     for (uint32_t i = 0; i < 16; ++i) {
         const auto expected = i != 8+slot ? -2 : slot < 4 ? int32_t(slot) : -1;
         if (out[i] != expected || remote[16+i] != expected || remote[i] != -2) return false;
@@ -385,8 +392,8 @@ constexpr bool check_plan_order(int32_t first, int32_t second) {
     int32_t plan[] = {first, second};
     uint32_t peer[] = {0, 2, 0, 0};
     topk_idx_t input[] = {2, 3}, out[] = {-2, -2}, remote[] = {-2, -2};
-    lane.PackPlanMetadataVf(plan, input, nullptr, out, nullptr, nullptr, 2, 7, 2, 1, 0, 4, 0);
-    lane.PackRemoteMetadataVf(plan, peer, input, nullptr, remote, nullptr, 1, 2, 7, 2, 1, 4, 1, 0, 2, 0);
+    lane.PackPlanMetadataVf(plan, input, nullptr, out, nullptr, nullptr, 2, INPUT_WINDOW(7, 2), 1, 0, 4, 0);
+    lane.PackRemoteMetadataVf(plan, peer, input, nullptr, remote, nullptr, 1, 2, INPUT_WINDOW(7, 2), 1, 4, 1, 0, 2, 0);
     const auto expected = DEEPEP_CLOS_DEBUG && first >= second ? -2 : input[second-7];
     return out[1] == expected && remote[1] == expected;
 }
@@ -411,9 +418,9 @@ constexpr bool check_rows(bool weighted, int32_t last_token = 6 + 2 * rows) {
     for (uint32_t t = 0; t < 128; ++t) {
         MetadataLane lane{{t}};
         lane.PackPlanMetadataVf(plan+1, indices, weighted ? weights : nullptr, local,
-            weighted ? local_w : nullptr, src, rows, 7, inputs, K, 1, 4, weighted);
+            weighted ? local_w : nullptr, src, rows, INPUT_WINDOW(7, inputs), K, 1, 4, weighted);
         lane.PackRemoteMetadataVf(plan, descriptors, indices, weighted ? weights : nullptr, remote,
-            weighted ? remote_w : nullptr, 2, rows+1, 7, inputs, K, 4, 2, 1, stride, weighted);
+            weighted ? remote_w : nullptr, 2, rows+1, INPUT_WINDOW(7, inputs), K, 4, 2, 1, stride, weighted);
     }
     for (uint32_t row = 0; row < rows; ++row) {
         const bool bad = row + 1 == rows && last_token != int32_t(6 + inputs);
@@ -430,9 +437,11 @@ constexpr bool check_rows(bool weighted, int32_t last_token = 6 + 2 * rows) {
     return remote[base*K-1] == -2 && remote[(base+rows)*K] == -2;
 }
 static_assert(check_rows<8>(true) && check_rows<8>(false));
-static_assert(check_rows<8>(true, -1) && check_rows<8>(false, 73));
 static_assert(check_rows<8, 1>(true) && check_rows<8, 128>(false));
-static_assert(check_rows<8, 129>(true) && check_rows<8, 129>(true, 265));
+static_assert(check_rows<8, 129>(true));
+#if DEEPEP_CLOS_DEBUG
+static_assert(check_rows<8>(true, -1) && check_rows<8>(false, 73) && check_rows<8, 129>(true, 265));
+#endif
 static_assert(check_rows<5>(true) && check_rows<6>(false) && check_rows<10>(true) && check_rows<16>(true));
 """
     )
@@ -574,6 +583,14 @@ int main() {
             __asc_simt_vf::trapped = false;
         }
     }
+    // The logical span exceeds the plan stride. Back both rows with storage
+    // so the normal build can execute this fixture without an invalid read.
+    uint32_t src[] = {17, 19}, dst[4]{};
+    int32_t indices[] = {0, 1, 0}, ends[] = {0, 2};
+    threadIdx.x = 0;
+    PackDispatchPeerScalesVf(src, dst, indices, ends, 0, 1, 1, 2, 1, 1, 1, 1, 2, 1);
+    assert(__asc_simt_vf::trapped == bool(DEEPEP_CLOS_DEBUG));
+    assert(dst[2] == (DEEPEP_CLOS_DEBUG ? 0U : 19U));
 }
 """
     )

@@ -50,7 +50,7 @@ PackDispatchPeerScalesVf(const __gm__ uint32_t* src, __gm__ uint32_t* dst,
         if (peer == rank) continue; // Existing local-copy owner handles self.
         const uint32_t begin = channel ? prefixes[task - 1] : 0;
         const uint32_t end = prefixes[task];
-        if (end < begin || end > tokens || end - begin > plan_stride) {
+        if (end < begin || end > tokens || (DEEPEP_CLOS_DEBUG && end - begin > plan_stride)) {
             DEEPEP_DISPATCH_SIMT_TRAP("stage=scale_prefix rank=%u peer=%u channel=%u begin=%u end=%u tokens=%u stride=%u",
                                       rank, peer, channel, begin, end, tokens, plan_stride);
             return;

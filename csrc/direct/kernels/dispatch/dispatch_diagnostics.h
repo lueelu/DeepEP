@@ -12,8 +12,8 @@
 #include "utils/debug/asc_printf.h"
 #endif
 
-// Only extra consistency checks and diagnostics depend on the build flag.
-// Bounds checks, traps, timeout and transport error reports are unconditional.
+// Extra plan and prefix checks are compiled only in debug builds. Unconditional
+// guards still trap in both builds, including WQE and output capacity checks.
 #if DEEPEP_CLOS_DEBUG
 #define DEEPEP_TRAP_LOG(...) AscendC::printf(__VA_ARGS__)
 

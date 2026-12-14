@@ -5,7 +5,7 @@
 set(DEEPEP_DEVICE_BINARY_DIR "${CMAKE_BINARY_DIR}/device")
 set(DEEPEP_DEVICE_LIBRARY "${DEEPEP_DEVICE_BINARY_DIR}/libdeepep_kernels.so")
 set(DEEPEP_DEVICE_JOBS "4" CACHE STRING "Parallel Device compilation jobs")
-option(DEEPEP_CLOS_DEBUG "Check Clos dispatch plan order and log device failures before trapping" OFF)
+option(DEEPEP_CLOS_DEBUG "Check Clos dispatch plan bounds, order and channel prefixes, and log device failures" OFF)
 if(NOT DEEPEP_DEVICE_JOBS MATCHES "^[0-9]+$" OR
    DEEPEP_DEVICE_JOBS LESS 1 OR DEEPEP_DEVICE_JOBS GREATER 64)
     message(FATAL_ERROR "DEEPEP_DEVICE_JOBS must be in [1, 64]")
