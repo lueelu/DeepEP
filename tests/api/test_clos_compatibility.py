@@ -85,11 +85,11 @@ def test_cached_workspace_covers_channel_padding_and_both_index_widths():
             for max_channels in (48, 64):
                 c._MAX_NUM_AIV = max_channels
                 for tokens in (1, 7, 17, 65, 513, 4096):
-                    def hint(compact):
+                    def hint(transport):
                         return c._direct_buffer_size_hint(world, tokens, 32, 32, topk,
-                            reserve_scales=False, compact_dispatch_workspace=compact)
-                    udma = hint(True)
-                    assert hint(None) == max(udma, hint(False))
+                            reserve_scales=False, transport=transport)
+                    udma = hint("udma")
+                    assert hint(None) == max(udma, hint("mte"))
                     # Match the native slot address for the last peer/channel.
                     # The final index row and weight row must both fit.
                     highest = 0
@@ -1210,7 +1210,7 @@ def test_fused_layout_is_buffer_local_and_forwarded_to_native(fused):
         assert b.fused_layout_notify is {fused!r}
         assert calls[0]['fused_layout_notify'] is {fused!r}
         assert calls[1][20] is {fused!r}
-        assert calls[0]['compact_dispatch_workspace'] is True and calls[1][22] is True
+        assert len(calls[1]) == 22 and calls[1][21] == 600
         try:
             b.fused_layout_notify = not {fused!r}
         except AttributeError:

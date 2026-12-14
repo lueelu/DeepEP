@@ -3,7 +3,7 @@
 
 #include "common/dispatch_output.h"
 #include "kernels/common/udma_shared_sender.h"
-#include "utils/debug/asc_assert.h"
+#include "kernels/dispatch/dispatch_diagnostics.h"
 
 namespace ascend_deepep::udma {
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
@@ -13,7 +13,7 @@ __simt_vf__ __launch_bounds__(1) inline void AdvanceDispatchEpoch(__gm__ uint64_
 {
     const uint64_t old = *counter;
     if (old == UINT64_MAX) {
-        __asc_simt_vf::__trap();
+        DEEPEP_DISPATCH_SIMT_TRAP("stage=epoch_overflow epoch=%llu", static_cast<unsigned long long>(old));
         return;
     }
     *counter = old + 1U;
@@ -33,7 +33,15 @@ __simt_vf__ __launch_bounds__(128) inline void PublishDispatchOutput(
     if (actual_rows > rows || !x_bytes || (rows && !x) || (scales_bytes && !scales) || x > UINT64_MAX - payload_bytes ||
         scales > UINT64_MAX - scales_bytes || !ValidMetadataOutput(src, rows, src_bytes) ||
         !ValidMetadataOutput(weights, rows, weight_bytes) || !ValidMetadataOutput(topk, rows, topk_bytes)) {
-        __asc_simt_vf::__trap();
+        DEEPEP_DISPATCH_SIMT_TRAP("stage=publish_output rank=%u instance=%u actual_rows=%u capacity=%u "
+                                  "x_bytes=%u scale_bytes=%u valid_x=%u valid_scales=%u "
+                                  "valid_src=%u valid_weights=%u valid_topk=%u",
+                                  rank, instance_id, actual_rows, rows, x_bytes, scale_bytes,
+                                  uint32_t(x_bytes && (!rows || x) && x <= UINT64_MAX - payload_bytes),
+                                  uint32_t((!scales_bytes || scales) && scales <= UINT64_MAX - scales_bytes),
+                                  uint32_t(ValidMetadataOutput(src, rows, src_bytes)),
+                                  uint32_t(ValidMetadataOutput(weights, rows, weight_bytes)),
+                                  uint32_t(ValidMetadataOutput(topk, rows, topk_bytes)));
         return;
     }
     auto* slot = reinterpret_cast<__gm__ uint64_t*>(control + (uint64_t(rank) + 1U) * kOutputSlotBytes);

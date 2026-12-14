@@ -83,7 +83,7 @@ int64_t AppendWorkspaceRegion(int64_t cursor, int64_t bytes, const char* name)
 }
 
 DispatchWorkspaceLayout MakeDispatchWorkspaceLayout(int64_t base_offset, int64_t world_size, int64_t num_channels,
-                                                    int64_t recv_buffer_tokens, int64_t shmem_payload_row_bytes,
+                                                    int64_t recv_buffer_tokens, int64_t hidden_bytes,
                                                     int64_t num_topk, bool has_topk_idx, bool has_topk_weights,
                                                     int64_t scale_row_bytes, int64_t scale_input_buffer_bytes,
                                                     bool use_udma, int64_t cached_pack_capacity,
@@ -101,8 +101,11 @@ DispatchWorkspaceLayout MakeDispatchWorkspaceLayout(int64_t base_offset, int64_t
                                    "recv_channel_prefix");
 
     layout.x_buffer_offset = cursor;
-    cursor = AppendWorkspaceRegion(
-        cursor, CheckedMulInt64(recv_buffer_tokens, shmem_payload_row_bytes, "dispatch x buffer"), "dispatch x buffer");
+    // UDMA writes to the output tensor published in the dispatch mailbox.
+    if (!use_udma) {
+        cursor = AppendWorkspaceRegion(
+            cursor, CheckedMulInt64(recv_buffer_tokens, hidden_bytes, "dispatch x buffer"), "dispatch x buffer");
+    }
 
     layout.src_idx_buffer_offset = cursor;
     // Source indices use the same compact receive slots as x. Global-memory
@@ -317,8 +320,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
          int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit, c10::optional<torch::Tensor> cached_dispatch_plan,
          std::vector<torch::Tensor>* public_handle, bool defer_public_expert_prefix, void* dispatch_output_control,
          const std::vector<int64_t>& launch_plan, c10::optional<torch::Tensor> cached_send_head,
-         bool allow_omit_topk_output, bool layout_inputs_prepared, int64_t notify_num_aiv,
-         bool compact_dispatch_workspace)
+         bool allow_omit_topk_output, bool layout_inputs_prepared, int64_t notify_num_aiv)
 {
     DispatchHostTiming host_timing;
     const auto udma_launch =
@@ -328,7 +330,6 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     StreamAllocator allocator(allocation_stream_id);
     TORCH_CHECK(!use_udma || dispatch_output_control != nullptr,
                 "UDMA dispatch requires its Buffer-owned output address control");
-    TORCH_CHECK(!compact_dispatch_workspace || use_udma, "compact dispatch workspace requires UDMA");
     allocator.Record({x, x_scales, topk_weights, cached_rank_prefix_matrix, cached_channel_prefix_matrix,
                       cached_dispatch_plan, cached_send_head});
     // Only the composed Host entry can prove these inputs were prepared and
@@ -542,7 +543,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         std::max(previous_notify_workspace_bytes, required_aligned_notify_bytes);
     const DispatchWorkspaceLayout dispatch_workspace = MakeDispatchWorkspaceLayout(
         CheckedAddInt64(control_bytes, reserved_notify_workspace_bytes, "dispatch workspace base"), world_size,
-        num_channels, recv_buffer_tokens, compact_dispatch_workspace ? 0 : hidden_bytes, num_topk, topk_idx.has_value(),
+        num_channels, recv_buffer_tokens, hidden_bytes, num_topk, topk_idx.has_value(),
         topk_weights.has_value(), scale_row_bytes,
         CheckedMulInt64(
             // Reserve from capacity, including ranks with T=0.

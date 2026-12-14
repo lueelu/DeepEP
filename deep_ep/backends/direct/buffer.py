@@ -234,7 +234,6 @@ class Buffer(BufferLifecycle):
                 peer_options,
                 combine_notify=combine_notify,
                 shmem_init_timeout_secs=shmem_init_timeout_secs,
-                compact_dispatch_workspace=resolved_transport == "udma",
                 **(
                     {"udma_auto_options": self._udma_auto_policy.signature()}
                     if self._udma_auto_policy is not None
@@ -261,7 +260,6 @@ class Buffer(BufferLifecycle):
                 combine_notify,
                 False,  # V1 does not fuse layout/notify.
                 shmem_init_timeout_secs,
-                resolved_transport == "udma",
             )
             mapping_check = getattr(self, "_validate_native_mappings", None)
             if mapping_check is not None:
@@ -1323,7 +1321,6 @@ def _prepare_shmem_bootstrap(
     combine_notify=False,
     fused_layout_notify=False,
     shmem_init_timeout_secs=600,
-    compact_dispatch_workspace=False,
 ):
     native = load_native_module()
     options = (
@@ -1335,7 +1332,6 @@ def _prepare_shmem_bootstrap(
         num_max_tokens_per_rank,
         udma_schedule,
         udma_peer_options,
-        compact_dispatch_workspace,
         combine_notify,
         fused_layout_notify,
         shmem_init_timeout_secs,

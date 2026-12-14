@@ -32,7 +32,7 @@ def public_runtime(monkeypatch, api):
 
     class Native:
         def __init__(self, *args):
-            assert len(args) == 23 and args[22] is (args[3] == "udma")
+            assert len(args) == 22
             assert args[20] is False
             assert args[21] == 600
             assert args[19] is False
@@ -51,7 +51,6 @@ def public_runtime(monkeypatch, api):
 
     def bootstrap(*args, **kwargs):
         calls.append(("bootstrap", args[5]))
-        assert kwargs["compact_dispatch_workspace"] is (args[5] == "udma")
         if args[5] == "udma":
             assert kwargs["udma_auto_options"][0] == "clos-v7"
         return [], "test"

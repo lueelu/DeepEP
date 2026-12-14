@@ -3,6 +3,7 @@
 #include "common/dispatch_channel_metadata.h"
 #include "common/platform.h"
 #include "common/types.h"
+#include "kernels/dispatch/dispatch_diagnostics.h"
 
 namespace ascend_deepep {
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
@@ -18,7 +19,11 @@ __simt_vf__ __launch_bounds__(128) inline void PackPlanMetadataVf(
     for (uint32_t item = threadIdx.x; item < rows * topk; item += 128U) {
         const uint32_t row = item / topk, k = item % topk;
         const uint32_t token = uint32_t(tokens[row]);
-        if (token - input_begin >= input_count) { __asc_simt_vf::__trap(); return; }
+        if (token - input_begin >= input_count) {
+            DEEPEP_DISPATCH_SIMT_TRAP("stage=plan_metadata peer=%u row=%u token=%d input_begin=%u input_count=%u",
+                                      peer, row, int32_t(token), input_begin, input_count);
+            return;
+        }
         const uint32_t input = (token - input_begin) * topk + k;
         const topk_idx_t expert = indices[input];
         const bool valid =
@@ -51,7 +56,12 @@ __simt_vf__ __launch_bounds__(128) inline void PackRemoteMetadataVf(
         const uint64_t base = ((uint64_t(peer) * channels + channel) * stride + descriptors[p * 4U + 2U]) * topk;
         for (uint32_t item = threadIdx.x; item < rows * topk; item += 128U) {
             const uint32_t token = uint32_t(plans[p * tile_tokens + cursor + item / topk]);
-            if (token - input_begin >= input_count) { __asc_simt_vf::__trap(); return; }
+            if (token - input_begin >= input_count) {
+                DEEPEP_DISPATCH_SIMT_TRAP("stage=remote_metadata peer=%u channel=%u row=%u token=%d "
+                                          "input_begin=%u input_count=%u",
+                                          peer, channel, cursor + item / topk, int32_t(token), input_begin, input_count);
+                return;
+            }
             const uint32_t input = (token - input_begin) * topk + item % topk;
             const topk_idx_t expert = indices[input];
             const bool valid =
@@ -158,6 +168,9 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
     const auto selected = SelectChannelMetadataTile(td.channel_metadata_tile_tokens, Capacity, td.num_topk,
                                                     sizeof(topk_idx_t), td.has_topk_weights, budget);
     if (!selected.tokens) {
+        AscendC::printf("[CLOS_DISPATCH] stage=remote_metadata_tile rank=%u core=%u peers=%u topk=%u "
+                        "tile_tokens=%u ub_budget=%u\n",
+                        td.rank, core, Capacity, td.num_topk, td.channel_metadata_tile_tokens, budget);
         trap();
         return;
     }
@@ -279,6 +292,10 @@ __aicore__ inline PlanMetadataWindow LoadPlanMetadataWindow(Resource& resource, 
     }
     const uint32_t last = uint32_t(tokens.GetValue(low - 1U));
     if (!ValidMetadataSpan(begin, last, td.num_tokens, tile.tokens)) {
+        AscendC::printf("[CLOS_DISPATCH] stage=metadata_span rank=%u plan_row=%llu begin=%d last=%d "
+                        "tokens=%u tile_tokens=%u\n",
+                        td.rank, static_cast<unsigned long long>(plan_row), int32_t(begin), int32_t(last),
+                        td.num_tokens, tile.tokens);
         trap();
         return {};
     }
@@ -314,6 +331,9 @@ __aicore__ inline void PackPeerChannelMetadata(Resource& resource, GM_ADDR plan,
         SelectChannelMetadataTile(td.channel_metadata_tile_tokens, 1U, td.num_topk, sizeof(topk_idx_t),
                                   td.has_topk_weights, (platform::kKernelUbBytes - scratch_offset) / slots);
     if (!tile.tokens) {
+        AscendC::printf("[CLOS_DISPATCH] stage=peer_metadata_tile rank=%u peer=%u channel=%u topk=%u "
+                        "tile_tokens=%u scratch_offset=%u slots=%u\n",
+                        td.rank, peer, channel, td.num_topk, td.channel_metadata_tile_tokens, scratch_offset, slots);
         trap();
         return;
     }  // Host checks the same live sender budget.

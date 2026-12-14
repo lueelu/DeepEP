@@ -261,7 +261,7 @@ class ElasticBuffer(BufferLifecycle):
                 use_fp8_dispatch,
                 allow_hybrid_mode,
                 allow_multiple_reduction,
-                transport == "udma",
+                transport,
             )
 
         # SHMEM capacity and routing capacity are symmetric properties. Check
@@ -331,7 +331,6 @@ class ElasticBuffer(BufferLifecycle):
                 combine_notify=combine_notify,
                 shmem_init_timeout_secs=shmem_init_timeout_secs,
                 fused_layout_notify=fused_layout_notify,
-                compact_dispatch_workspace=transport == "udma",
                 **(
                     {"udma_auto_options": self._udma_auto_policy.signature()}
                     if self._udma_auto_policy is not None
@@ -357,7 +356,6 @@ class ElasticBuffer(BufferLifecycle):
                 combine_notify,
                 fused_layout_notify,
                 shmem_init_timeout_secs,
-                transport == "udma",
             )
             mapping_check = getattr(self, "_validate_native_mappings", None)
             if mapping_check is not None:
@@ -422,7 +420,7 @@ class ElasticBuffer(BufferLifecycle):
         use_fp8_dispatch: bool = False,
         allow_hybrid_mode: bool = True,
         allow_multiple_reduction: bool = True,
-        compact_dispatch_workspace: Optional[bool] = None,
+        transport: Optional[str] = None,
     ) -> int:
         """Estimate 2-MiB-aligned intranode dispatch/combine SHMEM capacity.
 
@@ -452,7 +450,7 @@ class ElasticBuffer(BufferLifecycle):
             hidden * _BF16_BYTES,
             num_topk,
             reserve_scales=use_fp8_dispatch,
-            compact_dispatch_workspace=compact_dispatch_workspace,
+            transport=transport,
         )
 
     def _release_local_references(self) -> None:
@@ -742,7 +740,7 @@ class ElasticBuffer(BufferLifecycle):
             self.use_fp8_dispatch,
             self.allow_hybrid_mode,
             True,
-            self.transport == "udma",
+            self.transport,
         )
         if self.num_bytes < required_num_bytes and self.transport == "udma":
             # Explicitly sized Buffers can fit this call without fitting every
@@ -756,7 +754,7 @@ class ElasticBuffer(BufferLifecycle):
                 hidden * _BF16_BYTES,
                 int(resolved_topk_idx.size(1)),
                 reserve_scales=self.use_fp8_dispatch,
-                compact_dispatch_workspace=True,
+                transport=self.transport,
                 reserve_cached_pack=False,
             )
         if self.num_bytes < required_num_bytes:

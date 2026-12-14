@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "kernel_operator.h"
+#include "kernels/dispatch/dispatch_diagnostics.h"
 #include "simt_api/device_sync_functions.h"
 
 namespace ascend_deepep {
@@ -17,7 +18,11 @@ __simt_callee__ inline void GatherDispatchScaleRows(const __gm__ uint32_t* src, 
 {
     for (uint32_t row = threadIdx.x / 32U; row < count; row += kDispatchScalePackThreads / 32U) {
         const int32_t token = indices[row];
-        if (token < 0 || uint32_t(token) >= tokens) { __asc_simt_vf::__trap(); return; }
+        if (token < 0 || uint32_t(token) >= tokens) {
+            DEEPEP_DISPATCH_SIMT_TRAP("stage=scale_gather row=%u token=%d tokens=%u scales=%u",
+                                      row, token, tokens, scales);
+            return;
+        }
         for (uint32_t col = threadIdx.x % 32U; col < scales; col += 32U)
             dst[uint64_t(row) * scales + col] = src[uint64_t(token) * token_stride + uint64_t(col) * scale_stride];
     }
@@ -45,7 +50,11 @@ PackDispatchPeerScalesVf(const __gm__ uint32_t* src, __gm__ uint32_t* dst,
         if (peer == rank) continue; // Existing local-copy owner handles self.
         const uint32_t begin = channel ? prefixes[task - 1] : 0;
         const uint32_t end = prefixes[task];
-        if (end < begin || end > tokens || end - begin > plan_stride) { __asc_simt_vf::__trap(); return; }
+        if (end < begin || end > tokens || end - begin > plan_stride) {
+            DEEPEP_DISPATCH_SIMT_TRAP("stage=scale_prefix rank=%u peer=%u channel=%u begin=%u end=%u tokens=%u stride=%u",
+                                      rank, peer, channel, begin, end, tokens, plan_stride);
+            return;
+        }
         if (end == begin) continue;
         GatherDispatchScaleRows(src, dst + (uint64_t(peer) * tokens + begin) * scales,
             plan + uint64_t(task) * plan_stride, end - begin, tokens, scales, token_stride, scale_stride);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/dispatch/dispatch_device_trace.h"
+#include "kernels/dispatch/dispatch_diagnostics.h"
 #include "kernels/dispatch/dispatch_scale_pack.h"
 #include "kernels/common/v2_handle.h"
 #include "common/platform.h"
@@ -19,6 +20,8 @@ __aicore__ inline void CopySelfChannelMetadata(Resource& resource, GM_ADDR plan,
 {
     if (!count) return;
     if (row > td.num_output_tokens || count > td.num_output_tokens - row) {
+        AscendC::printf("[CLOS_DISPATCH] stage=self_metadata rank=%u channel=%u row=%u count=%u capacity=%u\n",
+                        td.rank, channel, row, count, td.num_output_tokens);
         trap(); return;
     }
     const uint64_t base = reinterpret_cast<uint64_t>(workspace);
@@ -51,7 +54,9 @@ __simt_vf__ __launch_bounds__(Threads) inline void DispatchSourceIndicesVf(
         const uint32_t last = channels[uint64_t(peer) * channel_count + channel];
         const uint32_t rank_base = rank ? ranks[uint64_t(rank - 1) * world + peer] : 0;
         if (last < previous || last - previous > stride || uint64_t(rank_base) + last > capacity) {
-            __asc_simt_vf::__trap();
+            DEEPEP_DISPATCH_SIMT_TRAP("stage=src_indices rank=%u peer=%u channel=%u previous=%u last=%u "
+                                      "stride=%u base=%u capacity=%u",
+                                      rank, peer, channel, previous, last, stride, rank_base, capacity);
             return;
         }
         const uint32_t base = rank_base + previous;
@@ -101,7 +106,9 @@ __simt_vf__ __launch_bounds__(Threads) inline void DispatchTopkScatterSimtVf(
         const uint32_t last = channel_prefix[column];
         const uint64_t recv_position = uint64_t(rank_base) + previous + uint32_t(ordinal);
         if (previous > last || uint32_t(ordinal) >= last - previous || uint64_t(rank_base) + last > capacity) {
-            __asc_simt_vf::__trap();
+            DEEPEP_DISPATCH_SIMT_TRAP("stage=topk_scatter rank=%d peer=%d channel=%d token=%d slot=%d "
+                                      "ordinal=%d previous=%u last=%u base=%u capacity=%u",
+                                      rank, dst_rank, channel, token, topk, ordinal, previous, last, rank_base, capacity);
             return;
         }
         const ascend_deepep::topk_idx_t local_expert =
@@ -272,6 +279,9 @@ __aicore__ inline void DispatchMetadata(
         const uint32_t last = channels.GetValue(td.rank * td.num_channels + ch);
         const uint32_t capacity = td.udma_output_control ? td.num_output_tokens : td.num_max_tokens_per_rank;
         if (!ValidDispatchChannel(begin, end, previous, last, rank_base, capacity)) {
+            AscendC::printf("[CLOS_DISPATCH] stage=self_prefix rank=%u core=%u channel=%u begin=%u end=%u "
+                            "previous=%u last=%u base=%u capacity=%u\n",
+                            td.rank, core, ch, begin, end, previous, last, rank_base, capacity);
             trap();
             return;
         }
@@ -296,6 +306,9 @@ __aicore__ inline void DispatchMetadata(
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t token = plan_gm.GetValue(list_base + i);
             if (token < begin || token >= end) {
+                AscendC::printf("[CLOS_DISPATCH] stage=self_payload rank=%u core=%u channel=%u index=%u "
+                                "token=%d begin=%u end=%u\n",
+                                td.rank, core, ch, i, int32_t(token), begin, end);
                 trap();
                 return;
             }

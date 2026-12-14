@@ -276,6 +276,7 @@ def test_dispatch_channel_bounds_and_metadata_windows(tmp_path):
         r"""
 #include "common/dispatch_channel_metadata.h"
 #include "common/udma_schedule.h"
+#include "kernels/dispatch/dispatch_diagnostics.h"
 using namespace ascend_deepep;
 using namespace ascend_deepep::udma;
 static_assert(ValidDispatchChannel(0, 0, 0, 0, 0, 0));
@@ -303,7 +304,26 @@ static_assert(!DispatchSelfAfterSubmit(8, 32, true));
 using topk_idx_t = int64_t;
 constexpr struct { uint32_t x; } threadIdx{0};
 constexpr void asc_threadfence() {}
-namespace __asc_simt_vf { constexpr void __trap() {} }
+constexpr uint32_t asc_activemask() { return 1U; }
+namespace __asc_simt_vf {
+    constexpr void __trap() {}
+    template<class... Args> constexpr void printf(const char*, Args...) {}
+}
+// Simulate only failing lanes. Logging arguments must be evaluated exactly
+// once, including when lane zero succeeded or the fault is in a later warp.
+constexpr bool check_reporter(uint32_t base, uint32_t mask, uint32_t expected) {
+    auto asc_activemask = [mask] { return mask; };
+    uint32_t reports = 0, reporter = UINT32_MAX;
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        if (!(mask & (1U << lane))) continue;
+        const struct { uint32_t x; } threadIdx{base + lane};
+        DEEPEP_DISPATCH_SIMT_TRAP("count=%u lane=%u", ++reports, reporter = threadIdx.x);
+    }
+    return reports == 1 && reporter == expected;
+}
+static_assert(check_reporter(0, UINT32_MAX, 0));
+static_assert(check_reporter(32, (1U << 3) | (1U << 7) | (1U << 18), 35));
+static_assert(check_reporter(96, 1U << 31, 127));
 """
         + kernel
         + r"""
@@ -346,6 +366,7 @@ def test_peer_scale_pack_preserves_bits_strides_and_empty_channels(tmp_path):
 #include <cassert>
 #include <cstdint>
 #include <vector>
+#include "kernels/dispatch/dispatch_diagnostics.h"
 #define __simt_callee__
 #define __simt_vf__
 #define __launch_bounds__(...)
@@ -353,7 +374,13 @@ def test_peer_scale_pack_preserves_bits_strides_and_empty_channels(tmp_path):
 struct { uint32_t x; } threadIdx;
 constexpr uint32_t kDispatchScalePackThreads = 128;
 void asc_threadfence() {}
-namespace __asc_simt_vf { bool trapped = false; void __trap() { trapped = true; } }
+uint32_t mask_reads = 0, reports = 0;
+uint32_t asc_activemask() { ++mask_reads; return 1U; }
+namespace __asc_simt_vf {
+    bool trapped = false;
+    void __trap() { trapped = true; }
+    template<class... Args> void printf(const char*, Args...) { ++reports; }
+}
 """
         + kernel
         + r"""
@@ -362,6 +389,7 @@ int main() {
     for (uint32_t channels : {2U, 8U, 32U})
     for (uint32_t workers : {1U, 3U, 48U})
     for (uint32_t layout : {0U, 1U, 2U, 3U, 4U}) {
+        mask_reads = reports = 0;
         const uint32_t world = 8, rank = 3, scales = 56;
         const uint32_t chunk = (tokens + channels - 1) / channels;
         const uint32_t stride = (chunk + 7) / 8 * 8;
@@ -432,7 +460,7 @@ int main() {
                         assert(self_output[self_row * scales + c] == input[t * ts + c * ss]);
                     ++self_row;
                 }
-            assert(!__asc_simt_vf::trapped);
+            assert(!__asc_simt_vf::trapped && !mask_reads && !reports);
             for (uint32_t c = 0; c < scales; ++c) assert(self_output[c] == untouched);
             for (uint32_t i = self_row * scales; i < self_output.size(); ++i) assert(self_output[i] == untouched);
         }
@@ -443,12 +471,12 @@ int main() {
             threadIdx.x = 0;
             PackDispatchPeerScalesVf(input.data(), output.data(), plan.data(), prefix.data(),
                 rank, channels, stride, tokens, scales, ts, ss, 0, world * channels, 1);
-            assert(__asc_simt_vf::trapped);
+            assert(__asc_simt_vf::trapped && mask_reads == 1 && reports == 1);
             __asc_simt_vf::trapped = false;
             prefix[channels] = tokens + 1;
             PackDispatchPeerScalesVf(input.data(), output.data(), plan.data(), prefix.data(),
                 rank, channels, stride, tokens, scales, ts, ss, channels, channels + 1, 1);
-            assert(__asc_simt_vf::trapped);
+            assert(__asc_simt_vf::trapped && mask_reads == 2 && reports == 2);
             __asc_simt_vf::trapped = false;
         }
     }
@@ -458,7 +486,10 @@ int main() {
     path = tmp_path / "scale_pack.cpp"
     executable = tmp_path / "scale_pack"
     path.write_text(harness)
-    subprocess.run([compiler, "-std=c++17", "-O2", str(path), "-o", str(executable)], check=True, timeout=60)
+    subprocess.run(
+        [compiler, "-std=c++17", "-O2", "-I", str(root / "csrc/direct"), str(path), "-o", str(executable)],
+        check=True, timeout=60,
+    )
     try:
         subprocess.run([str(executable)], check=True, timeout=30)
     except OSError as exc:

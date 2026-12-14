@@ -32,10 +32,10 @@ class ElasticBuffer(_mesh_clos.ElasticBuffer, metaclass=MachineSelector):
     ) -> int:
         """Use the selected backend's layout without constructing a Buffer."""
         require_native("ElasticBuffer.get_buffer_size_hint")
-        from .._machine import select
+        from .._machine import _TRANSPORT_BY_MACHINE, select
 
         machine = select(machine_type, rootinfo_path=rootinfo_path)["machine_type"]
-        if machine in ("global_clos", "mesh_pcie"):
+        if machine in _TRANSPORT_BY_MACHINE:
             from ..backends.direct.api import ElasticBuffer as DirectElasticBuffer
 
             if world_size is not None:
@@ -48,7 +48,7 @@ class ElasticBuffer(_mesh_clos.ElasticBuffer, metaclass=MachineSelector):
                 use_fp8_dispatch,
                 allow_hybrid_mode,
                 allow_multiple_reduction,
-                machine == "global_clos",
+                _TRANSPORT_BY_MACHINE[machine],
             )
         return _mesh_clos.ElasticBuffer.get_buffer_size_hint(
             group,

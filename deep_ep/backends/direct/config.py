@@ -184,14 +184,14 @@ class Config:
         _validate_positive_int("num_tokens", num_tokens)
         if use_fp8_dispatch is not None and not isinstance(use_fp8_dispatch, bool):
             raise TypeError("use_fp8_dispatch must be a bool")
-        compact = None
+        transport = None
         if machine_type is not None:
-            from deep_ep._machine import select
+            from deep_ep._machine import _TRANSPORT_BY_MACHINE, select
 
             machine = select(machine_type)["machine_type"]
-            if machine not in ("global_clos", "mesh_pcie"):
+            if machine not in _TRANSPORT_BY_MACHINE:
                 raise ValueError("Direct workspace sizing requires global_clos or mesh_pcie")
-            compact = machine == "global_clos"
+            transport = _TRANSPORT_BY_MACHINE[machine]
         return _direct_buffer_size_hint(
             num_ranks,
             num_tokens,
@@ -199,7 +199,7 @@ class Config:
             hidden_bytes * (2 if use_fp8_dispatch else 1),
             num_topk,
             reserve_scales=use_fp8_dispatch is not False,
-            compact_dispatch_workspace=compact,
+            transport=transport,
         )
 
     def get_rdma_buffer_size_hint(self, hidden_bytes: int, num_ranks: int) -> int:
@@ -261,7 +261,7 @@ def _direct_buffer_size_hint(
     num_topk: int,
     *,
     reserve_scales: bool,
-    compact_dispatch_workspace: bool | None,
+    transport: str | None,
     reserve_cached_pack: bool = True,
 ) -> int:
     _validate_nonnegative_int("num_topk", num_topk)
@@ -286,9 +286,11 @@ def _direct_buffer_size_hint(
     weight_row = align_up(topk * _FLOAT_BYTES, _WORKSPACE_ALIGNMENT)
     index_row = align_up(topk * topk_idx_bytes, _WORKSPACE_ALIGNMENT)
     scale_row = _MAX_SCALES_FOR_SIZE_HINT * _FLOAT_BYTES if reserve_scales else 0
-    payload_bytes = 0 if compact_dispatch_workspace else slots * align_up(dispatch_row_bytes, _WORKSPACE_ALIGNMENT)
+    # Only UDMA can receive directly into recv_x. An unspecified transport
+    # needs the larger of the MTE payload and the UDMA cached metadata.
+    payload_bytes = 0 if transport == "udma" else slots * align_up(dispatch_row_bytes, _WORKSPACE_ALIGNMENT)
     packed_bytes = 0
-    if reserve_cached_pack and compact_dispatch_workspace is not False and num_ranks <= _MAX_CHANNEL_METADATA_RANKS:
+    if reserve_cached_pack and transport in (None, "udma") and num_ranks <= _MAX_CHANNEL_METADATA_RANKS:
         packed_rows = num_ranks * _max_packed_rows_per_rank(num_tokens, channels)
         packed_bytes = packed_rows * topk * (topk_idx_bytes + _FLOAT_BYTES)
     dispatch = (
