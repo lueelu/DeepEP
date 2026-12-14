@@ -15,13 +15,16 @@ inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uin
     const auto group = LlGroupForWorld(world);
     std::string source;
     const bool pair8 = world == 16U;
-    // The wave kernel has a 128 KiB per-AIV arena. The compact protocol also
-    // works on a smaller uniform device UB budget with its ordinary MTE writers.
+    // All ranks must agree on the mailbox layout. Use the compact protocol
+    // through thirteen 32-token bands and for all unequal rank lengths.
+    constexpr uint32_t compactTokenLimit = 13U * 32U;
     const bool fullArena = ub_bytes >= 128U * 1024U;
-    const bool pair8Urma = pair8 && minBs == maxBs && maxBs > 256U && fullArena;
+    const bool pair8Urma = pair8 && minBs == maxBs && maxBs > compactTokenLimit && fullArena;
     if (pair8Urma) {
+        // With two input banks, prefetch token i+32 while reducing token i.
+        const char* defines = ub_bytes >= 192U * 1024U ? "#define DEEPEP_PAIR8_FINAL_PAIR 1\n" : "";
         source = std::format(R"(
-#define DEEPEP_PAIR8_ROW_HIDDEN {}
+{}#define DEEPEP_PAIR8_ROW_HIDDEN {}
 #define DEEPEP_PAIR8_FP16 {}
 #include <ubx/kernels/combine_pair8_urma.h>
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_put_jit(
@@ -31,12 +34,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_put_
     kernel.Run(comm, expert, destination, counts, plan, output, {}, bs, rowLimit, pitch);
 }}
 static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
-)", h, int(!bf16), e);
+)", defines, h, int(!bf16), e);
     } else if (pair8) {
         // Every rank uses the compact inbox for unequal lengths. Only the worker
         // split and the transport that publishes a subtotal vary between peers.
         std::string defines;
-        if (maxBs > 256U) {
+        if (minBs != maxBs && maxBs > 256U) {
             defines = "#define DEEPEP_PAIR8_PREFETCH 1\n";
             if (minBs * 2U <= maxBs) {
                 uint32_t relays = 16U;
@@ -44,6 +47,11 @@ static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
                 else if (bs > peerBs && bs >= 2U * peerBs) relays = 8U;
                 else if (bs >= 256U && peerBs >= 256U) relays = 20U;
                 defines += std::format("#define DEEPEP_PAIR8_RELAY_COUNT {}\n", relays);
+                // The narrower role can cache its plans if every worker
+                // needs at most 32 records. Relay workers serve the peer.
+                if ((relays < 16U && peerBs <= 32U * relays) ||
+                    (relays > 16U && bs <= 32U * (32U - relays)))
+                    defines += "#define DEEPEP_PAIR8_CACHE_NARROW 1\n";
                 if (bs > 256U && fullArena) defines += "#define DEEPEP_PAIR8_URMA_STRIPE 1\n";
             }
         }
