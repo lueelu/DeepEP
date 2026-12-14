@@ -263,7 +263,8 @@ int main() {
         raise
 
 
-def test_dispatch_channel_bounds_and_metadata_windows(tmp_path):
+@pytest.mark.parametrize("diagnostics", [False, True])
+def test_dispatch_channel_bounds_and_metadata_windows(tmp_path, diagnostics):
     """Check both production SIMT indexers at compile time, including padding and short tails."""
     compiler = shutil.which("g++") or shutil.which("clang++")
     if compiler is None:
@@ -297,20 +298,29 @@ static_assert(DispatchSelfAfterSubmit(8, 10, true));
 static_assert(!DispatchSelfAfterSubmit(8, 10, false));
 static_assert(!DispatchSelfAfterSubmit(3, 8, true));
 static_assert(!DispatchSelfAfterSubmit(8, 32, true));
+#define __simt_callee__ constexpr
 #define __simt_vf__ constexpr
 #define __launch_bounds__(...)
 #define __gm__
 #define __ubuf__
 using topk_idx_t = int64_t;
-constexpr struct { uint32_t x; } threadIdx{0};
 constexpr void asc_threadfence() {}
 constexpr uint32_t asc_activemask() { return 1U; }
 namespace __asc_simt_vf {
     constexpr void __trap() {}
     template<class... Args> constexpr void printf(const char*, Args...) {}
 }
+namespace AscendC {
+    template<class... Args> constexpr void printf(const char*, Args...) {}
+}
+constexpr bool check_aiv_reporter() {
+    uint32_t reports = 0;
+    DEEPEP_TRAP_LOG("id=%u", ++reports);
+    return reports == DEEPEP_CLOS_TRAP_DIAGNOSTICS;
+}
+static_assert(check_aiv_reporter());
 // Simulate only failing lanes. Logging arguments must be evaluated exactly
-// once, including when lane zero succeeded or the fault is in a later warp.
+// once in diagnostic builds, and never in normal builds.
 constexpr bool check_reporter(uint32_t base, uint32_t mask, uint32_t expected) {
     auto asc_activemask = [mask] { return mask; };
     uint32_t reports = 0, reporter = UINT32_MAX;
@@ -319,42 +329,91 @@ constexpr bool check_reporter(uint32_t base, uint32_t mask, uint32_t expected) {
         const struct { uint32_t x; } threadIdx{base + lane};
         DEEPEP_DISPATCH_SIMT_TRAP("count=%u lane=%u", ++reports, reporter = threadIdx.x);
     }
-    return reports == 1 && reporter == expected;
+    return DEEPEP_CLOS_TRAP_DIAGNOSTICS ? reports == 1 && reporter == expected
+                                        : reports == 0 && reporter == UINT32_MAX;
 }
 static_assert(check_reporter(0, UINT32_MAX, 0));
 static_assert(check_reporter(32, (1U << 3) | (1U << 7) | (1U << 18), 35));
 static_assert(check_reporter(96, 1U << 31, 127));
+struct MetadataLane {
+    struct { uint32_t x; } threadIdx;
 """
         + kernel
         + r"""
+};
 // A constexpr evaluation fails on an out-of-bounds read. Only the two
 // loaded tokens may be indexed, even if the UB allocation is larger.
 constexpr bool check(int32_t token, int expected) {
+    MetadataLane lane{{0}};
     int32_t plan[] = {token};
     topk_idx_t topk[] = {4, 5};
     float weights[] = {1, 2};
     topk_idx_t local[] = {-2};
     float local_weight[] = {0};
     uint32_t peer[] = {1, 1, 0, 0};
-    PackPlanMetadataVf(plan, topk, weights, local, local_weight, nullptr, 1, 7, 2, 1, 1, 4, 1);
+    lane.PackPlanMetadataVf(plan, topk, weights, local, local_weight, nullptr, 1, 7, 2, 1, 1, 4, 1);
     topk_idx_t packed[] = {-2,-2};
     float packed_weights[] = {0,0};
-    PackRemoteMetadataVf(plan, peer, topk, weights, packed, packed_weights, 1, 1, 7, 2, 1, 4, 1, 0, 1, 1);
+    lane.PackRemoteMetadataVf(plan, peer, topk, weights, packed, packed_weights, 1, 1, 7, 2, 1, 4, 1, 0, 1, 1);
     return local[0] == expected && packed[1] == expected &&
            local_weight[0] == (expected < 0 ? 0 : expected + 1) && packed_weights[1] == local_weight[0];
 }
 static_assert(check(7,0) && check(8,1));
 static_assert(check(-1,-2) && check(6,-2) && check(9,-2));
+
+// Run all lanes. The last row of TopK8 starts the next 128-lane iteration.
+// Exercise a nonzero cache cursor, an empty peer, a short tail and both masks.
+template<uint32_t K>
+constexpr bool check_rows(bool weighted, int32_t last_token = 72) {
+    constexpr uint32_t rows = 33, inputs = 66, stride = 40, base = 3 * stride + 2;
+    int32_t plan[rows+1]{}, src[rows]{};
+    uint32_t descriptors[] = {1, rows, 2, 1, 0, 0, 0, 0};
+    topk_idx_t indices[inputs*K]{}, local[rows*K]{}, remote[(base+rows+1)*K]{};
+    float weights[inputs*K]{}, local_w[rows*K]{}, remote_w[(base+rows+1)*K]{};
+    for (uint32_t i = 0; i < inputs*K; ++i) {
+        indices[i] = int32_t(i % 10) - 1;
+        weights[i] = float(i + 1);
+    }
+    for (uint32_t i = 0; i < rows; ++i) plan[1+i] = 8 + 2*i;
+    plan[rows] = last_token;
+    for (auto& value : local) value = -2;
+    for (auto& value : remote) value = -2;
+    for (uint32_t t = 0; t < 128; ++t) {
+        MetadataLane lane{{t}};
+        lane.PackPlanMetadataVf(plan+1, indices, weighted ? weights : nullptr, local,
+            weighted ? local_w : nullptr, src, rows, 7, inputs, K, 1, 4, weighted);
+        lane.PackRemoteMetadataVf(plan, descriptors, indices, weighted ? weights : nullptr, remote,
+            weighted ? remote_w : nullptr, 2, rows+1, 7, inputs, K, 4, 2, 1, stride, weighted);
+    }
+    for (uint32_t row = 0; row < rows; ++row) {
+        const bool bad = row + 1 == rows && last_token != 72;
+        if (src[row] != (bad ? 0 : plan[1+row])) return false;
+        for (uint32_t k = 0; k < K; ++k) {
+            const uint32_t i = row*K + k, j = (2*row+1)*K + k;
+            const bool valid = indices[j] >= 4 && indices[j] < 8;
+            const int64_t id = bad ? -2 : valid ? indices[j] - 4 : -1;
+            const float w = !bad && weighted && valid ? weights[j] : 0;
+            if (local[i] != id || remote[base*K+i] != id ||
+                local_w[i] != w || remote_w[base*K+i] != w) return false;
+        }
+    }
+    return remote[base*K-1] == -2 && remote[(base+rows)*K] == -2;
+}
+static_assert(check_rows<8>(true) && check_rows<8>(false));
+static_assert(check_rows<8>(true, -1) && check_rows<8>(false, 73));
+static_assert(check_rows<5>(true) && check_rows<6>(false) && check_rows<10>(true) && check_rows<16>(true));
 """
     )
+    flags = ["-DDEEPEP_CLOS_TRAP_DIAGNOSTICS=1"] if diagnostics else []
     subprocess.run(
-        [compiler, "-std=c++17", "-c", "-I", str(root), str(path), "-o", str(tmp_path / "metadata.o")],
+        [compiler, *flags, "-std=c++17", "-c", "-I", str(root), str(path), "-o", str(tmp_path / "metadata.o")],
         check=True,
         timeout=60,
     )
 
 
-def test_peer_scale_pack_preserves_bits_strides_and_empty_channels(tmp_path):
+@pytest.mark.parametrize("diagnostics", [False, True])
+def test_peer_scale_pack_preserves_bits_strides_and_empty_channels(tmp_path, diagnostics):
     compiler = shutil.which("g++") or shutil.which("clang++")
     if compiler is None:
         pytest.skip("a C++17 compiler is required")
@@ -466,17 +525,20 @@ int main() {
         }
         // A producer must reject corrupt routing before reading beyond input.
         if (tokens) {
+            // The CPU trap stub returns. Isolate one task so the modified
+            // prefix cannot inject a second failure in the next channel.
+            constexpr uint32_t logging = DEEPEP_CLOS_TRAP_DIAGNOSTICS;
             prefix[channels] = 1;
             plan[channels * stride] = tokens;
             threadIdx.x = 0;
             PackDispatchPeerScalesVf(input.data(), output.data(), plan.data(), prefix.data(),
-                rank, channels, stride, tokens, scales, ts, ss, 0, world * channels, 1);
-            assert(__asc_simt_vf::trapped && mask_reads == 1 && reports == 1);
+                rank, channels, stride, tokens, scales, ts, ss, channels, channels + 1, 1);
+            assert(__asc_simt_vf::trapped && mask_reads == logging && reports == logging);
             __asc_simt_vf::trapped = false;
             prefix[channels] = tokens + 1;
             PackDispatchPeerScalesVf(input.data(), output.data(), plan.data(), prefix.data(),
                 rank, channels, stride, tokens, scales, ts, ss, channels, channels + 1, 1);
-            assert(__asc_simt_vf::trapped && mask_reads == 2 && reports == 2);
+            assert(__asc_simt_vf::trapped && mask_reads == 2 * logging && reports == 2 * logging);
             __asc_simt_vf::trapped = false;
         }
     }
@@ -486,9 +548,11 @@ int main() {
     path = tmp_path / "scale_pack.cpp"
     executable = tmp_path / "scale_pack"
     path.write_text(harness)
+    flags = ["-DDEEPEP_CLOS_TRAP_DIAGNOSTICS=1"] if diagnostics else []
     subprocess.run(
-        [compiler, "-std=c++17", "-O2", "-I", str(root / "csrc/direct"), str(path), "-o", str(executable)],
-        check=True, timeout=60,
+        [compiler, *flags, "-std=c++17", "-O2", "-I", str(root / "csrc/direct"), str(path), "-o", str(executable)],
+        check=True,
+        timeout=60,
     )
     try:
         subprocess.run([str(executable)], check=True, timeout=30)

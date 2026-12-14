@@ -168,7 +168,7 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
     const auto selected = SelectChannelMetadataTile(td.channel_metadata_tile_tokens, Capacity, td.num_topk,
                                                     sizeof(topk_idx_t), td.has_topk_weights, budget);
     if (!selected.tokens) {
-        AscendC::printf("[CLOS_DISPATCH] stage=remote_metadata_tile rank=%u core=%u peers=%u topk=%u "
+        DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=remote_metadata_tile rank=%u core=%u peers=%u topk=%u "
                         "tile_tokens=%u ub_budget=%u\n",
                         td.rank, core, Capacity, td.num_topk, td.channel_metadata_tile_tokens, budget);
         trap();
@@ -292,7 +292,7 @@ __aicore__ inline PlanMetadataWindow LoadPlanMetadataWindow(Resource& resource, 
     }
     const uint32_t last = uint32_t(tokens.GetValue(low - 1U));
     if (!ValidMetadataSpan(begin, last, td.num_tokens, tile.tokens)) {
-        AscendC::printf("[CLOS_DISPATCH] stage=metadata_span rank=%u plan_row=%llu begin=%d last=%d "
+        DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=metadata_span rank=%u plan_row=%llu begin=%d last=%d "
                         "tokens=%u tile_tokens=%u\n",
                         td.rank, static_cast<unsigned long long>(plan_row), int32_t(begin), int32_t(last),
                         td.num_tokens, tile.tokens);
@@ -331,7 +331,7 @@ __aicore__ inline void PackPeerChannelMetadata(Resource& resource, GM_ADDR plan,
         SelectChannelMetadataTile(td.channel_metadata_tile_tokens, 1U, td.num_topk, sizeof(topk_idx_t),
                                   td.has_topk_weights, (platform::kKernelUbBytes - scratch_offset) / slots);
     if (!tile.tokens) {
-        AscendC::printf("[CLOS_DISPATCH] stage=peer_metadata_tile rank=%u peer=%u channel=%u topk=%u "
+        DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=peer_metadata_tile rank=%u peer=%u channel=%u topk=%u "
                         "tile_tokens=%u scratch_offset=%u slots=%u\n",
                         td.rank, peer, channel, td.num_topk, td.channel_metadata_tile_tokens, scratch_offset, slots);
         trap();

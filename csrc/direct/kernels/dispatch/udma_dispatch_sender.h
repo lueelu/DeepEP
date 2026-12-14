@@ -177,7 +177,7 @@ public:
             const uint32_t count = static_cast<uint32_t>(span[1] >> 32U);
             const uint32_t tokens = (field + count + fields - 1U) / fields;
             if (saved_indices_ + tokens > kBatchWqes) {
-                AscendC::printf("[CLOS_DISPATCH] stage=save_indices rank=%u span=%u saved=%u tokens=%u capacity=%u\n",
+                DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=save_indices rank=%u span=%u saved=%u tokens=%u capacity=%u\n",
                                 td_.rank, s, saved_indices_, tokens, kBatchWqes);
                 trap(); return;
             }
@@ -264,7 +264,7 @@ public:
         auto* output = reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kDispatchBasesOffset) + p * kOutputRecordWords;
         if (uint64_t(first) + count > td_.num_tokens || row + count > output[2] ||
             uint64_t(count) * bytes > UINT32_MAX) {
-            AscendC::printf("[CLOS_DISPATCH] stage=put_scales rank=%u peer=%u first=%u count=%u tokens=%u "
+            DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=put_scales rank=%u peer=%u first=%u count=%u tokens=%u "
                             "row=%llu capacity=%llu row_bytes=%llu\n",
                             td_.rank, peers_[p].peer, first, count, td_.num_tokens, static_cast<unsigned long long>(row),
                             static_cast<unsigned long long>(output[2]), static_cast<unsigned long long>(bytes));
@@ -305,7 +305,7 @@ public:
             td_.num_topk * (field == kOutputTopkWord ? sizeof(topk_idx_t) : sizeof(float));
         if ((field != kOutputSrcWord && field != kOutputWeightWord && field != kOutputTopkWord) || row > output[2] ||
             count > output[2] - row || uint64_t(count) * width > UINT32_MAX || (count && !output[field])) {
-            AscendC::printf("[CLOS_DISPATCH] stage=put_metadata rank=%u peer=%u field=%u row=%llu count=%u "
+            DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=put_metadata rank=%u peer=%u field=%u row=%llu count=%u "
                             "capacity=%llu row_bytes=%u\n",
                             td_.rank, peers_[queue].peer, field, static_cast<unsigned long long>(row), count,
                             static_cast<unsigned long long>(output[2]), width);

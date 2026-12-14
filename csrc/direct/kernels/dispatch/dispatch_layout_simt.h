@@ -62,7 +62,7 @@ __aicore__ inline void BuildSimtLayoutPartials(Resource& resource, GM_ADDR topk_
     const auto plan =
         MakeSimtLayoutUbPlan(td.world_size, td.num_experts, td.num_topk, sizeof(topk_idx_t), platform::kKernelUbBytes);
     if (!plan.tile) {
-        AscendC::printf("[CLOS_DISPATCH] stage=layout_tile core=%u cores=%u world=%u experts=%u topk=%u\n",
+        DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=layout_tile core=%u cores=%u world=%u experts=%u topk=%u\n",
                         core, cores, td.world_size, td.num_experts, td.num_topk);
         trap();
         return;

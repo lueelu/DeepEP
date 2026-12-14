@@ -4,6 +4,7 @@
 #include "shmem.h"
 #include "simt_api/device_sync_functions.h"
 #include "kernels/dispatch/dispatch_device_trace.h"
+#include "kernels/dispatch/dispatch_diagnostics.h"
 #define ASCEND_DEEPEP_DEVICE_SCHEDULE
 #include "common/udma_schedule.h"
 #undef ASCEND_DEEPEP_DEVICE_SCHEDULE
@@ -48,7 +49,7 @@ __aicore__ inline void Begin(
     AscendC::LocalTensor<uint64_t> scratch, uint32_t marker_count = 1)
 {
     if (marker_count > kQpCount) {
-        AscendC::printf("[DEEPEP_UDMA] stage=begin rank=%u core=%u markers=%u qp_capacity=%u\n",
+        DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=begin rank=%u core=%u markers=%u qp_capacity=%u\n",
                         rank, core, marker_count, kQpCount);
         trap(); return;
     }
@@ -113,7 +114,7 @@ public:
     {
         auto* info = aclshmemi_udma_qp_info_fetch();
         if (info->qp_num != kQpCount) {
-            AscendC::printf("[DEEPEP_UDMA] stage=sender_init rank=%u owner=%u qp_count=%u expected=%u\n",
+            DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=sender_init rank=%u owner=%u qp_count=%u expected=%u\n",
                             rank, owner, uint32_t(info->qp_num), kQpCount);
             trap();
         }
@@ -124,7 +125,7 @@ public:
             : (first < world - 1 ? ((world - 1 - first < group) ? world - 1 - first : group) : 0);
         // Idle/helper AIVs may have owner >= 32, but never access a QP.
         if (count > Capacity || (count && qp_base_ + Qps > kQpCount)) {
-            AscendC::printf("[DEEPEP_UDMA] stage=sender_capacity rank=%u owner=%u peers=%u capacity=%u "
+            DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=sender_capacity rank=%u owner=%u peers=%u capacity=%u "
                             "qp_base=%u qps=%u qp_capacity=%u\n",
                             rank, owner, count, Capacity, qp_base_, Qps, kQpCount);
             trap(); return;
@@ -140,7 +141,7 @@ public:
                 auto* ctx = aclshmemi_udma_get_qp_ctx(info, slot, qp);
                 if (!ctx->state_addr || !ctx->buf_addr || ctx->depth != shm::UDMA_SQ_BASKBLK_CNT ||
                     ctx->wqe_size != kWqeBytes) {
-                    AscendC::printf("[DEEPEP_UDMA] stage=qp_context rank=%u peer=%u qp=%u slot=%u "
+                    DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=qp_context rank=%u peer=%u qp=%u slot=%u "
                                     "has_state=%u has_buf=%u depth=%u wqe_size=%u\n",
                                     rank, peer, qp, slot, uint32_t(ctx->state_addr != 0), uint32_t(ctx->buf_addr != 0),
                                     uint32_t(ctx->depth), uint32_t(ctx->wqe_size));
@@ -149,7 +150,7 @@ public:
                 auto* memory = aclshmemi_udma_get_mem_info(info, slot, qp);
                 auto* remote = deepep_udma_peer_address(workspace, peer, memory);
                 if (!remote) {
-                    AscendC::printf("[DEEPEP_UDMA] stage=peer_address rank=%u peer=%u qp=%u slot=%u\n",
+                    DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=peer_address rank=%u peer=%u qp=%u slot=%u\n",
                                     rank, peer, qp, slot);
                     trap();
                 }
@@ -165,7 +166,7 @@ public:
                     if (lane) {
                         for (uint32_t before = 0; before < count; ++before) {
                             if (peers_[before].state != ctx->state_addr) continue;
-                            AscendC::printf("[DEEPEP_UDMA] stage=sq_alias rank=%u peer=%u qp=%u "
+                            DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=sq_alias rank=%u peer=%u qp=%u "
                                             "other_peer=%u other_qp=%u\n",
                                             rank, peer, qp, peers_[before].peer, qp_base_);
                             trap();
@@ -221,7 +222,7 @@ public:
             }
             if (!aclshmemi_udma_sq_has_credit(state, required_bb)) {
                 if (!aclshmemi_udma_sq_has_credit(state, 1U)) {
-                    AscendC::printf("[DEEPEP_UDMA] stage=checkpoint_credit rank=%u peer=%u qp=%u "
+                    DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=checkpoint_credit rank=%u peer=%u qp=%u "
                                     "sq_head=%u sq_tail=%u required=1\n",
                                     rank_, peers_[p].peer, qp, uint32_t(state->sq_head), uint32_t(state->sq_tail));
                     trap(); return;
@@ -240,7 +241,7 @@ public:
                 aclshmemx_udma_qp_quiet(peers_[p].peer, qp);
             }
             if (!aclshmemi_udma_sq_has_credit(state, required_bb)) {
-                AscendC::printf("[DEEPEP_UDMA] stage=batch_credit rank=%u peer=%u qp=%u sq_head=%u sq_tail=%u required=%u\n",
+                DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=batch_credit rank=%u peer=%u qp=%u sq_head=%u sq_tail=%u required=%u\n",
                                 rank_, peers_[p].peer, qp, uint32_t(state->sq_head), uint32_t(state->sq_tail), required_bb);
                 trap(); return;
             }
@@ -277,7 +278,7 @@ public:
         // Admission preceded VF; no other AIV writes this physical SQ. Do not
         // use aggregate flush: it unconditionally counts a CQE for each batch.
         if (!count || count > kBatchWqes || !aclshmemi_udma_sq_has_credit(state, count + 1U)) {
-            AscendC::printf("[DEEPEP_UDMA] stage=submit rank=%u queue_slot=%u qp=%u count=%u capacity=%u spans=%u\n",
+            DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=submit rank=%u queue_slot=%u qp=%u count=%u capacity=%u spans=%u\n",
                             rank_, last_, qp_base_ + last_ / Capacity, count, kBatchWqes, spans);
             trap(); return;
         }

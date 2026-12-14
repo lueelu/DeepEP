@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/dispatch/dispatch_device_trace.h"
+#include "kernels/dispatch/dispatch_diagnostics.h"
 #include "kernels/dispatch/dispatch_scale_pack.h"
 
 #include "kernels/dispatch/udma_dispatch_sender.h"
@@ -229,7 +230,7 @@ __aicore__ inline void DispatchRemoteImpl(
             const uint32_t last = prefixes.End(p, ch);
             const uint32_t base = prefixes.RankBase(peer);
             if (!ValidDispatchChannel(begin, end, previous, last, base, td.num_max_tokens_per_rank)) {
-                AscendC::printf("[CLOS_DISPATCH] stage=send_prefix rank=%u core=%u peer=%u channel=%u "
+                DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=send_prefix rank=%u core=%u peer=%u channel=%u "
                                 "begin=%u end=%u previous=%u last=%u base=%u capacity=%u\n",
                                 td.rank, core, peer, ch, begin, end, previous, last, base, td.num_max_tokens_per_rank);
                 trap();
@@ -290,7 +291,7 @@ __aicore__ inline void DispatchRemoteImpl(
                     // Negative padding compares above the tile's upper bound.
                     // Never publish a channel with a silently skipped suffix.
                     if (start + size == end && consumed[p] != total[p]) {
-                        AscendC::printf("[CLOS_DISPATCH] stage=channel_drain rank=%u core=%u peer=%u channel=%u "
+                        DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=channel_drain rank=%u core=%u peer=%u channel=%u "
                                         "cached=%u begin=%u end=%u consumed=%u expected=%u\n",
                                         td.rank, core, sender.Rank(p), ch, td.cached_mode, begin, end, consumed[p], total[p]);
                         trap();

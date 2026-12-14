@@ -307,6 +307,7 @@ def build_configuration(environment=None):
     default_shmem = ROOT / "third-party/shmem/install/shmem"
 
     result["build_type"] = env.get("DEEPEP_BUILD_TYPE", "RelWithDebInfo" if lineinfo else "Release")
+    result["clos_trap_diagnostics"] = enabled("DEEPEP_CLOS_TRAP_DIAGNOSTICS", env)
     if result["build_type"] not in {"Release", "RelWithDebInfo", "Debug"}:
         raise RuntimeError("DEEPEP_BUILD_TYPE must be Release, RelWithDebInfo or Debug")
     for name, header in (
@@ -595,6 +596,7 @@ class CMakeBuild(build_ext):
             directory,
             f"-DCMAKE_BUILD_TYPE={configuration['build_type']}",
             f"-DDEEPEP_DEVICE_JOBS={jobs}",
+            f"-DDEEPEP_CLOS_TRAP_DIAGNOSTICS={'ON' if configuration.get('clos_trap_diagnostics') else 'OFF'}",
             f"-DPython_EXECUTABLE={sys.executable}",
             f"-Dpybind11_DIR={pybind11.get_cmake_dir()}",
             f"-DCMAKE_CXX_COMPILER={configuration['compiler_path']}",

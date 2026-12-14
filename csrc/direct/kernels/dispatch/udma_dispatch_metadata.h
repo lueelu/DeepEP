@@ -20,7 +20,7 @@ __aicore__ inline void CopySelfChannelMetadata(Resource& resource, GM_ADDR plan,
 {
     if (!count) return;
     if (row > td.num_output_tokens || count > td.num_output_tokens - row) {
-        AscendC::printf("[CLOS_DISPATCH] stage=self_metadata rank=%u channel=%u row=%u count=%u capacity=%u\n",
+        DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=self_metadata rank=%u channel=%u row=%u count=%u capacity=%u\n",
                         td.rank, channel, row, count, td.num_output_tokens);
         trap(); return;
     }
@@ -279,7 +279,7 @@ __aicore__ inline void DispatchMetadata(
         const uint32_t last = channels.GetValue(td.rank * td.num_channels + ch);
         const uint32_t capacity = td.udma_output_control ? td.num_output_tokens : td.num_max_tokens_per_rank;
         if (!ValidDispatchChannel(begin, end, previous, last, rank_base, capacity)) {
-            AscendC::printf("[CLOS_DISPATCH] stage=self_prefix rank=%u core=%u channel=%u begin=%u end=%u "
+            DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=self_prefix rank=%u core=%u channel=%u begin=%u end=%u "
                             "previous=%u last=%u base=%u capacity=%u\n",
                             td.rank, core, ch, begin, end, previous, last, rank_base, capacity);
             trap();
@@ -306,7 +306,7 @@ __aicore__ inline void DispatchMetadata(
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t token = plan_gm.GetValue(list_base + i);
             if (token < begin || token >= end) {
-                AscendC::printf("[CLOS_DISPATCH] stage=self_payload rank=%u core=%u channel=%u index=%u "
+                DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=self_payload rank=%u core=%u channel=%u index=%u "
                                 "token=%d begin=%u end=%u\n",
                                 td.rank, core, ch, i, int32_t(token), begin, end);
                 trap();

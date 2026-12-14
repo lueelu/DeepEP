@@ -2,11 +2,20 @@
 
 #include <cstdint>
 
+#ifndef DEEPEP_CLOS_TRAP_DIAGNOSTICS
+#define DEEPEP_CLOS_TRAP_DIAGNOSTICS 0
+#endif
+
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__) || defined(__NPU_ARCH__)
 #include "simt_api/device_warp_functions.h"
 #include "utils/debug/asc_assert.h"
 #include "utils/debug/asc_printf.h"
 #endif
+
+// Compile out the diagnostics and their arguments, never the bounds checks
+// or traps. Existing timeout and transport error reports are unconditional.
+#if DEEPEP_CLOS_TRAP_DIAGNOSTICS
+#define DEEPEP_TRAP_LOG(...) AscendC::printf(__VA_ARGS__)
 
 // Call inside the failing branch. In these 1-D VFs the lowest active lane
 // reports this warp's failure, even when lane 0 did not fail. All failing
@@ -21,3 +30,7 @@
         }                                                                                          \
         __asc_simt_vf::__trap();                                                                   \
     } while (0)
+#else
+#define DEEPEP_TRAP_LOG(...) ((void)0)
+#define DEEPEP_DISPATCH_SIMT_TRAP(...) __asc_simt_vf::__trap()
+#endif
