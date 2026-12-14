@@ -880,6 +880,8 @@ def test_launch_profiles_are_immutable_cached_and_ep_scoped():
             for cores in (0,*range(8,65,2)):
                 high = (cores or 32) >= (16 if ep >= 128 else 32)
                 dispatch, combine = (d32,c32) if high else (d8,c8)
+                if ep == 8 and cores == 12:
+                    dispatch = (1,1,1,32)
                 for op in ('dispatch','combine','weighted'):
                     args = (cores,5632,op)
                     plan = base.for_launch(*args,bf16=True)
@@ -901,7 +903,7 @@ def test_rank_plans_consistent_across_dtype_api_expansion_and_width_boundaries()
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
         for ep in (2,4,8,16,32,48,64,128,256):
             base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
-            for cores in (0,8,10,14,16,18,30,32,34,48,64):
+            for cores in (0,8,10,12,14,16,18,30,32,34,48,64):
                 for op in ('dispatch','combine','weighted'):
                     anchor = base.for_launch(cores,5632,op,bf16=True)
                     for h in (1,512,1024,1536,2047,2048,2049,2816,3584,4095,4096,4097,6144,6145,7168,8192,16384,32768):
@@ -929,7 +931,8 @@ def test_core_tiers_preserve_actual_budgets_and_capacity():
                     assert plan.send_workers <= cores and plan.send_workers*plan.qps_per_worker <= 32
                     assert plan.peer_order == 0 and plan.peers_per_worker <= 32
                     if plan.send_workers < previous.get((op,size),0):
-                        assert (ep,cores,op,size) == (8,32,'dispatch',4098)
+                        assert ep == 8 and op == 'dispatch' and (cores == 12 or (cores == 32 and size == 4098))
+                        assert plan.send_workers == 7
                     previous[op,size] = plan.send_workers
                     reachable.add(f'rank:{plan.peers_per_worker}:{plan.workers_per_peer}:{plan.qps_per_worker}')
                     if cores > 32:
@@ -951,7 +954,7 @@ def test_benchmark_reports_auto_weight_transport_and_ep8_hidden_boundary():
                 udma_dispatch_peer_order='rank',udma_combine_peer_order='rank',
                 udma_ranks_per_group=min(ep,16),udma_peers_per_group_per_worker=None,
                 udma_workers_per_peer=1,udma_qps_per_worker=1)
-            for cores in (8,32,64):
+            for cores in (8,12,32,64):
                 for h in (1536,2048,2049,2816,4096,6144,7168):
                     for v2 in (False,True):
                         for width in (1,2):

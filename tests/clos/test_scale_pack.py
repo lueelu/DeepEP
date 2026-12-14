@@ -263,17 +263,15 @@ int main() {
         raise
 
 
-@pytest.mark.parametrize("diagnostics", [False, True])
-def test_dispatch_channel_bounds_and_metadata_windows(tmp_path, diagnostics):
+@pytest.mark.parametrize("clos_debug", [False, True])
+def test_dispatch_channel_bounds_and_metadata_windows(tmp_path, clos_debug):
     """Check both production SIMT indexers at compile time, including padding and short tails."""
     compiler = shutil.which("g++") or shutil.which("clang++")
     if compiler is None:
         pytest.skip("a C++17 compiler is required")
     root = Path(__file__).resolve().parents[2] / "csrc/direct"
     source = (root / "kernels/dispatch/channel_metadata.h").read_text()
-    kernel = cpp_functions(
-        source, "PackMetadataSlots", "PackMetadataRows", "PackPlanMetadataVf", "PackRemoteMetadataVf"
-    )
+    kernel = cpp_functions(source, "PackPlanMetadataVf", "PackRemoteMetadataVf")
     path = tmp_path / "dispatch_metadata.cpp"
     path.write_text(
         r"""
@@ -300,7 +298,6 @@ static_assert(DispatchSelfAfterSubmit(8, 10, true));
 static_assert(!DispatchSelfAfterSubmit(8, 10, false));
 static_assert(!DispatchSelfAfterSubmit(3, 8, true));
 static_assert(!DispatchSelfAfterSubmit(8, 32, true));
-#define __simt_callee__ constexpr
 #define __simt_vf__ constexpr
 #define __launch_bounds__(...)
 #define __gm__
@@ -318,7 +315,7 @@ namespace AscendC {
 constexpr bool check_aiv_reporter() {
     uint32_t reports = 0;
     DEEPEP_TRAP_LOG("id=%u", ++reports);
-    return reports == DEEPEP_CLOS_TRAP_DIAGNOSTICS;
+    return reports == DEEPEP_CLOS_DEBUG;
 }
 static_assert(check_aiv_reporter());
 // Simulate only failing lanes. Logging arguments must be evaluated exactly
@@ -331,7 +328,7 @@ constexpr bool check_reporter(uint32_t base, uint32_t mask, uint32_t expected) {
         const struct { uint32_t x; } threadIdx{base + lane};
         DEEPEP_DISPATCH_SIMT_TRAP("count=%u lane=%u", ++reports, reporter = threadIdx.x);
     }
-    return DEEPEP_CLOS_TRAP_DIAGNOSTICS ? reports == 1 && reporter == expected
+    return DEEPEP_CLOS_DEBUG ? reports == 1 && reporter == expected
                                         : reports == 0 && reporter == UINT32_MAX;
 }
 static_assert(check_reporter(0, UINT32_MAX, 0));
@@ -363,20 +360,37 @@ constexpr bool check(int32_t token, int expected) {
 static_assert(check(7,0) && check(8,1));
 static_assert(check(-1,-2) && check(6,-2) && check(9,-2));
 
-// A single lane must finish its whole TopK8 row without touching its neighbor.
-constexpr bool check_topk8_lane() {
-    MetadataLane lane{{1}};
-    int32_t plan[] = {7, 7}, src[] = {-1, -1};
-    topk_idx_t input[] = {0, 4, 5, -1, 7, 8, 6, 3}, out[16]{};
+// One lane owns one TopK8 slot. Only slot zero writes the source token.
+constexpr bool check_topk8_lane(uint32_t slot) {
+    MetadataLane lane{{8 + slot}};
+    int32_t plan[] = {-1, 7, 8}, src[] = {-1, -1};
+    uint32_t peer[] = {1, 2, 0, 1};
+    topk_idx_t input[] = {0, 4, 5, -1, 7, 8, 6, 3, 4, 5, 6, 7, -1, 0, 8, 9};
+    topk_idx_t out[16]{}, remote[32]{};
     for (auto& value : out) value = -2;
-    lane.PackPlanMetadataVf(plan, input, nullptr, out, nullptr, src, 2, 7, 1, 8, 1, 4, 0);
-    for (uint32_t k = 0; k < 8; ++k) {
-        const auto expected = input[k] >= 4 && input[k] < 8 ? input[k] - 4 : -1;
-        if (out[k] != -2 || out[8+k] != expected) return false;
+    for (auto& value : remote) value = -2;
+    lane.PackPlanMetadataVf(plan+1, input, nullptr, out, nullptr, src, 2, 7, 2, 8, 1, 4, 0);
+    lane.PackRemoteMetadataVf(plan, peer, input, nullptr, remote, nullptr, 1, 3, 7, 2, 8, 4, 1, 0, 2, 0);
+    for (uint32_t i = 0; i < 16; ++i) {
+        const auto expected = i != 8+slot ? -2 : slot < 4 ? int32_t(slot) : -1;
+        if (out[i] != expected || remote[16+i] != expected || remote[i] != -2) return false;
     }
-    return src[0] == -1 && src[1] == 7;
+    return src[0] == -1 && src[1] == (slot == 0 ? 8 : -1);
 }
-static_assert(check_topk8_lane());
+static_assert(check_topk8_lane(0) && check_topk8_lane(1) && check_topk8_lane(7));
+
+// Both tokens are in bounds. Only debug builds reject duplicate or reversed rows.
+constexpr bool check_plan_order(int32_t first, int32_t second) {
+    MetadataLane lane{{1}};
+    int32_t plan[] = {first, second};
+    uint32_t peer[] = {0, 2, 0, 0};
+    topk_idx_t input[] = {2, 3}, out[] = {-2, -2}, remote[] = {-2, -2};
+    lane.PackPlanMetadataVf(plan, input, nullptr, out, nullptr, nullptr, 2, 7, 2, 1, 0, 4, 0);
+    lane.PackRemoteMetadataVf(plan, peer, input, nullptr, remote, nullptr, 1, 2, 7, 2, 1, 4, 1, 0, 2, 0);
+    const auto expected = DEEPEP_CLOS_DEBUG && first >= second ? -2 : input[second-7];
+    return out[1] == expected && remote[1] == expected;
+}
+static_assert(check_plan_order(7,8) && check_plan_order(8,8) && check_plan_order(8,7));
 
 // Run all lanes with a nonzero cache cursor, an empty peer and a short tail.
 template<uint32_t K, uint32_t rows = 33>
@@ -422,7 +436,7 @@ static_assert(check_rows<8, 129>(true) && check_rows<8, 129>(true, 265));
 static_assert(check_rows<5>(true) && check_rows<6>(false) && check_rows<10>(true) && check_rows<16>(true));
 """
     )
-    flags = ["-DDEEPEP_CLOS_TRAP_DIAGNOSTICS=1"] if diagnostics else []
+    flags = ["-DDEEPEP_CLOS_DEBUG=1"] if clos_debug else []
     subprocess.run(
         [compiler, *flags, "-std=c++17", "-c", "-I", str(root), str(path), "-o", str(tmp_path / "metadata.o")],
         check=True,
@@ -430,8 +444,8 @@ static_assert(check_rows<5>(true) && check_rows<6>(false) && check_rows<10>(true
     )
 
 
-@pytest.mark.parametrize("diagnostics", [False, True])
-def test_peer_scale_pack_preserves_bits_strides_and_empty_channels(tmp_path, diagnostics):
+@pytest.mark.parametrize("clos_debug", [False, True])
+def test_peer_scale_pack_preserves_bits_strides_and_empty_channels(tmp_path, clos_debug):
     compiler = shutil.which("g++") or shutil.which("clang++")
     if compiler is None:
         pytest.skip("a C++17 compiler is required")
@@ -545,7 +559,7 @@ int main() {
         if (tokens) {
             // The CPU trap stub returns. Isolate one task so the modified
             // prefix cannot inject a second failure in the next channel.
-            constexpr uint32_t logging = DEEPEP_CLOS_TRAP_DIAGNOSTICS;
+            constexpr uint32_t logging = DEEPEP_CLOS_DEBUG;
             prefix[channels] = 1;
             plan[channels * stride] = tokens;
             threadIdx.x = 0;
@@ -566,7 +580,7 @@ int main() {
     path = tmp_path / "scale_pack.cpp"
     executable = tmp_path / "scale_pack"
     path.write_text(harness)
-    flags = ["-DDEEPEP_CLOS_TRAP_DIAGNOSTICS=1"] if diagnostics else []
+    flags = ["-DDEEPEP_CLOS_DEBUG=1"] if clos_debug else []
     subprocess.run(
         [compiler, *flags, "-std=c++17", "-O2", "-I", str(root / "csrc/direct"), str(path), "-o", str(executable)],
         check=True,

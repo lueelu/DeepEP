@@ -253,7 +253,14 @@ def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, vers
             return
         result = build.build_configuration(env)
     assert result["cann"]["version"] == version
-    assert result["clos_trap_diagnostics"] is False
+    assert result["clos_debug"] is False
+    if fault is None:
+        debug = build.build_configuration({**env, "DEEPEP_CLOS_DEBUG": "ON"})
+        assert debug["clos_debug"] is True
+        assert debug["build_type"] == result["build_type"] == "Release"
+        assert build.build_cache_key(debug) != build.build_cache_key(result)
+        with pytest.raises(ValueError, match="DEEPEP_CLOS_DEBUG"):
+            build.build_configuration({**env, "DEEPEP_CLOS_DEBUG": "invalid"})
     assert bool(messages) == (fault is not None)
     assert all("continuing with SHMEM_ROOT=" in str(message.message) for message in messages)
     assert (
@@ -614,7 +621,7 @@ def test_source_native_recovers_after_build_directory_removed(build, source_nati
 
 
 @pytest.mark.parametrize(
-    "beta,timer,inplace,schedule,diagnostics",
+    "beta,timer,inplace,schedule,clos_debug",
     [
         (False, False, False, "0", False),
         (True, False, False, "0", True),
@@ -623,7 +630,7 @@ def test_source_native_recovers_after_build_directory_removed(build, source_nati
     ],
 )
 def test_packaging_uses_cmake_capabilities_and_removes_old_library(
-    build, monkeypatch, tmp_path, beta, timer, inplace, schedule, diagnostics
+    build, monkeypatch, tmp_path, beta, timer, inplace, schedule, clos_debug
 ):
     from setuptools import Distribution, Extension
 
@@ -646,7 +653,7 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
             path.write_text(contents, encoding="utf-8")
     configuration = {
         "megamoe": {"enabled": beta, "timer": timer, "bf16_forward_schedule": schedule},
-        "clos_trap_diagnostics": diagnostics,
+        "clos_debug": clos_debug,
         "CATLASS_ROOT": str(catlass) if beta else "",
         "source_sha256": "current",
         "source_version": "1",
@@ -704,7 +711,7 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     assert published == ([] if inplace else [destination.resolve()])
     assert "-DCMAKE_BUILD_TYPE=RelWithDebInfo" in calls[0]
     assert "-DDEEPEP_DEVICE_JOBS=6" in calls[0]
-    assert f"-DDEEPEP_CLOS_TRAP_DIAGNOSTICS={'ON' if diagnostics else 'OFF'}" in calls[0]
+    assert f"-DDEEPEP_CLOS_DEBUG={'ON' if clos_debug else 'OFF'}" in calls[0]
     assert f"-DDEEPEP_BUILD_MEGAMOE={'ON' if beta else 'OFF'}" in calls[0]
     assert f"-DDEEPEP_MEGAMOE_TIMER={'ON' if timer else 'OFF'}" in calls[0]
     assert f"-DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE={schedule}" in calls[0]
@@ -726,7 +733,7 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     assert info["capabilities"] == capabilities["capabilities"]
     assert info["source_sha256"] == "current"
     assert info["megamoe"] == configuration["megamoe"]
-    assert info["clos_trap_diagnostics"] is diagnostics
+    assert info["clos_debug"] is clos_debug
     assert "CATLASS_ROOT" not in info
     assert not {"cmake_path", "compiler_path", "python_executable", "build_environment"}.intersection(info)
 

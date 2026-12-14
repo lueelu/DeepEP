@@ -196,10 +196,13 @@ export CMAKE_BUILD_PARALLEL_LEVEL=8
 export DEEPEP_BUILD_TYPE=RelWithDebInfo  # Release / RelWithDebInfo / Debug
 ```
 
-排查 Global Clos dispatch 或 UDMA 发送异常时，可在编译前设置
-`DEEPEP_CLOS_TRAP_DIAGNOSTICS=ON`，重新构建并安装，以便在触发 trap 前打印详细参数。
-默认关闭这些额外打印，仍保留所有边界检查、trap 和超时日志。可通过
-`_build_info.json` 的 `clos_trap_diagnostics` 字段确认构建选项。
+排查 Global Clos dispatch 或 UDMA 发送异常时，可在构建前执行
+`export DEEPEP_CLOS_DEBUG=ON`，然后重新构建并安装。此开关独立于
+`DEEPEP_BUILD_TYPE`，可在 Release 下开启。开启后，设备端会检查本卡和远端
+metadata 打包窗口内的 token 索引是否严格递增，并在相关 trap 前打印定位信息。
+同一 SIMT warp 中同时触发同一检查的线程只打印一次。
+默认值为 `OFF`，仍保留访存边界检查、trap 和通信超时日志。
+可通过 `_build_info.json` 的 `clos_debug` 字段核实实际构建选项。
 
 支持 Ninja、Unix Makefiles 等单配置生成器。不同构建模式保留各自的缓存。
 并行度改变不会切换缓存；内外层并行任务可能重叠，内存不足时降低并行度。

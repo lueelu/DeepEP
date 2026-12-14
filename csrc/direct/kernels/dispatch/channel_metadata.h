@@ -7,71 +7,39 @@
 
 namespace ascend_deepep {
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
-template <uint32_t Slots>
-__simt_callee__ inline void PackMetadataSlots(
-    const __ubuf__ topk_idx_t* indices, const __ubuf__ float* weights, __gm__ topk_idx_t* output_indices,
-    __gm__ float* output_weights, uint32_t input, uint32_t output, topk_idx_t first, topk_idx_t last,
-    uint32_t has_weights)
-{
-#pragma unroll
-    for (uint32_t i = 0; i < Slots; ++i) {
-        const topk_idx_t expert = indices[input + i];
-        const bool valid = expert >= first && expert < last;
-        output_indices[output + i] = valid ? expert - first : topk_idx_t(-1);
-        if (has_weights) output_weights[output + i] = valid ? weights[input + i] : 0.0f;
-    }
-}
-
-// TopK8 assigns each UB plan row to one lane. Validate its token once before
-// reading any of the eight slots. Other widths keep the per-slot partition.
-__simt_callee__ inline bool PackMetadataRows(
-    const __ubuf__ int32_t* tokens, const __ubuf__ topk_idx_t* indices, const __ubuf__ float* weights,
-    __gm__ topk_idx_t* output_indices, __gm__ float* output_weights, __gm__ int32_t* output_src, uint32_t rows,
-    uint32_t input_begin, uint32_t input_count, uint32_t topk, uint32_t peer, uint32_t experts_per_rank,
-    uint32_t has_weights, uint32_t channel, uint32_t cursor)
-{
-    const bool whole_row = topk == 8U;
-    const uint32_t items = whole_row ? rows : rows * topk;
-    const topk_idx_t first = topk_idx_t(peer * experts_per_rank);
-    const topk_idx_t last = topk_idx_t((peer + 1U) * experts_per_rank);
-    for (uint32_t item = threadIdx.x; item < items; item += 128U) {
-        const uint32_t row = whole_row ? item : item / topk;
-        const uint32_t token = uint32_t(tokens[row]);
-        const uint32_t relative = token - input_begin;
-        if (relative >= input_count) {
-            if (channel == UINT32_MAX) {
-                DEEPEP_DISPATCH_SIMT_TRAP("stage=plan_metadata peer=%u row=%u token=%d input_begin=%u input_count=%u",
-                                          peer, row, int32_t(token), input_begin, input_count);
-            } else {
-                DEEPEP_DISPATCH_SIMT_TRAP("stage=remote_metadata peer=%u channel=%u row=%u token=%d "
-                                          "input_begin=%u input_count=%u",
-                                          peer, channel, cursor + row, int32_t(token), input_begin, input_count);
-            }
-            return false;
-        }
-        if (whole_row) {
-            PackMetadataSlots<8>(indices, weights, output_indices, output_weights, relative * 8U, row * 8U,
-                                 first, last, has_weights);
-        } else {
-            const uint32_t k = item - row * topk;
-            PackMetadataSlots<1>(indices, weights, output_indices, output_weights, relative * topk + k, item,
-                                 first, last, has_weights);
-            if (k != 0) continue;
-        }
-        if (output_src != nullptr) output_src[row] = int32_t(token);
-    }
-    return true;
-}
-
+// The plan already deduplicates tokens per peer and preserves token order.
+// All input reads are from AIV-loaded UB. A lane owns one output (row, k),
+// including invalid slots; no peer scan, atomics or output initialization needed.
 __simt_vf__ __launch_bounds__(128) inline void PackPlanMetadataVf(
     const __ubuf__ int32_t* tokens, const __ubuf__ topk_idx_t* indices, const __ubuf__ float* weights,
     __gm__ topk_idx_t* output_indices, __gm__ float* output_weights, __gm__ int32_t* output_src, uint32_t rows,
     uint32_t input_begin, uint32_t input_count, uint32_t topk, uint32_t peer, uint32_t experts_per_rank,
     uint32_t has_weights)
 {
-    if (!PackMetadataRows(tokens, indices, weights, output_indices, output_weights, output_src, rows,
-                          input_begin, input_count, topk, peer, experts_per_rank, has_weights, UINT32_MAX, 0U))
-        return;
+    for (uint32_t item = threadIdx.x; item < rows * topk; item += 128U) {
+        const uint32_t row = item / topk, k = item % topk;
+        const uint32_t token = uint32_t(tokens[row]);
+        if (token - input_begin >= input_count) {
+            DEEPEP_DISPATCH_SIMT_TRAP("stage=plan_metadata peer=%u row=%u token=%d input_begin=%u input_count=%u",
+                                      peer, row, int32_t(token), input_begin, input_count);
+            return;
+        }
+#if DEEPEP_CLOS_DEBUG
+        // The first slot checks the sorted, deduplicated plan inside this UB window.
+        if (k == 0 && row && uint32_t(tokens[row - 1U]) >= token) {
+            DEEPEP_DISPATCH_SIMT_TRAP("stage=plan_order peer=%u row=%u previous=%d token=%d",
+                                      peer, row, tokens[row - 1U], int32_t(token));
+            return;
+        }
+#endif
+        const uint32_t input = (token - input_begin) * topk + k;
+        const topk_idx_t expert = indices[input];
+        const bool valid =
+            expert >= topk_idx_t(peer * experts_per_rank) && expert < topk_idx_t((peer + 1U) * experts_per_rank);
+        output_indices[item] = valid ? expert - topk_idx_t(peer * experts_per_rank) : topk_idx_t(-1);
+        if (has_weights) output_weights[item] = valid ? weights[input] : 0.0f;
+        if (output_src != nullptr && k == 0) output_src[row] = int32_t(token);
+    }
     asc_threadfence();
 }
 
@@ -82,7 +50,7 @@ struct PlanMetadataWindow {
 };
 
 // Batch the sender's peers in one VF and reuse the input token window.
-// Descriptor: {peer, valid_rows, first_ordinal, cache_cursor}. Only valid plan
+// Descriptor: {peer, valid_rows, first_ordinal, cache_cursor}; only valid plan
 // rows are traversed. In particular, do not launch a VF per peer/token row.
 __simt_vf__ __launch_bounds__(128) inline void PackRemoteMetadataVf(
     const __ubuf__ int32_t* plans, const __ubuf__ uint32_t* descriptors, const __ubuf__ topk_idx_t* indices,
@@ -92,13 +60,32 @@ __simt_vf__ __launch_bounds__(128) inline void PackRemoteMetadataVf(
 {
     for (uint32_t p = 0; p < peers; ++p) {
         const uint32_t peer = descriptors[p * 4U], rows = descriptors[p * 4U + 1U];
-        if (!rows) continue;
         const uint32_t cursor = descriptors[p * 4U + 3U];
         const uint64_t base = ((uint64_t(peer) * channels + channel) * stride + descriptors[p * 4U + 2U]) * topk;
-        if (!PackMetadataRows(plans + p * tile_tokens + cursor, indices, weights, output_indices + base,
-                              has_weights ? output_weights + base : nullptr, nullptr, rows, input_begin,
-                              input_count, topk, peer, experts_per_rank, has_weights, channel, cursor))
-            return;
+        for (uint32_t item = threadIdx.x; item < rows * topk; item += 128U) {
+            const uint32_t token = uint32_t(plans[p * tile_tokens + cursor + item / topk]);
+            if (token - input_begin >= input_count) {
+                DEEPEP_DISPATCH_SIMT_TRAP("stage=remote_metadata peer=%u channel=%u row=%u token=%d "
+                                          "input_begin=%u input_count=%u",
+                                          peer, channel, cursor + item / topk, int32_t(token), input_begin, input_count);
+                return;
+            }
+#if DEEPEP_CLOS_DEBUG
+            const uint32_t row = item / topk;
+            const uint32_t index = p * tile_tokens + cursor + row;
+            if (item % topk == 0 && row && uint32_t(plans[index - 1U]) >= token) {
+                DEEPEP_DISPATCH_SIMT_TRAP("stage=remote_order peer=%u channel=%u row=%u previous=%d token=%d",
+                                          peer, channel, cursor + row, plans[index - 1U], int32_t(token));
+                return;
+            }
+#endif
+            const uint32_t input = (token - input_begin) * topk + item % topk;
+            const topk_idx_t expert = indices[input];
+            const bool valid =
+                expert >= topk_idx_t(peer * experts_per_rank) && expert < topk_idx_t((peer + 1U) * experts_per_rank);
+            output_indices[base + item] = valid ? expert - topk_idx_t(peer * experts_per_rank) : topk_idx_t(-1);
+            if (has_weights) output_weights[base + item] = valid ? weights[input] : 0.0f;
+        }
     }
     asc_threadfence();
 }

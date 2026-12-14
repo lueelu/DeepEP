@@ -71,7 +71,7 @@ target_include_directories(deepep_clos_kernels PRIVATE ${_direct_includes}
     "${_direct}")
 target_compile_definitions(deepep_clos_kernels PRIVATE MULTI_INSTANCE ASCEND_DEEPEP_ARCH=3510 EP_NUM_TOPK_IDX_BITS=64 USE_SIMT L2_CACHE_HINT
     ASCEND_DEEPEP_COMBINE_SIMT_WEIGHTS=1
-    DEEPEP_CLOS_TRAP_DIAGNOSTICS=$<BOOL:${DEEPEP_CLOS_TRAP_DIAGNOSTICS}>)
+    DEEPEP_CLOS_DEBUG=$<BOOL:${DEEPEP_CLOS_DEBUG}>)
 target_link_options(deepep_clos_kernels PRIVATE --cce-fatobj-link)
 target_link_libraries(deepep_clos_kernels PRIVATE ascend_runtime ascendcl shmem ${CMAKE_DL_LIBS})
 set_target_properties(deepep_clos_kernels PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE

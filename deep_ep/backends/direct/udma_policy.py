@@ -73,7 +73,7 @@ class UdmaPolicy:
     workers_per_peer: int
     qps_per_worker: int
     wqes_per_visit: int
-    version: str = "clos-v8"
+    version: str = "clos-v9"
     ranks_per_group: int = field(init=False)
     peer_order: int = 0
     self_copy: int = 2  # 1: spare AIVs; 2: after submit; legacy 0 aliases 2.
@@ -187,7 +187,7 @@ class UdmaPolicy:
         tier = 8 if cores < 32 else 32
         ep = self.world_size
         if operation == "dispatch":
-            profile = _DISPATCH_PROFILES.get((ep, tier))
+            profile = _DISPATCH_PROFILES.get((ep, cores)) or _DISPATCH_PROFILES.get((ep, tier))
         else:
             profile = _COMBINE_PROFILES.get((ep, tier))
         if profile is None:
@@ -330,6 +330,8 @@ _DISPATCH_PROFILES = {
     (4, 8): (1, 1, 2, 32),
     (4, 32): (1, 2, 1, 32),
     (8, 8): (2, 2, 1, 32),
+    # At 12 AIVs, give each remote rank one sender and leave five helpers.
+    (8, 12): (1, 1, 1, 32),
     (8, 32): (1, 1, 1, 16),
     (16, 8): (2, 1, 1, 16),
     (16, 32): (4, 2, 1, 16),
