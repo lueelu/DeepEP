@@ -96,6 +96,20 @@ __aicore__ inline TraceMeta CooperativeChunkMeta(const Chunk& c, uint32_t offset
     return m;
 }
 
+template <class S>
+__aicore__ inline constexpr uint32_t Ep4DirectQpsPerPeer()
+{
+    return 2U;  // QP0 = 6-port CLOS (2/3 traffic) + QP1 = FullMesh P2P (1/3 traffic)
+}
+
+template <class S>
+__aicore__ inline bool UseMultiQp(const Arguments& a)
+{
+    if constexpr (S::kEp != 4U) return false;
+    if (a.directUrmaChannels == 0U) return false;
+    return asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(a.directUrmaChannels) + a.config.rank) != 0ULL;
+}
+
 // One QP owner advances at most one Dispatch CV or one remote/self reorder CV
 // per turn. No blocking PeerStart/PackReady wait and no per-CV quiet.
 template <class S>
@@ -106,13 +120,21 @@ public:
           core_(core),
           timer_(timer),
           dispatchObserver_(observer),
-          active_(core < CommunicationWorkers<S>()),
-          peer_(active_ ? PeerForOwner(a.config.rank, core) : 0U),
+          multiQp_(UseMultiQp<S>(a)),
+          qpsPerPeer_(multiQp_ ? Ep4DirectQpsPerPeer<S>() : 1U),
+          active_(core < qpsPerPeer_ * CommunicationWorkers<S>()),
+          qpIdx_(active_ ? (core / CommunicationWorkers<S>()) : 0U),
+          secondary_(active_ && qpIdx_ > 0U),
+          peerOrd_(active_ ? (core % CommunicationWorkers<S>()) : 0U),
+          peer_(active_ ? PeerForOwner(a.config.rank, peerOrd_) : 0U),
           submitted_(TPosition::VECCALC, CooperativeUb::submitted, kMaxPeerChunks),
           selfCounts_(TPosition::VECCALC, CooperativeUb::selfCounts, kMaxPeerChunks)
     {
         dispatchCount_ = active_ ? RuntimeSendCvCount<S>(a, peer_) : 0U;
         useDirectUrma_ = active_ && a.directUrmaChannels != 0U;
+        hybrid2to1_ = multiQp_;
+        AdvanceDispatchToOwned();
+        if (secondary_) selfFinished_ = true;
         if (useDirectUrma_) {
             // 8 contiguous 128B slots per comm worker: [epoch, 0..0, epoch, 0..0, ...] for 1-WQE multi-CV publish.
             epochSlot_ = a.directUrmaEpoch + static_cast<uint64_t>(core_) * 8ULL * kFlagBytes;
@@ -122,7 +144,7 @@ public:
                     a.config.epoch);
             }
             AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-            lane_.Init(a.directUrmaChannels, peer_);
+            lane_.Init(a.directUrmaChannels, peer_, qpIdx_, a.config.world);
         }
     }
     __aicore__ inline bool Active() const
@@ -159,7 +181,7 @@ public:
                 ? RouteMin(8U, DispatchBatchLimit(dispatchSteps_, dispatchCount_ - nextDispatch_, unrestricted))
                 : 1U;
         uint32_t count = 1U, rows = c.rows;
-        while (count < target && (nextDispatch_ + count) < dispatchCount_) {
+        while (count < target && (nextDispatch_ + count) < dispatchCount_ && OwnsDispatchIdx(nextDispatch_ + count)) {
             const auto next = RuntimeSendChunk<S>(a_, peer_, nextDispatch_ + count);
             if (!AdjacentChunks(c, rows, count, next) || uint64_t(rows + next.rows) * S::kHidden > kMaxPutBytes ||
                 ReadGmByPassDCache(PackReadyFlag(a_, peer_, next.cv)) < static_cast<int32_t>(next.rows))
@@ -215,6 +237,7 @@ public:
         }
         timer_.End(Phase::Dispatch, uint64_t(rows) * (S::kHidden + scales), true);
         nextDispatch_ += count;
+        AdvanceDispatchToOwned();
         ++dispatchSteps_;
         if (DispatchDone()) timer_.CoarseEnd(CoarsePhase::Dispatch);
         return true;
@@ -231,7 +254,7 @@ public:
             while (((mask >> slot) & 1U) == 0U) ++slot;
             mask &= ~(1U << slot);
             if (static_cast<int32_t>(lane_.startHead - slotTargetHead_[slot]) >= 0) {
-                AscendC::WriteGmByPassDCache(ComputeFlag(a_.gmm2SlotFree, core_ * a_.gmm2RingCvs + slot),
+                AscendC::WriteGmByPassDCache(ComputeFlag(a_.gmm2SlotFree, peerOrd_ * a_.gmm2RingCvs + slot),
                                              static_cast<int32_t>(slotTargetCv_[slot] + 1U));
                 slotPendingMask_ &= ~(1U << slot);
             }
@@ -249,21 +272,42 @@ public:
         bool progress = TryRemote();
         progress = TrySelf() || progress;
         if (remaining_ == 0U && !finished_) {
-            const uint64_t start = timer_.TraceBegin();
-            if (useDirectUrma_) {
-                lane_.EnsureSpace(1U, 1U);
-                lane_.WriteWqe(PeerPhaseSlot<S>(a_, 1U, a_.config.rank), epochSlot_, sizeof(uint64_t), true, true);
-                lane_.Commit();
-            } else {
-                PublishOrdered(reinterpret_cast<__gm__ uint8_t*>(a_.symmetric),
-                               PeerPhaseSlot<S>(a_, 1U, a_.config.rank), peer_, a_.config.epoch);
+            if (secondary_) {
+                while (lane_.PollOne()) {
+                }
+                PollSlotCompletions();
+                if (lane_.completed == lane_.completions) {
+                    while (slotPendingMask_ != 0U) {
+                        uint32_t slot = 0U;
+                        while (((slotPendingMask_ >> slot) & 1U) == 0U) ++slot;
+                        AscendC::WriteGmByPassDCache(ComputeFlag(a_.gmm2SlotFree, peerOrd_ * a_.gmm2RingCvs + slot),
+                                                     static_cast<int32_t>(slotTargetCv_[slot] + 1U));
+                        slotPendingMask_ &= ~(1U << slot);
+                    }
+                    AscendC::AtomicAdd(LocalCompletionFlag(a_, kLocalFlagCombineSecondaryDone + peerOrd_), 1);
+                    finished_ = true;
+                    progress = true;
+                    if (a_.sharedExperts) timer_.CoarseEnd(CoarsePhase::Combine);
+                }
+            } else if (!multiQp_ ||
+                       ReadGmByPassDCache(LocalCompletionFlag(a_, kLocalFlagCombineSecondaryDone + peerOrd_)) ==
+                           static_cast<int32_t>(qpsPerPeer_ - 1U)) {
+                const uint64_t start = timer_.TraceBegin();
+                if (useDirectUrma_) {
+                    lane_.EnsureSpace(1U, 1U);
+                    lane_.WriteWqe(PeerPhaseSlot<S>(a_, 1U, a_.config.rank), epochSlot_, sizeof(uint64_t), true, true);
+                    lane_.Commit();
+                } else {
+                    PublishOrdered(reinterpret_cast<__gm__ uint8_t*>(a_.symmetric),
+                                   PeerPhaseSlot<S>(a_, 1U, a_.config.rank), peer_, a_.config.epoch);
+                }
+                TraceMeta m;
+                m.peer = peer_;
+                timer_.TraceEnd(TraceEvent::CombinePublish, start, m);
+                finished_ = true;
+                progress = true;
+                if (a_.sharedExperts) timer_.CoarseEnd(CoarsePhase::Combine);
             }
-            TraceMeta m;
-            m.peer = peer_;
-            timer_.TraceEnd(TraceEvent::CombinePublish, start, m);
-            finished_ = true;
-            progress = true;
-            if (a_.sharedExperts) timer_.CoarseEnd(CoarsePhase::Combine);
         }
         if (selfRemaining_ == 0U && !selfFinished_) {
             MarkReorderComplete(a_);
@@ -275,7 +319,7 @@ public:
 
     __aicore__ inline void FinishRouted(SharedIncoming<S>& incoming)
     {
-        if (!active_) return;
+        if (!active_ || secondary_) return;
         const uint64_t start = timer_.TraceBegin();
         incoming.dispatch.Poll();  // Final nonblocking receive observation; quiet is deferred to kernel epilogue.
         TraceMeta m;
@@ -287,6 +331,21 @@ public:
     }
 
 private:
+    __aicore__ inline bool OwnsDispatchIdx(uint32_t idx) const
+    {
+        if (!multiQp_) return true;
+        if (hybrid2to1_) {
+            const uint32_t slot12 = idx % 12U;
+            return secondary_ ? (slot12 >= 8U) : (slot12 < 8U);
+        }
+        return secondary_ ? ((idx & 1U) != 0U) : ((idx & 1U) == 0U);
+    }
+    __aicore__ inline void AdvanceDispatchToOwned()
+    {
+        while (nextDispatch_ < dispatchCount_ && !OwnsDispatchIdx(nextDispatch_)) {
+            ++nextDispatch_;
+        }
+    }
     __aicore__ inline bool TryStart()
     {
         if (started_) return true;
@@ -299,15 +358,38 @@ private:
         const auto* r = RouteInfo(a_);
         begin_ = r->recvCvBase[peer_];
         receives_ = r->recvCvBase[peer_ + 1U] - begin_;
-        dispatchObserver_.template Arm<S>(a_, peer_, r->incoming[peer_][S::kLocalExperts]);
-        selfBegin_ = r->recvCvBase[a_.config.rank];
-        selfCount_ = r->recvCvBase[a_.config.rank + 1U] - selfBegin_;
-        remaining_ = receives_;
-        selfRemaining_ = 0U;
-        nextSelf_ = core_;
-        for (uint32_t i = 0; i < receives_; ++i) submitted_.SetValue(i, 0U);
-        for (uint32_t i = 0; i < selfCount_; ++i) selfCounts_.SetValue(i, 0U);
-        for (uint32_t i = core_; i < selfCount_; i += CommunicationWorkers<S>()) ++selfRemaining_;
+        remaining_ = 0U;
+        for (uint32_t i = 0; i < receives_; ++i) {
+            bool owned = true;
+            if (multiQp_) {
+                const Chunk c = RuntimeReceiveChunkByIndex<S>(a_, begin_ + i);
+                if (hybrid2to1_) {
+                    owned = secondary_ ? ((c.cv % 3U) == 2U) : ((c.cv % 3U) != 2U);
+                } else {
+                    owned = secondary_ ? ((c.cv & 1U) != 0U) : ((c.cv & 1U) == 0U);
+                }
+            }
+            if (owned) {
+                submitted_.SetValue(i, 0U);
+                ++remaining_;
+            } else {
+                submitted_.SetValue(i, kReorderCvSubmitted);
+            }
+        }
+        if (!secondary_) {
+            dispatchObserver_.template Arm<S>(a_, peer_, r->incoming[peer_][S::kLocalExperts]);
+            selfBegin_ = r->recvCvBase[a_.config.rank];
+            selfCount_ = r->recvCvBase[a_.config.rank + 1U] - selfBegin_;
+            selfRemaining_ = 0U;
+            nextSelf_ = core_;
+            for (uint32_t i = 0; i < selfCount_; ++i) selfCounts_.SetValue(i, 0U);
+            for (uint32_t i = core_; i < selfCount_; i += CommunicationWorkers<S>()) ++selfRemaining_;
+        } else {
+            selfBegin_ = 0U;
+            selfCount_ = 0U;
+            selfRemaining_ = 0U;
+            selfFinished_ = true;
+        }
         initialized_ = true;
     }
     __aicore__ inline bool TryRemote()
@@ -329,7 +411,7 @@ private:
             auto start = timer_.TraceBegin();
             const uint64_t srcRowBase =
                 (a_.gmm2RingCvs != 0U)
-                    ? ((static_cast<uint64_t>(core_) * a_.gmm2RingCvs + (c.cv & (a_.gmm2RingCvs - 1U))) *
+                    ? ((static_cast<uint64_t>(peerOrd_) * a_.gmm2RingCvs + (c.cv & (a_.gmm2RingCvs - 1U))) *
                        a_.config.cvRows)
                     : c.localRow;
             if (useDirectUrma_) {
@@ -355,7 +437,7 @@ private:
                     if (a_.gmm2RingCvs != 0U) {
                         const uint32_t rSlot = c.cv & (a_.gmm2RingCvs - 1U);
                         slotTargetCv_[rSlot] = c.cv;
-                        slotTargetHead_[rSlot] = lane_.head;
+                        slotTargetHead_[rSlot] = lane_.head - 1U;
                         slotPendingMask_ |= (1U << rSlot);
                     }
                 }
@@ -413,7 +495,13 @@ private:
     uint32_t core_;
     Timer& timer_;
     DispatchReceiveObserver& dispatchObserver_;
+    bool multiQp_;
+    bool hybrid2to1_ = false;
+    uint32_t qpsPerPeer_;
     bool active_;
+    uint32_t qpIdx_;
+    bool secondary_;
+    uint32_t peerOrd_;
     uint32_t peer_;
     bool started_ = false, initialized_ = false, finished_ = false, selfFinished_ = false, sharedHeadReady_ = false;
     uint32_t dispatchCount_ = 0U, nextDispatch_ = 0U, dispatchSteps_ = 0U, begin_ = 0U, receives_ = 0U, selfBegin_ = 0U,
@@ -440,21 +528,28 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
     if (!peer.Active()) timer.CoarseBegin(CoarsePhase::Activation);
     UbRoutedActivation activation;
     activation.template Init<S>(a);
-    const uint32_t comm = CommunicationWorkers<S>(), helpers = S::kCubeCores - comm;
-    // In S1 (shared expert) mode, offload all steady-state Pack rounds from comm AIV1s
-    // onto non-comm AIV1 helpers when helpers >= comm (EP4/EP8 on 28/32 AIC, EP16 on 32 AIC;
-    // keeps all-AIV1 Pack on 28-AIC EP16 where helpers=13 < comm=15).
+    const uint32_t comm = CommunicationWorkers<S>();
+    const bool multiQp = UseMultiQp<S>(a);
+    const uint32_t activeComm = multiQp ? (Ep4DirectQpsPerPeer<S>() * comm) : comm;
+    const uint32_t helpers = S::kCubeCores - activeComm;
     const bool offloadCommPack = (a.sharedExperts != 0U) && (helpers >= comm);
     uint32_t nextPack = (offloadCommPack && peer.Active()) ? UINT32_MAX : kPackStartupRounds;
-    uint32_t nextGather = peer.Active() ? UINT32_MAX : core - comm;
+    uint32_t nextGather = peer.Active() ? UINT32_MAX : core - activeComm;
     bool ready = false, packDone = false;
     DirectReorderWork<S> directReorder{a, pack, core, activation};
     while (true) {
         bool progress = false;
+        if (!ready && RouteSummaryReady(a)) {
+            AcquireRouteSummary(a, S::kExperts <= 1984U);
+            ready = true;
+            progress = true;
+        }
+        // Prioritize fast non-blocking Dispatch WQE submission before each Pack quantum.
+        if (peer.Active()) progress = peer.TryDispatch(pack, packDone) || progress;
         // A bounded Pack quantum each turn, never a Pack-until-empty loop.
         if (!packDone && nextPack < a.config.packRoundCount) {
             if (offloadCommPack)
-                PackOneRound<S>(a, nextPack++, core - comm, helpers, pack);
+                PackOneRound<S>(a, nextPack++, core - activeComm, helpers, pack);
             else
                 PackOneRound<S>(a, nextPack++, core, S::kCubeCores, pack);
             progress = true;
@@ -467,14 +562,7 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
             packDone = true;
             progress = true;
         }
-        if (!ready && RouteSummaryReady(a)) {
-            AcquireRouteSummary(a);
-            ready = true;
-            progress = true;
-        }
-        if (peer.Active())
-            progress = peer.TryDispatch(pack, packDone) || progress;
-        else if (ready && nextGather < a.config.fragmentCount) {
+        if (!peer.Active() && ready && nextGather < a.config.fragmentCount) {
             const auto f = LoadFragment<S>(a, nextGather);
             if (AreGroupInputsReady<S>(a, f) && IsGatherRingSlotFree<S>(a, nextGather)) {
                 pack.Close();

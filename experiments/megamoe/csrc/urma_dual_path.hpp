@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +49,8 @@ struct DirectUrmaContext {
     struct PeerTarget {
         EndpointDesc descriptor{};
         uint32_t port = 0;
+        EndpointDesc meshDescriptor{};
+        uint32_t meshPort = 0;
     };
 
     uint32_t rank = 0;
@@ -126,7 +129,8 @@ struct DirectUrmaContext {
     // Non-POD products (e.g. UBX board 0x44) or ranks without full pairwise Mesh reachability
     // fall back collectively to standard aclshmem transport.
     static bool ProbeLocalPodTopology(bool useClos, int32_t& outLocalId, EndpointDesc& outClosDesc,
-                                      std::unordered_map<int32_t, EndpointDesc>& outMeshDescs)
+                                      std::unordered_map<int32_t, EndpointDesc>& outMeshDescs,
+                                      bool alsoProbeMesh = false)
     {
         outLocalId = -1;
         outMeshDescs.clear();
@@ -194,7 +198,8 @@ struct DirectUrmaContext {
                 }
                 EidBytes closEid{};
                 if (bestPorts == 0U || !ParseHexEid(bestHex, closEid)) return false;
-                return findHcommDesc(closEid, outClosDesc);
+                if (!findHcommDesc(closEid, outClosDesc)) return false;
+                if (!alsoProbeMesh) return true;
             }
 
             std::unordered_map<std::string, EidBytes> portToEid;
@@ -290,17 +295,18 @@ struct DirectUrmaContext {
         use_clos = clos_mode;
         if (world <= 1U || symmetric_bytes < sizeof(PeerProbe)) return;
 
+        const bool wantHybrid = use_clos && (world == 4U);
         int32_t localId = -1;
         EndpointDesc closDesc{};
         EndpointDescInit(&closDesc, 1U);
         std::unordered_map<int32_t, EndpointDesc> meshDescs;
-        const bool probeOk = ProbeLocalPodTopology(use_clos, localId, closDesc, meshDescs);
+        const bool probeOk = ProbeLocalPodTopology(use_clos, localId, closDesc, meshDescs, wantHybrid);
 
         PeerProbe localProbe{};
         if (probeOk && (use_clos || meshDescs.size() <= kMaxMeshNeighbors)) {
             localProbe.ok = 1U;
             localProbe.localId = localId;
-            if (!use_clos) {
+            if ((!use_clos || wantHybrid) && meshDescs.size() <= kMaxMeshNeighbors) {
                 uint32_t idx = 0U;
                 for (const auto& kv : meshDescs) {
                     localProbe.neighbors[idx++] = kv.first;
@@ -341,15 +347,22 @@ struct DirectUrmaContext {
                     allPeersReady = false;
                 }
             }
-            if (allPeersReady && !use_clos) {
-                for (uint32_t a = 0U; a < world && allPeersReady; ++a) {
+            bool hybridClosMesh = wantHybrid && allPeersReady;
+            if (allPeersReady && (!use_clos || hybridClosMesh)) {
+                bool meshReachable = true;
+                for (uint32_t a = 0U; a < world && meshReachable; ++a) {
                     for (uint32_t b = 0U; b < world; ++b) {
                         if (a == b) continue;
                         if (probes[a].localId == probes[b].localId || !HasNeighbor(probes[a], probes[b].localId)) {
-                            allPeersReady = false;
+                            meshReachable = false;
                             break;
                         }
                     }
+                }
+                if (!use_clos) {
+                    allPeersReady = meshReachable;
+                } else {
+                    hybridClosMesh = meshReachable;
                 }
             }
             aclshmemx_barrier_all_on_stream(stream);
@@ -367,24 +380,30 @@ struct DirectUrmaContext {
                 return;
             }
 
-            std::vector<uint32_t> peerEndpointIdx(world, 0U);
-            for (uint32_t p = 0U; p < world; ++p) {
-                if (p == rank) continue;
-                const EndpointDesc& want = use_clos ? closDesc : meshDescs.at(probes[p].localId);
-                uint32_t foundIdx = static_cast<uint32_t>(endpoints.size());
+            auto addEndpoint = [&](const EndpointDesc& want) -> uint32_t {
                 for (uint32_t idx = 0U; idx < static_cast<uint32_t>(endpoints.size()); ++idx) {
                     if (std::memcmp(endpoints[idx].descriptor.commAddr.eid, want.commAddr.eid, COMM_ADDR_EID_LEN) ==
                         0) {
-                        foundIdx = idx;
-                        break;
+                        return idx;
                     }
                 }
-                if (foundIdx == static_cast<uint32_t>(endpoints.size())) {
-                    LocalEndpoint ep{};
-                    ep.descriptor = want;
-                    endpoints.push_back(ep);
+                LocalEndpoint ep{};
+                ep.descriptor = want;
+                endpoints.push_back(ep);
+                return static_cast<uint32_t>(endpoints.size() - 1U);
+            };
+
+            std::vector<uint32_t> peerEndpointIdx(world, 0U);
+            std::vector<uint32_t> peerMeshEndpointIdx(world, 0U);
+            for (uint32_t p = 0U; p < world; ++p) {
+                if (p == rank) continue;
+                const EndpointDesc& want = use_clos ? closDesc : meshDescs.at(probes[p].localId);
+                peerEndpointIdx[p] = addEndpoint(want);
+                if (hybridClosMesh) {
+                    peerMeshEndpointIdx[p] = addEndpoint(meshDescs.at(probes[p].localId));
+                } else {
+                    peerMeshEndpointIdx[p] = peerEndpointIdx[p];
                 }
-                peerEndpointIdx[p] = foundIdx;
             }
 
             CommMem region{};
@@ -411,6 +430,9 @@ struct DirectUrmaContext {
                 const auto& ep = endpoints[peerEndpointIdx[p]];
                 localTargets[p].descriptor = ep.descriptor;
                 localTargets[p].port = ep.port;
+                const auto& mep = endpoints[peerMeshEndpointIdx[p]];
+                localTargets[p].meshDescriptor = mep.descriptor;
+                localTargets[p].meshPort = mep.port;
             }
 
             std::vector<PeerTarget> remoteForMe(world);
@@ -452,44 +474,58 @@ struct DirectUrmaContext {
                 if (p != rank) peerRanks.push_back(p);
             }
             const uint32_t numPeers = static_cast<uint32_t>(peerRanks.size());
-            channels.assign(numPeers, 0U);
-            names.resize(numPeers);
-            std::vector<HcommChannelDesc> descs(numPeers);
-            CheckHcomm(static_cast<int>(HcommChannelDescInit(descs.data(), numPeers)), "HcommChannelDescInit");
-            for (uint32_t ps = 0U; ps < numPeers; ++ps) {
-                const uint32_t p = peerRanks[ps];
-                auto& ep = endpoints[peerEndpointIdx[p]];
-                names[ps] = "mm_du/" + std::to_string(std::min(rank, p)) + "-" + std::to_string(std::max(rank, p));
-                auto& d = descs[ps];
-                d.remoteEndpoint = remoteForMe[p].descriptor;
-                d.notifyNum = 3;
-                d.memHandles = &ep.memory;
-                d.memHandleNum = 1;
-                d.role = rank < p ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
-                d.port = rank < p ? ep.port : remoteForMe[p].port;
-                d.channelName = names[ps].c_str();
+            const uint32_t qpsPerPeer = hybridClosMesh ? 2U : 1U;
+            const uint32_t totalChannels = numPeers * qpsPerPeer;
+            channels.assign(totalChannels, 0U);
+            names.resize(totalChannels);
+            std::vector<HcommChannelDesc> descs(totalChannels);
+            CheckHcomm(static_cast<int>(HcommChannelDescInit(descs.data(), totalChannels)), "HcommChannelDescInit");
+            for (uint32_t q = 0U; q < qpsPerPeer; ++q) {
+                const std::string prefix = (q == 0U) ? "mm_du/" : ("mm_du_q" + std::to_string(q) + "/");
+                // On EP4 with CLOS enabled, QP0 uses 6-port CLOS (2/3 traffic) and QP1 uses FullMesh P2P (1/3 traffic).
+                const bool useMeshForQp = (q == 1U && hybridClosMesh);
+                for (uint32_t ps = 0U; ps < numPeers; ++ps) {
+                    const uint32_t chIdx = q * numPeers + ps;
+                    const uint32_t p = peerRanks[ps];
+                    auto& ep = endpoints[useMeshForQp ? peerMeshEndpointIdx[p] : peerEndpointIdx[p]];
+                    names[chIdx] = prefix + std::to_string(std::min(rank, p)) + "-" + std::to_string(std::max(rank, p));
+                    auto& d = descs[chIdx];
+                    d.remoteEndpoint = useMeshForQp ? remoteForMe[p].meshDescriptor : remoteForMe[p].descriptor;
+                    d.notifyNum = 3;
+                    d.memHandles = &ep.memory;
+                    d.memHandleNum = 1;
+                    d.role = rank < p ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
+                    const uint32_t peerPort = useMeshForQp ? remoteForMe[p].meshPort : remoteForMe[p].port;
+                    d.port = rank < p ? ep.port : peerPort;
+                    d.channelName = names[chIdx].c_str();
+                }
             }
 
             if (endpoints.size() == 1U) {
                 CheckHcomm(static_cast<int>(HcommChannelCreate(endpoints[0].handle, COMM_ENGINE_AIV, descs.data(),
-                                                               numPeers, channels.data())),
+                                                               totalChannels, channels.data())),
                            "HcommChannelCreate");
             } else {
-                for (uint32_t ps = 0U; ps < numPeers; ++ps) {
-                    auto& ep = endpoints[peerEndpointIdx[peerRanks[ps]]];
-                    CheckHcomm(
-                        static_cast<int>(HcommChannelCreate(ep.handle, COMM_ENGINE_AIV, &descs[ps], 1U, &channels[ps])),
-                        "HcommChannelCreate");
+                for (uint32_t q = 0U; q < qpsPerPeer; ++q) {
+                    const bool useMeshForQp = (q == 1U && hybridClosMesh);
+                    for (uint32_t ps = 0U; ps < numPeers; ++ps) {
+                        const uint32_t chIdx = q * numPeers + ps;
+                        const uint32_t p = peerRanks[ps];
+                        auto& ep = endpoints[useMeshForQp ? peerMeshEndpointIdx[p] : peerEndpointIdx[p]];
+                        CheckHcomm(static_cast<int>(HcommChannelCreate(ep.handle, COMM_ENGINE_AIV, &descs[chIdx], 1U,
+                                                                       &channels[chIdx])),
+                                   "HcommChannelCreate");
+                    }
                 }
             }
 
             constexpr uint32_t kMaxReadyPolls = 60000U;
-            std::vector<int32_t> statuses(numPeers, HCOMM_CHANNEL_STATUS_CONNECTING);
+            std::vector<int32_t> statuses(totalChannels, HCOMM_CHANNEL_STATUS_CONNECTING);
             bool allChannelsReady = false;
             for (uint32_t poll = 0U; poll < kMaxReadyPolls; ++poll) {
                 bool ready = true;
                 if (endpoints.size() == 1U) {
-                    const auto rc = HcommChannelGetStatus(channels.data(), numPeers, statuses.data());
+                    const auto rc = HcommChannelGetStatus(channels.data(), totalChannels, statuses.data());
                     if (rc == 0) {
                         for (int32_t s : statuses) {
                             if (s >= HCOMM_CHANNEL_STATUS_FAILED_INTERNAL) {
@@ -504,15 +540,15 @@ struct DirectUrmaContext {
                         CheckHcomm(static_cast<int>(rc), "HcommChannelGetStatus");
                     }
                 } else {
-                    for (uint32_t ps = 0U; ps < numPeers; ++ps) {
-                        if (statuses[ps] == HCOMM_CHANNEL_STATUS_READY) continue;
-                        const auto rc = HcommChannelGetStatus(&channels[ps], 1U, &statuses[ps]);
+                    for (uint32_t chIdx = 0U; chIdx < totalChannels; ++chIdx) {
+                        if (statuses[chIdx] == HCOMM_CHANNEL_STATUS_READY) continue;
+                        const auto rc = HcommChannelGetStatus(&channels[chIdx], 1U, &statuses[chIdx]);
                         if (rc == 0) {
-                            if (statuses[ps] >= HCOMM_CHANNEL_STATUS_FAILED_INTERNAL) {
+                            if (statuses[chIdx] >= HCOMM_CHANNEL_STATUS_FAILED_INTERNAL) {
                                 throw std::runtime_error("DirectUrma HcommChannelGetStatus failed: status=" +
-                                                         std::to_string(statuses[ps]));
+                                                         std::to_string(statuses[chIdx]));
                             }
-                            ready &= (statuses[ps] == HCOMM_CHANNEL_STATUS_READY);
+                            ready &= (statuses[chIdx] == HCOMM_CHANNEL_STATUS_READY);
                         } else if (rc == HCCL_E_AGAIN) {
                             ready = false;
                         } else {
@@ -530,10 +566,14 @@ struct DirectUrmaContext {
                 throw std::runtime_error("DirectUrma HcommChannelGetStatus timed out");
             }
 
-            std::vector<ChannelHandle> table(world, 0);
-            for (uint32_t ps = 0U; ps < numPeers; ++ps) {
-                table[peerRanks[ps]] = channels[ps];
+            std::vector<ChannelHandle> table(static_cast<size_t>(qpsPerPeer) * world, 0);
+            for (uint32_t q = 0U; q < qpsPerPeer; ++q) {
+                for (uint32_t ps = 0U; ps < numPeers; ++ps) {
+                    table[static_cast<size_t>(q) * world + peerRanks[ps]] = channels[q * numPeers + ps];
+                }
             }
+            // Encode asymmetric CLOS+FullMesh flag in the otherwise-unused self-rank entry table[rank].
+            table[rank] = hybridClosMesh ? 1ULL : 0ULL;
             const size_t tableBytes = table.size() * sizeof(ChannelHandle);
             CheckAcl(aclrtMalloc(&dev_table, tableBytes, ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc(dev_table)");
             CheckAcl(aclrtMemcpy(dev_table, tableBytes, table.data(), tableBytes, ACL_MEMCPY_HOST_TO_DEVICE),

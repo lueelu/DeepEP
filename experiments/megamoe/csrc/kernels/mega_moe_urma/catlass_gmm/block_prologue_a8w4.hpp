@@ -180,9 +180,6 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ubInputEventList[ubInputListId]);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ubInputEventList[ubInputListId]);
 
-        if (firstHalf) {
-            AscendC::CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(AIC_SYNC_AIV_FLAG + l1BListId);
-        }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[ubOutputListId]);
 
         AntiQuantComputeNz(tensorCastOut, tensorCastIn);
@@ -192,6 +189,9 @@ public:
 
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[ubInputListId]);
 
+        if (firstHalf) {
+            AscendC::CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(AIC_SYNC_AIV_FLAG + l1BListId);
+        }
         CopyUb2L1(tensorOut, tensorCastOut);
 
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[ubOutputListId]);
