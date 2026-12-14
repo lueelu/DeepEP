@@ -8,7 +8,7 @@ from .config import Config
 from .dtypes import topk_idx_t
 from .elastic import EPHandle, ElasticBuffer
 from .event import EventHandle, EventOverlap
-from .expand import ExpandHandle
+from deep_ep.token_layout import PermuteHandle
 from .resources import Handle, Slot, SlotState
 
 
@@ -35,7 +35,7 @@ __all__ = [
     "topk_idx_t",
     "EventHandle",
     "EventOverlap",
-    "ExpandHandle",
+    "PermuteHandle",
     "Handle",
     "Slot",
     "SlotState",

@@ -283,9 +283,6 @@ def parse_capture(directory, op, configs, warmup, samples):
         raise RuntimeError(f"expected one profiler CSV, found {len(paths)}")
     with paths[0].open(encoding="utf-8-sig", newline="") as f:
         rows = sorted(csv.DictReader(f), key=lambda x: float(x["Start Time(us)"].strip()))
-    from stage_metrics import normalize_kernel_rows
-
-    rows = normalize_kernel_rows(rows)
     # buffer.barrier() and pre-combine notify share a kernel name. Match the
     # complete ordered call, so the outer barrier is never charged to notify.
     names = (

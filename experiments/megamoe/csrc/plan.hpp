@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 #include <string>
 #include <tuple>
@@ -15,11 +16,17 @@
 #include "mega_moe_quantized_tiling.hpp"
 #include "mega_moe_bf16_tiling.hpp"
 
+namespace MegaMoeOptimized {
+struct MegaMoeOptimizedTilingData;
+}
+
 namespace MegaMoeBF16Impl {
 struct TrainingSavedStateLayout;
 }
 
 namespace deepep::megamoe {
+
+class UrmaPlan;
 
 uint32_t InferenceMaxRecvTokens(uint32_t max_tokens, uint32_t world, uint32_t topk, uint32_t local_experts);
 void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world);
@@ -29,29 +36,91 @@ class Plan {
 public:
     Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world, int64_t max_tokens,
          bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts, uint64_t symmetric_address,
-         int64_t symmetric_bytes);
+         int64_t symmetric_bytes, int64_t local_rank = -1, bool route_weight_before_quant = false,
+         bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
+         const std::string& backend = "mte", c10::optional<torch::Tensor> context_hint = c10::nullopt,
+         int64_t shared_intermediate = 0);
+    ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
         torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_ids, torch::Tensor topk_weights,
         torch::Tensor weight1, torch::Tensor weight2, torch::Tensor weight_scales1, torch::Tensor weight_scales2,
         c10::optional<torch::Tensor> timer, c10::optional<torch::Tensor> shared_weight1,
         c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
-        c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out);
+        c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out,
+        bool use_optimized = false, c10::optional<double> activation_clamp = c10::nullopt,
+        c10::optional<torch::Tensor> routed_table = c10::nullopt,
+        c10::optional<torch::Tensor> shared_table = c10::nullopt, bool shared_is_nz = false);
+
+    void warmup_jit(uint32_t shared_mode = 0);
+    void release_urma_channels() noexcept;
+
+    void enable_compute_replay();
+    void disable_compute_replay();
+    bool compute_replay_enabled() const
+    {
+        return compute_replay_;
+    }
+    void prepare_local_compute(torch::Tensor data, torch::Tensor scales, torch::Tensor counts);
+    torch::Tensor local_compute_output();
+
+    bool optimized_available() const
+    {
+        return static_cast<bool>(optimized_tiling_);
+    }
 
     int64_t workspace_bytes() const
     {
         return workspace_.numel();
     }
 
+    torch::Tensor workspace_tensor() const
+    {
+        return workspace_;
+    }
+
+    torch::Tensor context_tensor() const
+    {
+        return context_;
+    }
+
+    const std::string& backend_name() const
+    {
+        return backend_name_;
+    }
+
+    const std::string& last_launched_backend() const
+    {
+        return last_launched_backend_;
+    }
+
 private:
     PlatformInfo platform_;
-    MegaMoeTilingData tiling_;
+    MegaMoeTilingData tiling_{};
+    std::shared_ptr<const MegaMoeOptimized::MegaMoeOptimizedTilingData> optimized_tiling_;
+    std::unique_ptr<UrmaPlan> urma_plan_;
     torch::Tensor workspace_;
     torch::Tensor context_;
+    torch::Tensor local_buffer_;
+    torch::Tensor replay_counts_;
+    std::string backend_name_ = "mte";
+    std::string last_launched_backend_;
     uint64_t ffts_;
+    int64_t local_rows_ = 0;
+    bool requires_optimized_ = false;
+    bool compute_replay_ = false;
 };
 
-int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden);
+int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
+                    bool require_optimized = false, const std::string& backend = "mte",
+                    bool route_weight_before_quant = false);
+
+int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
+                            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
+                            bool route_weight_before_quant = false, bool variable_token_counts = false,
+                            bool include_urma = false, int64_t shared_intermediate = 0, bool include_mte = true);
+
+torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend = "mte");
 
 }  // namespace deepep::megamoe
 
@@ -81,20 +150,24 @@ public:
 
     void close();
     void prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t local_experts, int64_t max_recv, double limit,
-                 const std::string& save_type, bool fp32_p);
+                 const std::string& save_type, bool fp32_p, const std::string& activation = "swiglu",
+                 double activation_beta2 = 0.0);
     int64_t workspace_bytes() const
     {
         return workspace_.defined() ? workspace_.numel() : 0;
     }
 
     ForwardResult forward(torch::Tensor out, torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_weights,
-                          torch::Tensor weight1, torch::Tensor weight2, int64_t max_recv_tokens, double swiglu_limit,
-                          const std::string& save_gmm1_output, bool capture_timer, bool save_dispatched_x = true);
+                          torch::Tensor weight1, torch::Tensor weight2, int64_t max_recv_tokens,
+                          double activation_beta1, const std::string& save_gmm1_output, bool capture_timer,
+                          bool save_dispatched_x = true, const std::string& activation = "swiglu",
+                          double activation_beta2 = 0.0);
 
     BackwardResult backward(torch::Tensor grad_y, torch::Tensor topk_weights, torch::Tensor weight1,
                             torch::Tensor weight2, torch::Tensor counts, torch::Tensor saved_state,
-                            torch::Tensor dispatch_output, int64_t max_recv_tokens, double swiglu_limit,
-                            const std::string& save_gmm1_output, bool capture_timer);
+                            torch::Tensor dispatch_output, int64_t max_recv_tokens, double activation_beta1,
+                            const std::string& save_gmm1_output, bool capture_timer,
+                            const std::string& activation = "swiglu", double activation_beta2 = 0.0);
 
 private:
     struct WeightLayout {
@@ -111,7 +184,8 @@ private:
                                 const torch::Tensor& w2, int64_t max_recv, int phase, const std::string& mode);
     MegaMoeBf16TilingData TilingForCall(int64_t m, int64_t k, int64_t n, int64_t topk, int64_t experts,
                                         int64_t max_recv, double limit, const std::string& mode, uint32_t weight_type,
-                                        bool trans_w);
+                                        bool trans_w, const std::string& activation = "swiglu",
+                                        double activation_beta2 = 0.0);
     // Weak ownership lets autograd discard or replace saved tensors between calls.
     struct Allocation {
         c10::weak_intrusive_ptr<c10::StorageImpl> storage;

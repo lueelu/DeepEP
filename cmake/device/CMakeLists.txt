@@ -38,7 +38,13 @@ target_compile_options(deepep_kernels PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O2>" -x
     "-ffile-prefix-map=${ASCEND_HOME_PATH}=CANN_SDK"
     "-ffile-prefix-map=${SHMEM_ROOT}=SHMEM_SDK")
 target_compile_definitions(deepep_kernels PRIVATE MULTI_INSTANCE CATLASS_ARCH=3510 USE_SIMT L2_CACHE_HINT)
+set(_shmem_compat_include)
+if(NOT EXISTS "${SHMEM_ROOT}/include/device_simt/shmem_device_simt_instance.h" AND
+   NOT EXISTS "${SHMEM_ROOT}/src/device_simt/shmem_device_simt_instance.h")
+    list(APPEND _shmem_compat_include "${DEEPEP_SOURCE_DIR}/csrc/kernels/common/shmem_v180_compat")
+endif()
 target_include_directories(deepep_kernels PRIVATE
+    ${_shmem_compat_include}
     "${_sdk_include}" "${_arch_include}"
     "${_tikcpp}" "${_tikcpp}/tikcfw"
     "${_tikcpp}/tikcfw/impl" "${_tikcpp}/tikcfw/interface"
@@ -61,8 +67,8 @@ add_library(deepep_clos_kernels SHARED
     "${_direct}/kernels/dispatch/dispatch_layout.cpp" "${_direct}/kernels/notify/notify_dispatch.cpp"
     "${_direct}/kernels/dispatch/dispatch.cpp" "${_direct}/kernels/dispatch/dispatch_udma.cpp"
     "${_direct}/kernels/notify/notify_combine.cpp" "${_direct}/kernels/combine/combine.cpp"
-    "${_direct}/kernels/combine/combine_udma.cpp" "${_direct}/kernels/expand/expand.cpp"
-    "${_direct}/kernels/aggregate/aggregate.cpp")
+    "${_direct}/kernels/combine/combine_udma.cpp" "${_direct}/kernels/permute/permute.cpp"
+    "${_direct}/kernels/unpermute/unpermute.cpp")
 get_target_property(_direct_options deepep_kernels COMPILE_OPTIONS)
 get_target_property(_direct_includes deepep_kernels INCLUDE_DIRECTORIES)
 target_compile_options(deepep_clos_kernels PRIVATE ${_direct_options} -Xhost-start -ftrapv -Xhost-end)
@@ -75,7 +81,7 @@ target_link_libraries(deepep_clos_kernels PRIVATE ascend_runtime ascendcl shmem 
 set_target_properties(deepep_clos_kernels PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE
     INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 16)
 # Preserve the source build's translation-unit grouping. In particular its
-# local expand/aggregate helpers share the SHMEM/SIMT setup from notify.
+# local permute/unpermute helpers share the SHMEM/SIMT setup from notify.
 set_source_files_properties(
     "${_direct}/kernels/dispatch/dispatch.cpp" "${_direct}/kernels/dispatch/dispatch_udma.cpp"
     "${_direct}/kernels/combine/combine.cpp" "${_direct}/kernels/combine/combine_udma.cpp"

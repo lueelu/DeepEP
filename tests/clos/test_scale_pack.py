@@ -9,7 +9,7 @@ import pytest
 from tests.utils.cpp import cpp_functions
 
 
-def test_serial_aggregate_self_copy_native_gate(tmp_path):
+def test_serial_unpermute_self_copy_native_gate(tmp_path):
     """Execute native tiling selection with serial and overlapping producers."""
     compiler = shutil.which("g++") or shutil.which("clang++")
     if compiler is None:
@@ -23,6 +23,7 @@ def test_serial_aggregate_self_copy_native_gate(tmp_path):
         r"""
 #include <cassert>
 #include <cstdlib>
+#include <functional>
 #include <initializer_list>
 #include <stdexcept>
 #define TORCH_CHECK(condition, ...) do { if (!(condition)) throw std::runtime_error("gate"); } while (0)
@@ -37,20 +38,22 @@ struct Tiling {
 };
 int main() {
     for (bool expanded_x : {false,true})
-    for (bool aggregate : {false,true})
+    for (bool run_unpermute : {false,true})
     for (int pipeline_chunk_tokens : {0,32})
     for (bool topk_weights : {false,true})
     for (bool use_udma : {false,true})
     for (bool epilogue : {false,true})
     for (bool token : {false,true})
     for (int mode : {0,1,2}) {
+        std::function<void()> unpermute;
+        if (run_unpermute) unpermute = [] {};
         Tiling tiling;
         tiling.udma_token_schedule = token;
         struct { int self_copy; } udma_launch{mode};
 """
         + gate
         + r"""
-        bool serial_peer = use_udma && epilogue && !token && !aggregate && !pipeline_chunk_tokens;
+        bool serial_peer = use_udma && epilogue && !token && !run_unpermute && !pipeline_chunk_tokens;
         assert(tiling.udma_self_copy_after_submit == use_udma);
         assert(tiling.udma_self_copy_first_aiv ==
                (serial_peer && mode == 1 && !topk_weights ? 6 : 0));

@@ -4,7 +4,7 @@
 #include "kernels/combine/udma_combine_self_copy.h"
 #include "common/platform.h"
 #include "common/types.h"
-#include "kernels/aggregate/aggregate_pipeline.h"
+#include "kernels/unpermute/unpermute_pipeline.h"
 #include "kernels/combine/udma_combine_weights.h"
 
 namespace ascend_deepep::udma {
@@ -84,7 +84,7 @@ __aicore__ inline void CombineRemoteImpl(
                     const uint32_t chunk = row[p] / td.pipeline_chunk_tokens;
                     if (ready_chunk[p] != chunk) {
                         sender.Flush(); // Publish earlier rows before waiting; never quiet per chunk.
-                        WaitAggregateReady(td, core, row[p]);
+                        WaitUnpermuteReady(td, core, row[p]);
                         ready_chunk[p] = chunk;
                     }
                 }

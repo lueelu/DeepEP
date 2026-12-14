@@ -94,7 +94,7 @@ __simt_vf__ __launch_bounds__(128) inline void V2HandleSlotsVf(
     asc_threadfence();
 }
 
-__simt_vf__ __launch_bounds__(128) inline void V2HandleExpandMappingVf(
+__simt_vf__ __launch_bounds__(128) inline void V2HandlePermuteMappingVf(
     const __ubuf__ int32_t* mapping, __gm__ int32_t* metadata, uint32_t begin, uint32_t rows, uint32_t k)
 {
     for (uint32_t i = threadIdx.x; i < rows * k; i += 128)

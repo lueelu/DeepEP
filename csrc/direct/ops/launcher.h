@@ -44,17 +44,17 @@ void LaunchCombineKernel(torch::Tensor x, const c10::optional<torch::Tensor>& to
                          const ascend_deepep::CombineTilingData& tiling, void* symmetric_buffer, uint64_t ffts_addr,
                          bool use_udma, CombinePhase phase, bool separate_notify);
 
-void LaunchExpandKernel(torch::Tensor x, const c10::optional<torch::Tensor>& x_scales,
-                        const c10::optional<torch::Tensor>& topk_idx, const c10::optional<torch::Tensor>& topk_weights,
-                        torch::Tensor expanded_x, const c10::optional<torch::Tensor>& expanded_x_scales,
-                        const c10::optional<torch::Tensor>& expanded_topk_weights, torch::Tensor expert_offsets,
-                        torch::Tensor actual_expert_counts, torch::Tensor recv_to_expanded_idx,
-                        torch::Tensor scratch_buffer, const ascend_deepep::ExpandTilingData& tiling,
-                        uint64_t ffts_addr);
+void LaunchPermuteKernel(torch::Tensor x, const c10::optional<torch::Tensor>& x_scales,
+                         const c10::optional<torch::Tensor>& topk_idx, const c10::optional<torch::Tensor>& topk_weights,
+                         torch::Tensor expanded_x, const c10::optional<torch::Tensor>& expanded_x_scales,
+                         const c10::optional<torch::Tensor>& expanded_topk_weights, torch::Tensor expert_offsets,
+                         torch::Tensor actual_expert_counts, torch::Tensor recv_to_expanded_idx,
+                         torch::Tensor scratch_buffer, const ascend_deepep::PermuteTilingData& tiling,
+                         uint64_t ffts_addr);
 
-void LaunchAggregateKernel(torch::Tensor x, const c10::optional<torch::Tensor>& topk_weights,
+void LaunchUnpermuteKernel(torch::Tensor x, const c10::optional<torch::Tensor>& topk_weights,
                            const c10::optional<torch::Tensor>& expanded_values, torch::Tensor recv_to_expanded_idx,
-                           torch::Tensor aggregated_x, const c10::optional<torch::Tensor>& aggregated_values,
-                           const ascend_deepep::AggregateTilingData& tiling, uint64_t ffts_addr);
+                           torch::Tensor unpermuted_x, const c10::optional<torch::Tensor>& unpermuted_values,
+                           const ascend_deepep::UnpermuteTilingData& tiling, uint64_t ffts_addr);
 
 void LaunchElasticBarrierKernel(int64_t block_dim, uint64_t ffts_addr, uint32_t instance_id);

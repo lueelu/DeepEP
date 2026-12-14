@@ -107,16 +107,13 @@ def parse_capture(directory, fused, samples, expanded=False, guards=0, simt_layo
         raise RuntimeError(f"expected one kernel_details.csv, found {len(paths)}")
     with paths[0].open(encoding="utf-8-sig", newline="") as f:
         rows = sorted(csv.DictReader(f), key=lambda r: float(r["Start Time(us)"]))
-    from stage_metrics import normalize_kernel_rows
-
-    rows = normalize_kernel_rows(rows)
     names = ["cached_notify_combine_kernel"]
     if not fused:
         names.append("dispatch_layout_simt_kernel" if simt_layout else "dispatch_layout_kernel")
     names += ["notify_dispatch_kernel", "direct_dispatch_udma_kernel"]
     if expanded:
-        names.append("expand_kernel")
-    known = set(names) | {"dispatch_layout_kernel", "dispatch_layout_simt_kernel", "expand_kernel"}
+        names.append("permute_kernel")
+    known = set(names) | {"dispatch_layout_kernel", "dispatch_layout_simt_kernel", "permute_kernel"}
     selected = [r for r in rows if r["Name"] in known]
     if [r["Name"] for r in selected] != names * (samples + 2 * guards):
         raise RuntimeError("unexpected barrier/layout/notify/comm sequence or sample count")
@@ -498,7 +495,7 @@ def main():
                 "notify_us",
                 "layout_notify_us",
                 "comm_us",
-                "expand_us",
+                "permute_us",
                 "api_wall_us",
                 "payload_gbps",
             ]
@@ -518,7 +515,7 @@ def main():
                         notify_us=s["notify_dispatch_kernel"],
                         layout_notify_us=s["layout_plus_notify"],
                         comm_us=s["direct_dispatch_udma_kernel"],
-                        expand_us=s.get("expand_kernel", 0),
+                        permute_us=s.get("permute_kernel", 0),
                         api_wall_us=s["api_wall_us_unprofiled"],
                         payload_gbps=row["payload_gbps"],
                     )

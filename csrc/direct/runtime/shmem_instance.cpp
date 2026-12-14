@@ -281,7 +281,11 @@ void ShmemInstance::Init()
     }
 
     if ((data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0) {
+#ifdef ACLSHMEM_SYNC_TIMEOUT_MAX_US
         constexpr uint32_t kMaxSyncTimeoutSeconds = ACLSHMEM_SYNC_TIMEOUT_MAX_US / kMicrosecondsPerSecond;
+#else
+        constexpr uint32_t kMaxSyncTimeoutSeconds = 3600U;
+#endif
         const uint32_t seconds = ReadTimeoutSeconds("DEEPEP_NPU_TIMEOUT_SECONDS", 0, kMaxSyncTimeoutSeconds);
         // Zero is the SDK's inherit/default sentinel and is never a device-polling deadline.
         shmem_sync_timeout_us_ = static_cast<uint32_t>(seconds * kMicrosecondsPerSecond);
@@ -462,7 +466,9 @@ void ShmemInstance::InitRuntime()
                 }
                 ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_qp_num(
                     ACLSHMEM_DATA_OP_UDMA, shared_jetty_ ? ascend_deepep::udma::kQpCount : kUdmaQpCount));
+#ifndef shmem_config_state_t
                 ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_shared_jetty(ACLSHMEM_DATA_OP_UDMA, shared_jetty_));
+#endif
                 if (shared_jetty_) {
                     std::vector<uint64_t> masks(world_size_);
                     for (int peer = 0; peer < world_size_; ++peer)
@@ -475,14 +481,25 @@ void ShmemInstance::InitRuntime()
                                                     rank_, peer, world_size_, dispatch_peer_order_, combine_peer_order_,
                                                     ranks_per_group_, peers_per_group_per_worker_,
                                                     workers_per_peer_ * qps_per_worker_);
+#ifndef shmem_config_state_t
                     ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_udma_peer_qp_masks(masks.data(), masks.size()));
                 } else {
                     ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_udma_peer_qp_masks(nullptr, 0));
                 }
+#else
+                    (void)masks;
+                }
+#endif
             }
         }
         aclshmemx_init_attr_t attributes{};
         FillInitAttributes(rank_, world_size_, local_mem_size_, ip_port_, data_op_engine_type_, &attributes);
+#ifdef shmem_config_state_t
+        if ((data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0) {
+            attributes.runtime_config.udma_shared_jetty =
+                shared_jetty_ ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DISABLED;
+        }
+#endif
         // Keep an aligned, rank-local copy alive throughout both initialization paths.
         aclshmemx_uniqueid_t uid{};
         auto init_flags = ACLSHMEMX_INIT_WITH_DEFAULT;
@@ -498,7 +515,9 @@ void ShmemInstance::InitRuntime()
         attributes.option_attr.shm_init_timeout = shmem_init_timeout_secs_;
         attributes.option_attr.shm_create_timeout = shmem_init_timeout_secs_;
         attributes.option_attr.control_operation_timeout = shmem_init_timeout_secs_;
+#ifdef ACLSHMEM_SYNC_TIMEOUT_MAX_US
         attributes.runtime_config.sync_timeout_us = shmem_sync_timeout_us_;
+#endif
         attributes.instance_id = instance_id_;
         deepep::InstanceEndpoint endpoint(attributes);
         {
@@ -568,6 +587,11 @@ void ShmemInstance::Synchronize(aclrtStream stream) const
 void ShmemInstance::Destroy()
 {
     DestroyImpl(true);
+}
+
+void ShmemInstance::DestroyAfterBarrier()
+{
+    DestroyImpl(false);
 }
 
 void ShmemInstance::DestroyImpl(bool synchronize)
@@ -653,6 +677,7 @@ bool ShmemInstance::Use1gHugePages() const
 
 void* ShmemInstance::PrepareNotifyHostCounts(std::size_t count)
 {
+    notify_host_wait_->Check();
     TORCH_CHECK(initialized_, "Notify host counts require an initialized Buffer");
     TORCH_CHECK(!notify_host_pending_, "previous Notify host-count publication did not complete");
     if (notify_host_unavailable_) return nullptr;
@@ -690,34 +715,8 @@ void* ShmemInstance::PrepareNotifyHostCounts(std::size_t count)
 std::vector<int32_t> ShmemInstance::WaitNotifyHostCounts(std::size_t count, int64_t* total_observed_ns)
 {
     TORCH_CHECK(notify_host_pending_ && count <= notify_count_capacity_, "Notify host counts were not prepared");
-    const auto start = std::chrono::steady_clock::now();
-    const auto timeout = std::chrono::seconds(notify_host_timeout_seconds_);
-    const auto* slots = static_cast<const uint32_t*>(notify_host_counts_);
-    std::vector<int32_t> counts(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        uint32_t value;
-        while ((value = __atomic_load_n(slots + i, __ATOMIC_ACQUIRE)) == 0) {
-            const auto elapsed = std::chrono::steady_clock::now() - start;
-            if (elapsed >= timeout) {
-                const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
-                std::fprintf(stderr,
-                             "[DEEPEP_CPU_TIMEOUT] op=notify_dispatch stage=host_counts rank=%d instance_id=%u "
-                             "count_slot=%zu count_slots=%zu observed=%u elapsed_us=%lld timeout_s=%u\n",
-                             rank_, instance_id_, i, count, value, static_cast<long long>(elapsed_us),
-                             notify_host_timeout_seconds_);
-                std::fflush(stderr);
-                TORCH_CHECK(false, "timed out waiting for Notify host counts on rank ", rank_, " at slot ", i,
-                            " after ", notify_host_timeout_seconds_, " seconds");
-            }
-        }
-        TORCH_CHECK(value - 1U <= uint32_t(std::numeric_limits<int32_t>::max()), "invalid Notify host count");
-        counts[i] = static_cast<int32_t>(value - 1U);
-        if (i == 0 && total_observed_ns != nullptr) {
-            *total_observed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                     std::chrono::steady_clock::now().time_since_epoch())
-                                     .count();
-        }
-    }
+    auto counts = notify_host_wait_->Wait(static_cast<const uint32_t*>(notify_host_counts_), count,
+                                          notify_host_timeout_seconds_, rank_, instance_id_, total_observed_ns);
     notify_host_pending_ = false;
     return counts;
 }

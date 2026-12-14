@@ -606,20 +606,34 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     pybind11.get_cmake_dir = lambda: pybind11_cmake_dir
     monkeypatch.setitem(sys.modules, "pybind11", pybind11)
 
+    catlass = tmp_path / "catlass"
+    shmem = tmp_path / "shmem"
+    jit_headers = {
+        catlass / "include/catlass/catlass.hpp": "CATLASS header",
+        catlass / "examples/common/catlass_helper.hpp": "CATLASS helper",
+        shmem / "include/shmem.h": "SHMEM header",
+    }
+    if beta:
+        for path, contents in jit_headers.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents, encoding="utf-8")
     configuration = {
         "megamoe": {"enabled": beta, "timer": timer, "bf16_forward_schedule": schedule},
-        "CATLASS_ROOT": "/private/catlass" if beta else "",
+        "CATLASS_ROOT": str(catlass) if beta else "",
         "source_sha256": "current",
         "source_version": "1",
         "cmake_path": "/tools/cmake",
         "compiler_path": "/tools/c++",
         "ASCEND_HOME_PATH": "/sdk/cann",
-        "SHMEM_ROOT": "/sdk/shmem",
+        "SHMEM_ROOT": str(shmem),
         "build_type": "RelWithDebInfo",
         "python_executable": "/private/python",
         "build_environment": {"CXXFLAGS": "-I/private/include"},
     }
     monkeypatch.setattr(build, "build_configuration", lambda: configuration)
+    # CMakeBuild.run checks these flags before calling build_configuration().
+    monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "ON" if beta else "OFF")
+    monkeypatch.setenv("DEEPEP_BUILD_EP_GMM_FUSED", "OFF")
     monkeypatch.setenv("CMAKE_BUILD_PARALLEL_LEVEL", "6")
     ext = Extension("deep_ep._C", sources=[])
     command = build.CMakeBuild(Distribution({"ext_modules": [ext]}))
@@ -667,6 +681,16 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     assert f"-DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE={schedule}" in calls[0]
     assert f"-Dpybind11_DIR={pybind11_cmake_dir}" in calls[0]
     assert calls[1][-2:] == ["--parallel", "6"]
+    kernel_src = destination / "_kernel_src"
+    if beta:
+        assert len(calls) == 4
+        assert Path(calls[3][1]).name == "prepare_jit_headers.py"
+        assert (kernel_src / "megamoe/catlass/include/catlass/catlass.hpp").read_text() == "CATLASS header"
+        assert (kernel_src / "megamoe/catlass/examples/common/catlass_helper.hpp").read_text() == "CATLASS helper"
+        assert (kernel_src / "shmem/include/shmem.h").read_text() == "SHMEM header"
+    else:
+        assert len(calls) == 3
+        assert not kernel_src.exists()
     assert not (destination / "libdeepep_notify.so").exists()
     assert all(not (destination / name).exists() for name in obsolete_modules)
     info = json.loads((destination / "_build_info.json").read_text())

@@ -75,7 +75,7 @@ def test_profile_sequence_excludes_outer_barrier(tmp_path, fused, simt, expanded
         names.append("dispatch_layout_simt_kernel" if simt else "dispatch_layout_kernel")
     names += ["notify_dispatch_kernel", "direct_dispatch_udma_kernel"]
     if expanded:
-        names.append("expand_kernel")
+        names.append("permute_kernel")
     path = tmp_path / "kernel_details.csv"
     with path.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=["Name", "Start Time(us)", "Duration(us)"])

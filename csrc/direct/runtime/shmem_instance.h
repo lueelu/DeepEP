@@ -4,11 +4,13 @@
 #include <acl/acl_rt.h>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <vector>
 #include <torch/custom_class.h>
 #include "runtime/udma_qp_reservation.h"
+#include "runtime/notify_host_wait.h"
 
 std::vector<int64_t> GetShmemUniqueId();
 std::tuple<int64_t, std::vector<int64_t>> GetShmemBootstrap(const std::string& key);
@@ -36,6 +38,13 @@ public:
     void WaitHandle(aclrtStream stream) const;
     void Synchronize(aclrtStream stream) const;
     void Destroy();
+    // BufferRuntime has already synchronized before freeing its allocations.
+    // Unlike the destructor, propagate cleanup errors to the caller.
+    void DestroyAfterBarrier();
+    std::shared_ptr<ascend_deepep::runtime::NotifyHostWait> HostWaitControl() const
+    {
+        return notify_host_wait_;
+    }
     // Serialized fresh dispatches may publish counts before Notify finishes.
     void* PrepareNotifyHostCounts(std::size_t count);
     std::vector<int32_t> WaitNotifyHostCounts(std::size_t count, int64_t* total_observed_ns = nullptr);
@@ -158,4 +167,6 @@ private:
     std::size_t notify_count_capacity_ = 0;
     bool notify_host_unavailable_ = false;
     bool notify_host_pending_ = false;
+    const std::shared_ptr<ascend_deepep::runtime::NotifyHostWait> notify_host_wait_ =
+        std::make_shared<ascend_deepep::runtime::NotifyHostWait>();
 };

@@ -18,6 +18,7 @@ Modified by Joyce_An 2026
 | 定位 Python、Host、Device 调用链 | [架构说明](architecture.md) |
 | 运行 CPU 检查和 NPU 系统测试 | [测试入口](../tests/README.md) |
 | 理解各测试的精度判据和 Golden | [精度说明](precision.md) |
+| 配置 Python API 调用统计并读取日志 | [Python API 统计](api-statistics.md) |
 | 测量 kernel 耗时、解释统计和带宽 | [性能说明](performance.md) |
 | 规划 benchmark 负载、读取通用结果格式 | [benchmark 工具](../benchmarks/README.md)、[结果格式](../benchmarks/results/README.md) |
 | 修改代码、运行格式检查和 CI | [贡献指南](../CONTRIBUTING.md)、[开发指南](development.md) |

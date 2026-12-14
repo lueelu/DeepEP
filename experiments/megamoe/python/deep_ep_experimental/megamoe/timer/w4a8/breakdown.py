@@ -52,6 +52,11 @@ def rank_breakdown(events, rank):
     families = defaultdict(list)
     for event in active:
         families[event_family(event["name"])].append(event)
+    for family in ("AIV_DISPATCH", "AIV_SWIGLU", "AIV_COMBINE", "AIC_GMM1", "AIC_GMM2"):
+        issue = families[family + "_ISSUE"]
+        if issue:
+            result[family.lower() + "_semantics"] = "issue_not_completion"
+            families[family].extend(issue)
     required = ("AIV_DISPATCH", "AIC_GMM1", "AIC_GMM2", "AIV_UNPERMUTE")
     missing = [name for name in required if not families[name]]
     if missing:

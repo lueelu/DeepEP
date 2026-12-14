@@ -3,7 +3,7 @@
 一个安装包包含两个独立实现，共用 `dependencies.lock.json` 固定的 CANN SHMEM。
 Mesh+Clos 保留本仓已有的 HT、LL、
 实验组件和接口限制。Direct 实现包含 V1 Buffer、V2 ElasticBuffer、
-MTE/UDMA、fresh/cached、FP8/BF16、expand/aggregate 以及资源接口。
+MTE/UDMA、fresh/cached、FP8/BF16、permute/unpermute 以及资源接口。
 各实现继续使用自己的 kernel、工作区、QP 调度和 handle，功能范围不互相推导。
 Mesh+PCIe（`mesh_pcie`，当前适配 board `0x6c`）使用 Direct 的 MTE kernel，
 Global Clos（`global_clos`）使用 Direct 的 UDMA kernel，不复制公共实现或 SHMEM。
@@ -140,8 +140,11 @@ Mesh+Clos 保留其 endpoint/MPI bootstrap；Clos 保留默认 UID 与显式 `sh
 
 | 环境变量 | 默认值 | 等待范围 |
 |---|---:|---|
-| `DEEPEP_NPU_TIMEOUT_SECONDS` | DeepEP 轮询 10 秒，SHMEM 首次初始化 60 秒 | Dispatch/Combine completion flag、FP8 scale ready、流水 Combine aggregate ready，以及 SHMEM 集合和本卡软件同步 |
+| `DEEPEP_NPU_TIMEOUT_SECONDS` | DeepEP 设备轮询 10 秒，SHMEM 设备同步沿用 SDK 设置 | Dispatch/Combine completion flag、FP8 scale ready，以及 SHMEM 集合和本卡软件同步 |
 | `DEEPEP_CPU_TIMEOUT_SECONDS` | 120 | Fresh Notify 后，CPU 等待映射到 Host 的接收计数 |
+
+`Buffer` 和 `ElasticBuffer` 的初始化参数 `shmem_init_timeout_secs` 默认 600 秒，
+用于 SHMEM 初始化、创建和 bootstrap 控制操作。设备同步超时由上表中的 NPU 环境变量控制。
 
 `DEEPEP_NPU_TIMEOUT_SECONDS` 显式设置时接受 1–4294 秒，DeepEP 和 SHMEM 使用同一阈值，
 各自从进入等待时开始计时。SHMEM 在首次成功初始化时锁定进程级阈值，活跃实例存在时
@@ -202,7 +205,7 @@ SHMEM Host barrier 内部的设备 barrier kernel 仅在采样区间之外排除
 Direct 原生实现集中在 `csrc/direct/`：`bindings/` 提供 Python 注册，`runtime/`
 管理 Buffer 和 SHMEM，`ops/` 处理参数、tensor 分配和 kernel 下发，`common/`
 存放 host/device 共用定义。设备实现位于 `kernels/`，按 dispatch、combine、notify、
-expand、aggregate 分组。`ops/stream_allocator.h` 由 V1/V2 共用，保持分配流与
+permute、unpermute 分组。`ops/stream_allocator.h` 由 V1/V2 共用，保持分配流与
 执行流的生命周期约束。dispatch/combine 中无 `_udma` 后缀的通信 kernel 使用 MTE，
 带 `_udma` 后缀的 kernel 使用 UDMA；`ops/launcher.cpp` 按选定引擎下发。
 
@@ -234,7 +237,7 @@ NPU 精度与稳定性尚待实机验证；不能将 Mesh+Clos 环境结果视�
 ## Global Clos V2 的 notify 与通信核数
 
 UDMA peer 路径的 fresh dispatch 默认使用32个 notify AIV 和32个逻辑 channel，
-通信、独立 layout 及 expand 的核数仍由 `num_sms` 决定。融合 layout/notify 时整个融合
+通信与独立 layout 的核数仍由 `num_sms` 决定，permute 可通过 `permute_num_sms` 独立指定。融合 layout/notify 时整个融合
 kernel 使用 notify 核数；发送 P/W/Q、visit 和 QP 分配仍按通信核数选择。
 
 ```python
@@ -248,13 +251,42 @@ recv_x, recv_topk, recv_weights, handle, event = buffer.dispatch(
 `notify_num_sms=None`（省略）在 fresh UDMA peer 调用中取32，在 cached 调用中继承
 handle 的 channel 数；显式0在 fresh 调用中跟随 `num_sms`，在 cached 中仍继承 handle。
 非零值使用设备支持的8～64之间偶数，所有 rank 必须一致。cached 调用不能改变 channel
-布局，纯同步 cached notify 仍使用通信核数，plan 如需重建则按逻辑 channel 数启动。
-普通展开和非展开都支持；aggregate/通信重叠流水模式仍要求通信核数等于 channel 数。
+布局，纯同步 cached notify 跟随本次调用解析后的 `num_sms`，与逻辑 channel 数独立；
+plan 如需重建则按逻辑 channel 数启动。
+普通 UDMA peer cached dispatch 可以显式传入不同的 `num_sms`，复用原 handle 的
+channel 前缀、发送列表和接收布局；省略或传0仍继承 fresh 时保存的 `handle.num_sms`。
+例如 fresh 使用 `num_sms=32, notify_num_sms=64` 后，cached 可以使用 `num_sms=8`；
+原 handle 仍为32个默认通信核、64个逻辑 channel，不影响后续 combine 的默认设置。
+普通展开和非展开都支持；展开路径统一先完成 unpermute，再提交 combine。
 MTE、token 调度和 V1 保留原有默认核数规则，不支持独立 notify 核数。
 
 `combine_num_sms`、`reduce_num_sms` 继续独立控制 combine 和 reduce，默认继承
 `handle.num_sms`，不继承 notify 核数。独立 notify 更快不代表完整 dispatch 更快；通信
 仍包含 metadata、本卡处理和 handle 构建。需要重新编译安装 Host/kernel 后验证精度。
+
+普通展开路径的本地算子独立控核：`dispatch(..., do_expand=True, permute_num_sms=0)`
+和 `combine(..., unpermute_num_sms=0)` 默认使用设备可用的全部 AIV，不继承通信核数。
+非零值可指定设备支持的偶数核数（最少2核）；例如通信8核、本地重排32核可以设置
+`num_sms=8, permute_num_sms=32`，combine 设置 `combine_num_sms=8, unpermute_num_sms=32`。
+逻辑 channel、handle 的通信默认值及 reduce 核数不变。全核不保证双流端到端更快，
+需要与计算重叠时可显式限制本地算子核数。
+展开 combine 统一先生成连续 unpermute 输出，旧的私有 early-single 和 unpermute pipeline
+实验开关会被拒绝。无需 Buffer 的独立接口见 [本地 permute/unpermute](api.md#独立-permute--unpermute)。
+单独调用 `Buffer.permute/unpermute` 时，省略 `config` 同样使用全部设备 AIV；显式
+`Config(num_aiv=...)` 仍优先。不再用 `Buffer.set_num_sms` 控制这两个本地算子的默认值。
+
+unpermute 对零贡献行直接写正零；单贡献且无 payload 乘权时直接复制原始位模式，
+保留负零、NaN payload，不再执行 FP32 转换和加零。带乘权或多贡献行仍按原路由顺序
+在 FP32 中累加。独立返回的 FP32 权重值不属于 payload 乘权，不影响单贡献复制条件。
+
+单卡独立算子回归入口，无需构造 Buffer 或初始化通信组：
+
+```bash
+python tests/clos/source/check_token_layout.py --device 0
+```
+
+检查 BF16/FP16、零/单/多贡献、乘权与独立权重输出、空分区、非对齐及跨 UB 分块的
+hidden、负零/NaN 位模式，以及 fresh/cached permute 跨核数复用映射。
 
 带宽入口 `benchmarks/clos/bench_v2_bandwidth.py` 新增 `--notify-aiv`（默认32），
 可用 `--aiv 8 --notify-aiv 0` 对照跟随通信核数的配置；`--expand 0 1` 验证两种布局。
@@ -274,3 +306,62 @@ SDK 初始化状态，禁止覆盖另一后端的 QP/heap 配置。必须在整�
 自动机型选择；`check_machine.py` 的检查结果不会改变这些脚本的后端。
 后端专用测试也可直接导入 `deep_ep.backends.direct`。
 导入、CPU 契约检查、编译成功都不等于 NPU 精度或性能验证通过。
+
+### 中断 notify 主机等待与正常重建
+
+Direct 后端（Global Clos 的 V1/V2）增加 `abort_host_wait()` 和 `reinitialize()`：
+
+- `abort_host_wait()` 可由另一个 Python 线程调用，仅设置当前 Buffer 的原子取消标志，
+  不获取通信操作锁，不执行设备同步。正在轮询映射内存的 notify 计数等待抛出
+  `deep_ep.NotifyWaitAborted`；没有取消时仍按原超时规则退出。
+- 可中断的是 UDMA fresh dispatch 的 mapped host-count 路径，包括融合 notify。
+  cached/fixed-capacity 路径没有这段计数等待；MTE、禁用 host polling 或映射失败后的
+  阻塞 `.cpu()` 回读、SDK/设备同步不在可中断范围。取消不会停止 kernel 或撤销 WQE。
+- 取消标志持续有效，后续 `dispatch()` 和 `combine()` 会抛出 `deep_ep.NotifyWaitAborted`。
+  `barrier()` 仍可用于设备任务能够正常结束时的集合收尾。调用方须停止提交，
+  等待正在执行的 Python 调用退出，并确认设备任务能够正常结束后再进行集合销毁。
+  **host 取消返回不代表设备已停止；如果某些 rank 未提交后续通信，不能直接假设
+  正常销毁会成功。**本接口不提供设备故障恢复或失联对端下的单边释放。
+- `reinitialize()` 在同一组所有 rank 上以相同顺序调用，使用原构造参数先销毁旧对象的
+  native 资源，再返回新的同后端 Buffer。必须接收返回值；旧对象保持 destroyed，
+  旧 handle、图捕获及 SHMEM-backed Tensor 不能用于新对象。新 UID 使用原初始化流程生成，
+  显式 endpoint 配置也保持原值；构造时依赖的环境配置应保持不变。
+- `reinitialize()` 不要求 `explicitly_destroy=True`，但保留正常销毁的同步和全员参与要求。
+  正常 dispatch/combine 不获取新增的生命周期锁；上层必须先停止提交并 join 所有 host 调用，
+  库不自动检测它们是否仍在执行。生命周期锁只防止销毁／重建互相并发。
+  销毁失败不会开始新建；新建失败时旧对象保持已销毁。
+  不支持成员替换、切换 EP group 或重置失效的设备运行时。
+
+**设备强制停止后的限制：** `abort_host_wait()` 只中断 CPU 轮询，与上层的设备停止、
+kernel 强制终止或设备 reset 不同。如果设备 kernel 在 SHMEM 同步过程中被停止，
+各 rank 的 barrier 轮次和信号槽可能只完成部分更新。旧实例上的下一次设备 barrier
+不具备修复这些状态的能力，可能继续等待或超时；不能把“再做一次全卡同步”作为恢复保证。
+
+设备同步返回错误不等于通信已安全结束；即使本地任务已停止，也不能据此证明远端访问已结束。
+SHMEM finalize 内部的 Host control barrier 只协调清理进度，不修复设备侧同步状态。
+当前 `reinitialize()` 仍走正常设备同步、barrier 和 SHMEM finalize 路径，
+不绕过这些步骤强行释放资源。因此 **CPU 取消与正常 Buffer 重建是两个独立能力，
+不是强制停止 kernel 后的完整恢复协议**。强制停止、死对端或成员替换后的可靠清理和重建，
+需要 SHMEM 与设备运行时提供相应支持，本接口暂不保证。
+
+```python
+from deep_ep import NotifyWaitAborted
+
+# 通信线程：捕获主动取消，与原有超时异常分别处理。
+try:
+    result = buffer.dispatch(x, topk_idx=topk_idx, num_experts=256)
+except NotifyWaitAborted:
+    pass  # 通知上层停止流程；此处不代表设备工作已完成。
+
+# 停止线程：只中断当前 Buffer 的 host 计数等待。
+buffer.abort_host_wait()
+
+# 独立的正常重建流程：所有 rank 都可用，上层已停止提交并 join 所有 host 调用，
+# 已确认既有设备工作正常完成，且没有强制停止 kernel/reset 设备。
+# 不要将这行无条件放到上面的异常处理里。
+buffer = buffer.reinitialize()
+```
+
+远端验证需配套重编 Host 扩展和 kernel，以匹配 permute/unpermute 的导出符号。先验证正常
+fresh/cached/combine 与多轮重建，再验证另一线程的取消响应和新旧 handle 隔离；
+取消后不得直接宣称故障域可以正常销毁。

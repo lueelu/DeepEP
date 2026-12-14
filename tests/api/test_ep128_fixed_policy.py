@@ -21,7 +21,8 @@ def test_ep128_low_core_capacity_fallback():
     for operation in ("dispatch", "combine", "weighted"):
         plan = policy.for_launch(8, 5632, operation, bf16=True)
         assert plan.send_workers <= 8
-        assert plan.valid_group_capacity()
+        assert plan.peer_order == 0
+        assert plan.send_workers * plan.qps_per_worker <= 32
 
 
 def test_ep128_constructor_defaults_match_launch():

@@ -7,22 +7,24 @@ import math
 from deep_ep._store import StoreGroup
 
 
-def check_routing(indices, weights, num_experts, num_topk, *, allow_dropped=False):
+def check_routing(indices, weights, num_experts, num_topk, *, allow_invalid=False, allow_dropped=False):
     """Validate CPU lists obtained from the actual input tensors."""
     if len(indices) != len(weights):
         raise ValueError("Routing IDs and weights have different BS")
     for token, (ids, probs) in enumerate(zip(indices, weights)):
         if len(ids) != num_topk or len(probs) != num_topk:
             raise ValueError(f"token={token}: routing width must equal top-k={num_topk}")
-        minimum = -1 if allow_dropped else 0
-        if any(type(expert) is not int or not minimum <= expert < num_experts for expert in ids):
-            suffix = "" if allow_dropped else "; -1 masking is unsupported"
-            raise ValueError(f"token={token}: expert IDs must be in [{minimum},{num_experts}){suffix}")
-        valid_ids = [expert for expert in ids if expert >= 0]
-        if len(set(valid_ids)) != len(valid_ids):
+        # BF16 drops the slot regardless of weight. W4A8 requires zero weight.
+        low = -1 if allow_invalid or allow_dropped else 0
+        if any(type(expert) is not int or not low <= expert < num_experts for expert in ids):
+            raise ValueError(f"token={token}: expert IDs must be in [{low},{num_experts})")
+        valid = [expert for expert in ids if expert >= 0]
+        if len(set(valid)) != len(valid):
             raise ValueError(f"token={token}: duplicate expert IDs are unsupported")
         if any(not math.isfinite(value) for value in probs):
             raise ValueError(f"token={token}: route weights must be finite")
+        if allow_invalid and any(expert == -1 and value != 0 for expert, value in zip(ids, probs)):
+            raise ValueError(f"token={token}: invalid routes require zero weight")
 
 
 def collective_check(group, stage, error, signature=None):

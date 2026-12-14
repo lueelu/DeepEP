@@ -54,19 +54,25 @@ def naive(config, world, source, bs, routing, check_tokens):
         raw = make_weights(local, model["hidden"], model["intermediate_hidden"], config["seed"] + owner)
         result += local_reference(x, ids[selected], weights[selected], *map(unpack_weight, raw), owner * local)
     if model["num_shared_experts"]:
+        bits = config.get("shared_weight_bits", 8)
         raw = make_weights(
-            model["num_shared_experts"], model["hidden"], model["intermediate_hidden"], config["seed"] + 100000
+            model["num_shared_experts"],
+            model["hidden"],
+            model["intermediate_hidden"],
+            config["seed"] + 100000,
+            weight_bits=bits,
         )
-        for w1, w2 in zip(*map(unpack_weight, raw)):
+        for w1, w2 in zip(*(unpack_weight(pair, weight_bits=bits) for pair in raw)):
             result += expert_forward(x, w1, w2)
     return bf16(result), counts[source * local : (source + 1) * local], selected
 
 
 @pytest.mark.parametrize("routing", ["balanced", "random", "skewed"])
 @pytest.mark.parametrize("check_tokens", [0, 3])
-@pytest.mark.parametrize("shared", [0, 1])
-def test_parallel_chunked_matches_old_oracle(config, routing, check_tokens, shared):
+@pytest.mark.parametrize(("shared", "bits"), [(0, 8), (1, 4), (1, 8)])
+def test_parallel_chunked_matches_old_oracle(config, routing, check_tokens, shared, bits):
     config["model"]["num_shared_experts"] = shared
+    config["shared_weight_bits"] = bits
     spec = golden.contract(config, 2, 7, "fp8", routing, check_tokens)
     serial = golden.generate(config, spec, [0, 1], workers=1, chunk_tokens=256)
     parallel = golden.generate(config, spec, [0, 1], workers=3, chunk_tokens=2)
