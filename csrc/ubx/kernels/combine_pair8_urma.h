@@ -23,7 +23,7 @@ constexpr uint32_t kHidden = PayloadProbe::tileWidth;
 constexpr uint32_t kRowBytes = kHidden * 2U;
 constexpr uint32_t kMaxTokens = deep_ep::kEp16MaxTokens;
 constexpr uint32_t kSlots = 8U;
-constexpr uint32_t kWaveTokens = 64U;
+constexpr uint32_t kWaveTokens = Pair8Layout::waveTokens;
 constexpr uint32_t kMaxWaves = (kMaxTokens + kWaveTokens - 1U) / kWaveTokens;
 constexpr uint32_t kRanks = 16U;
 constexpr uint32_t kCores = 56U;
@@ -455,10 +455,20 @@ class Kernel {
     static constexpr uint32_t kFinalInputsEnd = kFinalInputsUb + kFinalBanks * kFinalBankBytes;
     static_assert(kPeerPlanUb + kPlanSliceBytes <= kFinalInputsUb && kFinalInputsEnd <= kUbBytes);
 
+    uint32_t entryRows_;
 public:
-    __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, GM_ADDR counts,
-                               GM_ADDR plan, GM_ADDR output, uint32_t experts, uint32_t bs, uint32_t rowLimit,
-                               uint32_t planPitch)
+    __aicore__ Kernel(uint64_t previousEpoch, uint32_t rows) : entryRows_(rows), epoch_(previousEpoch) {}
+
+    __aicore__ static inline void PrefetchEpoch(LocalTensor<uint64_t> dst, GM_ADDR local,
+                                                uint32_t rank, uint32_t core)
+    {
+        // The wave control area uses the unbiased symmetric base.
+        const uint64_t base = reinterpret_cast<uint64_t>(local) - uint64_t(rank) * 1024ULL + kUrmaBase;
+        DataCopy(dst, Gm<uint64_t>(base + EpochOff(core), true), kLine / sizeof(uint64_t));
+    }
+    __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, GM_ADDR plan,
+                               GM_ADDR output, uint32_t ownBs, uint32_t peerBs,
+                               uint32_t rowLimit, uint32_t planPitch)
     {
         args_ = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
         rank_ = args_->rank;
@@ -470,14 +480,16 @@ public:
         }
         // Undo peer_buffer_base()'s per-rank 1024B bias to recover the exact symmetric SHMEM heap base.
         base_ = PeerUrmaBase(rank_);
-        bs_ = bs;
+        ownBs_ = ownBs;
+        peerBs_ = peerBs;
         planPitch_ = planPitch;
-        waves_ = (bs + kWaveTokens - 1U) / kWaveTokens;
+        // MakeSchedule admits only groups with identical wave counts.
+        waves_ = Pair8Layout::WaveCount(ownBs);
         ub_ = LocalTensor<uint8_t>(TPosition::VECCALC, 0U, kUbBytes);
 
         for (uint32_t tile = 0; tile < Pair8Layout::Tiles(kRowHidden); ++tile) {
             column_ = tile * kHidden;
-            RunTile(expert, destinations, counts, plan, output, experts, rowLimit);
+            RunTile(expert, destinations, plan, output, rowLimit);
         }
     }
 
@@ -500,13 +512,14 @@ private:
         }
     }
 
-    __aicore__ inline void RunTile(GM_ADDR expert, GM_ADDR destinations, GM_ADDR counts, GM_ADDR plan,
-                                   GM_ADDR output, uint32_t experts, uint32_t rowLimit)
+    __aicore__ inline void RunTile(GM_ADDR expert, GM_ADDR destinations, GM_ADDR plan,
+                                   GM_ADDR output, uint32_t rowLimit)
     {
         const bool isReducer = (core_ >= 10U && core_ < 42U);
         auto m = ub_[isReducer ? kRedMarkerUb : kMarkerUb].ReinterpretCast<uint64_t>();
-        ReadGm(m, base_ + EpochOff(core_), kLine, true);
-        epoch_ = m.GetValue(0U) + 1ULL;
+        // The counter is private to this AIV. A second hidden tile advances
+        // from the value just published, without rereading its own store.
+        ++epoch_;
         if (!epoch_) { Trap(); return; }
         bank_ = uint32_t(epoch_ & 1ULL);
         WriteMarker(m, base_ + EpochOff(core_), epoch_);
@@ -521,7 +534,7 @@ private:
         } else if (core_ == 8U) {
             RunCoordinator();
         } else {
-            RunReducer(destinations, counts, experts, rowLimit, plan, output);
+            RunReducer(destinations, rowLimit, plan, output);
         }
 
         if (core_ == 0U) {
@@ -1203,7 +1216,7 @@ private:
 
         for (uint32_t w = 0; w < waves_; ++w) {
             const uint32_t t0 = w * kWaveTokens;
-            const uint32_t left = bs_ - t0;
+            const uint32_t left = peerBs_ - t0;
             const uint32_t n = left < kWaveTokens ? left : kWaveTokens;
             Fence<HardEvent::S_MTE2>(EVENT_ID6);
             DataCopy(planBuf.ReinterpretCast<int32_t>(), plansGm[(planPitch_ + t0) * 16U], n * 16U);
@@ -1376,7 +1389,7 @@ private:
     }
 
     __aicore__ inline void RunReducer(
-        GM_ADDR destAddr, GM_ADDR countsAddr, uint32_t experts, uint32_t rowLimit,
+        GM_ADDR destAddr, uint32_t rowLimit,
         GM_ADDR planAddr, GM_ADDR outputAddr)
     {
         const uint32_t r = core_ - 10U;
@@ -1385,13 +1398,7 @@ private:
 
         // Phase 0 (t=0): all 32 reducers partition destinations[0..rows) into 16 owner buckets in parallel.
         {
-            auto cntGmBuf = ub_[kRedScanCntUb].ReinterpretCast<int32_t>();
-            GlobalTensor<int32_t> countGm;
-            countGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(countsAddr));
-            Fence<HardEvent::S_MTE2>(EVENT_ID6);
-            DataCopyPad(cntGmBuf, countGm[experts - 1U], {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
-            Fence<HardEvent::MTE2_S>(EVENT_ID6);
-            const uint32_t rows = uint32_t(cntGmBuf.GetValue(0U));
+            const uint32_t rows = entryRows_;
             if (rows > rowLimit) { Trap(); return; }
 
             const uint32_t beg = (r * rows) / kReducers;
@@ -1489,15 +1496,17 @@ private:
         auto peerPlans = ub_[kPeerPlanUb].ReinterpretCast<int32_t>();
         // Publish the routing directory first. Read only rows assigned to this
         // reducer while the senders are processing their first member wave.
-        const uint16_t count = uint16_t((bs_ + kReducers - 1U - r) / kReducers);
-        if (count != 0U) {
-            constexpr uint16_t blocks = kPlanBytes / kLine;
-            const DataCopyParams stride{count, blocks, (kReducers - 1U) * blocks, 0U};
-            Fence<HardEvent::S_MTE2>(EVENT_ID6);
-            DataCopy(localPlans, plansGm[r * kPlanWords], stride);
-            DataCopy(peerPlans, plansGm[(planPitch_ + r) * kPlanWords], stride);
-            Fence<HardEvent::MTE2_S>(EVENT_ID6);
-        }
+        // Both lengths exceed 416. Every reducer has records on both planes,
+        // but Dispatch writes only the valid prefix of each plane.
+        static_assert(Pair8Layout::compactTokenLimit >= kReducers);
+        constexpr uint16_t blocks = kPlanBytes / kLine;
+        constexpr uint16_t gap = (kReducers - 1U) * blocks;
+        const uint16_t ownCount = uint16_t((ownBs_ + kReducers - 1U - r) / kReducers);
+        const uint16_t peerCount = uint16_t((peerBs_ + kReducers - 1U - r) / kReducers);
+        Fence<HardEvent::S_MTE2>(EVENT_ID6);
+        DataCopy(localPlans, plansGm[r * kPlanWords], DataCopyParams{ownCount, blocks, gap, 0U});
+        DataCopy(peerPlans, plansGm[(planPitch_ + r) * kPlanWords], DataCopyParams{peerCount, blocks, gap, 0U});
+        Fence<HardEvent::MTE2_S>(EVENT_ID6);
         uint32_t partialW = 0U, finalW = 0U;
 
         while (partialW < waves_ || finalW < waves_) {
@@ -1506,7 +1515,7 @@ private:
                 if (m.GetValue(0U) >= epoch_) {
                     for (uint32_t sub = 0; sub < (kWaveTokens / kReducers); ++sub) {
                         const uint32_t tok = partialW * kWaveTokens + sub * kReducers + r;
-                        if (tok < bs_) {
+                        if (tok < peerBs_) {
                             auto planBuf = peerPlans[(tok / kReducers) * kPlanWords];
                             auto weights = planBuf[8U].ReinterpretCast<float>();
                             Duplicate(accum, 0.0f, kHidden);
@@ -1533,9 +1542,9 @@ private:
                 if (m.GetValue(0U) >= epoch_) {
                     for (uint32_t sub = 0; sub < kWaveTokens / kReducers; sub += kFinalBanks) {
                         const uint32_t tok = finalW * kWaveTokens + sub * kReducers + r;
-                        if (tok >= bs_) break;
+                        if (tok >= ownBs_) break;
                         const uint32_t next = tok + kReducers;
-                        const bool paired = kFinalBanks == 2U && next < bs_;
+                        const bool paired = kFinalBanks == 2U && next < ownBs_;
                         auto planBuf = localPlans[(tok / kReducers) * kPlanWords];
                         auto weights = planBuf[8U].ReinterpretCast<float>();
                         Duplicate(accum, 0.0f, kHidden);
@@ -1573,6 +1582,6 @@ private:
     uint64_t base_ = 0ULL;
     uint32_t planPitch_ = 0;
     uint64_t epoch_ = 0ULL;
-    uint32_t rank_ = 0U, core_ = 0U, bank_ = 0U, bs_ = 0U, waves_ = 0U;
+    uint32_t rank_ = 0U, core_ = 0U, bank_ = 0U, ownBs_ = 0U, peerBs_ = 0U, waves_ = 0U;
 };
 }  // namespace UbxCombine::Pair8Urma

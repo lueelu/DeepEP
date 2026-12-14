@@ -20,12 +20,7 @@ using namespace AscendC;
 constexpr uint32_t rowHidden = DEEPEP_PAIR8_ROW_HIDDEN, hidden = PayloadProbe::tileWidth;
 constexpr uint32_t slots = Pair8Layout::slots, packetBytes = Pair8Layout::PacketBytes(hidden);
 static_assert(rowHidden > 0 && rowHidden <= 8192 && rowHidden % 32U == 0);
-#ifdef DEEPEP_PAIR8_RELAY_COUNT
-constexpr uint32_t senders = 24, relays = DEEPEP_PAIR8_RELAY_COUNT, finals = 32 - relays;
-static_assert(relays >= 8 && relays <= 24 && relays % 4U == 0);
-#else
 constexpr uint32_t senders = 24, relays = 16, finals = 16;
-#endif
 static_assert(senders + relays + finals == 56);
 
 constexpr uint32_t maxTokens = deep_ep::kEp16MaxTokens, fragments = PayloadProbe::blocksPerSlot, wire = PayloadProbe::stride;
@@ -130,29 +125,22 @@ class Kernel {
         uint32_t token, remaining, planIndex;
         bool needPartial, done;
     };
-#ifdef DEEPEP_PAIR8_DEVICE_LENGTHS
     Pair8Layout::Schedule schedule_;
-#else
-    static constexpr Pair8Layout::Schedule schedule_{
-        DEEPEP_PAIR8_WAVES, relays, false,
-#ifdef DEEPEP_PAIR8_PREFETCH
-        true,
-#else
-        false,
-#endif
-#ifdef DEEPEP_PAIR8_URMA_STRIPE
-        true
-#else
-        false
-#endif
-    };
-#endif
+    uint32_t entryRows_;
 public:
-#ifdef DEEPEP_PAIR8_DEVICE_LENGTHS
-    __aicore__ explicit Kernel(Pair8Layout::Schedule schedule) : schedule_(schedule) {}
-#endif
-    __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, GM_ADDR counts,
-                               GM_ADDR plan, GM_ADDR output, uint32_t experts, uint32_t bs, uint32_t rowLimit,
+    __aicore__ Kernel(Pair8Layout::Schedule schedule, uint32_t rows) : schedule_(schedule), entryRows_(rows) {}
+
+    // Snapshot all eight words: the subsequent store changes only word zero.
+    __aicore__ static inline void PrefetchBank(GM_ADDR local, uint32_t core)
+    {
+        static_assert(bankScratch >= 384U && bankScratch + 32U <= arena);
+        LocalTensor<uint32_t> state(TPosition::VECCALC, bankScratch, 8U);
+        GlobalTensor<uint32_t> counter;
+        counter.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(local + Pair8Layout::CounterOffset(core)));
+        DataCopy(state, counter, 8U);
+    }
+    __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, GM_ADDR plan,
+                               GM_ADDR output, uint32_t bs, uint32_t rowLimit,
                                uint32_t peerBs, uint32_t planPitch)
     {
         const auto* args = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
@@ -165,9 +153,6 @@ public:
         GlobalTensor<uint32_t> counter;
         counter.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->peerMems[rank_] +
                                 Pair8Layout::CounterOffset(core)));
-        DataCopy(state, counter, 8U);
-        asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID7);
-        asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID7);
         const uint32_t bank = state.GetValue(0U) == 0U ? 1U : 0U;
         state.SetValue(0U, bank);
         asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID7);
@@ -185,12 +170,7 @@ public:
         }
 #endif
         if (core < senders) {
-            GlobalTensor<int32_t> count;
-            count.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(counts));
-            auto value = ub_.ReinterpretCast<int32_t>();
-            DataCopyPad(value, count[experts - 1U], {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
-            UbxTransport::Sync<HardEvent::MTE2_S>(7);
-            const uint32_t rows = uint32_t(value.GetValue(0));
+            const uint32_t rows = entryRows_;
             if (rows > rowLimit) { Trap(); return; }  // Protect the expert allocation on a malformed handle.
             for (uint32_t i = 0; i < Pair8Layout::Tiles(rowHidden); ++i) {
                 column_ = i * hidden;

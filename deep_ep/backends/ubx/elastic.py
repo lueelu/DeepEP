@@ -71,18 +71,15 @@ def combine(
     if type(num_qps) is not int or num_qps not in (0, cores):
         raise ValueError("UBX Combine uses one QP per active physical AIV")
     dtype = str(x.dtype).removeprefix("torch.")
-    # A captured graph owns the plan shape. Dispatch rewrites its lengths on
-    # the device at replay time, so never specialize the graph on their values.
-    device_lengths = getattr(handle, "pair8_lengths_device", None) if pair8 else None
-    lengths = getattr(handle, "_pair8_lengths", None) if device_lengths is None else None
-    if device_lengths is not None:
-        plan = handle.pair8_plan
-        if not isinstance(plan, torch.Tensor) or len(plan.shape) != 3:
-            raise ValueError("EP16 Combine requires a [2, pitch, 16] plan")
-        plan_pitch = plan.shape[1]
-    else:
-        plan_pitch = b if lengths is None else lengths[1]
-    key = (runtime.world_size, plan_pitch, h, k, e, dtype, handle.num_max_tokens_per_rank, cores)
+    # EP16 Dispatch always uses the admitted capacity as its plan pitch.
+    # Forward the original tensors without uploading or reading any contents.
+    if pair8:
+        plan_pitch = handle.num_max_tokens_per_rank
+        lengths = getattr(handle, "num_tokens_per_rank", None)
+        plan = getattr(handle, "pair8_plan", None)
+        if (not isinstance(lengths, torch.Tensor) or tuple(lengths.shape) != (16,)
+                or not isinstance(plan, torch.Tensor) or tuple(plan.shape) != (2, plan_pitch, 16)):
+            raise ValueError("EP16 requires Dispatch num_tokens_per_rank[16] and pair8_plan[2, capacity, 16]")
     with runtime.notify_lock:
         if runtime.notify_failed:
             raise RuntimeError("A previous communication launch failed; restart the distributed job")
@@ -95,11 +92,6 @@ def combine(
                 # therefore precedes the whole kernel, rather than a second launch.
                 if previous_event_before_epilogue is not None:
                     previous_event_before_epilogue.current_stream_wait()
-                cached = getattr(handle, "_ubx_combine_tiling", None)
-                if cached is None or cached[0] != key:
-                    tiling = native.low_latency_combine_tiling(*key[:-1], rdma=True)
-                    cached = (key, buffer._upload_low_latency(tiling, x.device))
-                    handle._ubx_combine_tiling = cached
                 if output is None:
                     output = torch.empty((b, h), dtype=x.dtype, device=x.device)
                 tensors = {
@@ -108,13 +100,19 @@ def combine(
                     "destination_index": handle.destination_index,
                     "send_counts": handle.send_counts,
                     "comm_args": runtime.low_latency_comm_args,
-                    "tiling": cached[1],
                 }
                 if pair8:
                     tensors["pair8_plan"] = handle.pair8_plan
-                    if device_lengths is not None:
-                        tensors["pair8_lengths_device"] = device_lengths
+                    tensors["num_tokens_per_rank"] = lengths
                 else:
+                    # Only the multi-host kernel accepts a tiling tensor.
+                    key = (runtime.world_size, b, h, k, e, dtype, handle.num_max_tokens_per_rank, cores)
+                    cached = getattr(handle, "_ubx_combine_tiling", None)
+                    if cached is None or cached[0] != key:
+                        tiling = native.low_latency_combine_tiling(*key[:-1], rdma=True)
+                        cached = (key, buffer._upload_low_latency(tiling, x.device))
+                        handle._ubx_combine_tiling = cached
+                    tensors["tiling"] = cached[1]
                     for name in ("source_weights", "token_type", "relay_read_index", "source_mask"):
                         tensors[name] = getattr(handle, name)
                 retained = (*tensors.values(), *biases, handle)
@@ -123,8 +121,6 @@ def combine(
                     if not isinstance(value, torch.Tensor):
                         raise ValueError("LL handle is missing a required tensor")
                     value.record_stream(runtime.stream)
-                if lengths is not None:
-                    tensors["pair8_lengths"] = lengths
                 native.combine_low_latency(
                     runtime.native, tensors, b, h, k, e, handle.num_max_tokens_per_rank, dtype,
                     runtime.stream.npu_stream

@@ -313,6 +313,7 @@ class Runtime:
             self.notify_inflight = None
             self.low_latency_dispatch_initialized = False
             self.low_latency_dispatch_capacity = 0
+            self.low_latency_dispatch_layout = None
             self.stream = npu.Stream(device=self.device)
             if self.host_coordinated:
                 # Keep a failed collective constructor reserved until process exit.
@@ -473,7 +474,8 @@ class Runtime:
         if self.ll_backend != "rdma" or self.world_size != 16:
             return
         with self.notify_lock:
-            if self.low_latency_dispatch_initialized:
+            layout = (h, k, e, capacity, dtype, smooth_int8)
+            if self.low_latency_dispatch_initialized and self.low_latency_dispatch_layout == layout:
                 return
             if not self.host_coordinated:
                 raise RuntimeError("EP16 Dispatch initialization requires host coordination")
@@ -489,6 +491,7 @@ class Runtime:
 
             self._host_collective("dispatch_init", prepare)
             self.low_latency_dispatch_capacity = capacity
+            self.low_latency_dispatch_layout = layout
             self.low_latency_dispatch_initialized = True
 
     def _prepare_combine_windows(self, b, h, k, e):

@@ -154,57 +154,41 @@ def test_ep16_pair8_passes_only_the_native_plan_and_row_identity(setup, bs, h, k
     with pytest.raises(ValueError, match="pair8"):
         s.buffer.combine(s.x, s.handle)
     s.handle._put_route_tag = ubx._PAIR8_ROUTE_TAG
-    s.handle.pair8_plan = s.Tensor((2, bs, 16))
+    s.handle.pair8_plan = s.Tensor((2, 512, 16), "torch.int32")
+    s.handle.num_tokens_per_rank = s.Tensor((16,), "torch.int32")
     output, _, _ = s.buffer.combine(s.x, s.handle)
     assert output.shape == (bs, h)
     tensors = next(entry[1] for entry in s.log if entry[0] == "launch")
     assert tensors["pair8_plan"] is s.handle.pair8_plan
     assert tensors["destination_index"] is s.handle.destination_index
-    assert "pair8_lengths" not in tensors
+    assert tensors["num_tokens_per_rank"] is s.handle.num_tokens_per_rank
+    assert "tiling" not in tensors and "pair8_lengths" not in tensors
     assert not {"token_type", "relay_read_index", "source_mask", "source_weights"}.intersection(tensors)
 
 
-@pytest.mark.parametrize("local_bs,lengths", [
-    (128, (512, 512, 128, 512)), (512, (128, 512, 128, 512)),
-    (256, (257, 512, 256, 257)), (0, (0, 1, 0, 0)),
-    (0, (512, 512, 0, 512)), (257, (257, 512, 257, 257)),
+@pytest.mark.parametrize("local_bs,capacity", [
+    (0, 1), (0, 512), (1, 512), (32, 32), (64, 128), (128, 512),
+    (256, 257), (257, 512), (416, 416), (417, 512), (512, 512),
 ])
-def test_pair8_reads_dispatch_length_metadata(setup, local_bs, lengths):
+def test_pair8_reads_dispatch_counts_without_host_transfers(setup, local_bs, capacity):
     s = setup
     s.runtime.world_size = s.handle.world_size = 16
     s.handle._put_route_tag = ubx._PAIR8_ROUTE_TAG
-    s.handle.num_tokens = local_bs
-    s.handle.num_max_tokens_per_rank = 512
-    s.handle.pair8_plan = s.Tensor((2, lengths[1], 16))
-    s.handle._pair8_lengths = lengths
-    out, _, _ = s.buffer.combine(s.x, s.handle)
-    assert out.shape == (local_bs, s.handle.hidden)
-    tensors = next(entry[1] for entry in s.log if entry[0] == "launch")
-    assert tensors["pair8_plan"] is s.handle.pair8_plan
-    assert tensors["pair8_lengths"] == lengths
-    assert tensors["input"].shape[0] == s.handle.num_expanded_tokens
-    tiling = next(entry[1] for entry in s.log if entry[0] == "tiling")
-    assert tiling[1] == lengths[1]
-
-
-@pytest.mark.parametrize("local_bs", [0, 1, 64, 128, 417, 512])
-def test_pair8_device_lengths_follow_the_plan_without_host_reads(setup, local_bs):
-    s = setup
-    s.runtime.world_size = s.handle.world_size = 16
-    s.handle._put_route_tag = ubx._PAIR8_ROUTE_TAG
-    s.handle.num_tokens, s.handle.num_max_tokens_per_rank = local_bs, 512
-    s.handle.pair8_plan = s.Tensor((2, 512, 16))
-    # Device lengths take precedence over any stale Host metadata.
-    s.handle._pair8_lengths = (32, 32, 32, 32)
+    s.handle.num_tokens, s.handle.num_max_tokens_per_rank = local_bs, capacity
+    s.handle.pair8_plan = s.Tensor((2, capacity, 16), "torch.int32")
+    s.buffer._upload_low_latency = lambda *args: pytest.fail("EP16 tiling H2D")
     for _ in range(2):
-        lengths = s.Tensor((4,), "torch.int32")
-        s.handle.pair8_lengths_device = lengths
+        # Mock tensors have no .cpu(), .item(), .tolist() or indexing.
+        lengths = s.Tensor((16,), "torch.int32")
+        s.handle.num_tokens_per_rank = lengths
         out, _, _ = s.buffer.combine(s.x, s.handle)
         assert out.shape == (local_bs, s.handle.hidden)
         tensors = next(entry[1] for entry in reversed(s.log) if entry[0] == "launch")
-        assert tensors["pair8_lengths_device"] is lengths and "pair8_lengths" not in tensors
+        assert tensors["num_tokens_per_rank"] is lengths
+        assert tensors["pair8_plan"] is s.handle.pair8_plan
         assert ("use", lengths, s.comm) in s.log
-    assert [entry[1][1] for entry in s.log if entry[0] == "tiling"] == [512]
+        assert not {"tiling", "pair8_lengths", "pair8_lengths_device"}.intersection(tensors)
+    assert not any(entry[0] == "tiling" for entry in s.log)
 
 
 def test_async_previous_and_epilogue_events_bias_and_repeated_handle(setup):

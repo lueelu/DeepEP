@@ -9,6 +9,12 @@ constexpr uint64_t dafStageOffset = deep_ep::kEp16CombineUrmaBytes - (16ULL << 2
 constexpr uint32_t maxTile = 4096, slots = 8, contexts = 4;
 constexpr uint32_t txLanes = 4U;
 constexpr uint32_t compactTokenLimit = 13U * 32U;
+constexpr uint32_t waveTokens = 64U;
+
+__aicore__ inline constexpr uint32_t WaveCount(uint32_t tokens)
+{
+    return (tokens + waveTokens - 1U) / waveTokens;
+}
 
 struct Schedule {
     uint32_t waves, relays;
@@ -20,8 +26,10 @@ struct Schedule {
 __aicore__ inline constexpr Schedule MakeSchedule(uint32_t bs, uint32_t peer, uint32_t low, uint32_t high,
                                                   bool fullArena)
 {
-    const bool wave = fullArena && low == high && high > compactTokenLimit;
-    const bool prefetch = low != high && high > 256U;
+    // Every source has the same number of nonempty 64-token ranges.
+    // Only the number of valid records in the final range can differ.
+    const bool wave = fullArena && low > compactTokenLimit && WaveCount(low) == WaveCount(high);
+    const bool prefetch = !wave && low != high && high > 256U;
     const bool skew = prefetch && low * 2U <= high;
     uint32_t relays = 16U;
     if (skew) {
