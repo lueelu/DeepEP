@@ -285,7 +285,7 @@ def make_parser():
         action="store_true",
         help="Keep the test control group, but construct Buffer with rank/world_size",
     )
-    parser.add_argument("--route", choices=("normal", "hotspot"), default="normal")
+    parser.add_argument("--route", choices=("normal", "hotspot", "repeated"), default="normal")
     parser.add_argument("--do-handle-copy", type=int, choices=(0, 1), default=1)
     parser.add_argument("--num-sms", type=int, default=0, help="LL only supports the default fixed schedule")
     parser.add_argument("--num-qps", type=int, default=0)
@@ -869,12 +869,15 @@ def make_routes(world, b, k, e, seed, route="normal"):
     """
     if world < 1 or b < 1 or e < world or e % world or not 1 <= k <= world:
         raise ValueError("Routes require B>0, E divisible by EP, and 1<=K<=EP")
-    if route not in ("normal", "hotspot"):
+    if route not in ("normal", "hotspot", "repeated"):
         raise ValueError("Unknown routing mode")
-    if route == "normal":
+    if route in ("normal", "repeated"):
         flat = make_random_expert_indices(
             b, ep=world, experts=e, physical_stride=e // world, topk=k, seed_offset=seed, hot_multiplier_x2=2
         )
+        if route == "repeated" and k > 1:
+            for selected in flat:
+                selected[-1] = selected[0]
         return [flat[source * b : (source + 1) * b] for source in range(world)]
     rng = random.Random(seed)
     result = []
@@ -1080,17 +1083,21 @@ def verify_group4_source_metadata(handle, args, world, rank, routes):
 
     if hasattr(handle, "pair8_plan"):
         plans = handle.pair8_plan.cpu()
+        tokens_per_rank = handle.num_tokens_per_rank.cpu().tolist()
+        if tokens_per_rank != [args.num_tokens] * world:
+            raise AssertionError(f"Pair8 num_tokens_per_rank differs from equal-rank inputs: {tokens_per_rank}")
         for role, owner in enumerate((rank, rank ^ 8)):
             masks = []
             for selected in routes[owner]:
                 packed = sum(1 << (k + (8 if e // (args.num_experts // 2) != owner // 8 else 0))
                              for k, e in enumerate(selected) if 0 <= e < args.num_experts)
                 masks.append(packed)
-            if plans[role, :, 0].tolist() != masks:
+            if plans[role, :len(masks), 0].tolist() != masks:
                 raise AssertionError("Pair8 receiver masks differ from source routes")
             weights = torch.zeros((args.num_tokens, 8), dtype=torch.float32)
             weights[:, :args.num_topk] = torch.arange(1, args.num_topk + 1, dtype=torch.float32).div(32)
-            torch.testing.assert_close(plans[role, :, 8:].contiguous().view(torch.float32), weights, rtol=0, atol=0)
+            torch.testing.assert_close(plans[role, :args.num_tokens, 8:].contiguous().view(torch.float32),
+                                       weights, rtol=0, atol=0)
         return
     expected_masks, expected_weights = [], []
     for selected in routes[rank]:
@@ -1123,8 +1130,12 @@ def verify_group4_metadata(handle, args, world, rank, capacity, local, start, ro
     dedup = capacity <= 512 and world == 16 and args.backend == "rdma"
     if hasattr(handle, "pair8_plan"):
         expert = rank * experts_per_rank + local
-        expected = [[source, token, routes[source][token].index(expert)] for source, token in rows]
-        if handle.destination_index[start:start + len(rows)].cpu()[order].tolist() != expected:
+        expected = [[source, token, k]
+                    for source, source_routes in enumerate(routes)
+                    for token, selected in enumerate(source_routes)
+                    for k, selected_expert in enumerate(selected) if selected_expert == expert]
+        actual = handle.destination_index[start:start + len(rows)].cpu()[order].tolist()
+        if sorted(actual) != sorted(expected):
             raise AssertionError("Pair8 expert row identity differs from input routes")
         return
     types = handle.token_type[start : start + len(rows)].cpu()[order].tolist()

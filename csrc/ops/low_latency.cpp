@@ -141,11 +141,11 @@ void validate_ep16_dispatch(Session& session, int h, int k, int e, int capacity,
         (!smooth_int8 && !fp8))
         throw std::invalid_argument(
             "EP16 Dispatch requires 56 AIV, aligned H<=8192, M<=512, E<=1024, K<=8, and FP8 or shared Smooth INT8");
-    const auto mode = smooth_int8 ? deep_ep::Ep16InputMode::SharedSmoothInt8 : deep_ep::Ep16InputMode::Fp8;
-    if (deep_ep::WorkspaceBytes(h, capacity, e, k, mode) > uint64_t(deep_ep::jit_num_ubuf_bytes_per_vec_core()))
+    const auto mode = smooth_int8 ? deep_ep::layout::InputMode::SharedSmoothInt8 : deep_ep::layout::InputMode::Fp8;
+    if (deep_ep::layout::WorkspaceBytes(h, capacity, e, k, mode) > uint64_t(deep_ep::jit_num_ubuf_bytes_per_vec_core()))
         throw std::invalid_argument("EP16 Dispatch workspace exceeds available UB");
-    const deep_ep::DispatchBank bank(capacity, h, k, 1U, e, mode);
-    if (!bank.Fits(1U) || bank.end > session.capacity())
+    const deep_ep::layout::DispatchGMLayout bank(2U);
+    if (!bank.Fits(2U) || bank.end > session.capacity())
         throw std::invalid_argument("EP16 Dispatch overlaps reserved Combine memory or SHMEM bounds");
 }
 }  // namespace
@@ -394,33 +394,48 @@ void bind_low_latency(py::module_& module)
                    auto* local = peer_buffer_base(session, session.rank());
                    auto stream = reinterpret_cast<aclrtStream>(stream_address);
                    py::gil_scoped_release release;
-                   // Session construction already zeroed epoch/count storage.
-                   // Python calls this once before the first EP16 Dispatch.
+                   // Reinitialize all three banks when the token layout changes.
                    session.invalidate_dispatch_controls();
                    const auto npu_stream = c10_npu::getStreamFromExternal(
                        stream, c10_npu::getCurrentNPUStream().device_index());
                    const c10_npu::NPUStreamGuard stream_guard(npu_stream);
-                   const auto mode = smooth_int8 ? deep_ep::Ep16InputMode::SharedSmoothInt8
-                                                : deep_ep::Ep16InputMode::Fp8;
-                   const deep_ep::PacketLayout packet(h, k, mode);
-                   const int64_t slot_words = packet.slot_bytes / sizeof(uint32_t);
+                   auto phases = at_npu::native::from_blob(
+                       local + deep_ep::kEp16PhaseOffset,
+                       {int64_t(cores) * deep_ep::kEp16PhaseStride / int64_t(sizeof(uint32_t))}, [](void*) {},
+                       at::TensorOptions().dtype(at::kInt), npu_stream.device());
+                   phases.as_strided({int64_t(cores), 1},
+                                     {int64_t(deep_ep::kEp16PhaseStride / sizeof(uint32_t)), 1})
+                       .zero_();
+                   const auto mode = smooth_int8 ? deep_ep::layout::InputMode::SharedSmoothInt8
+                                                : deep_ep::layout::InputMode::Fp8;
+                   const deep_ep::layout::TokenLayout<> token_layout(h, mode);
+                   const int64_t slot_words = token_layout.get_gm_stride() / sizeof(uint32_t);
                     auto seed = [&](uint64_t offset, int64_t slots) {
                         auto storage = at_npu::native::from_blob(
                             local + offset, {slots * slot_words}, [](void*) {},
                             at::TensorOptions().dtype(at::kInt), npu_stream.device());
-                        storage.as_strided({slots, int64_t(packet.fragments), 8},
+                        storage.as_strided({slots, int64_t(token_layout.payload_probes), 8},
                                            {slot_words, 512 / sizeof(uint32_t), 1})
                             .fill_(int64_t(deep_ep::kEp16TokenSentinel));
                     };
-                   for (uint32_t bank = 0U; bank < 2U; ++bank) {
-                       const deep_ep::DispatchBank layout(capacity, h, k, bank, e, mode);
+                   for (uint32_t bank = 0U; bank < deep_ep::kEp16DispatchBanks; ++bank) {
+                       const deep_ep::layout::DispatchGMLayout layout(bank);
                        // Session owns separate fixed recv and mirror reservations.
                        seed(layout.recv, int64_t(session.world()) * capacity);
                        seed(layout.mirror, capacity);
+                       const int64_t frames = 22 + deep_ep::kPlanAreaBytes / 512U;
+                       auto controls = at_npu::native::from_blob(
+                           local + layout.count_recv, {frames * 128}, [](void*) {},
+                           at::TensorOptions().dtype(at::kInt), npu_stream.device());
+                       controls.as_strided({frames, 8}, {128, 1})
+                           .fill_(int64_t(deep_ep::kEp16TokenSentinel));
+                       controls.as_strided({22, 1}, {128, 1},
+                                           offsetof(deep_ep::layout::CountFrame, num_tokens) / sizeof(uint32_t))
+                           .zero_();
                    }
                    // External streams do not support NPUStream::synchronize.
                    // Drain Torch's task queues and device work before acknowledging
-                   // the one-time initialization to the other ranks.
+                   // initialization to the other ranks.
                    c10_npu::device_synchronize();
                });
     module.def("dispatch_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int rows,
@@ -445,7 +460,7 @@ void bind_low_latency(py::module_& module)
                                                             uint32_t(k), uint32_t(e), mode, cores);
         const uint32_t group = deep_ep::LlGroupForWorld(uint32_t(session.world()));
         const int64_t c = plan.capacityRows;
-        if (!stream_address || rows < c || b <= 0 || b > int(capacity) ||
+        if (!stream_address || rows < c || b < 0 || (b == 0 && !(session.ll_rdma() && session.world() == 16)) || b > int(capacity) ||
             session.capacity() != deep_ep::kEpServerDedupPeerBytes) {
             throw std::invalid_argument("Invalid LL token count, output capacity, workspace or stream");
         }
@@ -481,10 +496,12 @@ void bind_low_latency(py::module_& module)
         void* send_counts_out = get("send_counts", {e}, "int32");
         void* token_type_out = ep16 ? nullptr : get("token_type", {c}, "int32");
         void* destination_index_out = get("destination_index", {c, 3}, "int32");
-        void* relay_read_index_out = ep16 ? get("pair8_plan", {2, b, 16}, "int32") : get("relay_read_index", {c, k, 2}, "int32");
+        void* relay_read_index_out = ep16 ? get("pair8_plan", {2, capacity, 16}, "int32") : get("relay_read_index", {c, k, 2}, "int32");
         // Per-rank send metadata is sized by the admitted capacity M, while the
         // kernel only fills the first B rows.
-        void* source_mask_out = ep16 ? nullptr : get("source_mask", {capacity}, "int32");
+        void* num_tokens_per_rank_out = ep16 ? get("num_tokens_per_rank", {16}, "int32") : nullptr;
+        void* source_mask_out =
+            ep16 ? num_tokens_per_rank_out : get("source_mask", {capacity}, "int32");
         void* source_weights_out = ep16 ? nullptr : get("source_weights", {capacity, k}, "float32");
         // Shared FP32 [1,H] coefficients occupy BF16's unused input-scales slot.
         // Revalidate native calls that bypass Python admission.

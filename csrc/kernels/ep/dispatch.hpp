@@ -100,7 +100,7 @@ static void launch_dispatch(void* x, void* expert_ids, void* expert_scales, void
     EP_HOST_ASSERT(num_vec_cores > 0 && num_max_tokens_per_rank > 0);
     EP_HOST_ASSERT(num_hidden_bytes > 0 && num_experts > 0 && num_topk > 0);
     EP_HOST_ASSERT(num_ranks > 0 && num_ranks_per_group > 0 && num_ub_bytes > 0);
-    EP_HOST_ASSERT(x != nullptr && peer_ptrs != nullptr);
+    EP_HOST_ASSERT((x != nullptr || num_tokens == 0) && peer_ptrs != nullptr);
 
     // Shape specialization selects FP8 or shared INT8 on the same Group4 path.
     const std::string shape =

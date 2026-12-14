@@ -496,6 +496,7 @@ class ElasticBuffer:
         k = topk_idx.shape[1]
         dtype = str(hidden.dtype).removeprefix("torch.")
         smooth_int8 = smooth is not None
+        ep16 = runtime.ll_backend == "rdma" and runtime.world_size == 16
         with runtime.notify_lock:
             if runtime.notify_failed:
                 raise RuntimeError("A previous communication launch failed; restart the distributed job")
@@ -537,7 +538,6 @@ class ElasticBuffer:
                             if scales is not None
                             else None
                         )
-                    ep16 = runtime.ll_backend == "rdma" and runtime.world_size == 16
                     tensors = {
                         "input": hidden,
                         "indices": indices.to(torch.int32),
@@ -553,7 +553,9 @@ class ElasticBuffer:
                         "comm_args": runtime.low_latency_comm_args,
                     }
                     if ep16:
-                        tensors["pair8_plan"] = torch.empty((2, b, 16), dtype=torch.int32, device=hidden.device)
+                        # The paired source can be larger than this rank's B.
+                        tensors["pair8_plan"] = torch.empty((2, capacity, 16), dtype=torch.int32, device=hidden.device)
+                        tensors["num_tokens_per_rank"] = torch.empty((16,), dtype=torch.int32, device=hidden.device)
                     else:
                         tensors.update(
                             token_type=torch.empty((c,), dtype=torch.int32, device=hidden.device),
@@ -602,6 +604,7 @@ class ElasticBuffer:
                     if ep16:
                         result._put_route_tag = native.low_latency_pair8_tag
                         result.pair8_plan = tensors["pair8_plan"]
+                        result.num_tokens_per_rank = tensors["num_tokens_per_rank"]
                     else:
                         if runtime.ll_backend == "rdma":
                             result._put_route_tag = getattr(native, "low_latency_put_route_tag", None)
@@ -773,6 +776,9 @@ class ElasticBuffer:
         same native layout limits. Every EP16 configuration retains per-expert
         row identities and Pair8 source/relay plans, including zero-padded weights
         when K<8.
+        EP16 returns a full contiguous Pair8 plan with physical pitch M and
+        NPU-resident `num_tokens_per_rank: int32[16]` in logical rank
+        order. Dispatch never reads these counts on the Host.
         Unsupported EP16 RoCE configurations raise before payload launch.
         Other backends retain H <= 7168: BF16 (H divisible by 16) or FP8
         (H divisible by 128, with FP32 [T,H/128] scales),
@@ -826,9 +832,7 @@ class ElasticBuffer:
                 )
                 ll_options = (
                     within_bound
-                    # Empty input has no LL layout even though the capacity query
-                    # succeeds; leave it to the outer routing path.
-                    and hidden.shape[0] > 0
+                    and (hidden.shape[0] > 0 or (runtime.ll_backend == "rdma" and runtime.world_size == 16))
                     and type(do_handle_copy) is bool
                     and (do_cpu_sync is None or type(do_cpu_sync) is bool)
                     and (do_expand is None or do_expand is True)
