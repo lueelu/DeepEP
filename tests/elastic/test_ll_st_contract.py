@@ -355,8 +355,7 @@ int main() {
     control.push_back({A::PartialDoneOff(0U, 0U, 0U), A::PartialDoneOff(1U, 31U, 7U) + U::kLine});
     control.push_back({A::PartialWaveReadyOff(0U, 0U), A::PartialWaveReadyOff(1U, 7U) + U::kLine});
     control.push_back({A::WaveRelayReadyOff(0U, 0U, 0U), A::WaveRelayReadyOff(1U, 7U, 15U) + U::kLine});
-    control.push_back({A::WaveDirectReadyOff(0U, 0U, 0U), A::WaveDirectReadyOff(1U, 7U, 15U) + U::kLine});
-    control.push_back({A::WaveStage1ReadyOff(0U, 0U, 0U), A::WaveStage1ReadyOff(1U, 7U, 15U) + U::kLine});
+    control.push_back({A::WaveFinalReadyOff(0U, 0U, 0U), A::WaveFinalReadyOff(1U, 7U, 15U) + U::kLine});
     control.push_back({A::StageReadyOff(0U, 0U, 0U), A::StageReadyOff(1U, 6U, 15U) + U::kLine});
     control.push_back({A::ScanMetaOff(0U, 0U), A::ScanMetaOff(1U, 31U) + 64U});
     control.push_back({A::StageW0ProgOff(0U, 0U), A::StageW0ProgOff(1U, 6U) + U::kLine});
