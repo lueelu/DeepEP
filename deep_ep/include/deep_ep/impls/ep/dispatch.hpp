@@ -2338,7 +2338,7 @@ __aicore__ inline void dispatch_body(__gm__ uint8_t* x, __gm__ uint8_t* expert_i
     run_ep16_dispatch<kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts, kNumVecCores,
                       kNumUbBytes, kPrequantized, kSmoothInt8>(
         x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out, expert_token_nums_out, send_counts_out,
-        destination_index_out, relay_read_index_out, input_scales,
+        destination_index_out, relay_read_index_out, source_mask_out, input_scales,
         peer_ptrs, static_cast<uint32_t>(rank_idx), static_cast<uint32_t>(num_tokens), core.index);
 #else
     TransportView view{};
