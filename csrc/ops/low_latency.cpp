@@ -596,17 +596,18 @@ void bind_low_latency(py::module_& module)
         args.expertOut = get("input", input_shape, dtype.c_str());
         args.destinationIndex = get("destination_index", {c, 3}, "int32");
         args.sendCounts = get("send_counts", {e}, "int32");
-        if (pair8 && (!tensors.contains("pair8_plan") || !tensors.contains("num_tokens_per_rank")))
-            throw std::invalid_argument("EP16 Combine requires a native pair8 Dispatch handle");
-        if (pair8 && (capacity > int(deep_ep::kEp16MaxTokens) || cores != 56U))
-            throw std::invalid_argument("EP16 pair8 Combine requires 56 AIVs and capacity <= 512");
-        args.expertScales = pair8 ? nullptr : get("source_weights", {capacity, k}, "float32");
-        args.tokenType = pair8 ? nullptr : get("token_type", {c}, "int32");
-        args.relayReadIndex = pair8 ? get("pair8_plan", {2, pitch, 16}, "int32") : get("relay_read_index", {c, k, 2}, "int32");
-        auto* lengths = pair8 ? get("num_tokens_per_rank", {16}, "int32") : nullptr;
-        args.sourceMask = pair8 ? nullptr : get("source_mask", {capacity}, "int32");
         args.yOut = get("output", {b, h}, dtype.c_str());
-        args.tilingData = pair8 ? nullptr : get("tiling", {sizeof(CombineDedup::EpServerDedupCombineTilingData)}, "uint8");
+        uint8_t* lengths = nullptr;
+        if (pair8) {
+            args.relayReadIndex = get("pair8_plan", {2, capacity, 16}, "int32");
+            lengths = get("num_tokens_per_rank", {16}, "int32");
+        } else {
+            args.expertScales = get("source_weights", {capacity, k}, "float32");
+            args.tokenType = get("token_type", {c}, "int32");
+            args.relayReadIndex = get("relay_read_index", {c, k, 2}, "int32");
+            args.sourceMask = get("source_mask", {capacity}, "int32");
+            args.tilingData = get("tiling", {sizeof(CombineDedup::EpServerDedupCombineTilingData)}, "uint8");
+        }
         session.workspace();
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();

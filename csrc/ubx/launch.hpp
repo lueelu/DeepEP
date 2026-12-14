@@ -11,23 +11,20 @@ namespace deep_ep {
 inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uint32_t bs, uint32_t ub_bytes,
                                int h, int k, int e, bool bf16, const deepep::ubx::PutLaunchPlan& plan, void* comm, void* expert,
                                void* destination, void* counts, void* weights, void* types, void* relay, void* mask,
-                               void* output, void* tiling, uint32_t pitch,
-                               void* deviceLengths)
+                               void* output, void* tiling, uint32_t pitch, void* deviceLengths)
 {
-    const auto group = LlGroupForWorld(world);
     std::string source;
     const bool pair8 = world == 16U;
-    const bool fullArena = ub_bytes >= 128U * 1024U;
-    // With two input banks, prefetch token i+32 while reducing token i.
-    const char* finalPair = ub_bytes >= 192U * 1024U ? "#define DEEPEP_PAIR8_FINAL_PAIR 1\n" : "";
     if (pair8) {
-        // Bound allocation by the physical plane. The same JIT entry can
-        // replay equal and unequal batches, including different mailboxes.
+        // Capacity bounds the compiled variants. The device chooses the
+        // active schedule from the current Dispatch counts on each replay.
         std::string defines;
-        if (pitch > 256U && fullArena) defines += "#define DEEPEP_PAIR8_URMA_STRIPE 1\n";
-        if (pitch > UbxCombine::Pair8Layout::compactTokenLimit && fullArena) {
-            defines += "#define DEEPEP_PAIR8_WAVE_MAILBOX 1\n";
-            defines += finalPair;
+        if (ub_bytes >= 128U * 1024U && pitch > 256U) {
+            defines += "#define DEEPEP_PAIR8_URMA_STRIPE 1\n";
+            if (pitch > UbxCombine::Pair8Layout::compactTokenLimit) {
+                defines += "#define DEEPEP_PAIR8_WAVE_MAILBOX 1\n";
+                if (ub_bytes >= 192U * 1024U) defines += "#define DEEPEP_PAIR8_FINAL_PAIR 1\n";
+            }
         }
         source = std::format(R"(
 {}#define DEEPEP_PAIR8_ROW_HIDDEN {}
@@ -43,6 +40,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_put_
 static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
 )", defines, h, (pitch + 31U) / 32U, int(!bf16), e);
     } else {
+        const auto group = LlGroupForWorld(world);
         source = std::format(R"(
 #include <ubx/kernels/combine_entry.h>
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_put_jit(

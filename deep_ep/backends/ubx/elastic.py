@@ -71,15 +71,6 @@ def combine(
     if type(num_qps) is not int or num_qps not in (0, cores):
         raise ValueError("UBX Combine uses one QP per active physical AIV")
     dtype = str(x.dtype).removeprefix("torch.")
-    # EP16 Dispatch always uses the admitted capacity as its plan pitch.
-    # Forward the original tensors without uploading or reading any contents.
-    if pair8:
-        plan_pitch = handle.num_max_tokens_per_rank
-        lengths = getattr(handle, "num_tokens_per_rank", None)
-        plan = getattr(handle, "pair8_plan", None)
-        if (not isinstance(lengths, torch.Tensor) or tuple(lengths.shape) != (16,)
-                or not isinstance(plan, torch.Tensor) or tuple(plan.shape) != (2, plan_pitch, 16)):
-            raise ValueError("EP16 requires Dispatch num_tokens_per_rank[16] and pair8_plan[2, capacity, 16]")
     with runtime.notify_lock:
         if runtime.notify_failed:
             raise RuntimeError("A previous communication launch failed; restart the distributed job")
@@ -103,7 +94,7 @@ def combine(
                 }
                 if pair8:
                     tensors["pair8_plan"] = handle.pair8_plan
-                    tensors["num_tokens_per_rank"] = lengths
+                    tensors["num_tokens_per_rank"] = handle.num_tokens_per_rank
                 else:
                     # Only the multi-host kernel accepts a tiling tensor.
                     key = (runtime.world_size, b, h, k, e, dtype, handle.num_max_tokens_per_rank, cores)

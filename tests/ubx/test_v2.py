@@ -162,8 +162,9 @@ def test_ep16_pair8_passes_only_the_native_plan_and_row_identity(setup, bs, h, k
     assert tensors["pair8_plan"] is s.handle.pair8_plan
     assert tensors["destination_index"] is s.handle.destination_index
     assert tensors["num_tokens_per_rank"] is s.handle.num_tokens_per_rank
-    assert "tiling" not in tensors and "pair8_lengths" not in tensors
-    assert not {"token_type", "relay_read_index", "source_mask", "source_weights"}.intersection(tensors)
+    assert set(tensors) == {
+        "input", "output", "comm_args", "destination_index", "send_counts", "pair8_plan", "num_tokens_per_rank",
+    }
 
 
 @pytest.mark.parametrize("local_bs,capacity", [
@@ -187,7 +188,6 @@ def test_pair8_reads_dispatch_counts_without_host_transfers(setup, local_bs, cap
         assert tensors["num_tokens_per_rank"] is lengths
         assert tensors["pair8_plan"] is s.handle.pair8_plan
         assert ("use", lengths, s.comm) in s.log
-        assert not {"tiling", "pair8_lengths", "pair8_lengths_device"}.intersection(tensors)
     assert not any(entry[0] == "tiling" for entry in s.log)
 
 

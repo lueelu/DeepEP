@@ -21,7 +21,7 @@ __test__ = False
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--rank-lengths", type=int, nargs=16, metavar="N", action="append",
-                        help="EP16 logical token count per rank. Repeat for multiple distributions in one session.")
+                        help="EP16 Dispatch input rows per rank. Repeat for multiple distributions in one session.")
     result.add_argument("--tokens", type=int, nargs="+", help="EP16 defaults to powers of two through BS512")
     result.add_argument("--hidden", type=int)
     result.add_argument("--topk", type=int, default=8)
@@ -113,7 +113,7 @@ def route_digest(routes):
 
 def check_put_destinations(entries, types, destinations, rank, world, bs, capacity, topk):
     """Check the capacity-based physical row and BS-based inbox against the input routes."""
-    group = 4 if world == 16 else 16
+    group = 16  # Multi-host PUT groups one server per 16 ranks.
     row = 0
     for local_expert, records in enumerate(entries):
         occurrences = [0] * world
@@ -152,8 +152,7 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
     def invoke():
         return buffer.combine(expert, handle, allocate_on_comm_stream=True, async_with_compute_stream=True)
 
-    # Compile and upload immutable tiling outside capture. Keep all captured
-    # resources (including completion events and the borrowed output) alive.
+    # Compile before capture. Keep the completion events and borrowed output alive.
     boundary()
     with torch.npu.stream(stream):
         eager, _, done = invoke()
@@ -276,6 +275,8 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
 def reference_output(torch, reference, tokens, rank, hidden, experts, w):
     # Round the other half's subtotal to the wire dtype before final accumulation.
     bs = len(tokens)
+    if not bs:
+        return torch.empty((0, hidden), dtype=torch.bfloat16)
     x = reference.payload([rank] * bs, range(bs), hidden, torch.bfloat16).to(torch.float8_e4m3fn).float()
     out = torch.zeros_like(x)
     for t, choices in enumerate(tokens):
@@ -417,17 +418,19 @@ def main(argv=None):
             else:
                 routes = reference.make_routes(world, bs, args.topk, args.experts, args.seed)
             if sizes is not None:
-                for owner_rows, length in zip(routes, sizes):
-                    for token in range(length, bs):
-                        owner_rows[token] = [-1] * args.topk
+                routes = [rows[:length] for rows, length in zip(routes, sizes)]
             route_hash = route_digest(routes)
+            local_bs = len(routes[rank])
             entries = reference.expert_entries(routes, args.experts, world, rank)
-            x = reference.payload([rank] * bs, range(bs), args.hidden, torch.bfloat16).npu()
-            indices = torch.tensor(routes[rank], dtype=torch.int64, device="npu")
-            weights = (torch.arange(1, args.topk + 1, dtype=torch.float32, device="npu") / 32).repeat(bs, 1)
+            if local_bs:
+                x = reference.payload([rank] * local_bs, range(local_bs), args.hidden, torch.bfloat16).npu()
+            else:
+                x = torch.empty((0, args.hidden), dtype=torch.bfloat16, device="npu")
+            indices = torch.tensor(routes[rank], dtype=torch.int64, device="npu").reshape(local_bs, args.topk)
+            weights = (torch.arange(1, args.topk + 1, dtype=torch.float32, device="npu") / 32).repeat(local_bs, 1)
             if world == 16:
                 x = (x.to(torch.float8_e4m3fn),
-                     reference.fp8_scales([rank] * bs, range(bs), args.hidden, "int32").npu())
+                     reference.fp8_scales([rank] * local_bs, range(local_bs), args.hidden, "int32").npu())
             recv, _, _, handle, dispatched = buffer.dispatch(
                 x,
                 topk_idx=indices,
@@ -466,11 +469,6 @@ def main(argv=None):
                 expected = reference.expected_combine(routes, rank, args.hidden, dtype)
             torch.npu.synchronize()
 
-            if sizes is not None:
-                # Emulate a length-aware Dispatch handle after routing the masked, padded input.
-                handle.num_tokens = sizes[rank]
-                handle._pair8_lengths = (sizes[rank ^ 8], handle.pair8_plan.shape[1], min(sizes), max(sizes))
-                expected = expected[:handle.num_tokens]
             samples = benchmark_graph(buffer, expert, handle, expected, args, reference, rank,
                                       rank_dir / f"bs-{bs}-profile")
             write_case(args, reference, rank, world, bs, rows, expert.shape[0], route_hash, samples, sizes)

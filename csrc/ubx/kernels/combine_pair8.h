@@ -20,13 +20,13 @@ using namespace AscendC;
 constexpr uint32_t rowHidden = DEEPEP_PAIR8_ROW_HIDDEN, hidden = PayloadProbe::tileWidth;
 constexpr uint32_t slots = Pair8Layout::slots, packetBytes = Pair8Layout::PacketBytes(hidden);
 static_assert(rowHidden > 0 && rowHidden <= 8192 && rowHidden % 32U == 0);
-constexpr uint32_t senders = 24, relays = 16, finals = 16;
-static_assert(senders + relays + finals == 56);
+constexpr uint32_t senders = 24, receivers = 32;
+static_assert(senders + receivers == 56);
 
 constexpr uint32_t maxTokens = deep_ep::kEp16MaxTokens, fragments = PayloadProbe::blocksPerSlot, wire = PayloadProbe::stride;
 constexpr uint32_t relayRow = maxTokens * slots, partialRow = 2 * relayRow;
-// A fixed GM row pitch and recovery-word position survive successive shape changes.
-static_assert(DEEPEP_PAIR8_WAVES <= (maxTokens + 31U) / 32U);
+constexpr uint32_t kWaves = DEEPEP_PAIR8_WAVES;
+static_assert(kWaves >= 1U && kWaves <= (maxTokens + 31U) / 32U);
 
 // Two input slots alternate while the prior row is consumed by the vector pipe.
 __simd_vf__ inline void WeightedAdd(__ubuf__ float* dst, __ubuf__ Pair8Reduce::Element* src, float weight)
@@ -44,7 +44,6 @@ __simd_vf__ inline void WeightedAdd(__ubuf__ float* dst, __ubuf__ Pair8Reduce::E
     }
 }
 
-constexpr uint32_t kWaves = DEEPEP_PAIR8_WAVES == 0 ? 1U : DEEPEP_PAIR8_WAVES;
 constexpr uint32_t maskClasses = kWaves + 1U;
 // Each 32 resident descriptors contributes one stable bitmap per class.
 __simd_vf__ inline void SendRowMasks(__ubuf__ uint32_t* out, __ubuf__ uint32_t* routes, uint32_t n,
@@ -338,17 +337,17 @@ private:
     }
 
     // Four resident contexts share one worker; each token keeps its own accumulator for its lifetime.
-    template <bool relayOnly, bool stripeWriter = false>
+    template <bool relay, bool stripeWriter = false>
     __aicore__ inline void ReceiveIndependent(uint32_t worker, uint32_t bs, uint32_t planPitch)
     {
         // The split keeps both roles within 32 plans per worker, including
         // an eight-worker role paired with a much longer rank.
         static_assert(flags - meta >= 32U * 64U);
-        const uint32_t workers = relayOnly ? schedule_.relays : 32U - schedule_.relays;
+        const uint32_t workers = relay ? schedule_.relays : receivers - schedule_.relays;
         const uint16_t count = uint16_t(1U + (bs - 1U - worker) / workers);
         const DataCopyParams stride{count, 2U, uint16_t((workers - 1U) * 2U), 0U};
         UbxTransport::Sync<HardEvent::S_MTE2>(7);
-        DataCopy(ub_[meta].ReinterpretCast<int32_t>(), plans_[(worker + (relayOnly ? planPitch : 0U)) * 16U], stride);
+        DataCopy(ub_[meta].ReinterpretCast<int32_t>(), plans_[(worker + (relay ? planPitch : 0U)) * 16U], stride);
         UbxTransport::Sync<HardEvent::MTE2_S>(7);
         Context ctx[4];
         for (uint32_t c = 0; c < 4; ++c)
@@ -357,7 +356,6 @@ private:
         do {
             pending = false;
             for (uint32_t c = 0; c < 4; ++c) {
-                constexpr bool relay = relayOnly;
                 auto& x = ctx[c];
                 if (x.token >= bs) continue;
                 // Each context advances independently. Retrying an incomplete
