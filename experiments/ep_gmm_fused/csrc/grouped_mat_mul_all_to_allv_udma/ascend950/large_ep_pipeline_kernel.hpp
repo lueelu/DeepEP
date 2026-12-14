@@ -5,9 +5,10 @@
 #include "large_ep_pipeline_sync.hpp"
 #include "large_ep_chunk_schedule.hpp"
 #include "peer_aggregate_kernel.hpp"
+#include "terminal_get_pair.hpp"
 #include "catccos/comm/tile/udma_striped_peer.hpp"
 namespace deepep::ep_gmm_fused::LargeEpPipeline {
-template <bool WholeRound, class Config = LargeEpN128Config, uint32_t PeerCapacity = 16U, uint32_t CursorSlots = 1U>
+template <class Config, uint32_t PeerCapacity, uint32_t CursorSlots>
 class Kernel {
 public:
     using Params = LargeEpParams<Config>;
@@ -123,12 +124,7 @@ private:
                     }
                     // PIPE_FIX orders the notification after all segmented stores
                     // already issued by this core, without draining the next tile.
-                    if constexpr (WholeRound) {
-                        Catlass::Arch::CrossCoreFlag stored(stageIdx);
-                        Catlass::Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(stored);
-                    } else {
-                        SyncState::PublishChunk(stageIdx);
-                    }
+                    SyncState::PublishChunk(stageIdx);
                 }
                 scheduler.FinishCommContext();
                 // The block destructor drains FIX_M and the operand events before
@@ -147,8 +143,8 @@ private:
         const uint32_t ranks = params.problemShape.rankSize();
         const uint32_t columns = params.problemShape.n();
         const uint32_t cores = AscendC::GetBlockNum();
-        const uint32_t selfCores = PeerCapacity > 16 ? params.selfCopyCores : Max(1U, Min(params.selfCopyCores, 16U));
-        const LanePlan lane(ranks, rank, cores, core, subcore, selfCores, PeerCapacity > 16);
+        const uint32_t selfCores = params.selfCopyCores;
+        const LanePlan lane(ranks, rank, cores, core, subcore, selfCores);
         ChunkCommSchedule<PeerCapacity> schedule(params.problemShape, params.stageRows / Config::kM0, chunks,
                                                  Config::kM0);
         // Only routing progress is per peer. The immutable problem shape is shared by every cursor.
@@ -160,7 +156,7 @@ private:
         }
         const uint32_t loops = schedule.GetControlLoops();
         SyncState sync(params.syncMmadFinish);
-        if (lane.notifier && !WholeRound && core < SignalLayout::kInlineCores) {
+        if (lane.notifier && core < SignalLayout::kInlineCores) {
             for (uint32_t stage = 0; stage < 2; ++stage)
                 aclshmemx_signal_op(sync.Core(core, stage), 0, ACLSHMEM_SIGNAL_SET, rank);
         }
@@ -185,14 +181,7 @@ private:
         for (uint32_t round = 0; round < loops; ++round) {
             const uint32_t stage = round % 2;
             const uint32_t sequenceBase = round * chunks;
-            if constexpr (WholeRound) {
-                Catlass::Arch::CrossCoreFlag stored(stage);
-                Catlass::Arch::CrossCoreWaitFlag(stored);
-                AscendC::SyncAll<true>();
-                if (lane.coordinator) {
-                    aclshmemx_signal_op(sync.Ready(stage), sequenceBase + 1, ACLSHMEM_SIGNAL_SET, rank);
-                }
-            } else if (lane.notifier) {
+            if (lane.notifier) {
                 for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
                     SyncState::WaitChunk(stage);
                     if (core < SignalLayout::kInlineCores) {
@@ -227,6 +216,8 @@ private:
                     }
                 }
                 while (active != 0) {
+                    TerminalGetPair pair(ranks);
+                    const CompleteTerminalGet completeTerminal{sync.Complete(stage)};
                     for (uint32_t i = 0; i < lane.peers; ++i) {
                         auto& cursor = cursors[i];
                         if (!cursor.HasInput()) continue;
@@ -237,8 +228,11 @@ private:
                         // If several peers share this lane, take a snapshot and service
                         // any ready peer before polling a stalled peer again.
                         const int32_t ready = aclshmem_signal_wait_until(readyWords[i], ACLSHMEM_CMP_GE,
-                                                                         active == 1 ? wanted : 0);
-                        if (ready < wanted) continue;
+                                                                         pair.ReadinessTarget(active, wanted));
+                        if (ready < wanted) {
+                            if (pair.HasPending()) break;  // Retire before retrying a not-ready source.
+                            continue;
+                        }
                         const uint32_t prefix = lane.selfOwner ? next + 1 : Min(chunks, static_cast<uint32_t>(ready) - sequenceBase);
                         const auto transfer = cursor.AdvanceThroughChunk(prefix, params.problemShape);
                         uint32_t offset = 0;
@@ -254,11 +248,18 @@ private:
                             const Catlass::MatrixCoord dstOffset{transfer.outputRow + offset, 0};
                             auto src = source[sourceLayout.GetOffset(srcOffset)];
                             auto dst = output[outputLayout.GetOffset(dstOffset)];
-                            if (PeerCapacity > 16 && Catccos::Comm::Tile::UseStripedPeer(rank, peer, pipeline.ranksPerNode)) {
+                            if (Catccos::Comm::Tile::UseStripedPeer(rank, peer, pipeline.ranksPerNode)) {
                                 Catccos::Comm::Tile::StripedGetRows(
                                     reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ bfloat16_t*>(dst.GetPhyAddr())),
                                     reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ bfloat16_t*>(src.GetPhyAddr())),
                                     rows, columns * sizeof(bfloat16_t), peer);
+                                const bool nextCrossPeerHasInput = i + 1 < lane.peers &&
+                                    cursors[i + 1].HasInput() && Catccos::Comm::Tile::UseStripedPeer(
+                                        rank, lane.Peer(i + 1), pipeline.ranksPerNode);
+                                if (pair.AfterPost(peer, !cursor.HasInput(), nextCrossPeerHasInput, completeTerminal)) {
+                                    --active;
+                                    continue;
+                                }
                                 Catccos::Comm::Tile::FinishStripedPeer(peer);
                             } else {
                                 copy.InitBlockLoop();
@@ -275,6 +276,7 @@ private:
                             }
                         }
                     }
+                    pair.Drain(completeTerminal);
                 }
             }
             if (lane.coordinator) {

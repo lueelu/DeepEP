@@ -17,6 +17,7 @@
 #include "catlass/matrix_coord.hpp"
 
 #include "catccos/dgemm/alltoallv_allgather_problem_shape.hpp"
+#include "catccos/dgemm/forward_stage_schedule.hpp"
 #include "catccos/dist_coord.hpp"
 
 namespace Catccos::DGemm::Block {
@@ -65,6 +66,9 @@ struct BlockMmadSchedulerAllToAllVAllGatherGm {
     uint32_t commShapeM;
     GemmCoord blockShape;
     uint32_t commLoops;
+    ForwardStageWindow window{1};
+    bool activeFragments{false};
+    ForwardActiveCursor sourceCursor[MoeConstraints::RANK_SIZE_LIMIT]{};
 
     uint32_t outputSplitList[MoeConstraints::RANK_SIZE_LIMIT]{0};
     __gm__ uint64_t* outputOffsetList{nullptr};
@@ -78,8 +82,10 @@ struct BlockMmadSchedulerAllToAllVAllGatherGm {
 
     CATLASS_DEVICE
     BlockMmadSchedulerAllToAllVAllGatherGm(ProblemShape const& problemShape_, uint32_t commShapeM_,
-                                         MatrixCoord const& blockShapeMN_, GM_ADDR scratch)
-        : problemShape(problemShape_), commShapeM(commShapeM_)
+                                         MatrixCoord const& blockShapeMN_, GM_ADDR scratch,
+                                         uint32_t firstRows = 0, bool activeFragments_ = false)
+        : problemShape(problemShape_), commShapeM(commShapeM_),
+          window(commShapeM_, firstRows), activeFragments(activeFragments_)
     {
         // The caller has already selected this AIC's private slice. Initialize
         // every active slot before reading it; the allocation may be reused or
@@ -107,7 +113,7 @@ struct BlockMmadSchedulerAllToAllVAllGatherGm {
 
         for (uint32_t rankIdx = 0; rankIdx < problemShape.rankSize(); ++rankIdx) {
             // 统计从每个 rank 接收所需的通信轮次
-            auto receiveLoops = CeilDiv(outputSplitList[rankIdx], commShapeM_);
+            auto receiveLoops = window.Count(outputSplitList[rankIdx]);
             commLoops = Max(commLoops, receiveLoops);
         }
 
@@ -117,7 +123,7 @@ struct BlockMmadSchedulerAllToAllVAllGatherGm {
                 inputSplit += problemShape.localTokensPerExpert(epIdx, localExpertIdx);
             }
             // 统计发送到每个 EP 的通信轮次
-            auto sendLoops = CeilDiv(inputSplit, commShapeM_);
+            auto sendLoops = window.Count(inputSplit);
             commLoops = Max(commLoops, sendLoops);
         }
     }
@@ -134,11 +140,39 @@ struct BlockMmadSchedulerAllToAllVAllGatherGm {
         return commLoops;
     }
 
+    struct FragmentSink {
+        BlockMmadSchedulerAllToAllVAllGatherGm* scheduler;
+        uint32_t source;
+        CATLASS_DEVICE uint32_t Count(uint32_t expert) const
+        {
+            return scheduler->problemShape.globalTokensPerLocalExpert(source, expert);
+        }
+        CATLASS_DEVICE void Clear(uint32_t expert)
+        {
+            scheduler->commContext.tokenNumList[TableIndex(expert, source)] = 0;
+        }
+        CATLASS_DEVICE void Emit(uint32_t expert, uint32_t consumed, uint32_t offset, uint32_t count)
+        {
+            const auto index = TableIndex(expert, source);
+            scheduler->commContext.tokenNumList[index] = count;
+            scheduler->commContext.inGroupOffsetList[index] = consumed;
+            scheduler->commContext.tokenOffsetList[index] = offset;
+        }
+    };
+
     CATLASS_DEVICE
     void UpdateCommContext(uint32_t commIdx)
     {
+        if (activeFragments) {
+            // Called once per round, in order, by this AIC's private scheduler.
+            for (uint32_t source = 0; source < problemShape.rankSize(); ++source) {
+                FragmentSink sink{this, source};
+                sourceCursor[source].Update(sink, problemShape.localExpertNum(), window.Rows(commIdx));
+            }
+            return;
+        }
         for (uint32_t srcRankIdx = 0; srcRankIdx < problemShape.rankSize(); ++srcRankIdx) {
-            auto actualCommTokens = Min(commShapeM, ClipSub(outputSplitList[srcRankIdx], commIdx * commShapeM));
+            auto actualCommTokens = Min(window.Rows(commIdx), ClipSub(outputSplitList[srcRankIdx], window.Start(commIdx)));
 
             uint64_t tokenOffset{0};
             for (uint32_t localExpertIdx = 0; localExpertIdx < problemShape.localExpertNum(); ++localExpertIdx) {

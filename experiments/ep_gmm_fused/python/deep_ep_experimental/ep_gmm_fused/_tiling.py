@@ -46,6 +46,18 @@ MMAD_SHAPES = {
     ALL_TO_ALLV: ((128, 256, 256), (256, 128, 256), (256, 256, 256)),
     GROUPED_MATMUL: ((128, 256, 256), (256, 128, 256), (256, 256, 256)),
 }
+# EP64 B0 and EP128 Event profiles within 512 MiB, in TILING_FIELDS order.
+# Keys are (operator, EP, K, N). Keep in sync with csrc/large_ep_profiles.hpp.
+_LARGE_EP_PROFILES = {
+    (ALL_TO_ALLV, 64, 3584, 3072): (128, 256, 256, 32, 128, 2, 4, 1, 0, 1),
+    (ALL_TO_ALLV, 64, 3584, 6144): (256, 256, 256, 128, 256, 2, 16, 1, 0, 1),
+    (ALL_TO_ALLV, 128, 3584, 3072): (128, 256, 256, 128, 128, 2, 2, 1, 0, 1),
+    (ALL_TO_ALLV, 128, 3584, 6144): (256, 256, 256, 32, 256, 2, 4, 1, 0, 1),
+    (GROUPED_MATMUL, 64, 3072, 3584): (128, 256, 256, 1, 4, 128, 2, 1),
+    (GROUPED_MATMUL, 64, 6144, 3584): (128, 256, 256, 1, 1, 128, 2, 1),
+    (GROUPED_MATMUL, 128, 3072, 3584): (128, 256, 256, 1, 4, 256, 2, 1),
+    (GROUPED_MATMUL, 128, 6144, 3584): (256, 256, 256, 1, 4, 256, 2, 1),
+}
 # CATLASS Ascend950 LocalTensorBuffer allocation, smaller than physical UB.
 UB_BYTES = 248 * 1024
 WORKSPACE_BYTES = 400 * 1024 * 1024
@@ -160,8 +172,13 @@ def validate_tiling(
             if m > UINT32_MAX - result["stage_rows"] + 1:
                 raise ValueError("M exceeds the uint32 communication schedule")
             if world_size is not None:
-                blocks = (result["stage_rows"] + result["comm_block_m"] - 1) // result["comm_block_m"]
-                rounds = (m + result["stage_rows"] - 1) // result["stage_rows"]
+                rows = result["stage_rows"]
+                blocks = (rows + result["comm_block_m"] - 1) // result["comm_block_m"]
+                # Node layout is unknown here. Allow for a half-sized first
+                # window whenever the aggregate path could use one.
+                half_first = (not output_all_to_allv and world_size > 8 and rows == result["m0"]
+                              and stages == 2 and (k is None or k % 256 == 0))
+                rounds = (m + (rows // 2 if half_first else 0) + rows - 1) // rows
                 if blocks * world_size * rounds > INT32_MAX:
                     raise ValueError("communication schedule exceeds the int32 completion counter")
         if k is not None and world_size is not None:
@@ -242,9 +259,15 @@ def default_tiling(case, *, aic_cores=None):
             values = [256, 256, 256, 32, 512, 2, 8, 1, 16 if export else 0, 4]
         columns = _aligned(k, 256) if operator == ALL_TO_ALLV else n
         capacity = case.get("workspace_bytes", WORKSPACE_BYTES) // (4 * case["world_size"] * columns)
+        stage_index = TILING_FIELDS[operator].index("stage_rows")
+        # Only forward input M is shared across ranks. Reverse M varies with routing.
+        if (case.get("ranks_per_node") == 8 and case["expert_num"] == 896
+                and (operator == GROUPED_MATMUL or (not export and m == 65536))):
+            measured = _LARGE_EP_PROFILES.get((operator, case["world_size"], k, n))
+            if measured and measured[stage_index] <= capacity:
+                values = list(measured)
         if capacity < values[0]:
             values[0] = 128
-        stage_index = 4 if operator == ALL_TO_ALLV else 5
         values[stage_index] = min(values[stage_index], capacity) // values[0] * values[0]
         if values[stage_index] == 0:
             raise ValueError("symmetric workspace cannot hold one M0 tile per EP rank")

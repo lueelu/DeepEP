@@ -14,6 +14,7 @@
 #include "all_to_allv_grouped_mat_mul_udma_device.hpp"
 #include "udma_runtime.hpp"
 #include "../../tiling_validation.hpp"
+#include "../../large_ep_profiles.hpp"
 #include "../../tensor_validation.hpp"
 
 #include "catccos/dgemm/device/kernel_adapter.hpp"
@@ -154,6 +155,16 @@ TilingProfile SelectTiling(uint32_t m, uint32_t k, uint32_t n, uint32_t worldSiz
             result.exportCoreCount = 0;
         }
         const uint64_t alignedK = TilingValidation::CeilDiv(k, 256) * 256;
+        if (!outputAllToAllV && m == 65536) {
+            if (const auto* profile = LargeEpProfiles::Find(LargeEpProfiles::kForward, worldSize, ranksPerNode,
+                                                           expertNum, k, n, alignedK, dataBytes)) {
+                result.kernelVariant = profile->m0 == 128 ? KernelVariant::kM0_128 : KernelVariant::kM0_256N0_256;
+                result.m0 = profile->m0;
+                result.stageRows = profile->stageRows;
+                result.commBlockM = profile->commBlockM;
+                result.localCopyTileRows = profile->localCopyTileRows;
+            }
+        }
         if (2ULL * result.m0 * worldSize * alignedK * sizeof(uint16_t) > dataBytes) {
             result.kernelVariant = KernelVariant::kM0_128;
             result.m0 = 128;
@@ -264,7 +275,7 @@ void InitializeAndLaunch(const TilingProfile& tiling, const Catlass::GemmCoord& 
                          uint8_t* weight, uint8_t* output, uint8_t* localTokensPerExpert,
                          uint8_t* globalTokensPerLocalExpert, uint8_t* workspace, uint8_t* allToAllVOutput,
                          uint8_t* routeMetadata, uint32_t blockDim, aclrtStream stream, uint64_t fftsAddress,
-                         const at::Tensor& tensorAnchor, uint32_t ranksPerNode, uint64_t dataBytes)
+                         const at::Tensor& tensorAnchor, uint32_t ranksPerNode, uint64_t dataBytes, uint64_t ubBytes)
 {
     using DeviceOp = typename Config::Device;
     using Kernel = typename Config::Kernel;
@@ -315,6 +326,14 @@ void InitializeAndLaunch(const TilingProfile& tiling, const Catlass::GemmCoord& 
                                                    c10_npu::getCurrentNPUStream());
         typename DeviceOp::Params params = deviceOp.params();
         params.ptrSchedulerWorkspace = reinterpret_cast<uint8_t*>(schedulerWorkspace.data_ptr());
+        if constexpr (!Kernel::EXPORT_ALLTOALLV) {
+            // V010: widen only self MTE tiles when both buffers fit the actual
+            // UB budget. Remote UDMA parameters and all physical blocks stay unchanged.
+            if (ranksPerNode != 0) {
+                params.localCopyColumns = TilingValidation::FullKLocalCopyColumns(
+                    shape.k(), tiling.k0, tiling.localCopyTileRows, ubBytes);
+            }
+        }
         auto launch = [=]() -> int {
             // Keep the allocation alive while RunOpApi queues the launch callback.
             (void)schedulerWorkspace;
@@ -408,7 +427,7 @@ at::Tensor AllToAllVGroupedMatMulUdmaImpl(
         const char* error =
             TilingValidation::ValidateAllToAllV(requested, m, k, static_cast<uint32_t>(worldSize),
                                                 static_cast<uint32_t>(hardware[0]), static_cast<uint64_t>(hardware[1]),
-                                                dataBytes);
+                                                dataBytes, allToAllVOutputOptional.has_value());
         TORCH_CHECK(error == nullptr, "invalid AllToAllV tiling: ", error);
         error = TilingValidation::ValidateAllToAllVGrid(requested, n, static_cast<uint32_t>(worldSize),
                                                         static_cast<uint32_t>(hardware[0]));
@@ -484,7 +503,7 @@ at::Tensor AllToAllVGroupedMatMulUdmaImpl(
                 allToAllVOutputOptional.has_value() ? reinterpret_cast<uint8_t*>(allToAllVOutput.data_ptr()) : nullptr,
                 routeMetadataOptional.has_value() ? reinterpret_cast<uint8_t*>(routeMetadataOptional.value().data_ptr())
                                                   : nullptr,
-                blockDim, stream, fftsAddress, x, ranksPerNode, dataBytes);
+                blockDim, stream, fftsAddress, x, ranksPerNode, dataBytes, hardware[1]);
         };
         if (worldSize <= 8 && blockDim >= worldSize) {
             // The legacy path assigns peer i exclusively to physical AIC i.

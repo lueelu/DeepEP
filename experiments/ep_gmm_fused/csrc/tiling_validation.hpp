@@ -73,6 +73,14 @@ inline uint32_t LocalCopyRowCapacity(uint32_t columns, uint64_t ubBytes)
                : static_cast<uint32_t>((capacity - kWqeScratchBytes) / (4 * alignedColumns));
 }
 
+// Zero means retain the existing k0 tile. Never shrink a valid explicit tiling
+// or borrow the remote WQE scratch to fit a wider local tile.
+inline uint32_t FullKLocalCopyColumns(uint32_t k, uint32_t k0, uint32_t rows, uint64_t ubBytes)
+{
+    return k >= k0 && k != 0 && k % 16 == 0 && rows != 0 && rows <= LocalCopyRowCapacity(k, ubBytes)
+               ? k : 0;
+}
+
 inline const char* CheckValues(const int64_t* values, size_t count, size_t expected, size_t zeroAllowed)
 {
     if (count != expected) {
@@ -161,7 +169,8 @@ inline const char* CheckHardware(uint32_t worldSize, uint32_t coreCount, uint64_
 }
 
 inline const char* ValidateAllToAllV(const AllToAllV& tiling, uint32_t m, uint32_t k, uint32_t worldSize,
-                                     uint32_t coreCount, uint64_t ubBytes, uint64_t dataBytes = kSymmetricDataBytes)
+                                     uint32_t coreCount, uint64_t ubBytes, uint64_t dataBytes = kSymmetricDataBytes,
+                                     bool exportOutput = false)
 {
     if (const char* error = CheckHardware(worldSize, coreCount, ubBytes)) {
         return error;
@@ -182,7 +191,11 @@ inline const char* ValidateAllToAllV(const AllToAllV& tiling, uint32_t m, uint32
         return "tiling exceeds the symmetric workspace capacity";
     }
     const uint64_t blockCount = CeilDiv(tiling.stageRows, tiling.commBlockM);
-    const uint64_t roundCount = CeilDiv(m, tiling.stageRows);
+    // Bound the extra round only for geometries that can start with a half slot.
+    const bool shortFirst = !exportOutput && worldSize > 8 && tiling.workspaceStages == 2 &&
+                            tiling.stageRows == tiling.m0 && k == alignedK;
+    const uint64_t roundCount = CeilDiv(static_cast<uint64_t>(m) + (shortFirst ? tiling.stageRows / 2 : 0),
+                                        tiling.stageRows);
     if (m == 0 || m > kUintMax - tiling.stageRows + 1 || blockCount * worldSize > kIntMax ||
         roundCount > kIntMax / (blockCount * worldSize)) {
         return "tiling communication schedule exceeds the int32 completion counter";

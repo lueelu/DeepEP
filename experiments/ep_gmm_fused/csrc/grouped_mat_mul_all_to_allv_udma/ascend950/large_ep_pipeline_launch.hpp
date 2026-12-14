@@ -14,7 +14,5 @@ using LargeEpN128Params = LargeEpParams<LargeEpN128Config>;
 
 template <class Config>
 void LaunchLargeEp(const LargeEpParams<Config>& params, uint32_t blockDim, void* stream, uint64_t fftsAddress);
-void LaunchLargeEpN128(const LargeEpN128Params& params, bool wholeRound, uint32_t blockDim, void* stream,
-                       uint64_t fftsAddress);
 }  // namespace deepep::ep_gmm_fused
 #endif

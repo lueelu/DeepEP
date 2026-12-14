@@ -23,6 +23,7 @@
 #include "catccos/comm/tile/udma_striped_peer.hpp"
 #include "catccos/dgemm/kernel/alltoallv_gmm_expert_rows.hpp"
 #include "catccos/dgemm/moe_route_metadata.hpp"
+#include "catccos/dgemm/forward_stage_schedule.hpp"
 #include "catccos/layout/dist_matrix.hpp"
 #ifdef ENABLE_TIMER
 #include "AscendTimer_device.hpp"
@@ -158,6 +159,7 @@ public:
         uint32_t exportCoreCount;
         uint32_t selfCopyCores;
         uint32_t ranksPerNode;
+        uint32_t localCopyColumns{0};  // Zero preserves the original k0-sized local tile.
         BlockCommParams blockCommParams;
 
         CATLASS_HOST_DEVICE
@@ -282,6 +284,26 @@ public:
     template <int32_t CORE_TYPE = g_coreType>
     CATLASS_DEVICE void operator()(Params const& params);
 
+    CATLASS_DEVICE static uint32_t FirstStageRows(Params const& params, uint32_t slotRows)
+    {
+        if constexpr (!USE_GM_SCHEDULER || !USE_UDMA_PEER_SERIAL_SCHEDULE || EXPORT_ALLTOALLV) {
+            return slotRows;
+        }
+        const uint32_t world = params.problemShape.rankSize();
+        if (params.ranksPerNode == 0 || world <= params.ranksPerNode) {
+            return slotRows;
+        }
+        // Short startup is paired with a cross-node slot-1 prepost. Require
+        // the same packed source/destination rows as StripedPutRows, including
+        // DistRowMajor's physical padding, rather than merely a topology hint.
+        const uint32_t columns = params.problemShape.k();
+        const MatrixCoord stageShape{slotRows, columns};
+        const auto stagingLayout = layout::DistRowMajor::MakeAlignedLayout<ElementA>(stageShape, world);
+        const bool packed = params.layoutTagA.GetTileLayout(stageShape).stride(0) == columns &&
+                            stagingLayout.GetTileLayout(stageShape).stride(0) == columns;
+        return ForwardFirstStageRows(slotRows, L1_TILE_M, WORKSPACE_STAGES, packed);
+    }
+
     CATLASS_DEVICE static BlockMmadScheduler MakeMmadScheduler(Params const& params, uint32_t commShapeM,
                                                                MatrixCoord const& blockShapeMN)
     {
@@ -289,7 +311,9 @@ public:
             const uint64_t schedulerOffset =
                 static_cast<uint64_t>(AscendC::GetBlockIdx()) * BlockMmadScheduler::WORKSPACE_BYTES;
             GM_ADDR schedulerWorkspace = params.ptrSchedulerWorkspace + schedulerOffset;
-            return BlockMmadScheduler{params.problemShape, commShapeM, blockShapeMN, schedulerWorkspace};
+            return BlockMmadScheduler{params.problemShape, commShapeM, blockShapeMN, schedulerWorkspace,
+                FirstStageRows(params, commShapeM),
+                USE_UDMA_PEER_SERIAL_SCHEDULE && !EXPORT_ALLTOALLV && params.ranksPerNode != 0};
         } else {
             return BlockMmadScheduler{params.problemShape, commShapeM, blockShapeMN};
         }
@@ -425,13 +449,14 @@ public:
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIV>(Params const& params)
     {
-        BlockComm blockRemoteCopy(resource, params.blockCommParams);
+        BlockComm blockRemoteCopy(resource, params.blockCommParams, params.localCopyColumns);
         AllToAllVExportPipeline<EXPORT_ALLTOALLV, BlockExport> exportPipeline{resource, params.blockCommParams};
 
         uint32_t commShapeM = params.stageRows == 0 ? params.commInterval * L1_TILE_M : params.stageRows;
         MatrixCoord commShape{commShapeM, params.problemShape.k()};
         MatrixCoord blockShape = params.blockCommParams.BlockShape();
-        BlockCommScheduler scheduler{params.problemShape, commShapeM, blockShape};
+        const uint32_t firstRows = FirstStageRows(params, commShapeM);
+        BlockCommScheduler scheduler{params.problemShape, commShapeM, blockShape, firstRows};
 
         auto const& layoutA = params.layoutTagA;
         AscendC::GlobalTensor<ElementA> gmA;
@@ -467,6 +492,9 @@ public:
         }
         aclshmemx_barrier_all_vec();
 
+        // Private to one peer-owning AIV. Slot 1 has never been used before
+        // round 1; a prepost is retired there without a second submission.
+        uint32_t prepostedPeer = rankSize;
         uint32_t receiveAccum = 0;
         auto commLoops = scheduler.GetCommLoops();
         if constexpr (EXPORT_ALLTOALLV) {
@@ -633,6 +661,9 @@ public:
                     bool isExtraSelfCopyCore = peerSchedule.isExtraSelfCopyCore;
                     uint32_t firstPeer = peerSchedule.firstPeer;
                     uint32_t peerStride = peerSchedule.peerStride;
+                    int32_t pendingBlocks = 0;
+                    uint32_t pendingPeer = rankSize;
+                    const bool pairRound = !EXPORT_ALLTOALLV && params.ranksPerNode != 0;
                     for (uint32_t dstRankIdx = firstPeer;
                          (isPrimaryPeerCore || isExtraSelfCopyCore) && dstRankIdx < rankSize;
                          dstRankIdx += peerStride) {
@@ -656,7 +687,9 @@ public:
                                 // Wait only when this loop has payload for the destination peer.
                                 auto remoteSyncMmadFinish =
                                     static_cast<__gm__ int32_t*>(shmem_ptr(syncMmadFinish, dstRankIdx));
-                                aclshmem_signal_wait_until(remoteSyncMmadFinish, ACLSHMEM_CMP_EQ, commIdx + 1);
+                                if (pendingBlocks == 0) {
+                                    aclshmem_signal_wait_until(remoteSyncMmadFinish, ACLSHMEM_CMP_EQ, commIdx + 1);
+                                }
 
                                 if (isLocalCopy) {
                                     // The MTE path stages data through a bounded UB tile, so
@@ -714,16 +747,20 @@ public:
                                     const bool striped =
                                         Comm::Tile::UseStripedPeer(rankIdx, dstRankIdx, params.ranksPerNode) &&
                                         layoutCommSrc.stride(0) == columns && layoutCommDst.stride(0) == columns;
-                                    if (striped) {
-                                        auto* dst = reinterpret_cast<__gm__ uint8_t*>(
-                                            const_cast<__gm__ ElementA*>(gmCommDst.GetPhyAddr()));
-                                        auto* src = reinterpret_cast<__gm__ uint8_t*>(
-                                            const_cast<__gm__ ElementA*>(gmCommSrc.GetPhyAddr()));
-                                        Comm::Tile::StripedPutRows(dst, src, actualCommShape.row(),
-                                                                   columns * sizeof(ElementA), dstRankIdx);
+                                    if (commIdx == 1 && prepostedPeer == dstRankIdx) {
+                                        prepostedPeer = rankSize;
                                     } else {
-                                        blockRemoteCopy(gmCommSrc, layoutCommSrc, gmCommDst, layoutCommDst,
-                                                        actualCommShape, dstRankIdx);
+                                        if (striped) {
+                                            auto* dst = reinterpret_cast<__gm__ uint8_t*>(
+                                                const_cast<__gm__ ElementA*>(gmCommDst.GetPhyAddr()));
+                                            auto* src = reinterpret_cast<__gm__ uint8_t*>(
+                                                const_cast<__gm__ ElementA*>(gmCommSrc.GetPhyAddr()));
+                                            Comm::Tile::StripedPutRows(dst, src, actualCommShape.row(),
+                                                                       columns * sizeof(ElementA), dstRankIdx);
+                                        } else {
+                                            blockRemoteCopy(gmCommSrc, layoutCommSrc, gmCommDst, layoutCommDst,
+                                                            actualCommShape, dstRankIdx);
+                                        }
                                     }
                                     auto peerCompletedBlocks =
                                         static_cast<int32_t>(Numel(CeilDiv(actualCommShape, blockShape)));
@@ -731,6 +768,36 @@ public:
                                         completedBlocks = peerCompletedBlocks;
                                         completionUsesStriped = striped;
                                     } else {
+                                        // At most two credited cross-node peers are outstanding.
+                                        // Probe only the immediately following owned peer. GE 0
+                                        // is non-blocking after the startup reset/barrier; never
+                                        // wait for a new credit while owing a completion signal.
+                                        if (pairRound && pendingBlocks == 0 && striped) {
+                                            const uint32_t next = dstRankIdx + peerStride;
+                                            if (next < rankSize &&
+                                                Comm::Tile::UseStripedPeer(rankIdx, next, params.ranksPerNode)) {
+                                                const auto off = scheduler.GetBlockOffset(0, next);
+                                                const auto shape = remapperSrc.GetResidueShape(off);
+                                                if (Numel(shape) != 0 &&
+                                                    layoutA.GetTileLayout(shape).stride(0) == shape.column() &&
+                                                    layoutTagSymmetric.GetTileLayout(shape).stride(0) == shape.column()) {
+                                                    auto* credit = static_cast<__gm__ int32_t*>(
+                                                        shmem_ptr(syncMmadFinish, next));
+                                                    if (aclshmem_signal_wait_until(credit, ACLSHMEM_CMP_GE, 0) ==
+                                                        static_cast<int32_t>(commIdx + 1)) {
+                                                        pendingPeer = dstRankIdx;
+                                                        pendingBlocks = peerCompletedBlocks;
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (pendingBlocks != 0) {
+                                            Comm::Tile::FinishStripedPeer(pendingPeer);
+                                            aclshmemx_signal_op(syncCommFinish, pendingBlocks,
+                                                                ACLSHMEM_SIGNAL_ADD, pendingPeer);
+                                            pendingBlocks = 0;
+                                        }
                                         if (striped) {
                                             Comm::Tile::FinishStripedPeer(dstRankIdx);
                                         } else {
@@ -754,6 +821,31 @@ public:
                                                     completionPeerIdx);
                                 completedBlocks = 0;
                                 completionUsesStriped = false;
+                            }
+                        }
+                    }
+                    if constexpr (!EXPORT_ALLTOALLV) {
+                        if (firstRows < commShapeM && commIdx == 0 && commLoops > 1 &&
+                            subcoreIdx == 1 && isPrimaryPeerCore) {
+                            // Combined with the short first round, prepost at most
+                            // one next-round slice into the never-used second slot.
+                            // No credit, completion counter or AIC flag advances here.
+                            auto nextRemap = scheduler.GetRemapperSrc(1);
+                            for (uint32_t peer = firstPeer; peer < rankSize; peer += peerStride) {
+                                if (!Comm::Tile::UseStripedPeer(rankIdx, peer, params.ranksPerNode)) continue;
+                                const auto off = scheduler.GetBlockOffset(0, peer);
+                                const auto shape = nextRemap.GetResidueShape(off);
+                                if (Numel(shape) == 0 || layoutA.GetTileLayout(shape).stride(0) != shape.column() ||
+                                    layoutTagSymmetric.GetTileLayout(shape).stride(0) != shape.column()) continue;
+                                auto srcTensor = gmA[layoutA.GetOffset(nextRemap(off))];
+                                auto dstTensor = gmSymmetricList[1][layoutTagSymmetric.GetOffset(off.GetLocalCoord())];
+                                auto* dst = reinterpret_cast<__gm__ uint8_t*>(
+                                    const_cast<__gm__ ElementA*>(dstTensor.GetPhyAddr()));
+                                auto* src = reinterpret_cast<__gm__ uint8_t*>(
+                                    const_cast<__gm__ ElementA*>(srcTensor.GetPhyAddr()));
+                                Comm::Tile::StripedPutRows(dst, src, shape.row(), shape.column() * sizeof(ElementA), peer);
+                                prepostedPeer = peer;
+                                break;
                             }
                         }
                     }

@@ -20,6 +20,7 @@
 #include "catccos/detail/remote_copy_type.hpp"
 #include "catccos/symm_coord.hpp"
 #include "catccos/dgemm/alltoallv_allgather_problem_shape.hpp"
+#include "catccos/dgemm/forward_stage_schedule.hpp"
 
 namespace Catccos::Comm::Block {
 
@@ -35,6 +36,7 @@ struct BlockCommSchedulerAllToAllVAllGather {
     MatrixCoord blockShape;
     MatrixCoord blockGrid;
 
+    DGemm::ForwardStageWindow window{1};
     uint32_t commLoops;
     uint32_t coreLoops;
 
@@ -47,8 +49,8 @@ struct BlockCommSchedulerAllToAllVAllGather {
 
     CATLASS_DEVICE
     BlockCommSchedulerAllToAllVAllGather(ProblemShape const& problemShape_, uint32_t commShapeM_,
-                                         MatrixCoord const& blockShape_)
-        : problemShape(problemShape_), blockShape(blockShape_)
+                                         MatrixCoord const& blockShape_, uint32_t firstRows = 0)
+        : problemShape(problemShape_), blockShape(blockShape_), window(commShapeM_, firstRows)
     {
         commShape = Catlass::MakeCoord<uint32_t>(commShapeM_, problemShape.k());
         blockGrid = CeilDiv(commShape, blockShape);
@@ -62,7 +64,7 @@ struct BlockCommSchedulerAllToAllVAllGather {
             }
             inputOffsetList[epIdx] = tokenOffset;
             tokenOffset += inputSplitList[epIdx];
-            auto sendLoops = CeilDiv(inputSplitList[epIdx], commShapeM_);
+            auto sendLoops = window.Count(inputSplitList[epIdx]);
             commLoops = Max(commLoops, sendLoops);
         }
 
@@ -70,7 +72,7 @@ struct BlockCommSchedulerAllToAllVAllGather {
             for (uint32_t localExpertIdx = 0; localExpertIdx < problemShape.localExpertNum(); ++localExpertIdx) {
                 outputSplitList[rankIdx] += problemShape.globalTokensPerLocalExpert(rankIdx, localExpertIdx);
             }
-            auto receiveLoops = CeilDiv(outputSplitList[rankIdx], commShapeM_);
+            auto receiveLoops = window.Count(outputSplitList[rankIdx]);
             commLoops = Max(commLoops, receiveLoops);
         }
     }
@@ -84,10 +86,10 @@ struct BlockCommSchedulerAllToAllVAllGather {
     CATLASS_DEVICE
     uint32_t GetActualReceiveAccum(uint32_t commIdx) const
     {
-        auto commTokens = commShape.row();
+        auto commTokens = window.Rows(commIdx);
         int64_t actualReceivedAccum = 0;
         for (uint32_t rankIdx = 0; rankIdx < problemShape.rankSize(); ++rankIdx) {
-            auto actualTokens = Min(commTokens, ClipSub(outputSplitList[rankIdx], commIdx * commTokens));
+            auto actualTokens = Min(commTokens, ClipSub(outputSplitList[rankIdx], window.Start(commIdx)));
             MatrixCoord actualReceiveShape{actualTokens, problemShape.k()};
             actualReceivedAccum += Numel(CeilDiv(actualReceiveShape, blockShape));
         }
@@ -158,7 +160,7 @@ struct BlockCommSchedulerAllToAllVAllGather {
             auto dstRankIdx = blockOffset.remote();
             auto dstEpIdx = dstRankIdx % scheduler->problemShape.epSize();
             auto epOffset = Catlass::MakeCoord<uint32_t>(scheduler->inputOffsetList[dstEpIdx], 0);
-            auto commOffset = Catlass::MakeCoord<uint32_t>(commIdx, 0) * scheduler->commShape;
+            auto commOffset = Catlass::MakeCoord<uint32_t>(scheduler->window.Start(commIdx), 0);
             return epOffset + commOffset + blockOffset.GetMatrixCoord();
         }
 
@@ -168,8 +170,9 @@ struct BlockCommSchedulerAllToAllVAllGather {
             auto dstRankIdx = blockOffset.remote();
             auto dstEpIdx = dstRankIdx % scheduler->problemShape.epSize();
             auto epShape = Catlass::MakeCoord(scheduler->inputSplitList[dstEpIdx], scheduler->problemShape.k());
-            auto commOffset = Catlass::MakeCoord<uint32_t>(commIdx, 0) * scheduler->commShape;
-            auto actualCommShape = Min(scheduler->commShape, ClipSub(epShape, commOffset));
+            auto commOffset = Catlass::MakeCoord<uint32_t>(scheduler->window.Start(commIdx), 0);
+            const MatrixCoord logicalShape{scheduler->window.Rows(commIdx), scheduler->commShape.column()};
+            auto actualCommShape = Min(logicalShape, ClipSub(epShape, commOffset));
             return ClipSub(actualCommShape, blockOffset.GetMatrixCoord());
         }
     };

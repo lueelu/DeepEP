@@ -39,6 +39,25 @@ public:
     {
     }
 
+    // A wider local tile must not change the remote tile or its UB-tail WQE scratch.
+    template <class ArchTag>
+    CATLASS_DEVICE CommBlockMteUdma(Catlass::Arch::Resource<ArchTag>& resource, Params const& params,
+                                  uint32_t localColumns)
+        : localComm(resource, LocalParams(params, localColumns)), remoteComm(resource, params)
+    {
+        static_assert(LocalCommBlock::UB_STAGES == 2, "Full-K local copy assumes two MTE buffers");
+    }
+
+    CATLASS_DEVICE static Params LocalParams(Params const& params, uint32_t columns)
+    {
+        Params local = params;
+        if (columns != 0) {
+            local.tileParams = typename TileRemoteCopy::Params{
+                Catlass::MatrixCoord{params.TileShape().row(), columns}};
+        }
+        return local;
+    }
+
     CATLASS_DEVICE
     void InitBlockLoop()
     {

@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,14 +26,17 @@ def tiles():
     return module
 
 
+def host_function(filename, name, **namespace):
+    # Exercise the production Python helpers without importing torch/NPU.
+    tree = ast.parse((PYTHON / filename).read_text(encoding="utf-8"))
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+    exec(compile(ast.Module(body=[function], type_ignores=[]), filename, "exec"), namespace)
+    return namespace[name]
+
+
 @pytest.fixture(scope="module")
 def node_width():
-    # Exercise the production topology inference without importing torch/NPU.
-    tree = ast.parse((PYTHON / "runtime.py").read_text(encoding="utf-8"))
-    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_node_width")
-    namespace = {"os": os}
-    exec(compile(ast.Module(body=[function], type_ignores=[]), "runtime.py", "exec"), namespace)
-    return namespace["_node_width"]
+    return host_function("runtime.py", "_node_width", os=os)
 
 
 @pytest.mark.parametrize("world", [16, 32, 64, 128])
@@ -85,16 +89,103 @@ def test_glm_measured_profiles(tiles):
             assert plain == dict(profile, export_core_count=0)
 
 
+# (EP, K, N) -> (M0, communication block/interval, stage rows, copy rows).
+# EP64 B0 controls and the fastest EP128 finalists fitting 512 MiB.
+MEASURED = {
+    (64, 3584, 3072): (128, 32, 128, 4),
+    (64, 3584, 6144): (256, 128, 256, 16),
+    (64, 3072, 3584): (128, 1, 128, 4),
+    (64, 6144, 3584): (128, 1, 128, 1),
+    (128, 3584, 3072): (128, 128, 128, 2),
+    (128, 3584, 6144): (256, 32, 256, 4),
+    (128, 3072, 3584): (128, 1, 256, 4),
+    (128, 6144, 3584): (256, 1, 256, 4),
+}
+
+
 @pytest.mark.parametrize("world", [16, 32, 64, 128])
-def test_previous_eight_shapes(tiles, world):
+def test_matched_eight_shapes(tiles, world):
     cases = list(matched_cases(world))
     assert len(cases) == 8
     for case in cases:
         spec = search_case(case, tiles)
         profile = tiles.default_tiling(spec, aic_cores=32)
-        assert (profile["m0"], profile["stage_rows"], profile["workspace_stages"]) == (256, 256, 2)
+        forward = spec["operator"] == tiles.ALL_TO_ALLV
+        m0, comm, rows, copy = (MEASURED[world, case.k, case.n] if spec["expert_num"] == 896
+                                else (256, 64 if forward else 1, 256, 4))
+        expected = ((m0, 256, 256, comm, rows, 2, copy, 1, 0, 1) if forward
+                    else (m0, 256, 256, comm, copy, rows, 2, 1))
+        assert tuple(profile.values()) == expected
         tiles.validate_tiling(spec["operator"], profile, **spec["shape"], world_size=world, aic_cores=32,
                               workspace_bytes=spec["workspace_bytes"])
+        if spec["expert_num"] == 896:
+            assert tiles.candidates_for_case(spec, max_candidates=2, aic_cores=32)[0] == profile
+
+
+@pytest.mark.parametrize("world,k,n", MEASURED)
+def test_large_ep_profile_boundaries(tiles, world, k, n):
+    case = next(c for c in matched_cases(world) if c.k == k and c.n == n and c.local_experts * world == 896)
+    spec = search_case(case, tiles)
+    profile = tiles.default_tiling(spec)
+    generic = tiles.default_tiling(dict(spec, expert_num=world * 9))
+    assert tiles.default_tiling(dict(spec, ranks_per_node=4)) == generic
+    # Old saved searches carry the workspace size, but no confirmed node width.
+    assert tiles.default_tiling({key: value for key, value in spec.items() if key != "ranks_per_node"}) == generic
+    if spec["operator"] == tiles.ALL_TO_ALLV:
+        assert tiles.default_tiling(dict(spec, output_all_to_allv=True)) == generic
+        assert tiles.default_tiling(dict(spec, shape=dict(spec["shape"], m=65535))) == generic
+    else:
+        for m in (0, 1, 131329):
+            for chunks in (1, 2, 4):
+                assert tiles.default_tiling(dict(spec, shape=dict(spec["shape"], m=m), pipeline_chunks=chunks)) == profile
+        plain = tiles.default_tiling(dict(spec, pipeline_chunks=0))
+        assert plain == tiles.default_tiling(dict(spec, ranks_per_node=0))
+        if world == 64:
+            assert tuple(plain.values()) == (128, 256, 256, 1, 1 if k == 3072 else 16, 256, 3, 1)
+    required = 4 * world * 3584 * profile["stage_rows"]
+    assert tiles.default_tiling(dict(spec, workspace_bytes=required)) == profile
+    if profile["stage_rows"] == 256:
+        small = tiles.default_tiling(dict(spec, workspace_bytes=required - 1))
+        assert small == dict(generic, m0=128, stage_rows=128)
+    else:
+        with pytest.raises(ValueError, match="cannot hold one M0 tile"):
+            tiles.default_tiling(dict(spec, workspace_bytes=required - 1))
+
+
+def test_large_ep_explicit_tiling_arguments(tiles):
+    arguments = host_function("ops.py", "_tiling_arguments", TILING_FIELDS=tiles.TILING_FIELDS,
+                              validate_tiling=tiles.validate_tiling)
+    for world in (64, 128):
+        for case in matched_cases(world):
+            spec = search_case(case, tiles)
+            if spec["expert_num"] != 896:
+                continue
+            override = dict(tiles.default_tiling(spec), local_copy_tile_rows=8)
+            x = SimpleNamespace(shape=(case.m, case.k))
+            weight = SimpleNamespace(shape=(case.local_experts, case.k, case.n))
+            args = (x, weight, world, spec["workspace_bytes"])
+            assert arguments(spec["operator"], None, *args) == {}
+            assert arguments(spec["operator"], override, *args) == {"tiling": list(override.values())}
+
+
+@pytest.mark.parametrize("world,m0,rows,k,export,half_first", [
+    (64, 128, 128, 3584, False, True),
+    (128, 256, 256, None, False, True),
+    (8, 128, 128, 3584, False, False),
+    (64, 128, 128, 3585, False, False),
+    (64, 128, 128, 3584, True, False),
+    (64, 128, 256, 3584, False, False),
+])
+def test_forward_completion_counter(tiles, world, m0, rows, k, export, half_first):
+    profile = dict(m0=m0, n0=256, k0=256, comm_block_m=1, stage_rows=rows, workspace_stages=2,
+                   local_copy_tile_rows=4, m_split=1, export_core_count=0, self_copy_cores=1)
+    # With one block per row, each round consumes rows * world counter slots.
+    rounds = tiles.INT32_MAX // (world * rows)
+    last_m = rounds * rows - (rows // 2 if half_first else 0)
+    args = dict(k=k, world_size=world, output_all_to_allv=export)
+    assert tiles.validate_tiling(tiles.ALL_TO_ALLV, profile, m=last_m, **args) == profile
+    with pytest.raises(ValueError, match="int32 completion counter"):
+        tiles.validate_tiling(tiles.ALL_TO_ALLV, profile, m=last_m + 1, **args)
 
 
 @pytest.fixture(scope="module")
@@ -103,8 +194,8 @@ def native_defaults(tmp_path_factory):
     if not compiler:
         pytest.skip("C++17 compiler required for native/Python selection parity")
     directory = tmp_path_factory.mktemp("native-defaults")
-    code = ['#include "tiling_validation.hpp"', '#include <iostream>', '#include <cstdint>',
-            'namespace deepep::ep_gmm_fused {']
+    code = ['#include "tiling_validation.hpp"', '#include "large_ep_profiles.hpp"',
+            '#include <iostream>', '#include <cstdint>', 'namespace deepep::ep_gmm_fused {']
     for namespace, name in [("forward", "all_to_allv_grouped_mat_mul_udma"),
                             ("reverse", "grouped_mat_mul_all_to_allv_udma")]:
         source = (COMPONENT / f"csrc/{name}/ascend950/{name}.cpp").read_text(encoding="utf-8")
@@ -126,7 +217,7 @@ int main() {
                       << t.workspaceStages << ' ' << t.localCopyTileRows << ' ' << t.mSplit << ' '
                       << t.exportCoreCount << ' ' << t.selfCopyCores << '\n';
         } else {
-            auto t = reverse::SelectTiling(k, n, world, experts, world > 8 && width > 0 && chunks != 0, bytes);
+            auto t = reverse::SelectTiling(k, n, world, experts, world > 8 && chunks != 0 ? width : 0, bytes);
             t.selfCopyCores = std::min(t.selfCopyCores, TilingValidation::MaxSelfCopyCores(world, cores));
             t.localCopyTileRows = std::min(t.localCopyTileRows,
                                          TilingValidation::LocalCopyRowCapacity(n, TilingValidation::kCompiledUbBytes));
@@ -177,6 +268,14 @@ def test_native_python_defaults_and_new_shapes(tiles, native_defaults):
                               ranks_per_node=8, workspace_bytes=tiles.LARGE_EP_WORKSPACE_BYTES, pipeline_chunks=-1))
     cases += [dict(case, ranks_per_node=0) for case in cases[-6:]]
     cases += [dict(case, pipeline_chunks=0) for case in cases[:8] if case["operator"] == tiles.GROUPED_MATMUL]
+    for spec in [s for s in cases if s["expert_num"] == 896]:
+        cases.extend(dict(spec, ranks_per_node=width) for width in (0, 4))
+        cases.append(dict(spec, shape=dict(spec["shape"], m=1)))
+        cases.append(dict(spec, workspace_bytes=4 * spec["world_size"] * 3584 * 256 - 1))
+        if spec["operator"] == tiles.ALL_TO_ALLV:
+            cases.append(dict(spec, output_all_to_allv=True))
+        else:
+            cases.extend(dict(spec, pipeline_chunks=chunks) for chunks in (0, 1, 2, 4))
     inputs, expected = [], []
     for spec in cases:
         for cores in (1, 32, 36):

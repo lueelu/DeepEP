@@ -6,7 +6,7 @@
 
 namespace deepep::ep_gmm_fused::LargeEpPipeline {
 
-// As on EP16, each mixed block has a producing AIC, a notifying AIV0 and an AIV1.
+// Each mixed block has a producing AIC, an AIV0 for notification and self-copy, and an AIV1.
 // A sole AIV1 can publish readiness, serve remote peers, then wait for their acknowledgements.
 struct LanePlan {
     static constexpr uint32_t kUsualCursorSlots = 5;
@@ -23,15 +23,11 @@ struct LanePlan {
         return (ranks - 2) / RemoteStride(cores) + 1;
     }
     CATLASS_HOST_DEVICE LanePlan(uint32_t ranks, uint32_t rankIdx, uint32_t cores, uint32_t coreIdx,
-                                 uint32_t subcore, uint32_t selfCores, bool highEp)
-        : rank(rankIdx), core(coreIdx), stride(RemoteStride(cores)), peers(0),
-          notifier(subcore == 0), coordinator(subcore == 1 && core == cores - 1)
+                                 uint32_t subcore, uint32_t selfCores)
+        : rank(rankIdx), core(coreIdx), stride(RemoteStride(cores)), selfWorker(core), peers(0),
+          notifier(subcore == 0), coordinator(subcore == 1 && core == cores - 1),
+          selfOwner(notifier && selfWorker < selfCores)
     {
-        // Preserve EP16's dedicated self-copy workers if AIV1 has room for them and the coordinator.
-        const bool useNotifierForSelf = highEp || cores < ranks + selfCores;
-        selfWorker = useNotifierForSelf ? core : core - (ranks - 1);
-        selfOwner = useNotifierForSelf ? notifier && selfWorker < selfCores
-                                      : subcore == 1 && core >= ranks - 1 && selfWorker < selfCores;
         if (selfOwner) {
             peers = 1;
         } else if (subcore == 1 && (!coordinator || cores == 1) && core < ranks - 1) {
