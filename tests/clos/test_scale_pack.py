@@ -271,7 +271,9 @@ def test_dispatch_channel_bounds_and_metadata_windows(tmp_path, diagnostics):
         pytest.skip("a C++17 compiler is required")
     root = Path(__file__).resolve().parents[2] / "csrc/direct"
     source = (root / "kernels/dispatch/channel_metadata.h").read_text()
-    kernel = cpp_functions(source, "PackPlanMetadataVf", "PackRemoteMetadataVf")
+    kernel = cpp_functions(
+        source, "PackMetadataSlots", "PackMetadataRows", "PackPlanMetadataVf", "PackRemoteMetadataVf"
+    )
     path = tmp_path / "dispatch_metadata.cpp"
     path.write_text(
         r"""
@@ -361,11 +363,25 @@ constexpr bool check(int32_t token, int expected) {
 static_assert(check(7,0) && check(8,1));
 static_assert(check(-1,-2) && check(6,-2) && check(9,-2));
 
-// Run all lanes. The last row of TopK8 starts the next 128-lane iteration.
-// Exercise a nonzero cache cursor, an empty peer, a short tail and both masks.
-template<uint32_t K>
-constexpr bool check_rows(bool weighted, int32_t last_token = 72) {
-    constexpr uint32_t rows = 33, inputs = 66, stride = 40, base = 3 * stride + 2;
+// A single lane must finish its whole TopK8 row without touching its neighbor.
+constexpr bool check_topk8_lane() {
+    MetadataLane lane{{1}};
+    int32_t plan[] = {7, 7}, src[] = {-1, -1};
+    topk_idx_t input[] = {0, 4, 5, -1, 7, 8, 6, 3}, out[16]{};
+    for (auto& value : out) value = -2;
+    lane.PackPlanMetadataVf(plan, input, nullptr, out, nullptr, src, 2, 7, 1, 8, 1, 4, 0);
+    for (uint32_t k = 0; k < 8; ++k) {
+        const auto expected = input[k] >= 4 && input[k] < 8 ? input[k] - 4 : -1;
+        if (out[k] != -2 || out[8+k] != expected) return false;
+    }
+    return src[0] == -1 && src[1] == 7;
+}
+static_assert(check_topk8_lane());
+
+// Run all lanes with a nonzero cache cursor, an empty peer and a short tail.
+template<uint32_t K, uint32_t rows = 33>
+constexpr bool check_rows(bool weighted, int32_t last_token = 6 + 2 * rows) {
+    constexpr uint32_t inputs = 2 * rows, stride = rows + 7, base = 3 * stride + 2;
     int32_t plan[rows+1]{}, src[rows]{};
     uint32_t descriptors[] = {1, rows, 2, 1, 0, 0, 0, 0};
     topk_idx_t indices[inputs*K]{}, local[rows*K]{}, remote[(base+rows+1)*K]{};
@@ -386,7 +402,7 @@ constexpr bool check_rows(bool weighted, int32_t last_token = 72) {
             weighted ? remote_w : nullptr, 2, rows+1, 7, inputs, K, 4, 2, 1, stride, weighted);
     }
     for (uint32_t row = 0; row < rows; ++row) {
-        const bool bad = row + 1 == rows && last_token != 72;
+        const bool bad = row + 1 == rows && last_token != int32_t(6 + inputs);
         if (src[row] != (bad ? 0 : plan[1+row])) return false;
         for (uint32_t k = 0; k < K; ++k) {
             const uint32_t i = row*K + k, j = (2*row+1)*K + k;
@@ -401,6 +417,8 @@ constexpr bool check_rows(bool weighted, int32_t last_token = 72) {
 }
 static_assert(check_rows<8>(true) && check_rows<8>(false));
 static_assert(check_rows<8>(true, -1) && check_rows<8>(false, 73));
+static_assert(check_rows<8, 1>(true) && check_rows<8, 128>(false));
+static_assert(check_rows<8, 129>(true) && check_rows<8, 129>(true, 265));
 static_assert(check_rows<5>(true) && check_rows<6>(false) && check_rows<10>(true) && check_rows<16>(true));
 """
     )
