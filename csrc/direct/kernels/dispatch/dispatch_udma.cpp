@@ -159,8 +159,8 @@ __aicore__ inline void DispatchUdmaKernelImpl(
         }
     }
 
-    // With spare cores, payload owners skip this helper and immediately start
-    // UDMA while the other cores build metadata and copy self channels.
+    // Dedicated helpers copy while payload owners start UDMA. In shared mode
+    // every AIV, including a scale producer, runs its post-submit callback.
     if (!tiling.dispatch_self_after_submit) {
         ascend_deepep::udma::DispatchMetadata(resource, x, dispatch_scales, topk_idx, topk_weights,
             dispatch_plan, rank_prefix_matrix, channel_prefix_matrix, symmetric_buffer, send_head,

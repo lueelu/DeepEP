@@ -244,8 +244,7 @@ void BufferRuntime::AbortInitialization()
 std::vector<std::string> BufferRuntime::MteMappingErrors() const
 {
     deepep::InstanceLock lock(deepep::instance_mutex());
-    deepep::select_instance(shmem_->InstanceId());
-    RequireShmem();
+    deepep::select_instance(RequireShmem().InstanceId());
     TORCH_CHECK(data_op_engine_type_ == ACLSHMEM_DATA_OP_MTE, "mapping preflight requires MTE-only transport");
     std::vector<std::string> errors;
     for (int peer = 0; peer < num_ranks_; ++peer) {

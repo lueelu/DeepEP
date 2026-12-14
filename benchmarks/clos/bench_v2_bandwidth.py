@@ -327,7 +327,7 @@ def effective_udma_config(
                     num_aiv,
                     row_bytes if op == "dispatch" else (combine_row_bytes or row_bytes),
                     op,
-                    bf16=bf16 if op == "dispatch" else True,
+                    element_bytes=1 if op == "dispatch" and not bf16 else 2,
                     expanded=expanded and (op == "dispatch" or not v2),
                     v2=v2,
                 )

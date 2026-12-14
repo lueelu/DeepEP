@@ -226,8 +226,14 @@ __aicore__ inline void DispatchRemoteImpl(
             const uint32_t peer = sender.Rank(p);
             plan_base[p] = (uint64_t(peer) * td.num_channels + ch) * plan_stride;
             const uint32_t previous = prefixes.First(p, ch);
-            total[p] = prefixes.End(p, ch) - previous;
-            row[p] = prefixes.RankBase(peer) + previous;
+            const uint32_t last = prefixes.End(p, ch);
+            const uint32_t base = prefixes.RankBase(peer);
+            if (!ValidDispatchChannel(begin, end, previous, last, base, td.num_max_tokens_per_rank)) {
+                trap();
+                return;
+            }
+            total[p] = last - previous;
+            row[p] = base + previous;
         }
         for (uint32_t start = begin; start < end; start += max_tile) {
             const uint32_t size = end - start < max_tile ? end - start : max_tile;
@@ -278,6 +284,12 @@ __aicore__ inline void DispatchRemoteImpl(
                         loaded_count[p] - offset, start + size);
                     remaining += counts[p];
                     consumed[p] += counts[p];
+                    // Negative padding compares above the tile's upper bound.
+                    // Never publish a channel with a silently skipped suffix.
+                    if (start + size == end && consumed[p] != total[p]) {
+                        trap();
+                        return;
+                    }
                 }
                 trace.Add(DispatchDeviceTrace::ListCycles, list_started);
             }

@@ -11,7 +11,6 @@ not separable: report fused_combine_us, never fabricate a communication timer.
 from __future__ import annotations
 
 import datetime
-from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -154,10 +153,15 @@ def worker(args):
             transport="udma",
             use_1g_huge_pages=args.huge_pages,
         )
-        args.resolved_udma_policy = asdict(
-            buffer.udma_auto_policy.for_launch(config.num_aiv, args.hidden * 2, "dispatch", v2=False)
+        args.effective_udma_config = shared.effective_udma_config(
+            buffer,
+            config,
+            row_bytes=args.hidden * (1 if fp8 else 2),
+            combine_row_bytes=args.hidden * 2,
+            bf16=not fp8,
+            v2=False,
         )
-        args.effective_udma_config = shared.effective_udma_config(buffer, config, row_bytes=args.hidden * 2, v2=False)
+        args.resolved_udma_policy = args.effective_udma_config["operation_plans"]["dispatch"]
         if rank == 0:
             print("EFFECTIVE_UDMA_CONFIG", json.dumps(args.effective_udma_config, sort_keys=True), flush=True)
         identity = shared.loaded_identity()

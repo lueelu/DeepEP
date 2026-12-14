@@ -247,10 +247,12 @@ kernel 使用 notify 核数；发送 P/W/Q、visit 和 QP 分配仍按通信核�
 
 Global Clos 的 UDMA peer 自动策略按 EP 大小选取 rank 发送方案，同一 EP 的不同布卡共用一套规则。
 自动模式下 `udma_ranks_per_group` 是传给原生接口的逻辑值，EP4、EP8 分别取 4、8，EP16/32/64/128/256 取 16。
-V2 BF16 的 `do_expand=0/1` 共用 P/W/Q、visit 和发送核分工。固定 EP、通信核数
-和算子后，`hidden <= 2816` 沿用 H2816 的发送方案。唯一的例外是 EP8 的
-32 核及以上 dispatch，`hidden <= 2048` 用 P1/W2/Q1，更宽的行用 P1/W1/Q1，两者均为
-visit16。展开路径在 dispatch 通信后 permute，在 combine 通信前 unpermute，按实际行宽传输。
+固定 EP、通信核数和算子后，V1/V2、BF16/FP8 dispatch 和 V2 的 `do_expand=0/1`
+共用 P/W/Q、visit 和发送核分工。仅 EP8 的 32 核及以上 dispatch 按 hidden 分档，
+`hidden <= 2048` 用 P1/W2/Q1，更宽的行用 P1/W1/Q1，两者均为 visit16。
+EP64 的带权和无权 combine 均用 visit32。V2 默认使用连续 UDMA 发送紧凑权重，
+V1 沿用原有的权重布局。展开路径在 dispatch 通信后 permute，在 combine 通信前
+unpermute。实际行字节数仍决定传输大小和 combine 每次可合并的 payload 行数。
 
 ```python
 recv_x, recv_topk, recv_weights, handle, event = buffer.dispatch(

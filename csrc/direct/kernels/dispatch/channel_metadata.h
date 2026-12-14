@@ -12,11 +12,13 @@ namespace ascend_deepep {
 __simt_vf__ __launch_bounds__(128) inline void PackPlanMetadataVf(
     const __ubuf__ int32_t* tokens, const __ubuf__ topk_idx_t* indices, const __ubuf__ float* weights,
     __gm__ topk_idx_t* output_indices, __gm__ float* output_weights, __gm__ int32_t* output_src, uint32_t rows,
-    uint32_t input_begin, uint32_t topk, uint32_t peer, uint32_t experts_per_rank, uint32_t has_weights)
+    uint32_t input_begin, uint32_t input_count, uint32_t topk, uint32_t peer, uint32_t experts_per_rank,
+    uint32_t has_weights)
 {
     for (uint32_t item = threadIdx.x; item < rows * topk; item += 128U) {
         const uint32_t row = item / topk, k = item % topk;
         const uint32_t token = uint32_t(tokens[row]);
+        if (token - input_begin >= input_count) { __asc_simt_vf::__trap(); return; }
         const uint32_t input = (token - input_begin) * topk + k;
         const topk_idx_t expert = indices[input];
         const bool valid =
@@ -31,6 +33,7 @@ __simt_vf__ __launch_bounds__(128) inline void PackPlanMetadataVf(
 struct PlanMetadataWindow {
     uint32_t rows;
     uint32_t input_begin;
+    uint32_t input_count;
 };
 
 // Batch the sender's peers in one VF and reuse the input token window. The
@@ -39,8 +42,8 @@ struct PlanMetadataWindow {
 __simt_vf__ __launch_bounds__(128) inline void PackRemoteMetadataVf(
     const __ubuf__ int32_t* plans, const __ubuf__ uint32_t* descriptors, const __ubuf__ topk_idx_t* indices,
     const __ubuf__ float* weights, __gm__ topk_idx_t* output_indices, __gm__ float* output_weights, uint32_t peers,
-    uint32_t tile_tokens, uint32_t input_begin, uint32_t topk, uint32_t experts_per_rank, uint32_t channels,
-    uint32_t channel, uint32_t stride, uint32_t has_weights)
+    uint32_t tile_tokens, uint32_t input_begin, uint32_t input_count, uint32_t topk, uint32_t experts_per_rank,
+    uint32_t channels, uint32_t channel, uint32_t stride, uint32_t has_weights)
 {
     for (uint32_t p = 0; p < peers; ++p) {
         const uint32_t peer = descriptors[p * 4U], rows = descriptors[p * 4U + 1U];
@@ -48,6 +51,7 @@ __simt_vf__ __launch_bounds__(128) inline void PackRemoteMetadataVf(
         const uint64_t base = ((uint64_t(peer) * channels + channel) * stride + descriptors[p * 4U + 2U]) * topk;
         for (uint32_t item = threadIdx.x; item < rows * topk; item += 128U) {
             const uint32_t token = uint32_t(plans[p * tile_tokens + cursor + item / topk]);
+            if (token - input_begin >= input_count) { __asc_simt_vf::__trap(); return; }
             const uint32_t input = (token - input_begin) * topk + item % topk;
             const topk_idx_t expert = indices[input];
             const bool valid =
@@ -197,7 +201,8 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
                 reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr()),
                 reinterpret_cast<__gm__ topk_idx_t*>(td.packed_channel_indices),
                 reinterpret_cast<__gm__ float*>(td.packed_channel_weights), sender.Count(), cached.plan_tokens, start,
-                td.num_topk, td.num_experts / td.world_size, td.num_channels, ch, stride, td.has_topk_weights);
+                end - start < tile.tokens ? end - start : tile.tokens, td.num_topk, td.num_experts / td.world_size,
+                td.num_channels, ch, stride, td.has_topk_weights);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(event);
             AscendC::SetFlag<AscendC::HardEvent::V_S>(event);
             pending[slot] = true;
@@ -272,7 +277,12 @@ __aicore__ inline PlanMetadataWindow LoadPlanMetadataWindow(Resource& resource, 
         else
             high = middle;
     }
-    const uint32_t span = uint32_t(tokens.GetValue(low - 1U)) - begin + 1U;
+    const uint32_t last = uint32_t(tokens.GetValue(low - 1U));
+    if (!ValidMetadataSpan(begin, last, td.num_tokens, tile.tokens)) {
+        trap();
+        return {};
+    }
+    const uint32_t span = last - begin + 1U;
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(event);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(event);
     AscendC::DataCopyPad(indices, ig[uint64_t(begin) * td.num_topk],
@@ -283,7 +293,7 @@ __aicore__ inline PlanMetadataWindow LoadPlanMetadataWindow(Resource& resource, 
                              AscendC::DataCopyExtParams{1, span * td.num_topk * 4U, 0, 0, 0},
                              AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0});
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(event);
-    return {low, begin};
+    return {low, begin, span};
 }
 
 // Each peer/channel has exactly one existing owner. Remote destinations are
@@ -330,7 +340,7 @@ __aicore__ inline void PackPeerChannelMetadata(Resource& resource, GM_ADDR plan,
             td.has_topk_weights ? reinterpret_cast<__gm__ float*>(output_weights) + uint64_t(row) * td.num_topk
                                 : nullptr,
             output_src ? reinterpret_cast<__gm__ int32_t*>(output_src) + row : nullptr, window.rows, window.input_begin,
-            td.num_topk, peer, td.num_experts / td.world_size, td.has_topk_weights);
+            window.input_count, td.num_topk, peer, td.num_experts / td.world_size, td.has_topk_weights);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(event);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(event);
         pending[slot] = true;

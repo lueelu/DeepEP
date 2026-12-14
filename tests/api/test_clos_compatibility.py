@@ -844,243 +844,129 @@ def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
     """)
 
 
+def test_theoretical_communication_count_can_be_launched():
+    run_host("""
+        from deep_ep.backends.direct.elastic import ElasticBuffer, _validate_num_sms
+        for overlap in (True,False):
+            for available in (6,7,8,9,16,48,64):
+                b = SimpleNamespace(num_ranks=4,num_device_aiv=available,prefer_overlap_with_compute=overlap)
+                try:
+                    result = ElasticBuffer.get_theoretical_num_sms(b,256,1,nvlink_gbs=1)
+                except RuntimeError as exc:
+                    assert available < 8 and 'at least 8' in str(exc)
+                else:
+                    _validate_num_sms(result,available)
+                    assert result == (8 if overlap else available - available % 2)
+    """)
+
+
 def test_launch_profiles_are_immutable_cached_and_ep_scoped():
     run_host("""
         from dataclasses import FrozenInstanceError
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy, _PROFILES
-        for (ep, cores, op), (p, w, q, visit, copy, _) in _PROFILES.items():
-            base = resolve_udma_policy(True, ep, 'udma', None, None, None, None, None)
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+
+        # Independent references for low/high dispatch and low/high combine.
+        for ep, d8, d32, c8, c32 in (
+            (4, (1,1,2,32), (1,2,1,32), (1,2,1,32), (1,2,1,32)),
+            (8, (2,2,1,32), (1,1,1,16), (1,1,1,32), (1,1,1,32)),
+            (16,(2,1,1,16), (4,2,1,16), (2,1,1,8),  (2,1,1,8)),
+            (32,(4,1,1,32), (4,1,1,32), (4,1,1,32), (4,1,1,32)),
+            (64,(8,1,1,32), (8,1,1,32), (8,1,1,32), (4,1,1,32)),
+            (128,(16,1,1,32),(8,1,1,16),(16,1,1,32),(8,1,1,16)),
+            (256,(32,1,1,32),(16,1,1,16),(32,1,1,32),(16,1,1,16)),
+        ):
+            base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
             before = base.signature()
-            args = (cores, 5632, op)
-            plan = base.for_launch(*args, bf16=True)
-            assert plan is base.for_launch(*args, bf16=True)
-            assert plan.native_plan()[:7] == [1, 0, min(ep,16), p, w, q, visit]
-            assert plan.self_copy == (copy or 2)
-            assert plan.send_workers <= cores and plan.send_workers * q <= 32
+            for cores in (0,*range(8,65,2)):
+                high = (cores or 32) >= (16 if ep >= 128 else 32)
+                dispatch, combine = (d32,c32) if high else (d8,c8)
+                for op in ('dispatch','combine','weighted'):
+                    args = (cores,5632,op)
+                    plan = base.for_launch(*args,bf16=True)
+                    assert plan is base.for_launch(*args,bf16=True)
+                    expected = dispatch if op == 'dispatch' else combine
+                    assert plan.native_plan()[:7] == [1,0,min(ep,16),*expected]
+                    assert plan.weight_mode == int(op == 'weighted')
+                    assert base.config(cores).num_aiv == cores
             assert base.signature() == before
             try: plan.peers_per_worker = 8
             except FrozenInstanceError: pass
             else: raise AssertionError('mutable launch policy')
-            for kwargs in ({'v2': False}, {'bf16': False}):
-                fallback = base.for_launch(*args, **{'bf16': True, **kwargs})
-                assert fallback.peer_order == 0 and fallback.self_copy == 2 and fallback.weight_mode == 0
     """)
 
 
-def test_weighted_combine_uses_row_bytes_and_spare_aivs():
-    run_host("""
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
-
-        for ep, cores in ((4,8), (8,20), (16,20), (32,32), (64,48), (128,64)):
-            policy = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
-            for row_bytes, mode in ((5632,2), (7168,2), (7170,1), (8192,1), (12288,1)):
-                plan = policy.for_launch(cores,row_bytes,'weighted',bf16=True)
-                assert plan.send_workers < cores, (ep, cores, plan)
-                expected = 0 if ep == 128 else 2 if ep == 64 or (ep in (16,32) and row_bytes <= 8192) else mode
-                if ep in (4,8,16):
-                    expected = 1
-                assert plan.weight_mode == expected, (ep, cores, row_bytes, plan)
-        policy = resolve_udma_policy(True,8,'udma',None,None,None,None,None)
-        plan = policy.for_launch(8,7168,'weighted',bf16=True)
-        assert plan.send_workers == 7 and plan.weight_mode == 1
-
-        policy = resolve_udma_policy(True,64,'udma',None,None,None,None,None)
-        for cores in (32,48):
-            for row_bytes in (8192, 9216, 12288):
-                plan = policy.for_launch(cores,row_bytes,'weighted',bf16=True)
-                assert plan.weight_mode == 2
-    """)
-
-
-def test_ep16_weight_row_limit_preserves_payload_plan_across_core_budgets():
+def test_rank_plans_consistent_across_dtype_api_expansion_and_width_boundaries():
     run_host("""
         from dataclasses import replace
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
-
-        policy = resolve_udma_policy(True,16,'udma',None,None,None,None,None)
-        for cores in range(8,65,2):
-            reference = policy.for_launch(cores,12288,'weighted',bf16=True)
-            assert reference.weight_mode == 1
-            for size in (5632,7168,7170,8190,8192,8194,12288):
-                plan = policy.for_launch(cores,size,'weighted',bf16=True)
-                tier = 8 if cores < 32 else 32
-                expected = 2 if size <= 8192 and plan.send_workers < tier else 1
-                assert plan.weight_mode == expected, (cores,size,plan)
-                assert replace(plan,weight_mode=1) == reference
-        assert policy.for_launch(48,8192,'weighted',bf16=True).native_plan() == [1,0,16,2,1,1,8,2,2]
-        assert policy.for_launch(48,12288,'weighted',bf16=True).native_plan() == [1,0,16,2,1,1,8,2,1]
+        for ep in (2,4,8,16,32,48,64,128,256):
+            base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
+            for cores in (0,8,10,14,16,18,30,32,34,48,64):
+                for op in ('dispatch','combine','weighted'):
+                    anchor = base.for_launch(cores,5632,op,bf16=True)
+                    for h in (1,512,1536,2047,2048,2049,2816,3584,4095,4096,4097,6144,6145,7168,8192,16384,32768):
+                        expected = anchor
+                        if ep == 8 and op == 'dispatch' and (cores or 32) >= 32 and h <= 2048:
+                            expected = replace(anchor,workers_per_peer=2)
+                        for width in (1,2) if op == 'dispatch' else (2,):
+                            for v2,expand in ((True,False),(True,True),(False,False)):
+                                plan = base.for_launch(cores,h*width,op,element_bytes=width,v2=v2,expanded=expand)
+                                assert plan == (expected if v2 else replace(expected,weight_mode=0)), (ep,h,cores,op)
     """)
 
 
-def test_fitted_weight_payload_plans_and_reports_follow_row_preference():
+def test_core_tiers_preserve_actual_budgets_and_capacity():
+    run_host("""
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        for ep in range(2,258):
+            base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
+            reachable = set()
+            previous = {}
+            for cores in range(8,65,2):
+                for op, size in (('dispatch',4096),('dispatch',4098),('combine',5632),('weighted',12288)):
+                    plan = base.for_launch(cores,size,op,bf16=True)
+                    assert plan.send_workers <= cores and plan.send_workers*plan.qps_per_worker <= 32
+                    assert plan.peer_order == 0 and plan.peers_per_worker <= 32
+                    if plan.send_workers < previous.get((op,size),0):
+                        assert (ep,cores,op,size) == (8,32,'dispatch',4098)
+                    previous[op,size] = plan.send_workers
+                    reachable.add(f'rank:{plan.peers_per_worker}:{plan.workers_per_peer}:{plan.qps_per_worker}')
+                    if cores > 32:
+                        assert plan == base.for_launch(32,size,op,bf16=True)
+            assert set(base.reservation_spec().split(';')) == reachable
+    """)
+
+
+def test_benchmark_reports_auto_weight_transport_and_ep8_hidden_boundary():
     run_host("""
         from dataclasses import asdict
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
         sys.path.insert(0, 'benchmarks/clos')
         from bench_v2_bandwidth import effective_udma_config
 
-        for ep, visit, mode in ((32,32,1), (64,8,2)):
+        for ep in (8,16,32,64):
             base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
-            before = base.signature()
-            for cores in (0,32,34,48,62,64):
-                for row_bytes in (8192,8193,8194,9216,10240,12286,12287,12288):
-                    plan = base.for_launch(cores,row_bytes,'weighted',bf16=True)
-                    expected_mode = 2 if row_bytes <= 8192 else mode
-                    assert plan.native_plan() == [1,0,16,4,1,1,visit,2,expected_mode]
-                    assert plan.send_workers == ep // 4
-                    assert plan.send_workers < 32 and (plan.peer_order == 0 and plan.peers_per_worker <= 32)
-                    assert plan is base.for_launch(cores,row_bytes,'weighted',bf16=True)
-                    buffer = SimpleNamespace(udma_auto_policy=base, udma_schedule='peer',
-                        udma_dispatch_peer_order='rank',udma_combine_peer_order='rank',
-                        udma_ranks_per_group=16,udma_peers_per_group_per_worker=None,
-                        udma_workers_per_peer=1,udma_qps_per_worker=1)
-                    report = effective_udma_config(buffer,num_aiv=cores,row_bytes=row_bytes,bf16=True)
-                    assert report['operation_plans']['weighted'] == asdict(plan)
-            # Unweighted and dispatch retain their existing plans at both widths.
-            for op in ('dispatch','combine'):
-                assert base.for_launch(32,8192,op,bf16=True) == base.for_launch(32,5632,op,bf16=True)
-                assert base.for_launch(32,12288,op,bf16=True) == base.for_launch(32,5632,op,bf16=True)
-            for size in (3072,5632,7168,7170,8190,8191,12289,12290,14336):
-                p = base.for_launch(32,size,'weighted',bf16=True)
-                assert p.wqes_per_visit == 32
-            for cores in ((8,20,64) if ep == 32 else (8,20)):
-                p = base.for_launch(cores,8192,'weighted',bf16=True)
-                assert p.peer_order == 0
-                weight_cores = (8 if cores < 32 else 32) if ep == 64 else cores
-                assert p.weight_mode == (2 if p.send_workers < weight_cores else 1)
-            assert base.for_launch(32,8192,'weighted',bf16=True,expanded=True) == base.for_launch(
-                32,8192,'weighted',bf16=True)
-            for opts in ({'v2':False}, {'bf16':False}):
-                p = base.for_launch(32,8192,'weighted',**{'bf16':True,**opts})
-                assert p.native_plan()[1:] == [0,16,4,1,1,32,2,0]
-            assert base.signature() == before
-    """)
-
-
-def test_weight_preference_does_not_return_to_simt_as_rows_grow():
-    run_host("""
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy, _simt_weight_row_fits
-
-        for ep, limit in ((4,7168),(16,8192),(32,8192),(48,7168),(64,12288),(96,12288)):
-            assert _simt_weight_row_fits(ep,limit)
-            assert not _simt_weight_row_fits(ep,limit+1)
-        for ep in (128,192,256):
-            assert _simt_weight_row_fits(ep,1<<20)
-        sizes = sorted(set(range(256,32769,256)) | {2047,2049,4095,4097,7167,7169,8191,8193,12287,12289})
-        for ep in (4,8,16,32,48,64,96,128,192,256):
-            base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
-            for cores in range(8,65,2):
-                try: base.for_num_aiv(cores)
-                except ValueError: continue
-                udma_seen = False
-                for size in sizes:
-                    plan = base.for_launch(cores,size,'weighted',bf16=True)
-                    preferred = _simt_weight_row_fits(ep,size)
-                    weight_cores = (8 if cores < 32 else 32) if ep in (8,16,64) else min(cores,32)
-                    simt = plan.weight_mode != 1 and plan.send_workers < weight_cores
-                    # EP4/8 reserve the low-core sender budget for UDMA weights.
-                    rank_keeps_udma = weight_cores == 8 and ep in (4,8) and size <= 12288
-                    assert simt == (preferred and plan.send_workers < weight_cores and not rank_keeps_udma)
-                    assert not (udma_seen and preferred), (ep,size)
-                    udma_seen |= not preferred
-    """)
-
-
-def test_core_tiers_preserve_actual_budgets_and_capacity():
-    run_host("""
-        from dataclasses import replace
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy, _PROFILES
-
-        for (ep, tier, op), (p, w, q, visit, _, auxiliary_budget) in _PROFILES.items():
-            base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
-            for cores in (range(8,16,2) if tier == 8 else range(32,65,2)):
-                plan = base.for_launch(cores,5632,op,bf16=True)
-                assert plan.native_plan()[:7] == [1,0,min(ep,16),p,w,q,visit]
-                assert base.config(cores).num_aiv == cores
-                if op == 'combine':
-                    assert plan.self_copy == (1 if cores >= 2*auxiliary_budget else 2)
-                if op == 'weighted':
-                    weight_cores = tier if ep in (8,16) else cores
-                    assert plan.weight_mode == (2 if weight_cores > auxiliary_budget else 1)
-        # Check QP reservations on both sides of the row-width boundaries.
-        for ep in (2,4,8,16,32,48,64,128,256):
-            base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
-            mappings = set(base.reservation_spec().split(';'))
-            for cores in (0, *range(2,65,2)):
-                for size in (2,2046,2048,3072,4096,4098,5632,7168,8192,12288,12290,14336,32768):
-                    for op in ('dispatch','combine','weighted'):
-                        try:
-                            plan = base.for_launch(cores,size,op,bf16=True)
-                        except ValueError:
-                            try: base.for_num_aiv(cores)
-                            except ValueError: continue
-                            raise
-                        assert plan == base.for_launch(cores,size,op,bf16=True,expanded=True)
-                        if size <= 5632:
-                            reference = base.for_launch(cores,5632,op,bf16=True)
-                            if ep == 8 and op == 'dispatch' and (cores or 32) >= 32 and size <= 4096:
-                                assert reference.native_plan()[3:7] == [1,1,1,16]
-                                reference = replace(reference, workers_per_peer=2)
-                            assert plan == reference
-                        assert f'rank:{plan.peers_per_worker}:{plan.workers_per_peer}:{plan.qps_per_worker}' in mappings
-                        assert plan.send_workers <= (cores or 32)
-                        assert plan.send_workers*plan.qps_per_worker <= 32
-                        assert plan.peer_order == 0 and plan.peers_per_worker <= 32
-    """)
-
-
-def test_metadata_starvation_adjustment_preserves_low_core_and_unweighted_plans():
-    run_host("""
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
-
-        for ep, dispatch, weighted in ((8,(2,2,1,32),(1,1,1,32)), (16,(2,1,1,16),(2,1,1,8))):
-            base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
-            before = base.signature()
-            for size in (2048,5632,12288,14336):
-                for op, expected in (('dispatch',dispatch),('weighted',weighted)):
-                    plan = base.for_launch(16,size,op,bf16=True)
-                    assert plan.native_plan()[:7] == [1,0,ep,*expected]
-                    assert plan.send_workers == (7 if ep == 8 and op == 'weighted' else 8)
-                    assert plan is base.for_launch(16,size,op,bf16=True)
-                    if op == 'weighted':
-                        assert plan.self_copy == 2
-                        assert plan.weight_mode == 1
-                    assert base.for_launch(16,size,op,bf16=True,expanded=True) == plan
-                    for options in ({'v2':False}, {'bf16':False}):
-                        old = base.for_launch(16,size,op,**{'bf16':True,**options})
-                        assert old.send_workers == (14 if ep == 8 else 15)
-                unweighted = base.for_launch(16,size,'combine',bf16=True)
-                assert unweighted.send_workers == (7 if ep == 8 else 8)
-                assert unweighted.self_copy == 1
-            assert base.signature() == before
-            assert base.config(16).num_aiv == 16
-
-        for ep, dispatch, combine in (
-            (4, (1,1,2,32), (1,2,1,32)),
-            (8, (2,2,1,32), (1,1,1,32)),
-            (16, (2,1,1,16), (2,1,1,8)),
-            (32, (4,1,1,32), (4,1,1,32)),
-            (64, (8,1,1,32), (8,1,1,32)),
-            (128, (16,1,1,32), (16,1,1,32)),
-        ):
-            base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
-            for op in ('dispatch','combine','weighted'):
-                schedule = dispatch if op == 'dispatch' else combine
-                for size in (2048,5632,12288,14336):
-                    plan = base.for_launch(8,size,op,bf16=True)
-                    assert plan.native_plan() == [1,0,min(ep,16),*schedule,2,int(op == 'weighted')]
-
-        # EP64 dispatch retains eight senders throughout the supported core range.
-        base = resolve_udma_policy(True,64,'udma',None,None,None,None,None)
-        assert base.for_launch(16,5632,'dispatch',bf16=True).send_workers == 8
-        assert base.for_launch(18,5632,'dispatch',bf16=True).send_workers == 8
-        assert base.for_launch(20,5632,'dispatch',bf16=True).send_workers == 8
+            buffer = SimpleNamespace(udma_auto_policy=base, udma_schedule='peer',
+                udma_dispatch_peer_order='rank',udma_combine_peer_order='rank',
+                udma_ranks_per_group=min(ep,16),udma_peers_per_group_per_worker=None,
+                udma_workers_per_peer=1,udma_qps_per_worker=1)
+            for cores in (8,32,64):
+                for h in (1536,2048,2049,2816,4096,6144,7168):
+                    for v2 in (False,True):
+                        for width in (1,2):
+                            report = effective_udma_config(buffer,num_aiv=cores,row_bytes=h*width,
+                                bf16=width==2,v2=v2,combine_row_bytes=h*2)
+                            plans = report['operation_plans']
+                            for op in ('dispatch','combine','weighted'):
+                                assert plans[op] == asdict(base.for_launch(cores,h*2,op,bf16=True,v2=v2))
+                            assert plans['weighted']['weight_mode'] == int(v2)
+                            if ep == 64:
+                                assert plans['weighted']['wqes_per_visit'] == 32
     """)
 
 
 def test_combine_copy_uses_sender_and_spare_aivs_instead_of_fixed_core_count():
     run_host("""
-        from dataclasses import replace
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
         base = resolve_udma_policy(True,4,'udma',None,None,None,None,None)
         for cores in (20,32,48,64):
@@ -1098,10 +984,9 @@ def test_combine_copy_uses_sender_and_spare_aivs_instead_of_fixed_core_count():
                     if ep == 128 and cores >= 16:
                         expected = 2  # Fixed rank/P8/visit16, but never copy before sending.
                     assert plan.self_copy == expected
-        # Two QPs still belong to one payload sender AIV.
-        q2 = replace(base, workers_per_peer=1, qps_per_worker=2)
-        plan = q2.for_launch(8,14336,'combine',bf16=True)
-        assert plan.send_workers == 3 and plan.self_copy == 1
+        # EP4 low-core dispatch uses two QPs per sender, including wide rows.
+        plan = base.for_launch(8,14336,'dispatch',bf16=True)
+        assert plan.send_workers == 3 and plan.qps_per_worker == 2
         # EP128 keeps the complete fixed candidate with larger core budgets.
         large = resolve_udma_policy(True,128,'udma',None,None,None,None,None)
         plan = large.for_launch(48,5632,'combine',bf16=True)
@@ -1114,9 +999,9 @@ def test_ep128_defaults_preserve_fixed_candidate_across_shapes_and_budgets():
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
         base = resolve_udma_policy(True,128,'udma',None,None,None,None,None)
         before = base.signature()
-        native = [1,0,16,8,1,1,16,2,0]
         assert (base.peers_per_worker, base.wqes_per_visit) == (8,16)
         for op in ('dispatch','combine','weighted'):
+            native = [1,0,16,8,1,1,16,2,int(op == 'weighted')]
             for cores in (0,16,20,30,32,34,48,64):
                 for size in (2048,5600,5632,5664,7168,8192,12288,14336):
                     plan = base.for_launch(cores,size,op,bf16=True)
@@ -1129,7 +1014,8 @@ def test_ep128_defaults_preserve_fixed_candidate_across_shapes_and_budgets():
                 other = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
                 assert other.for_launch(32,5632,op,bf16=True).native_plan() != native
             for options in ({'bf16':False}, {'expanded':True}, {'v2':False}):
-                assert base.for_launch(32,5632,op,**{'bf16':True,**options}).native_plan() == native
+                expected = native if options.get('v2',True) else [*native[:-1],0]
+                assert base.for_launch(32,5632,op,**{'bf16':True,**options}).native_plan() == expected
         assert base.signature() == before
     """)
 

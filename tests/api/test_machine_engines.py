@@ -53,7 +53,7 @@ def public_runtime(monkeypatch, api):
         calls.append(("bootstrap", args[5]))
         assert kwargs["compact_dispatch_workspace"] is (args[5] == "udma")
         if args[5] == "udma":
-            assert kwargs["udma_auto_options"][0] == "clos-v6"
+            assert kwargs["udma_auto_options"][0] == "clos-v7"
         return [], "test"
 
     monkeypatch.setattr(source_v1, "_is_capturing", lambda: False)

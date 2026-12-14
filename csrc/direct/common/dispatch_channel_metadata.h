@@ -14,6 +14,21 @@ namespace ascend_deepep {
 inline constexpr uint32_t kChannelMetadataMaxTopk = 128;
 inline constexpr uint32_t kChannelMetadataMaxRanks = 256;
 
+// Prefixes count deduplicated tokens, so each channel can contribute at most
+// its actual input length (including a partial or empty last channel).
+ASCEND_DEEPEP_METADATA_TILE_FN bool ValidDispatchChannel(uint32_t begin, uint32_t end, uint32_t previous,
+                                                        uint32_t last, uint32_t rank_base, uint32_t capacity)
+{
+    return previous <= begin && last >= previous && last - previous <= end - begin &&
+           uint64_t(rank_base) + last <= capacity;
+}
+
+ASCEND_DEEPEP_METADATA_TILE_FN bool ValidMetadataSpan(uint32_t first, uint32_t last, uint32_t tokens,
+                                                     uint32_t tile_tokens)
+{
+    return first <= last && last < tokens && last - first < tile_tokens;
+}
+
 struct ChannelMetadataTile {
     uint32_t tokens;
     uint32_t index_offset;

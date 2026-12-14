@@ -11,7 +11,7 @@ from deep_ep.backends.direct.udma_policy import UdmaPolicy, resolve_udma_policy
 def test_ep128_fixed_schedule(aiv, hidden, operation):
     policy = UdmaPolicy(128, 8, 1, 1, 16)
     plan = policy.for_launch(aiv, hidden * 2, operation, bf16=True)
-    assert plan.native_plan() == [1, 0, 16, 8, 1, 1, 16, 2, 0]
+    assert plan.native_plan() == [1, 0, 16, 8, 1, 1, 16, 2, int(operation == "weighted")]
     assert plan.send_workers == 16
     assert policy.native_plan() == [1, 0, 16, 8, 1, 1, 16, 2, 0]
 

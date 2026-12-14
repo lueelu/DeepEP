@@ -785,7 +785,8 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
                       : resolved_num_aiv;
     // Local copy can reuse released WQE staging after final publication if the
     // private suffix cannot hold a row; UB pressure must not select copy-first.
-    tiling.dispatch_self_after_submit = peer_dispatch && metadata_first == 0;
+    tiling.dispatch_self_after_submit = peer_dispatch && ascend_deepep::udma::DispatchSelfAfterSubmit(
+                                                             metadata_first, resolved_num_aiv, !launch_plan.empty());
     LastDispatchOverlapOptions() = tiling.dispatch_self_after_submit | (tiling.dispatch_early_slots << 1U) |
                                    (tiling.dispatch_skip_topk_init << 2U) |
                                    (tiling.channel_metadata_double_buffer << 3U);
@@ -814,10 +815,11 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     tiling.dispatch_workspace_bytes = static_cast<uint64_t>(dispatch_workspace.total_bytes);
     // Owned mailbox outputs leave the symmetric receive-scale region unused.
     // Reuse it as immutable peer-ordered send staging on either SHMEM page size.
-    // The published receive pointers are independent of this local staging.
+    // The individual row limits were checked above. Payload and scales do
+    // not share a single transfer or require a combined UB allocation.
     bool packed_scales = peer_dispatch && x_scales.has_value() && num_tokens > 0 && num_scales > 0 &&
-                         x_element_bytes == 1 && scale_element_bytes == sizeof(uint32_t) &&
-                         hidden_bytes + scale_row_bytes <= 8192 && !capturing && symmetric_buffer != nullptr &&
+                         x_element_bytes == 1 && scale_element_bytes == sizeof(uint32_t) && !capturing &&
+                         symmetric_buffer != nullptr &&
                          num_tokens <= std::numeric_limits<uint32_t>::max() / scale_row_bytes;
     if (packed_scales) {
         // Workspace-backed inputs may alias this otherwise unused region.

@@ -566,6 +566,7 @@ class Buffer(BufferLifecycle):
                 num_aiv,
                 int(x_tensor.size(1)) * x_tensor.element_size(),
                 "dispatch",
+                element_bytes=x_tensor.element_size(),
                 v2=False,
             )
             if self._udma_auto_policy is not None

@@ -82,15 +82,22 @@ ASCEND_DEEPEP_SCHEDULE_FN uint64_t TokenPeerMask(uint32_t rank, uint32_t peer)
 {
     return rank == peer ? 0 : (uint64_t{1} << kQpCount) - 1U;
 }
-// Spare AIVs own all metadata channels; if every AIV owns a QP, each core
-// handles its metadata itself, without changing QP ownership. The peer sender
-// can defer this work until after payload submission when private UB fits.
+// First spare AIV, or zero if every AIV owns a QP. Scale producers always
+// use this partition, independently of the local channel copy schedule.
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t MetadataFirst(uint32_t world, uint32_t peers, uint32_t cores,
     uint32_t order = kRankOrder, uint32_t ranks_per_group = 0, uint32_t workers_per_peer = 1)
 {
     const uint32_t payload = workers_per_peer * Workers(world, peers, order, ranks_per_group);
     return payload < cores ? payload : 0U;
 }
+
+ASCEND_DEEPEP_SCHEDULE_FN bool DispatchSelfAfterSubmit(uint32_t first, uint32_t cores, bool automatic)
+{
+    // With too few helpers, share the channels after submission instead of
+    // changing payload ownership. Manual plans keep their chosen partition.
+    return first == 0 || (automatic && cores - first <= 2U);
+}
+
 // Fixed local-position ownership. Removing self never shifts another peer.
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t WorkerCount(
     uint32_t rank, uint32_t world, uint32_t owner, uint32_t peers,

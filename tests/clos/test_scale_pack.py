@@ -263,6 +263,77 @@ int main() {
         raise
 
 
+def test_dispatch_channel_bounds_and_metadata_windows(tmp_path):
+    """Check both production SIMT indexers at compile time, including padding and short tails."""
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if compiler is None:
+        pytest.skip("a C++17 compiler is required")
+    root = Path(__file__).resolve().parents[2] / "csrc/direct"
+    source = (root / "kernels/dispatch/channel_metadata.h").read_text()
+    kernel = cpp_functions(source, "PackPlanMetadataVf", "PackRemoteMetadataVf")
+    path = tmp_path / "dispatch_metadata.cpp"
+    path.write_text(
+        r"""
+#include "common/dispatch_channel_metadata.h"
+#include "common/udma_schedule.h"
+using namespace ascend_deepep;
+using namespace ascend_deepep::udma;
+static_assert(ValidDispatchChannel(0, 0, 0, 0, 0, 0));
+static_assert(ValidDispatchChannel(8, 9, 4, 5, 7, 12));
+static_assert(!ValidDispatchChannel(8, 9, 4, 6, 7, 13)); // count exceeds short tail
+static_assert(!ValidDispatchChannel(8, 9, 4, 3, 0, 12));
+static_assert(!ValidDispatchChannel(8, 9, 4, 5, 8, 12));
+static_assert(!ValidDispatchChannel(8, 9, 4, 5, UINT32_MAX, 12));
+static_assert(!ValidDispatchChannel(8, 8, 4, 5, 0, 12));
+static_assert(ValidMetadataSpan(4, 7, 8, 4));
+static_assert(!ValidMetadataSpan(4, 7, 8, 3));
+static_assert(!ValidMetadataSpan(4, 8, 8, 8));
+static_assert(!ValidMetadataSpan(UINT32_MAX, 0, 8, 8));
+static_assert(!ValidMetadataSpan(4, UINT32_MAX, 8, 8));
+static_assert(DispatchSelfAfterSubmit(0, 8, true));
+static_assert(DispatchSelfAfterSubmit(7, 8, true));
+static_assert(DispatchSelfAfterSubmit(8, 10, true));
+static_assert(!DispatchSelfAfterSubmit(8, 10, false));
+static_assert(!DispatchSelfAfterSubmit(3, 8, true));
+static_assert(!DispatchSelfAfterSubmit(8, 32, true));
+#define __simt_vf__ constexpr
+#define __launch_bounds__(...)
+#define __gm__
+#define __ubuf__
+using topk_idx_t = int64_t;
+constexpr struct { uint32_t x; } threadIdx{0};
+constexpr void asc_threadfence() {}
+namespace __asc_simt_vf { constexpr void __trap() {} }
+"""
+        + kernel
+        + r"""
+// A constexpr evaluation fails on an out-of-bounds read. Only the two
+// loaded tokens may be indexed, even if the UB allocation is larger.
+constexpr bool check(int32_t token, int expected) {
+    int32_t plan[] = {token};
+    topk_idx_t topk[] = {4, 5};
+    float weights[] = {1, 2};
+    topk_idx_t local[] = {-2};
+    float local_weight[] = {0};
+    uint32_t peer[] = {1, 1, 0, 0};
+    PackPlanMetadataVf(plan, topk, weights, local, local_weight, nullptr, 1, 7, 2, 1, 1, 4, 1);
+    topk_idx_t packed[] = {-2,-2};
+    float packed_weights[] = {0,0};
+    PackRemoteMetadataVf(plan, peer, topk, weights, packed, packed_weights, 1, 1, 7, 2, 1, 4, 1, 0, 1, 1);
+    return local[0] == expected && packed[1] == expected &&
+           local_weight[0] == (expected < 0 ? 0 : expected + 1) && packed_weights[1] == local_weight[0];
+}
+static_assert(check(7,0) && check(8,1));
+static_assert(check(-1,-2) && check(6,-2) && check(9,-2));
+"""
+    )
+    subprocess.run(
+        [compiler, "-std=c++17", "-c", "-I", str(root), str(path), "-o", str(tmp_path / "metadata.o")],
+        check=True,
+        timeout=60,
+    )
+
+
 def test_peer_scale_pack_preserves_bits_strides_and_empty_channels(tmp_path):
     compiler = shutil.which("g++") or shutil.which("clang++")
     if compiler is None:

@@ -568,6 +568,8 @@ class ElasticBuffer(BufferLifecycle):
 
         max_even_aiv = min(_MAX_NUM_AIV, self.num_device_aiv)
         max_even_aiv -= max_even_aiv % 2
+        if max_even_aiv < 8:
+            raise RuntimeError("communication requires at least 8 available AIVs")
         if not self.prefer_overlap_with_compute:
             return max_even_aiv
 
@@ -586,9 +588,9 @@ class ElasticBuffer(BufferLifecycle):
         traffic_fraction = max(1.0 / self.num_ranks, expected_ranks / self.num_ranks)
         read_blocks = math.ceil(target_gbs * traffic_fraction / sm_read_gbs)
         write_blocks = math.ceil(target_gbs * traffic_fraction / sm_write_gbs)
-        recommended = max(4, math.ceil(expected_ranks), read_blocks, write_blocks)
+        recommended = max(math.ceil(expected_ranks), read_blocks, write_blocks)
         recommended = _align_up(math.ceil(recommended * 1.25), 2)
-        return min(recommended, max_even_aiv)
+        return min(max(8, recommended), max_even_aiv)
 
     def get_theoretical_num_qps(self, num_sms: int) -> int:
         _validate_nonnegative_int("num_sms", num_sms)
@@ -795,7 +797,7 @@ class ElasticBuffer(BufferLifecycle):
                 resolved_num_sms,
                 int(x_tensor.size(1)) * x_tensor.element_size(),
                 "dispatch",
-                bf16=str(x_tensor.dtype) == "torch.bfloat16",
+                element_bytes=x_tensor.element_size(),
                 expanded=do_expand,
             )
             if self._udma_auto_policy is not None
