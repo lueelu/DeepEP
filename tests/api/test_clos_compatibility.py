@@ -910,6 +910,11 @@ def test_rank_plans_consistent_across_dtype_api_expansion_and_width_boundaries()
                         expected = anchor
                         if ep == 8 and op in ('dispatch','combine') and (cores or 32) >= 32 and h <= 2048:
                             expected = replace(anchor,workers_per_peer=2)
+                        if ep == 16 and op == 'dispatch' and h <= 2048:
+                            high = (cores or 32) >= 32
+                            expected = replace(anchor,peers_per_worker=2,workers_per_peer=2 if high else 1,
+                                               qps_per_worker=1,wqes_per_visit=16 if high else 32)
+                            assert expected.send_workers == (16 if high else 8)
                         for width in (1,2) if op == 'dispatch' else (2,):
                             for v2,expand in ((True,False),(True,True),(False,False)):
                                 plan = base.for_launch(cores,h*width,op,element_bytes=width,v2=v2,expanded=expand)
@@ -938,10 +943,12 @@ def test_core_tiers_preserve_actual_budgets_and_capacity():
                     if cores > 32:
                         assert plan == base.for_launch(32,size,op,bf16=True)
             assert set(base.reservation_spec().split(';')) == reachable
+            if ep == 16:
+                assert reachable == {'rank:2:1:1','rank:2:2:1','rank:4:2:1'}
     """)
 
 
-def test_benchmark_reports_auto_weight_transport_and_ep8_hidden_boundary():
+def test_benchmark_reports_auto_weight_transport_and_hidden_boundaries():
     run_host("""
         from dataclasses import asdict
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy

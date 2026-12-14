@@ -6,6 +6,8 @@ from functools import lru_cache
 
 from .config import Config, _MAX_NUM_AIV
 
+_NARROW_HIDDEN = 2048
+
 
 @lru_cache(maxsize=128)
 def _warn_ignored(name, supplied, effective):
@@ -73,7 +75,7 @@ class UdmaPolicy:
     workers_per_peer: int
     qps_per_worker: int
     wqes_per_visit: int
-    version: str = "clos-v9"
+    version: str = "clos-v10"
     ranks_per_group: int = field(init=False)
     peer_order: int = 0
     self_copy: int = 2  # 1: spare AIVs; 2: after submit; legacy 0 aliases 2.
@@ -107,18 +109,19 @@ class UdmaPolicy:
 
     @lru_cache(maxsize=128)
     def reservation_spec(self):
-        """Reserve every reachable rank mapping once, including both EP8 widths."""
+        """Reserve every reachable rank mapping once across both hidden ranges."""
         mappings = set()
         for cores in range(8, _MAX_NUM_AIV + 1, 2):
             try:
                 self.for_num_aiv(cores)
             except ValueError:
                 continue  # This EP cannot launch at this core budget.
-            # Include both sides of the EP8 dispatch and unweighted combine
-            # boundary. Weighted combine always uses the wide-row mapping.
-            for operation, size in (("dispatch", 4096), ("dispatch", 5632), ("combine", 4096), ("combine", 5632)):
-                plan = self.for_launch(cores, size, operation)
-                mappings.add((plan.peer_order, plan.peers_per_worker, plan.workers_per_peer, plan.qps_per_worker))
+            # EP8/16 dispatch and EP8 unweighted combine depend on hidden.
+            # Weighted combine always uses the wide-row mapping.
+            for hidden in (_NARROW_HIDDEN, _NARROW_HIDDEN + 1):
+                for operation in ("dispatch", "combine"):
+                    plan = self.for_launch(cores, hidden * 2, operation, element_bytes=2)
+                    mappings.add((plan.peer_order, plan.peers_per_worker, plan.workers_per_peer, plan.qps_per_worker))
         return ";".join(f"rank:{p}:{w}:{q}" for _, p, w, q in sorted(mappings))
 
     def validate_num_aiv(self, num_aiv):
@@ -173,7 +176,7 @@ class UdmaPolicy:
     def for_launch(self, num_aiv, row_bytes, operation, *, element_bytes=2, bf16=None, expanded=False, v2=True):
         """Select rank ownership by EP and communication budget, independently of routing.
 
-        element_bytes distinguishes FP8 from 16-bit payloads at the EP8 hidden
+        element_bytes distinguishes FP8 from 16-bit payloads at the EP8/16 hidden
         boundary. The legacy bf16 and expanded keywords do not select a profile.
         """
         if operation not in ("dispatch", "combine", "weighted"):
@@ -197,11 +200,17 @@ class UdmaPolicy:
             visit = 16 if ep in (128, 256) and cores >= 16 else 32
         else:
             p, w, q, visit = profile
-        narrow_ep8 = ep == 8 and row_bytes <= 2048 * element_bytes
+        narrow = row_bytes <= _NARROW_HIDDEN * element_bytes
+        narrow_ep8 = ep == 8 and narrow
         if narrow_ep8 and tier == 32 and operation != "weighted":
             # Fourteen payload senders for narrow dispatch and unweighted
             # combine. Keep each operation's visit size and weighted W1 plan.
             w = 2
+        if ep == 16 and narrow and operation == "dispatch":
+            if tier == 32:
+                p = 2  # Split 15 peers across 16 senders at W2, retaining visit16.
+            else:
+                visit = 32  # Keep eight P2/W1 senders and submit larger batches.
         # With seven senders on eight AIVs only one helper would send all
         # legacy V1 weights. Post them via UDMA alongside the payload instead.
         udma_weights = operation == "weighted" and (v2 or (narrow_ep8 and cores == 8))
