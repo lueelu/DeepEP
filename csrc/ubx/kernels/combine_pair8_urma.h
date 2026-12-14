@@ -467,7 +467,7 @@ public:
         DataCopy(dst, Gm<uint64_t>(base + EpochOff(core), true), kLine / sizeof(uint64_t));
     }
     __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, GM_ADDR plan,
-                               GM_ADDR output, uint32_t ownBs, uint32_t peerBs,
+                               GM_ADDR output, uint32_t ownBs, uint32_t peerBs, uint32_t maxBs,
                                uint32_t rowLimit, uint32_t planPitch)
     {
         args_ = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
@@ -483,8 +483,8 @@ public:
         ownBs_ = ownBs;
         peerBs_ = peerBs;
         planPitch_ = planPitch;
-        // MakeSchedule admits only groups with identical wave counts.
-        waves_ = Pair8Layout::WaveCount(ownBs);
+        // All 16 ranks share the group-wide wave count derived from maxBs.
+        waves_ = Pair8Layout::WaveCount(maxBs);
         ub_ = LocalTensor<uint8_t>(TPosition::VECCALC, 0U, kUbBytes);
 
         for (uint32_t tile = 0; tile < Pair8Layout::Tiles(kRowHidden); ++tile) {
@@ -1216,11 +1216,13 @@ private:
 
         for (uint32_t w = 0; w < waves_; ++w) {
             const uint32_t t0 = w * kWaveTokens;
-            const uint32_t left = peerBs_ - t0;
-            const uint32_t n = left < kWaveTokens ? left : kWaveTokens;
-            Fence<HardEvent::S_MTE2>(EVENT_ID6);
-            DataCopy(planBuf.ReinterpretCast<int32_t>(), plansGm[(planPitch_ + t0) * 16U], n * 16U);
-            const uint32_t active = returns.Prepare(planBuf, n, base_ + StageOff(bank_, t0), RetOff(bank_, t0));
+            const uint32_t n = t0 < peerBs_ ? ((peerBs_ - t0) < kWaveTokens ? (peerBs_ - t0) : kWaveTokens) : 0U;
+            uint32_t active = 0U;
+            if (n != 0U) {
+                Fence<HardEvent::S_MTE2>(EVENT_ID6);
+                DataCopy(planBuf.ReinterpretCast<int32_t>(), plansGm[(planPitch_ + t0) * 16U], n * 16U);
+                active = returns.Prepare(planBuf, n, base_ + StageOff(bank_, t0), RetOff(bank_, t0));
+            }
             const uint64_t readyAddr = base_ + PartialWaveReadyOff(bank_, w);
             do {
                 ReadGm(m, readyAddr, kLine, true);
