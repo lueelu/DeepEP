@@ -191,7 +191,10 @@ def test_measure_keeps_round_boundaries_and_releases_outputs(tmp_path, monkeypat
     runtime = SimpleNamespace(native=object(), stream=SimpleNamespace(npu_stream=123))
     state = dict(runtime=runtime, releases=[100, 200], native=SimpleNamespace(low_latency_clock_sleep_at=wait))
 
+    gc_states = []
+
     def invoke():
+        gc_states.append(st.gc.isenabled())
         calls.append("inputs")
         if hasattr(runtime, "_ll_before_launch"):
             runtime._ll_before_launch(operation)
@@ -250,7 +253,10 @@ def test_measure_keeps_round_boundaries_and_releases_outputs(tmp_path, monkeypat
         action()
 
     monkeypatch.setattr(st, "agree_check", parse)
+    initial_gc = st.gc.isenabled()
     result = st.measure(invoke, args, operation, tmp_path, buffer=object())
+    assert gc_states == [initial_gc, False, False]
+    assert st.gc.isenabled() == initial_gc
     boundary = ["sync", "barrier", "sync"]
     warmup = boundary + ["inputs", "launch", "sync", "release"]
     prefix = ["plan", "inputs", "wait"] if aligned else ["inputs"]

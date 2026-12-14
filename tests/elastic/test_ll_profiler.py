@@ -100,8 +100,42 @@ def test_aligned_tasks_require_stream_and_nonoverlap(tmp_path, stream, start, me
 
 def test_missing_stream_column_is_reported(tmp_path):
     (tmp_path / "kernel_details.csv").write_text(
-        "Name,Duration(us),Start Time(us)\n" f"{st.CLOCK_WAIT_KERNEL},3,10\n{st.DISPATCH_KERNEL},1,18\n"
+        f"Name,Duration(us),Start Time(us)\n{st.CLOCK_WAIT_KERNEL},3,10\n{st.DISPATCH_KERNEL},1,18\n"
     )
     audit = {}
     assert st.kernel_durations(tmp_path, st.DISPATCH_KERNEL, 1, clock_align=True, audit=audit) == [1]
     assert audit["wait_records"] == 1 and not audit["stream_verified"]
+
+
+@pytest.mark.parametrize("start,overlap", [("1797243040385754.594", False), ("1797243040385754.570", True)])
+def test_aligned_epoch_timestamps_preserve_nanosecond_gaps(tmp_path, start, overlap):
+    (tmp_path / "kernel_details.csv").write_text(
+        "Name,Duration(us),Start Time(us),Stream ID\n"
+        f"{st.CLOCK_WAIT_KERNEL},193819.434,1797243040191935.138,58\n"
+        f"{st.DISPATCH_KERNEL},98.424,{start},58\n"
+    )
+    if overlap:
+        with pytest.raises(ValueError, match="overlapping"):
+            st.kernel_durations(tmp_path, st.DISPATCH_KERNEL, 1, clock_align=True)
+    else:
+        assert st.kernel_durations(tmp_path, st.DISPATCH_KERNEL, 1, clock_align=True) == [98.424]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_sampling_gc_restores_state_on_error(monkeypatch, enabled):
+    calls = []
+    monkeypatch.setattr(
+        st,
+        "gc",
+        SimpleNamespace(
+            isenabled=lambda: enabled,
+            collect=lambda: calls.append("collect"),
+            disable=lambda: calls.append("disable"),
+            enable=lambda: calls.append("enable"),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="calibration failed"):
+        with st.sampling_gc_guard():
+            assert calls == (["collect", "disable"] if enabled else [])
+            raise RuntimeError("calibration failed")
+    assert calls == (["collect", "disable", "enable"] if enabled else [])

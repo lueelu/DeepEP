@@ -9,6 +9,7 @@ Use --help for launch, configuration, and profiling options.
 
 import argparse
 import csv
+import gc
 import math
 import re
 import tempfile
@@ -21,7 +22,9 @@ import runpy
 import statistics
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 
 __test__ = False
 
@@ -216,19 +219,23 @@ def profiler_kernel_records(root, entries, logical=None):
                 duration = float(fields.get("duration(us)") or fields.get("taskduration(us)") or "nan")
                 if not math.isfinite(duration) or duration <= 0:
                     raise ValueError(f"Invalid kernel duration in {path}: {duration}")
-                start = fields.get("starttime(us)")
+                raw_start = fields.get("starttime(us)")
+                try:
+                    start = Decimal(raw_start) if raw_start else None
+                except InvalidOperation as exc:
+                    raise ValueError(f"Invalid kernel start time in {path}: {raw_start}") from exc
                 rows.append(
                     dict(
                         entry=entry,
                         logical=aliases.get(entry, entry),
                         name=name.strip(),
                         duration=duration,
-                        start=float(start) if start else None,
+                        start=start,
                         stream=fields.get("streamid", fields.get("stream_id", fields.get("stream"))),
                         source=str(path),
                     )
                 )
-    if rows and all(row["start"] is not None for row in rows):
+    if rows and all(row["start"] is not None and row["start"].is_finite() for row in rows):
         rows.sort(key=lambda row: row["start"])
     return rows
 
@@ -246,7 +253,7 @@ def kernel_durations(root, kernel, expected, clock_align=False, *, audit=None):
         raise ValueError(f"Mixed {kernel} profiler task names in {root}: {sorted(names)}")
     if expected > 1 or clock_align:
         starts = [row["start"] for row in rows]
-        if any(start is None or not math.isfinite(start) for start in starts) or len(set(starts)) != len(rows):
+        if any(start is None or not start.is_finite() for start in starts) or len(set(starts)) != len(rows):
             raise ValueError(f"{kernel}: distinct local start times are required to identify all {expected} iterations")
     sequence = ([CLOCK_WAIT_KERNEL, logical] if clock_align else [logical]) * expected
     if [row["logical"] for row in rows] != sequence:
@@ -256,8 +263,9 @@ def kernel_durations(root, kernel, expected, clock_align=False, *, audit=None):
         if len(streams) != 1 or "" in streams:
             raise ValueError(f"{kernel}: wait and LL tasks must share one stream in {root}, found {streams}")
         for before, after in zip(rows, rows[1:]):
+            # Epoch timestamps near 1e15 us lose sub-microsecond gaps as floats.
             # Text exports round the start and duration fields independently.
-            if before["start"] + before["duration"] > after["start"] + 0.001:
+            if before["start"] + Decimal(str(before["duration"])) > after["start"] + Decimal("0.001"):
                 raise ValueError(f"{kernel}: overlapping wait or LL task in {root}")
     if audit is not None:
         audit.update(
@@ -1035,6 +1043,20 @@ def finish_clock_alignment(state, args, operation):
     return summary
 
 
+@contextmanager
+def sampling_gc_guard():
+    """Keep cyclic collections out of calibration and measured launches."""
+    enabled = gc.isenabled()
+    if enabled:
+        gc.collect()
+        gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
 def measure(invoke, args, operation, profile_dir, progress=None, *, buffer=None):
     """Measure exported device kernel tasks; never substitute Host wall time."""
     import torch
@@ -1050,67 +1072,68 @@ def measure(invoke, args, operation, profile_dir, progress=None, *, buffer=None)
         assert output[-1].event is None
         trace_call(args, "device.synchronize", torch.npu.synchronize)
         del output
-    completion_boundary(args)
-    state = None
-    if args.clock_align:
+    with sampling_gc_guard():
+        completion_boundary(args)
+        state = None
+        if args.clock_align:
+            if progress:
+                progress(f"{operation}.calibrate")
+            state = prepare_clock_alignment(buffer, args, operation)
         if progress:
-            progress(f"{operation}.calibrate")
-        state = prepare_clock_alignment(buffer, args, operation)
-    if progress:
-        progress(f"{operation}.profile")
-    Path(profile_dir).mkdir(parents=True, exist_ok=True)
-    with torch_npu.profiler.profile(
-        activities=[torch_npu.profiler.ProfilerActivity.CPU, torch_npu.profiler.ProfilerActivity.NPU],
-        schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=1, repeat=1, skip_first=0),
-        on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(profile_dir)),
-        experimental_config=torch_npu.profiler._ExperimentalConfig(
-            aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
-            profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
-            export_type=torch_npu.profiler.ExportType.Text,
-            l2_cache=False,
-            data_simplification=False,
-        ),
-        profile_memory=True,
-        with_stack=False,
-        with_flops=False,
-        with_modules=False,
-    ):
-        # One capture, no profiler.step(), matching profile_operator's launch pattern.
-        alignment = torch.randn(128, dtype=torch.float32, device=control_device(args, torch))
-        request = trace_call(
-            args, f"{operation}.alignment.initial", dist.all_reduce, alignment, op=dist.ReduceOp.SUM, async_op=True
-        )
-        trace_call(args, f"{operation}.alignment.wait", request.wait)
-        delay = torch.zeros(args.delay_rows, args.delay_cols, dtype=torch.float32, device="npu")
-        for _ in range(args.delay_exp_before):
-            torch.exp(delay, out=delay)
-        for iteration in range(args.num_iters):
-            completion_boundary(args)
-            if state is not None:
-                deadline = prepare_clock_round(state, args, operation, iteration)
-            with torch.profiler.record_function(f"deepep_ll_{operation}"):
-                if state is None:
-                    output = trace_call(args, f"{operation}.invoke", invoke)
-                else:
-                    output = trace_call(
-                        args, f"{operation}.invoke", aligned_invoke, state, operation, iteration, deadline, invoke
+            progress(f"{operation}.profile")
+        Path(profile_dir).mkdir(parents=True, exist_ok=True)
+        with torch_npu.profiler.profile(
+            activities=[torch_npu.profiler.ProfilerActivity.CPU, torch_npu.profiler.ProfilerActivity.NPU],
+            schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=1, repeat=1, skip_first=0),
+            on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(profile_dir)),
+            experimental_config=torch_npu.profiler._ExperimentalConfig(
+                aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
+                profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
+                export_type=torch_npu.profiler.ExportType.Text,
+                l2_cache=False,
+                data_simplification=False,
+            ),
+            profile_memory=True,
+            with_stack=False,
+            with_flops=False,
+            with_modules=False,
+        ):
+            # One capture, no profiler.step(), matching profile_operator's launch pattern.
+            alignment = torch.randn(128, dtype=torch.float32, device=control_device(args, torch))
+            request = trace_call(
+                args, f"{operation}.alignment.initial", dist.all_reduce, alignment, op=dist.ReduceOp.SUM, async_op=True
+            )
+            trace_call(args, f"{operation}.alignment.wait", request.wait)
+            delay = torch.zeros(args.delay_rows, args.delay_cols, dtype=torch.float32, device="npu")
+            for _ in range(args.delay_exp_before):
+                torch.exp(delay, out=delay)
+            for iteration in range(args.num_iters):
+                completion_boundary(args)
+                if state is not None:
+                    deadline = prepare_clock_round(state, args, operation, iteration)
+                with torch.profiler.record_function(f"deepep_ll_{operation}"):
+                    if state is None:
+                        output = trace_call(args, f"{operation}.invoke", invoke)
+                    else:
+                        output = trace_call(
+                            args, f"{operation}.invoke", aligned_invoke, state, operation, iteration, deadline, invoke
+                        )
+                    assert output[-1].event is None
+                if iteration == 0:
+                    for _ in range(args.delay_exp_after):
+                        torch.exp(delay, out=delay)
+                    trace_call(
+                        args,
+                        f"{operation}.alignment.after_exp",
+                        dist.all_reduce,
+                        alignment,
+                        op=dist.ReduceOp.SUM,
+                        async_op=False,
                     )
-                assert output[-1].event is None
-            if iteration == 0:
-                for _ in range(args.delay_exp_after):
-                    torch.exp(delay, out=delay)
-                trace_call(
-                    args,
-                    f"{operation}.alignment.after_exp",
-                    dist.all_reduce,
-                    alignment,
-                    op=dist.ReduceOp.SUM,
-                    async_op=False,
-                )
-            trace_call(args, "device.synchronize", torch.npu.synchronize)
-            # Match warmup: release this result before the next invocation allocates its outputs.
-            del output
-        del delay, alignment
+                trace_call(args, "device.synchronize", torch.npu.synchronize)
+                # Match warmup: release this result before the next invocation allocates its outputs.
+                del output
+            del delay, alignment
     if state is not None:
         clock_summary = finish_clock_alignment(state, args, operation)
     if progress:
