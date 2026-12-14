@@ -11,6 +11,7 @@ from ..._native import _unavailable, npu_api, require_native
 from ..._runtime import Runtime, rank_and_world, runtime_of, warn_unclosed
 from ..._machine import HandleSelector
 from ..._compat import public_keywords
+from ...utils.api_statistics import initialize_api_statistics, record_native
 from ._elastic_layout import (
     combine_layout,
     dispatch_layout,
@@ -267,6 +268,7 @@ class ElasticBuffer:
             use_1g_huge_pages=use_1g_huge_pages,
             debug_collectives=debug_collectives,
         )
+        initialize_api_statistics()
 
     def __del__(self):
         warn_unclosed(self)
@@ -517,8 +519,18 @@ class ElasticBuffer:
                     runtime.notify_inflight = retained
                     for value in retained:
                         value.record_stream(runtime.stream)
-                    native.dispatch_low_latency(
-                        runtime.native, tensors, b, h, k, num_experts, output_rows, dtype, runtime.stream.npu_stream
+                    record_native(
+                        "low_latency_dispatch",
+                        native.dispatch_low_latency,
+                        runtime.native,
+                        tensors,
+                        b,
+                        h,
+                        k,
+                        num_experts,
+                        output_rows,
+                        dtype,
+                        runtime.stream.npu_stream,
                     )
                     result = EPHandle(
                         True,
@@ -636,7 +648,18 @@ class ElasticBuffer:
                     value.record_stream(runtime.stream)
                 runtime.notify_inflight = retained
                 try:
-                    native.combine_low_latency(runtime.native, tensors, b, h, k, e, dtype, runtime.stream.npu_stream)
+                    record_native(
+                        "low_latency_combine",
+                        native.combine_low_latency,
+                        runtime.native,
+                        tensors,
+                        b,
+                        h,
+                        k,
+                        e,
+                        dtype,
+                        runtime.stream.npu_stream,
+                    )
                     event = EventOverlap._from_resources(EventHandle(), retained)
                 except Exception:
                     runtime.notify_failed = True
@@ -981,7 +1004,9 @@ class ElasticBuffer:
                 with npu.stream(runtime.stream):
                     if diagnostics is not None:
                         tensors["kernel_timing"] = diagnostics.get("kernel_timing", True)
-                    device_times = native.dispatch(
+                    device_times = record_native(
+                        "internode_dispatch",
+                        native.dispatch,
                         runtime.native,
                         tensors,
                         tokens,
@@ -1262,7 +1287,9 @@ class ElasticBuffer:
             runtime.notify_inflight = retained
             try:
                 with npu.stream(runtime.stream):
-                    native.combine(
+                    record_native(
+                        "internode_combine",
+                        native.combine,
                         runtime.native,
                         tensors,
                         tokens,
