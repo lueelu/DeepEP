@@ -57,14 +57,10 @@ def _tanh(x: np.ndarray) -> np.ndarray:
     return np.tanh(x.astype(np.float32))
 
 
-def situ_gate_act(
-    gate: np.ndarray, beta_gate: float = KIMI_K3_BETA_GATE
-) -> np.ndarray:
+def situ_gate_act(gate: np.ndarray, beta_gate: float = KIMI_K3_BETA_GATE) -> np.ndarray:
     """A(g) = beta_gate * tanh(g / beta_gate) * sigmoid(g), FP32."""
     g = np.asarray(gate, dtype=np.float32)
-    return (
-        np.float32(beta_gate) * _tanh(g / np.float32(beta_gate)) * _sigmoid(g)
-    )
+    return np.float32(beta_gate) * _tanh(g / np.float32(beta_gate)) * _sigmoid(g)
 
 
 def situ_up_act(up: np.ndarray, beta_up: float = KIMI_K3_BETA_UP) -> np.ndarray:
@@ -104,9 +100,7 @@ def situ_glu_forward(
     return bf16_round(a * b)
 
 
-def situ_gate_grad(
-    gate: np.ndarray, beta_gate: float = KIMI_K3_BETA_GATE
-) -> np.ndarray:
+def situ_gate_grad(gate: np.ndarray, beta_gate: float = KIMI_K3_BETA_GATE) -> np.ndarray:
     """A'(g) in FP32 (see module docstring)."""
     g = np.asarray(gate, dtype=np.float32)
     b = np.float32(beta_gate)
@@ -173,9 +167,9 @@ def situ_glu_grad(
     # gate branch (shared)
     d_a1 = bf16_round(d_a * sg)
     d_sg = bf16_round(d_a * a1)
-    d_g_sig = bf16_round(d_sg * sg * (1.0 - sg))          # SigmoidBackward node
+    d_g_sig = bf16_round(d_sg * sg * (1.0 - sg))  # SigmoidBackward node
     d_t1 = bf16_round(d_a1 * b1)
-    d_g_tanh = bf16_round(d_t1 * (1.0 - t1 * t1))          # TanhBackward node
-    d_g_div = bf16_round(d_g_tanh / b1)                    # DivBackward
+    d_g_tanh = bf16_round(d_t1 * (1.0 - t1 * t1))  # TanhBackward node
+    d_g_div = bf16_round(d_g_tanh / b1)  # DivBackward
     d_gate = bf16_round(d_g_sig + d_g_div)
     return d_gate, d_up
