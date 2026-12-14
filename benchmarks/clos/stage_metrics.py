@@ -224,15 +224,31 @@ def byte_ledger(counts, rank, *, tokens, hidden, topk, dtype, idx_bytes, op):
     )
 
 
+def _profile_events(trace):
+    if isinstance(trace, list):
+        return trace
+    events = json.loads(Path(trace).read_text(encoding="utf-8"), parse_float=Decimal)
+    if isinstance(events, dict):
+        events = events.get("traceEvents", [])
+    # CANN can mirror record_function ranges onto runtime and device tracks.
+    # When a Host track exists, only its annotations identify calls.
+    if any(e.get("cat") == "cpu_op" and e.get("name", "").startswith(PROFILE_SAMPLE_RANGE) for e in events):
+        return [
+            e
+            for e in events
+            if e.get("cat") == "cpu_op"
+            or not (e.get("name") == L2_FLUSH_RANGE or e.get("name", "").startswith(PROFILE_SAMPLE_RANGE))
+        ]
+    return events
+
+
 def select_profile_samples(rows, trace, iterations, device, *, allow_shmem_barrier=False, allow_elastic_barrier=False):
     """Select fixed IDs 0..N-1 using caller-stream device events, not row count.
 
     Guards may be clipped by capture boundaries. A missing marker/kernel in a
     measured sample is still an error; never independently shift rank samples.
     """
-    events = json.loads(Path(trace).read_text(encoding="utf-8"), parse_float=Decimal)
-    if isinstance(events, dict):
-        events = events.get("traceEvents", [])
+    events = _profile_events(trace)
     annotations, starts, ends, tasks = {}, [], {}, {}
     for event in events:
         name, phase = event.get("name", ""), event.get("ph")
@@ -319,6 +335,11 @@ def select_profile_samples(rows, trace, iterations, device, *, allow_shmem_barri
                 (
                     (allow_shmem_barrier and row["Name"] == "_Z24barrier_on_stream_kernelim")
                     or (
+                        allow_shmem_barrier
+                        and row["Name"] == "deepep_instance_sync_kernel"
+                        and str(row["Block Num"]).strip() == "1"
+                    )
+                    or (
                         allow_elastic_barrier
                         and row["Name"] == "cached_notify_combine_kernel"
                         and str(row["Block Num"]).strip() == "1"
@@ -345,9 +366,7 @@ def split_cache_flush(rows, trace, iterations, device, *, sample_host_ranges=Non
     to trace tasks, then use device-side name/start time to identify CSV rows.
     An API's own zero_ is retained even when it has the same kernel name.
     """
-    events = json.loads(Path(trace).read_text(encoding="utf-8"), parse_float=Decimal)
-    if isinstance(events, dict):
-        events = events.get("traceEvents", [])
+    events = _profile_events(trace)
     annotations = []
     tasks, flow_starts, flow_ends = {}, [], {}
     for event in events:
@@ -378,15 +397,17 @@ def split_cache_flush(rows, trace, iterations, device, *, sample_host_ranges=Non
     if before_samples:
         if sample_host_ranges is None:
             raise ValueError("pre-sample L2 flush requires sample markers")
+        ends = [
+            e
+            for e in events
+            if e.get("ph") == "X" and e.get("name", "").startswith(PROFILE_SAMPLE_RANGE) and e["name"].endswith("/end")
+        ]
         selected = []
         for i, (start, _, pid, tid) in enumerate(sample_host_ranges):
             previous_ends = [
                 Decimal(str(event["ts"])) + Decimal(str(event["dur"]))
-                for event in events
-                if event.get("ph") == "X"
-                and event.get("name", "").startswith(PROFILE_SAMPLE_RANGE)
-                and event["name"].endswith("/end")
-                and (event.get("pid"), event.get("tid")) == (pid, tid)
+                for event in ends
+                if (event.get("pid"), event.get("tid")) == (pid, tid)
                 and Decimal(str(event["ts"])) + Decimal(str(event["dur"])) <= start
             ]
             lower = max(previous_ends, default=Decimal("-Infinity"))
@@ -485,10 +506,18 @@ def parse_profile(
     notify_aiv=0,
     permute_aiv=0,
     unpermute_aiv=0,
+    reduce_aiv=0,
 ):
-    """Fail closed on missing, duplicated or unrecognizable profiler samples."""
+    """A list of ops denotes equal consecutive blocks with their own guards."""
     if api not in ("v1", "v2") or iterations <= 0:
         raise ValueError("invalid API or iteration count")
+    grouped = isinstance(op, (list, tuple))
+    ops = list(op) if grouped else [op]
+    if grouped and (not ops or not sample_markers):
+        raise ValueError("grouped profiles require operators and explicit sample IDs")
+    guard = PROFILE_GUARD_ITERS if grouped else 0
+    measured = iterations
+    iterations = len(ops) * (measured + 2 * guard)
     root = Path(root)
     csvs = list(root.rglob("kernel_details.csv"))
     traces = list(root.rglob("trace_view.json"))
@@ -503,28 +532,86 @@ def parse_profile(
     rows.sort(key=lambda r: Decimal(r["Start Time(us)"].strip()))
     sample_intervals, sample_host_ranges, discarded = [], None, 0
     flush_intervals, flush_kernels = [], []
+    trace = _profile_events(traces[0]) if sample_markers or flush_l2_cache else None
     if all_rank_sync_each_iteration and not sample_markers:
         raise ValueError("all-rank pre-sample synchronization requires sample markers")
     if all_rank_sync_each_iteration and flush_l2_cache:
         # New V2 captures evict before the blocking rank rendezvous and start
         # marker. Identify those flushes by Host flows before selecting kernels.
-        _, _, host_ranges, _ = select_profile_samples([], traces[0], iterations, device)
+        _, _, host_ranges, _ = select_profile_samples([], trace, iterations, device)
         rows, flush_intervals, flush_kernels = split_cache_flush(
-            rows, traces[0], iterations, device, sample_host_ranges=host_ranges, before_samples=True
+            rows, trace, iterations, device, sample_host_ranges=host_ranges, before_samples=True
         )
     if sample_markers:
         rows, sample_intervals, sample_host_ranges, discarded = select_profile_samples(
             rows,
-            traces[0],
+            trace,
             iterations,
             device,
-            allow_shmem_barrier=op.startswith("combine") or all_rank_sync_each_iteration,
+            allow_shmem_barrier=any(key.startswith("combine") for key in ops) or all_rank_sync_each_iteration,
             allow_elastic_barrier=all_rank_sync_each_iteration,
         )
     if flush_l2_cache and not all_rank_sync_each_iteration:
         rows, flush_intervals, flush_kernels = split_cache_flush(
-            rows, traces[0], iterations, device, sample_host_ranges=sample_host_ranges
+            rows, trace, iterations, device, sample_host_ranges=sample_host_ranges
         )
+    results = []
+    for index, operation in enumerate(ops):
+        start = index * (measured + 2 * guard) + guard
+        span = slice(start, start + measured)
+        intervals = sample_intervals[span]
+        block = rows
+        if grouped:
+            block = [r for r in rows if intervals[0][0] <= Decimal(r["Start Time(us)"].strip()) < intervals[-1][1]]
+        results.append(
+            _validate_block(
+                root,
+                operation,
+                expanded,
+                measured,
+                device,
+                aiv,
+                api,
+                notify_aiv,
+                permute_aiv,
+                unpermute_aiv,
+                reduce_aiv,
+                block,
+                artifacts,
+                intervals,
+                flush_intervals[span],
+                flush_kernels[span],
+                discarded,
+                all_rank_sync_each_iteration,
+            )
+        )
+        if grouped:
+            results[-1]["sampling"]["capture_sample_offset"] = start
+    return results if grouped else results[0]
+
+
+def _validate_block(
+    root,
+    op,
+    expanded,
+    iterations,
+    device,
+    aiv,
+    api,
+    notify_aiv,
+    permute_aiv,
+    unpermute_aiv,
+    reduce_aiv,
+    rows,
+    artifacts,
+    sample_intervals,
+    flush_intervals,
+    flush_kernels,
+    discarded,
+    all_rank_sync_each_iteration,
+):
+    sample_markers = bool(sample_intervals)
+    flush_l2_cache = bool(flush_intervals)
     combine = op.startswith("combine")
     fused = api == "v1" and combine
     counts = Counter(r["Name"] for r in rows)
@@ -661,7 +748,7 @@ def parse_profile(
                 STAGES.get(name) in ("early_submit", "comm", "reduce", "fused_combine")
                 or name
                 in ("cached_notify_combine_kernel", "cached_notify_dispatch_kernel", "dispatch_layout_simt_kernel")
-            ) and int(row["Block Num"]) != aiv:
+            ) and int(row["Block Num"]) != ((reduce_aiv or aiv) if STAGES.get(name) == "reduce" else aiv):
                 raise ValueError("unexpected launch AIV count")
             times[STAGES.get(name, "other") + "_us"] += duration
             kernels.append(

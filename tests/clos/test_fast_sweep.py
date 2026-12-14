@@ -19,6 +19,94 @@ SPEC.loader.exec_module(sweep)
 sys.path.insert(0, str(ROOT / "benchmarks/clos"))
 
 
+def test_recheck_batches_and_followups():
+    from bench_rank_recheck import followups, matrix, schedule
+    from rank_recheck_worker import sequence, WIDTH
+
+    jobs = matrix()
+    required = [j for j in jobs if j["build"] != "L"]
+    assert sum(len(j["ops"]) for j in required) == 186
+    assert len(schedule(required)) == 18
+    assert len({(j["tag"], j["case"]) for j in jobs}) == len(jobs)
+    for group in schedule(jobs).values():
+        assert len({(j["api"], j["ep"], j["build"]) for j in group}) == 1
+    for j in jobs:
+        ops = j["ops"]
+        assert sequence(ops)[-WIDTH * len(ops) - 2 : -2] == [name for name in ops for _ in range(WIDTH)]
+    rows = []
+    for cores, h, tags in [(8, 2816, ("B", "S")), (10, 1536, ("B", "D112", "N"))]:
+        for tag in tags:
+            for op in ("dispatch", "cached-dispatch"):
+                rows.append(
+                    dict(
+                        case=f"v2-ep8-bf16-x0-h{h}-c{cores}",
+                        tag=tag,
+                        op=op,
+                        GBps=100 if tag == "B" else 105,
+                        routes="r",
+                        logical_bytes=50,
+                        scope="comm",
+                    )
+                )
+    extra = followups(jobs, rows)
+    assert len(extra) == 3
+    assert extra[0]["tag"] == "N+D112" and extra[0]["ops"] == ["dispatch", "cached-dispatch"]
+    assert all(j["build"] == "L" for j in extra[1:])
+    for r in rows:
+        if r["tag"] != "B":
+            r["routes"] = "other"
+    assert followups(jobs, rows) == []
+
+
+def test_recheck_grouped_profile(tmp_path):
+    from stage_metrics import PROFILE_SAMPLE_RANGE, parse_profile
+
+    # Two blocks with two guards at each end. Only samples 2,3 and 8,9 count.
+    events, rows = [], []
+    for i in range(12):
+        t = i * 100
+        for edge, offset in [("start", 10), ("end", 90)]:
+            marker = dict(name=f"{PROFILE_SAMPLE_RANGE}{i}/{edge}", ph="X", ts=t + offset, dur=4, pid=1, tid=1)
+            events.extend(
+                [
+                    dict(marker, cat="cpu_op"),
+                    dict(marker, pid=7),
+                    dict(name="torch_to_npu", ph="s", ts=t + offset + 1, pid=1, tid=1, id=t + offset),
+                    dict(name="torch_to_npu", ph="f", ts=t + offset, pid=2, tid=2, id=t + offset),
+                    dict(name="EVENT RECORD", ph="X", ts=t + offset, dur=1, pid=2, tid=2),
+                ]
+            )
+        rows.append(["deepep_instance_sync_kernel", t + 2, 1, 0, 1, 1])
+        if i < 6:
+            kernels = [("cached_notify_dispatch_kernel", 8), ("direct_dispatch_udma_kernel", 8)]
+        else:
+            kernels = [
+                ("cached_notify_combine_kernel", 8),
+                ("direct_combine_udma_comm_kernel", 8),
+                ("direct_combine_udma_reduce_kernel", 48),
+            ]
+        for pos, (name, cores) in enumerate(kernels):
+            rows.append([name, t + 20 + pos * 20, i + 1, 0, 1, cores])
+    (tmp_path / "trace_view.json").write_text(json.dumps(events))
+    (tmp_path / "profiler_info.json").write_text("{}")
+    with (tmp_path / "kernel_details.csv").open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Name", "Start Time(us)", "Duration(us)", "Device_id", "Step Id", "Block Num"])
+        writer.writerows(rows)
+    ops = ["cached-dispatch", "combine_unweighted"]
+
+    def parse():
+        return parse_profile(
+            tmp_path, ops, False, 2, 0, 8, reduce_aiv=48, sample_markers=True, all_rank_sync_each_iteration=True
+        )
+
+    blocks = parse()
+    assert [[s["comm_us"] for s in block["samples"]] for block in blocks] == [["3", "4"], ["9", "10"]]
+    ops.reverse()
+    with pytest.raises(ValueError):
+        parse()
+
+
 @pytest.mark.parametrize("ep", [2, 4, 8, 16, 32, 64, 128, 256])
 @pytest.mark.parametrize("aiv", [8, 20, 32, 64])
 def test_admission_and_unique_candidates(ep, aiv):
