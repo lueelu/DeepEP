@@ -73,7 +73,7 @@ class UdmaPolicy:
     workers_per_peer: int
     qps_per_worker: int
     wqes_per_visit: int
-    version: str = "clos-v7"
+    version: str = "clos-v8"
     ranks_per_group: int = field(init=False)
     peer_order: int = 0
     self_copy: int = 2  # 1: spare AIVs; 2: after submit; legacy 0 aliases 2.
@@ -114,9 +114,9 @@ class UdmaPolicy:
                 self.for_num_aiv(cores)
             except ValueError:
                 continue  # This EP cannot launch at this core budget.
-            # Both APIs, dtypes and expansion modes share ownership. Weighted
-            # combine has the same P/W/Q as unweighted combine.
-            for operation, size in (("dispatch", 4096), ("dispatch", 5632), ("combine", 5632)):
+            # Include both sides of the EP8 dispatch and unweighted combine
+            # boundary. Weighted combine always uses the wide-row mapping.
+            for operation, size in (("dispatch", 4096), ("dispatch", 5632), ("combine", 4096), ("combine", 5632)):
                 plan = self.for_launch(cores, size, operation)
                 mappings.add((plan.peer_order, plan.peers_per_worker, plan.workers_per_peer, plan.qps_per_worker))
         return ";".join(f"rank:{p}:{w}:{q}" for _, p, w, q in sorted(mappings))
@@ -197,9 +197,14 @@ class UdmaPolicy:
             visit = 16 if ep in (128, 256) and cores >= 16 else 32
         else:
             p, w, q, visit = profile
-        if ep == 8 and tier == 32 and operation == "dispatch" and row_bytes <= 2048 * element_bytes:
-            # W2 wins at H1536, W1 at H2816. Keep the same hidden boundary for FP8.
+        narrow_ep8 = ep == 8 and row_bytes <= 2048 * element_bytes
+        if narrow_ep8 and tier == 32 and operation != "weighted":
+            # Fourteen payload senders for narrow dispatch and unweighted
+            # combine. Keep each operation's visit size and weighted W1 plan.
             w = 2
+        # With seven senders on eight AIVs only one helper would send all
+        # legacy V1 weights. Post them via UDMA alongside the payload instead.
+        udma_weights = operation == "weighted" and (v2 or (narrow_ep8 and cores == 8))
         plan = replace(
             base,
             peers_per_worker=p,
@@ -207,9 +212,7 @@ class UdmaPolicy:
             qps_per_worker=q,
             wqes_per_visit=visit,
             self_copy=2,
-            # V2 compact weights use continuous UDMA. Legacy V1 has no
-            # send-channel prefixes and leaves the fallback to the kernel.
-            weight_mode=1 if operation == "weighted" and v2 else 0,
+            weight_mode=int(udma_weights),
         )
         if operation == "combine" and ep not in (128, 256):
             # Preserve EP4's eight-AIV budget even though rank order skips self.

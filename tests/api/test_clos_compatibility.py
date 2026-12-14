@@ -904,14 +904,15 @@ def test_rank_plans_consistent_across_dtype_api_expansion_and_width_boundaries()
             for cores in (0,8,10,14,16,18,30,32,34,48,64):
                 for op in ('dispatch','combine','weighted'):
                     anchor = base.for_launch(cores,5632,op,bf16=True)
-                    for h in (1,512,1536,2047,2048,2049,2816,3584,4095,4096,4097,6144,6145,7168,8192,16384,32768):
+                    for h in (1,512,1024,1536,2047,2048,2049,2816,3584,4095,4096,4097,6144,6145,7168,8192,16384,32768):
                         expected = anchor
-                        if ep == 8 and op == 'dispatch' and (cores or 32) >= 32 and h <= 2048:
+                        if ep == 8 and op in ('dispatch','combine') and (cores or 32) >= 32 and h <= 2048:
                             expected = replace(anchor,workers_per_peer=2)
                         for width in (1,2) if op == 'dispatch' else (2,):
                             for v2,expand in ((True,False),(True,True),(False,False)):
                                 plan = base.for_launch(cores,h*width,op,element_bytes=width,v2=v2,expanded=expand)
-                                assert plan == (expected if v2 else replace(expected,weight_mode=0)), (ep,h,cores,op)
+                                udma = v2 or (ep == 8 and cores == 8 and h <= 2048)
+                                assert plan == (expected if udma else replace(expected,weight_mode=0)), (ep,h,cores,op)
     """)
 
 
@@ -923,7 +924,7 @@ def test_core_tiers_preserve_actual_budgets_and_capacity():
             reachable = set()
             previous = {}
             for cores in range(8,65,2):
-                for op, size in (('dispatch',4096),('dispatch',4098),('combine',5632),('weighted',12288)):
+                for op, size in (('dispatch',4096),('dispatch',4098),('combine',4096),('combine',5632),('weighted',12288)):
                     plan = base.for_launch(cores,size,op,bf16=True)
                     assert plan.send_workers <= cores and plan.send_workers*plan.qps_per_worker <= 32
                     assert plan.peer_order == 0 and plan.peers_per_worker <= 32
@@ -959,7 +960,11 @@ def test_benchmark_reports_auto_weight_transport_and_ep8_hidden_boundary():
                             plans = report['operation_plans']
                             for op in ('dispatch','combine','weighted'):
                                 assert plans[op] == asdict(base.for_launch(cores,h*2,op,bf16=True,v2=v2))
-                            assert plans['weighted']['weight_mode'] == int(v2)
+                            assert plans['weighted']['weight_mode'] == int(v2 or (ep == 8 and cores == 8 and h <= 2048))
+                            if ep == 8 and cores >= 32:
+                                assert plans['combine']['workers_per_peer'] == (2 if h <= 2048 else 1)
+                                assert plans['weighted']['workers_per_peer'] == 1
+                                assert plans['combine']['wqes_per_visit'] == 32
                             if ep == 64:
                                 assert plans['weighted']['wqes_per_visit'] == 32
     """)
