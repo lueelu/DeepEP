@@ -382,6 +382,7 @@ void bind_low_latency(py::module_& module)
         },
         py::arg("world"), py::arg("tokens"), py::arg("hidden"), py::arg("topk"), py::arg("experts"), py::arg("dtype"),
         py::arg("capacity"), py::arg("rdma") = false);
+    module.attr("ep16_packed_tile4_protocol") = 1;
     module.def("initialize_low_latency_dispatch",
                [](Session& session, int h, int k, int e, int capacity, const std::string& dtype, bool smooth_int8,
                   uintptr_t stream_address) {
@@ -471,6 +472,9 @@ void bind_low_latency(py::module_& module)
         // and publishes base + member as an int32 destination_index row. Reject
         // launches whose largest slot cannot be represented.
         const bool ep16 = session.ll_rdma() && session.world() == 16;
+        const bool packed_tile4 = tensors.contains("ep16_packed_tile4") && tensors["ep16_packed_tile4"].cast<bool>();
+        if (packed_tile4 && (!ep16 || !fp8 || smooth_int8 || h != 3584 || e != 384 || k != 8))
+            throw std::invalid_argument("Packed tile4 requires EP16 Group4 prequantized FP8/H3584/E384/K8");
         if (!ep16 && dedup && uint64_t(session.world()) * uint64_t(b) * uint64_t(k) > uint64_t(INT32_MAX) + 1U)
             throw std::invalid_argument("LL PUT inbox slots exceed int32 metadata");
 
@@ -544,7 +548,7 @@ void bind_low_latency(py::module_& module)
                                  session.ll_rdma() ? int(session.ll_rdma_qps()) : 0, int64_t(session.capacity()),
                                  session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
                                  int(deep_ep::jit_num_ubuf_bytes_per_vec_core()), int(group), fp8, smooth_int8, dedup,
-                                 session.ll_rdma(), reinterpret_cast<void*>(stream_address));
+                                 session.ll_rdma(), reinterpret_cast<void*>(stream_address), packed_tile4);
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {
