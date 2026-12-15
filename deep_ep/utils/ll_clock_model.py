@@ -50,11 +50,24 @@ ROUNDING_CYCLES = 1
 UNCERTAINTY_METHOD = "rtt_bound_v1"
 
 REQUIRED_MODEL_FIELDS = (
-    "schema", "rank", "reference_rank", "state",
-    "l0", "r0", "alpha_num", "alpha_den",
-    "anchor_error_cycles", "alpha_error_num", "alpha_error_den", "uncertainty_method",
-    "rate_resolved", "rate_clamped", "residual_cycles", "residual_validated",
-    "holdout_window", "alpha_calibrated_wall",
+    "schema",
+    "rank",
+    "reference_rank",
+    "state",
+    "l0",
+    "r0",
+    "alpha_num",
+    "alpha_den",
+    "anchor_error_cycles",
+    "alpha_error_num",
+    "alpha_error_den",
+    "uncertainty_method",
+    "rate_resolved",
+    "rate_clamped",
+    "residual_cycles",
+    "residual_validated",
+    "holdout_window",
+    "alpha_calibrated_wall",
 )
 
 
@@ -120,13 +133,15 @@ def window_from_rows(rows, rank, window=0):
 def _normalized_windows(windows):
     result = []
     for window in windows:
-        result.append(dict(
-            window=int(window["window"]),
-            l=int(window["l"]),
-            r=int(window["r"]),
-            error_cycles=int(window["error_cycles"]),
-            round_trip_cycles=int(window["round_trip_cycles"]),
-        ))
+        result.append(
+            dict(
+                window=int(window["window"]),
+                l=int(window["l"]),
+                r=int(window["r"]),
+                error_cycles=int(window["error_cycles"]),
+                round_trip_cycles=int(window["round_trip_cycles"]),
+            )
+        )
     return result
 
 
@@ -245,10 +260,12 @@ def fit_model(windows, rank):
         # The threshold excludes the residual being tested: anchor error, the
         # slope bound projected over the holdout span, the holdout's own
         # measurement error and the rounding term.
-        limit = (Fraction(anchor_error)
-                 + abs(int(holdout["l"]) - l0) * bound
-                 + int(holdout["error_cycles"])
-                 + ROUNDING_CYCLES)
+        limit = (
+            Fraction(anchor_error)
+            + abs(int(holdout["l"]) - l0) * bound
+            + int(holdout["error_cycles"])
+            + ROUNDING_CYCLES
+        )
         validated = Fraction(abs(residual)) <= limit
     elif holdout is not None:
         residual = None
@@ -318,8 +335,7 @@ def validate_model(model, expected_rank=None, require_holdout=True):
     if model["state"] != "ready":
         raise ValueError(f"Clock model rank {rank} is in state {model['state']}")
     if model.get("uncertainty_method") != UNCERTAINTY_METHOD:
-        raise ValueError(
-            f"Clock model rank {rank} uses {model.get('uncertainty_method')}, need {UNCERTAINTY_METHOD}")
+        raise ValueError(f"Clock model rank {rank} uses {model.get('uncertainty_method')}, need {UNCERTAINTY_METHOD}")
     numerator, denominator = int(model["alpha_num"]), int(model["alpha_den"])
     if numerator <= 0 or denominator <= 0:
         raise ValueError(f"Clock model rank {rank} has an invalid rate {numerator}/{denominator}")
@@ -392,13 +408,15 @@ def reanchor(model, window):
         reanchor_wall=time.time(),
     )
     windows = list(model.get("windows", []))
-    windows.append(dict(
-        window=int(window["window"]),
-        l=int(window["l"]),
-        r=int(window["r"]),
-        error_cycles=int(window["error_cycles"]),
-        round_trip_cycles=int(window["round_trip_cycles"]),
-    ))
+    windows.append(
+        dict(
+            window=int(window["window"]),
+            l=int(window["l"]),
+            r=int(window["r"]),
+            error_cycles=int(window["error_cycles"]),
+            round_trip_cycles=int(window["round_trip_cycles"]),
+        )
+    )
     updated["windows"] = windows[-MAX_MODEL_WINDOWS:]
     updated["reanchors"] = int(model.get("reanchors", 0)) + 1
     return updated
@@ -457,8 +475,7 @@ def error_budget(model, local_cycle):
     alignment across hosts.
     """
     if model.get("uncertainty_method") != UNCERTAINTY_METHOD:
-        raise ValueError(
-            f"Clock model rank {model.get('rank')} has no {UNCERTAINTY_METHOD} bound")
+        raise ValueError(f"Clock model rank {model.get('rank')} has no {UNCERTAINTY_METHOD} bound")
     if model.get("rate_clamped"):
         raise ValueError(f"Clock model rank {model.get('rank')} was clamped; recalibrate")
     if not model.get("rate_resolved"):
