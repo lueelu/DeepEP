@@ -97,10 +97,10 @@ struct DirectUrmaLane {
     uint64_t tokenValue = 0;
     uint64_t remoteBase = 0;
 
-    __aicore__ inline void Init(uint64_t tableAddr, uint32_t peer)
+    __aicore__ inline void Init(uint64_t tableAddr, uint32_t peer, uint32_t qpIdx = 0U, uint32_t world = 0U)
     {
         auto* table = reinterpret_cast<__gm__ uint64_t*>(tableAddr);
-        auto* ch = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(asc_load_dev(table + peer));
+        auto* ch = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(asc_load_dev(table + qpIdx * world + peer));
         const auto sq = ch->sqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfs;
         const auto cq = ch->cqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfc;
         const auto remote = ch->remoteBufferAddr[0].bufferInfo.rma;
@@ -211,14 +211,14 @@ struct DirectUrmaLane {
     }
 };
 
-__aicore__ inline void DirectUrmaQuiet(const Arguments& a, uint32_t owner)
+__aicore__ inline void DirectUrmaQuiet(const Arguments& a, uint32_t owner, uint32_t qpIdx = 0U)
 {
     const uint32_t peer = PeerForOwner(a.config.rank, owner);
     if (a.directUrmaChannels != 0U) {
         DirectUrmaLane lane;
-        lane.Init(a.directUrmaChannels, peer);
+        lane.Init(a.directUrmaChannels, peer, qpIdx, a.config.world);
         lane.Drain();
-    } else {
+    } else if (qpIdx == 0U) {
         Quiet(peer);
     }
 }

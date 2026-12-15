@@ -104,12 +104,12 @@ __aicore__ inline void ProcessRouted(Arguments& args)
     TraceLocalSync(timer, 0U);
     // 3. Each engine advances its role concurrently.
     if constexpr (g_coreType == AIC) {
-        WaitRouteSummary(args, timer);
+        WaitRouteSummary(args, timer, S::kExperts <= 1984U);
         RunProfiledCompute<S>(args, block, timer);
         MarkCubeComplete(args);
     } else if (GetSubBlockIdx() == 0U) {
         RunAiv0RouteSummary<S>(args, block, timer);
-        WaitRouteSummary(args, timer);
+        WaitRouteSummary(args, timer, S::kExperts <= 1984U);
         RunProfiledCompute<S>(args, block, timer);
     } else {
         SharedIncoming<S> incoming{args, block};
@@ -161,14 +161,14 @@ __aicore__ inline void ProcessRouted(Arguments& args)
 
 template <class S, class T>
 __aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T& timer, Timer& routeTimer,
-                                                bool decoupledBf16 = false)
+                                                bool decoupledShared = false)
 {
     if constexpr (g_coreType == AIC) {
-        if (!decoupledBf16) WaitRouteSummary(a, routeTimer);
+        if (!decoupledShared) WaitRouteSummary(a, routeTimer);
     }
-    RunSharedGmm<S, true>(a, block, timer, false, 0U, decoupledBf16);
+    RunSharedGmm<S, true>(a, block, timer, false, 0U, decoupledShared);
     if constexpr (g_coreType == AIC) {
-        if (decoupledBf16) WaitAivResetDone<S>(a);
+        if (decoupledShared) WaitAivResetDone<S>(a);
         // SharedMxGmm (including its destructor) no longer owns L1/events.
         WriteGmByPassDCache(LocalCompletionFlag(a, kLocalFlagSharedL1Released + block), 1);
         // RunSharedGmm has drained this core's shared GMM1 output and retired
@@ -176,8 +176,8 @@ __aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T&
         // Do not wait for routed compute/shared GMM2: that would create a cycle
         // with the remaining Dispatch data needed by the routed experts.
         if (a.config.bs < 4096U) AtomicAdd(LocalCompletionFlag(a, kLocalFlagSharedGmm1Done), 1);
-        if (decoupledBf16) {
-            WaitRouteSummary(a, routeTimer);
+        if (decoupledShared) {
+            WaitRouteSummary(a, routeTimer, true);
             if (a.config.inputIsBf16 != 0U) {
                 a.x = a.quantX;
                 a.xScale = a.quantXScale;
@@ -201,9 +201,10 @@ __aicore__ inline void ProcessShared(Arguments& a)
     const uint32_t block = GetBlockIdx() / GetTaskRation(), comm = CommunicationWorkers<S>();
     const int64_t overflow = GetCtrlSpr<UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL, UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL>();
     SetCtrlSpr<UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL, UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL>(0);
-    // S1 BF16+BF16_in: decouple AIC SharedGmm1 from AIV PrepareDeviceRoutes (zero SyncAll stall).
-    const bool decoupledBf16 = S::kSharedBf16 && (a.config.inputIsBf16 != 0U);
-    if (decoupledBf16) {
+    // Decouple AIC SharedGmm1 from AIV PrepareDeviceRoutes whenever input dtype already
+    // matches the shared-expert GEMM input (BF16+BF16_in or FP8+FP8_in; zero SyncAll stall).
+    const bool decoupledShared = S::kSharedBf16 ? (a.config.inputIsBf16 != 0U) : (a.config.inputIsBf16 == 0U);
+    if (decoupledShared) {
         if constexpr (g_coreType == AIV) {
             PrepareDeviceRoutesAivOnly<S>(a, timer);
         } else {
@@ -216,17 +217,18 @@ __aicore__ inline void ProcessShared(Arguments& a)
         timer.CoarseBegin(CoarsePhase::Gmm);
         if (a.coarseTrace || (!a.trace && !a.timer)) {
             NoopTimer t;
-            RunSharedComputeSequence<S>(a, block, t, timer, decoupledBf16);
+            RunSharedComputeSequence<S>(a, block, t, timer, decoupledShared);
         } else
-            RunSharedComputeSequence<S>(a, block, timer, timer, decoupledBf16);
+            RunSharedComputeSequence<S>(a, block, timer, timer, decoupledShared);
         timer.CoarseEnd(CoarsePhase::Gmm);
     } else if (GetSubBlockIdx() == 0) {
         RunAiv0RouteSummary<S>(a, block, timer);
-        WaitRouteSummary(a, timer);
+        WaitRouteSummary(a, timer, S::kExperts <= 1984U);
         MarkPackWorkerComplete(a);
-        // AIC may still be in shared GMM1 while this AIV0 finishes Pack.
-        // Do not initialize the routed W4 B ring until its L1 owner releases it.
-        WaitComputeFlag(a.localFlags, kLocalFlagSharedL1Released + block, 1);
+        // Enter routed W4 prologue immediately so AIV0 prefetches and dequantizes
+        // the first K-tiles into private UB while AIC finishes SharedGmm1.
+        // L1 writes (CopyUb2L1 on PIPE_MTE3) remain strictly gated by AIC's
+        // Cube::Begin() CrossCoreSetFlag(BEmpty) after SharedGmm1 releases L1.
         timer.CoarseBegin(CoarsePhase::Dequant);
         if (a.coarseTrace || (!a.trace && !a.timer)) {
             NoopTimer t;
@@ -275,7 +277,7 @@ __aicore__ inline void ProcessShared(Arguments& a)
         if (block == 0U && GetSubBlockIdx() == 0U) {
             auto* epochPtr = reinterpret_cast<__gm__ uint64_t*>(a.symmetric + a.config.epochOffset);
             AscendC::WriteGmByPassDCache(epochPtr, a.config.epoch);
-            if (decoupledBf16) {
+            if (decoupledShared) {
                 AscendC::WriteGmByPassDCache(
                     reinterpret_cast<__gm__ int32_t*>(a.symmetric + a.config.epochOffset + 1U * kFlagBytes), 0);
                 AscendC::WriteGmByPassDCache(
