@@ -40,6 +40,12 @@ CPU 版 PyTorch 用于运行 CPU tensor 和 runtime mock 测试。NPU package �
 并用启用 MegaMoE 的同一个 wheel 跑三个设备检查。auto 使用基础 wheel。设备 timer 和 EpGmmFused 均关闭。
 离线环境可配置完整 wheelhouse，包含构建、测试依赖及传递依赖。
 
+升级 SHMEM 的 PR 需要先由 runner 维护者在独立、已审核的 checkout 按新锁文件构建 SDK，并将含
+`deepep-sdk.json` 的安装目录放到 `$HOME/deepep-ci/shmem-sdks/<SHMEM 完整提交号>`。
+仅当 PR 与默认分支的 SHMEM 子模块提交不同时，CI 才使用该目录，不覆盖默认 SDK。
+CI 核对子模块提交、锁文件、SDK 清单和 wheel 构建记录，并在加载前检查头文件和库的哈希。
+缺少对应 SDK 时环境检查失败。工作流执行默认分支的 CI 脚本，首次启用这套流程须先将 CI 改动合入默认分支。
+
 由 runner 维护者在服务账号下执行 `install -d -m 0700 "$HOME/deepep-ci"`，
 然后编辑 `~/deepep-ci/runner.env`。例如账号为 `zzh` 时，配置文件为 `/home/zzh/deepep-ci/runner.env`。
 下方示例将 Python 环境、SHMEM SDK、共享锁和可选 wheelhouse 放在同一目录。CANN 使用主机已安装的环境。

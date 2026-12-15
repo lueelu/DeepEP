@@ -13,6 +13,31 @@ runner = runpy.run_path(str(ROOT / "ci/run_a5.py"))
 
 
 class GateTests(unittest.TestCase):
+    def test_shmem_dependency_update_requires_matching_gitlink_lock_and_sdk(self):
+        check = runner["check_shmem_pin"]
+        commands = check.__globals__["subprocess"]
+        revision = "a" * 40
+        entry = f"160000 commit {revision}\tthird-party/shmem\n"
+        with tempfile.TemporaryDirectory() as location, mock.patch.object(commands, "check_output") as tree:
+            source = Path(location)
+            sdk = source / "sdk"
+            sdk.mkdir()
+            lock = source / "dependencies.lock.json"
+            lock.write_text(json.dumps({"shmem": {"revision": revision}}))
+            manifest = sdk / "deepep-sdk.json"
+            tree.return_value = entry
+            with self.assertRaises(FileNotFoundError):
+                check(source, sdk)
+            manifest.write_text(json.dumps({"revision": "b" * 40}))
+            with self.assertRaisesRegex(ValueError, "SDK revision"):
+                check(source, sdk)
+            manifest.write_text(json.dumps({"revision": revision}))
+            self.assertEqual(check(source, sdk), revision)
+            for invalid in ("", entry.replace("160000 commit", "040000 tree"), entry.replace(revision, "c" * 40)):
+                tree.return_value = invalid
+                with self.assertRaisesRegex(ValueError, "gitlink"):
+                    check(source, sdk)
+
     def test_device_and_port_configuration(self):
         good = dict(
             DEEPEP_CI_DEVICES="0,1", DEEPEP_CI_MASTER_PORT="19090", DEEPEP_CI_SHMEM_PORT="19091", CI_MODE="quick"

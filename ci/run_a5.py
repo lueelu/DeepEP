@@ -284,6 +284,21 @@ def retry_device_case(name, directory, action):
             )
 
 
+def check_shmem_pin(source, sdk):
+    """Match the checked-out gitlink, dependency lock and runner SDK before using its libraries."""
+    entry = subprocess.check_output(["git", "-C", str(source), "ls-tree", "HEAD", "--", "third-party/shmem"], text=True)
+    match = re.fullmatch(r"160000 commit ([0-9a-f]{40})\tthird-party/shmem\n?", entry)
+    revision = json.loads((source / "dependencies.lock.json").read_text(encoding="utf-8"))["shmem"]["revision"]
+    if not match or match[1] != revision:
+        raise ValueError("SHMEM gitlink must match dependencies.lock.json")
+    manifest = sdk / "deepep-sdk.json"
+    if not manifest.is_file():
+        raise FileNotFoundError(f"Missing runner SDK for SHMEM {revision} at {sdk}. See docs/ci.md")
+    if json.loads(manifest.read_text(encoding="utf-8")).get("revision") != revision:
+        raise ValueError("Runner SHMEM SDK revision must match the PR gitlink")
+    return revision
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
@@ -349,6 +364,7 @@ def main():
             )
             if ancestor.returncode != 0:
                 raise ValueError("PR head must contain the current base commit. Update the PR and rerun NPU CI.")
+            report["shmem_revision"] = check_shmem_pin(source, Path(env["SHMEM_ROOT"]))
             run(
                 [sys.executable, source / "scripts/record_shmem_sdk.py", "--sdk", env["SHMEM_ROOT"], "--check"],
                 cwd=output,
@@ -358,6 +374,9 @@ def main():
             )
 
         stage("environment", check_environment)
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(
+            filter(None, [str(Path(env["SHMEM_ROOT"]) / "lib"), env.get("LD_LIBRARY_PATH")])
+        )
         package = output / "package"
         command = [
             sys.executable,
@@ -377,6 +396,8 @@ def main():
                 raise ValueError("Wheel identity mismatch")
             if validation["runtime_ranks"] != 0:
                 raise ValueError("NPU package validation must run without the Runtime probe")
+            if validation["build_info"]["shmem"]["revision"] != report["shmem_revision"]:
+                raise ValueError("Wheel SHMEM revision differs from the checked SDK")
             megamoe_enabled = mode != "auto"
             if validation["build_info"].get("megamoe", {}).get("enabled") is not megamoe_enabled:
                 raise ValueError("Installed wheel MegaMoE setting does not match the CI mode")
