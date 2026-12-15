@@ -28,10 +28,15 @@ def buffer(monkeypatch):
             self.ranks_per_node = ranks_per_node
             plans.append(self)
 
-        def prepare(self, *args):
-            self.spec = args
+        def prepare(self, bs, hidden, ffn, topk, experts, capacity, limit, mode, fp32_weights, activation, beta2):
+            self.mode = mode
+            self.activation = activation
+            self.beta2 = beta2
 
-        def forward(self, out, x, ids, p, w1, w2, capacity, limit, mode, capture_timer, save_dispatched_x=True):
+        def forward(
+            self, out, x, ids, p, w1, w2, capacity, limit, mode, capture_timer, save_dispatched_x, activation, beta2
+        ):
+            assert (mode, activation, beta2) == (self.mode, self.activation, self.beta2)
             calls.append((p.dtype, mode, self.before, limit))
             out.copy_(x)
             return SimpleNamespace(
@@ -42,8 +47,10 @@ def buffer(monkeypatch):
                 timer=torch.zeros(1, dtype=torch.int64) if capture_timer else torch.Tensor(),
             )
 
-        def backward(self, dy, p, w1, w2, counts, saved, dispatch, capacity, limit, mode, capture_timer):
-            assert mode == self.spec[-2]
+        def backward(
+            self, dy, p, w1, w2, counts, saved, dispatch, capacity, limit, mode, capture_timer, activation, beta2
+        ):
+            assert (mode, activation, beta2) == (self.mode, self.activation, self.beta2)
             return SimpleNamespace(
                 dx=dy,
                 dtopk_weights=torch.full_like(p, 2),
@@ -275,7 +282,7 @@ def test_inference_is_postweighted_and_rejects_requested_gradient(buffer):
     x, p, w1, w2 = inputs(b, grad=False)
     b.gmm1_save_type = "mxfp8"
     b._prepare(3)
-    assert plans[0].spec[-2] == "none"
+    assert plans[0].mode == "none"
     y = call(b, w1, w2)
     assert len(plans) == 1
     assert calls[-1][1:3] == ("none", False) and not y.requires_grad
