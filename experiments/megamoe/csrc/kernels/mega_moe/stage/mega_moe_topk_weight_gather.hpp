@@ -341,12 +341,27 @@ __aicore__ inline bool TryGatherTopkWeights(AscendC::TPipe& pipe, GM_ADDR weight
                   "TopK weights must be BF16 or FP32");
     using WeightBitsT = std::conditional_t<sizeof(TopkWeightT) == sizeof(uint16_t), uint16_t, uint32_t>;
     using Plan = TopkWeightGatherPlanFor<sizeof(TopkWeightT)>;
-    const Plan plan(totalRoutes, coreIndex, coreCount, allowMultipleWindows);
+    Plan plan(totalRoutes, coreIndex, coreCount, allowMultipleWindows);
     if (!plan.enabled) {
         return false;
     }
-    if (plan.count == 0) {
+    // Only the packed index list has a -1 suffix. Source windows still span all original slots.
+    auto* rows = reinterpret_cast<__gm__ int32_t*>(sortedIndicesAddr);
+    if (plan.count == 0 || ReadGmByPassDCache(rows + plan.begin) < 0) {
         return true;
+    }
+    if (ReadGmByPassDCache(rows + plan.begin + plan.count - 1) < 0) {
+        uint32_t first = 1;
+        uint32_t last = plan.count - 1;
+        while (first < last) {
+            const uint32_t mid = first + (last - first) / 2;
+            if (ReadGmByPassDCache(rows + plan.begin + mid) < 0) {
+                last = mid;
+            } else {
+                first = mid + 1;
+            }
+        }
+        plan.count = first;
     }
     if constexpr (sizeof(TopkWeightT) == sizeof(uint16_t)) {
         if (plan.twoWindows) {

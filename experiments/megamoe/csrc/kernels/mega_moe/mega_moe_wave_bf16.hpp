@@ -336,16 +336,10 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::PrepareDispatchInputs(TP
     if constexpr (g_coreType == AscendC::AIV) {
         if (params_.tilingData->routeWeightBeforeGmm2) {
             MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_GATHER_TOPK_WEIGHTS);
-            // A negative tail marks a short packed list. Vector gather requires all indices to be valid.
-            auto* rows = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.expandedRowIdx);
-            const uint64_t totalRoutes = static_cast<uint64_t>(m_) * topK_;
-            if (totalRoutes != 0 && ReadGmByPassDCache(rows + totalRoutes - 1) < 0) {
-                needsFallback = true;
-            } else {
-                needsFallback = !MegaMoeBF16Routing::TryGatherTopkWeights<TopkWeightT>(
-                    pipe, params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx,
-                    params_.peermemInfo.ptrRoutedTopkWeights, totalRoutes, aivCoreIdx_, blockAivNum_, true);
-            }
+            needsFallback = !MegaMoeBF16Routing::TryGatherTopkWeights<TopkWeightT>(
+                pipe, params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx,
+                params_.peermemInfo.ptrRoutedTopkWeights, static_cast<uint64_t>(m_) * topK_, aivCoreIdx_, blockAivNum_,
+                true);
         }
     }
     FirstBuffInit(&pipe);
@@ -686,22 +680,22 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights(
     const int64_t processCount = Ops::Base::CeilDiv(elements, static_cast<int64_t>(TOPK_WEIGHT_COPY_ELEMENTS));
     for (int64_t processIndex = 0; processIndex < processCount; ++processIndex) {
         const int64_t chunkOffset = processIndex * TOPK_WEIGHT_COPY_ELEMENTS;
-        int64_t chunkElements =
+        const int64_t chunkElements =
             chunkOffset + TOPK_WEIGHT_COPY_ELEMENTS > elements ? elements - chunkOffset : TOPK_WEIGHT_COPY_ELEMENTS;
-        for (int64_t index = 0; index < chunkElements; ++index) {
-            const int64_t sortedRow = indexBase + chunkOffset + index;
+        int64_t validElements = 0;
+        for (; validElements < chunkElements; ++validElements) {
+            const int64_t sortedRow = indexBase + chunkOffset + validElements;
             const int32_t originalRoute = expandedRowIdx.GetValue(sortedRow);
             if (originalRoute < 0) {
-                chunkElements = index;
                 break;
             }
-            buffer.SetValue(index, topkWeights.GetValue(originalRoute));
+            buffer.SetValue(validElements, topkWeights.GetValue(originalRoute));
         }
-        if (chunkElements == 0) {
+        if (validElements == 0) {
             break;
         }
         SyncFunc<AscendC::HardEvent::S_MTE3>();
-        DataCopyExtParams copyParams{1U, static_cast<uint32_t>(chunkElements * sizeof(TopkWeightBitsT)), 0U, 0U, 0U};
+        DataCopyExtParams copyParams{1U, static_cast<uint32_t>(validElements * sizeof(TopkWeightBitsT)), 0U, 0U, 0U};
         DataCopyPad(routedTopkWeights[indexBase + chunkOffset], buffer, copyParams);
         SyncFunc<AscendC::HardEvent::MTE3_S>();
     }

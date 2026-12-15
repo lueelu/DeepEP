@@ -75,20 +75,13 @@ __aicore__ inline uint32_t ScanExpert(CompactScratch& ub, GlobalTensor<int32_t>&
     return count;
 }
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void InvertRows(__gm__ int32_t* rows, const __gm__ int32_t* ids,
-                                                                __gm__ int32_t* inverse, uint32_t begin, uint32_t end,
-                                                                uint32_t packedRows, uint32_t items, uint32_t experts)
+__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void InvertRows(__gm__ int32_t* rows, __gm__ int32_t* inverse,
+                                                                uint32_t begin, uint32_t end)
 {
     for (uint32_t i = begin + Simt::GetThreadIdx(); i < end; i += Simt::GetThreadNum()) {
-        if (i < packedRows) {
-            inverse[rows[i]] = i;
-        } else {
-            // Both passes publish the full route table, including its unused tail.
-            rows[i] = -1;
-        }
-        // Dropped routes have no packed row and may reuse an old inverse slot.
-        if (packedRows != items && static_cast<uint32_t>(ids[i]) >= experts) {
-            inverse[i] = -1;
+        const int32_t route = rows[i];
+        if (route >= 0) {
+            inverse[route] = i;
         }
     }
 }
@@ -108,7 +101,8 @@ __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR source
     GlobalTensor<int32_t> ids, rows;
     ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(idsAddr));
     rows.SetGlobalBuffer(rowPtr);
-    uint32_t packedRows = 0;
+    const uint32_t begin = (static_cast<uint64_t>(items) * core) / cores;
+    const uint32_t end = (static_cast<uint64_t>(items) * (core + 1)) / cores;
     {
         TPipe pipe;
         TBuf<> storage;
@@ -118,32 +112,36 @@ __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR source
         for (int32_t e = owned.begin; e < owned.begin + owned.count; ++e) {
             WriteGmByPassDCache(counts + e, static_cast<int32_t>(ScanExpert<false>(scratch, ids, rows, e, items, 0)));
         }
+        // Initialize before the count barrier. Compaction and inversion overwrite only valid entries.
+        if (begin < end) {
+            GlobalTensor<int32_t> inverseRows;
+            inverseRows.SetGlobalBuffer(inverse);
+            Duplicate(scratch.routes, int32_t{-1}, kBatch);
+            SyncFunc<HardEvent::V_MTE3>();
+            for (uint32_t offset = begin; offset < end; offset += kBatch) {
+                const uint32_t count = end - offset < kBatch ? end - offset : kBatch;
+                const DataCopyExtParams span{1U, count * 4U, 0U, 0U, 0U};
+                DataCopyPad(rows[offset], scratch.routes, span);
+                DataCopyPad(inverseRows[offset], scratch.routes, span);
+            }
+            SyncFunc<HardEvent::MTE3_V>();
+        }
         SyncAll();
         uint32_t firstRow = 0;
-        for (int32_t e = 0; e < owned.begin; ++e) firstRow += ReadGmByPassDCache(counts + e);
+        if (owned.count > 0) {
+            for (int32_t e = 0; e < owned.begin; ++e) firstRow += ReadGmByPassDCache(counts + e);
+        }
         for (int32_t e = owned.begin; e < owned.begin + owned.count; ++e) {
             firstRow += ScanExpert<true>(scratch, ids, rows, e, items, firstRow);
-        }
-        packedRows = firstRow;
-        for (uint32_t e = owned.begin + owned.count; e < experts; ++e) {
-            packedRows += ReadGmByPassDCache(counts + e);
         }
         PipeBarrier<PIPE_ALL>();
         SyncAll();
         pipe.Destroy();
     }
-    const uint32_t begin = (static_cast<uint64_t>(items) * core) / cores;
-    const uint32_t end = (static_cast<uint64_t>(items) * (core + 1)) / cores;
     if (begin < end) {
-        Simt::VF_CALL<InvertRows>(Simt::Dim3{256, 1, 1}, rowPtr, reinterpret_cast<__gm__ int32_t*>(idsAddr), inverse,
-                                  begin, end, packedRows, items, experts);
+        Simt::VF_CALL<InvertRows>(Simt::Dim3{256, 1, 1}, rowPtr, inverse, begin, end);
     }
     TPipe pipe;
-    // Publishing and gathering may read tail entries written by a different core.
-    if (packedRows < items) {
-        PipeBarrier<PIPE_ALL>();
-        SyncAll();
-    }
     TBuf<> storage;
     pipe.InitBuffer(storage, MegaMoeImpl::kCopyBufferBytes);
     PublishDispatchInput(x, sourceTokens, rowsAddr, routeIndices, items / topK, hidden, topK, core, cores,
