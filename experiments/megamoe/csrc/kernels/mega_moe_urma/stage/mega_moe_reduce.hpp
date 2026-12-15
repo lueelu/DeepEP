@@ -434,8 +434,8 @@ __simd_callee__ inline void StoreFp32PairAsBf16(__ubuf__ bfloat16_t*& out_ptr, v
 // Register-fused BF16->FP32->BF16 reduction VF: zero intermediate FP32 UB buffer,
 // in-place BF16 overwrite into row 0 of buf, allowing full H=4096 2-stage ping-pong.
 template <uint32_t TopK, bool FuseShared, bool ApplyWeight>
-__simd_vf__ inline void ReduceTokenVF(__ubuf__ bfloat16_t* buf, __ubuf__ const float* weights,
-                                      uint32_t cols, uint32_t stride)
+__simd_vf__ inline void ReduceTokenVF(__ubuf__ bfloat16_t* buf, __ubuf__ const float* weights, uint32_t cols,
+                                      uint32_t stride)
 {
     constexpr uint32_t kVec = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
@@ -443,14 +443,14 @@ __simd_vf__ inline void ReduceTokenVF(__ubuf__ bfloat16_t* buf, __ubuf__ const f
     asc_duplicate_scalar(zero_bf16, static_cast<bfloat16_t>(0.0f));
     float w[TopK];
     if constexpr (ApplyWeight) {
-        #pragma unroll
+#pragma unroll
         for (uint32_t r = 0U; r < TopK; ++r) w[r] = weights[r];
     }
     auto* out_ptr = buf;
     for (uint32_t c = 0U; c < cols; c += kVec) {
         vector_float sum0, sum1;
         auto* in_ptr = buf + c;
-        #pragma unroll
+#pragma unroll
         for (uint32_t r = 0U; r < TopK; ++r) {
             vector_bfloat16_t val;
             vector_float v0, v1;
@@ -494,7 +494,7 @@ __simd_vf__ inline void ReduceTokenMaskedVF(__ubuf__ bfloat16_t* buf, __ubuf__ c
     asc_duplicate_scalar(zero_bf16, static_cast<bfloat16_t>(0.0f));
     float w[TopK];
     if constexpr (ApplyWeight) {
-        #pragma unroll
+#pragma unroll
         for (uint32_t r = 0U; r < TopK; ++r) w[r] = weights[r];
     }
     auto* out_ptr = buf;
@@ -502,7 +502,7 @@ __simd_vf__ inline void ReduceTokenMaskedVF(__ubuf__ bfloat16_t* buf, __ubuf__ c
         vector_float sum0, sum1;
         asc_duplicate_scalar(sum0, 0.0f);
         asc_duplicate_scalar(sum1, 0.0f);
-        #pragma unroll
+#pragma unroll
         for (uint32_t r = 0U; r < TopK; ++r) {
             if ((activeMask & (1U << r)) == 0U) continue;
             vector_bfloat16_t val;
@@ -523,6 +523,25 @@ __simd_vf__ inline void ReduceTokenMaskedVF(__ubuf__ bfloat16_t* buf, __ubuf__ c
     }
 }
 
+// Fast 2-row BF16 + BF16 -> FP32 -> BF16 add for tokens whose Routed-8 sum was
+// already pre-reduced into output[globalToken] while waiting for SharedGmm2.
+__simd_vf__ inline void AddSharedOnlyVF(__ubuf__ bfloat16_t* buf, uint32_t cols, uint32_t stride)
+{
+    constexpr uint32_t kVec = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_bfloat16_t zero_bf16;
+    asc_duplicate_scalar(zero_bf16, static_cast<bfloat16_t>(0.0f));
+    auto* out_ptr = buf;
+    for (uint32_t c = 0U; c < cols; c += kVec) {
+        vector_bfloat16_t val;
+        vector_float sum0, sum1;
+        asc_loadalign(val, buf + c);
+        UnpackBf16ToFp32(sum0, sum1, zero_bf16, val);
+        AccumulateSharedBf16(sum0, sum1, buf + stride + c, zero_bf16, mask_b32);
+        StoreFp32PairAsBf16(out_ptr, sum0, sum1, mask_b32);
+    }
+}
+
 // Metadata placed at the tail of UB so [0, payloadEnd) is contiguous for 2-stage
 // ping-pong BF16 staging (and temporary topkId scratch during PrepareReduceMetadata).
 struct ReduceUbContract {
@@ -539,8 +558,9 @@ struct ReduceUbContract {
     static constexpr uint32_t remoteCacheBytes = (maxRemoteDependencies + 255U) / 256U * 32U;
     static constexpr uint32_t selfCacheBytes = (maxSelfDependencies + 255U) / 256U * 32U;
     static constexpr uint32_t issuedBytes = (maxTokens + 255U) / 256U * 32U;
-    static constexpr uint32_t metaTotalBytes =
-        inverseBytes + weightsBytes + dependenciesBytes + remoteCacheBytes + selfCacheBytes + issuedBytes;
+    static constexpr uint32_t preReducedBytes = (maxTokens + 255U) / 256U * 32U;
+    static constexpr uint32_t metaTotalBytes = inverseBytes + weightsBytes + dependenciesBytes + remoteCacheBytes +
+                                               selfCacheBytes + issuedBytes + preReducedBytes;
     static constexpr uint32_t metaBase = ((kRequiredUbBytes - metaTotalBytes) / 256U) * 256U;
     static constexpr uint32_t inverseOffset = metaBase;
     static constexpr uint32_t weightsOffset = inverseOffset + inverseBytes;
@@ -548,10 +568,11 @@ struct ReduceUbContract {
     static constexpr uint32_t remoteCacheOffset = dependenciesOffset + dependenciesBytes;
     static constexpr uint32_t selfCacheOffset = remoteCacheOffset + remoteCacheBytes;
     static constexpr uint32_t issuedOffset = selfCacheOffset + selfCacheBytes;
+    static constexpr uint32_t preReducedOffset = issuedOffset + issuedBytes;
     static constexpr uint32_t payloadCapacityBytes = metaBase;
 };
 static_assert(ReduceUbContract::maxTokens == 400U);
-static_assert(ReduceUbContract::issuedOffset + ReduceUbContract::issuedBytes <= kRequiredUbBytes);
+static_assert(ReduceUbContract::preReducedOffset + ReduceUbContract::preReducedBytes <= kRequiredUbBytes);
 static_assert(ReduceUbContract::payloadCapacityBytes >= 147456U);  // >= 2 * 9 * 4096 * 2B
 
 template <class S>
@@ -576,7 +597,8 @@ __aicore__ inline void GenericSetReduceBit(AscendC::LocalTensor<uint32_t>& bits,
 template <class S, uint32_t TopK>
 __aicore__ inline bool GenericTryReduceToken(const Arguments& args, AscendC::LocalTensor<uint64_t>& dependencies,
                                              AscendC::LocalTensor<uint32_t>& remoteCache,
-                                             AscendC::LocalTensor<uint32_t>& selfCache, uint32_t firstRoute)
+                                             AscendC::LocalTensor<uint32_t>& selfCache, uint32_t firstRoute,
+                                             bool& newlyObserved)
 {
     using namespace AscendC;
     constexpr uint32_t expectedSelfTiles = (S::kHidden + kComputeTileN - 1U) / kComputeTileN;
@@ -597,6 +619,7 @@ __aicore__ inline bool GenericTryReduceToken(const Arguments& args, AscendC::Loc
             ready = ReadGmByPassDCache(flag) == args.config.epoch;
         }
         if (!ready) return false;
+        newlyObserved = true;
         GenericSetReduceBit(cache, index);
     }
     return true;
@@ -610,6 +633,17 @@ __aicore__ inline void GenericGateReduceInputs()
     SetFlag<HardEvent::S_MTE2>(gate);
     WaitFlag<HardEvent::S_MTE2>(gate);
     SetFlag<HardEvent::MTE2_S>(gate);
+}
+
+__aicore__ inline uint64_t GenericGlobalTokenOf(uint32_t localTok, uint32_t fullGroupTokens, uint32_t groupSpan,
+                                                uint32_t worker, uint64_t tailFirst)
+{
+    if (localTok < fullGroupTokens) {
+        const uint32_t g = localTok >> 2U;
+        const uint32_t rem = localTok & 3U;
+        return static_cast<uint64_t>(g) * groupSpan + static_cast<uint64_t>(worker) * 4U + rem;
+    }
+    return tailFirst + (localTok - fullGroupTokens);
 }
 
 template <typename Element, class S, bool FuseShared = false, uint32_t TopK = S::kTopK>
@@ -645,14 +679,28 @@ public:
         SetFlag<HardEvent::MTE2_S>(static_cast<TEventID>(Ub::readyGateEvent));
     }
 
+    static constexpr uint32_t kModeFull = 0U;
+    static constexpr uint32_t kModeRoutedOnly = 1U;
+    static constexpr uint32_t kModeAddShared = 2U;
+
     __aicore__ inline bool HasPending() const
     {
         return pending_;
     }
 
-    __aicore__ inline void SubmitToken(uint32_t token)
+    __aicore__ inline void SubmitToken(uint32_t token, uint64_t globalToken, uint32_t mode = kModeFull)
     {
         using namespace AscendC;
+        if constexpr (FuseShared) {
+            if (mode == kModeAddShared && hasUnfencedPreReduceWrite_) {
+                if (pending_) ConsumeOne();
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+                hasUnfencedPreReduceWrite_ = false;
+            }
+        }
         for (uint32_t col = 0U; col < S::kHidden; col += kChunkCols) {
             const uint32_t cols = S::kHidden - col < kChunkCols ? S::kHidden - col : kChunkCols;
             const uint32_t stage = nextStage_;
@@ -661,6 +709,23 @@ public:
             LocalTensor<Element>& buf = stage == 0U ? stage0_ : stage1_;
             WaitFlag<HardEvent::MTE3_MTE2>(ev);
             uint32_t activeMask = 0U;
+            if constexpr (FuseShared) {
+                if (mode == kModeAddShared) {
+                    DataCopy(buf[0], output_[globalToken * stride_ + col], cols);
+                    DataCopy(buf[kChunkCols], sharedOut_[globalToken * stride_ + col], cols);
+                    SetFlag<HardEvent::MTE2_V>(ev);
+                    if (pending_) ConsumeOne();
+                    pending_ = true;
+                    pendingStage_ = stage;
+                    pendingToken_ = token;
+                    pendingGlobalToken_ = globalToken;
+                    pendingCol_ = col;
+                    pendingCols_ = cols;
+                    pendingMask_ = 0U;
+                    pendingMode_ = mode;
+                    continue;
+                }
+            }
             for (uint32_t topk = 0U; topk < TopK; ++topk) {
                 const uint32_t route = token * TopK + topk;
                 const int64_t rawRow = inverse_.GetValue(route);
@@ -670,16 +735,20 @@ public:
                 }
             }
             if constexpr (FuseShared) {
-                DataCopy(buf[TopK * kChunkCols], sharedOut_[(firstToken_ + token) * stride_ + col], cols);
+                if (mode == kModeFull) {
+                    DataCopy(buf[TopK * kChunkCols], sharedOut_[globalToken * stride_ + col], cols);
+                }
             }
             SetFlag<HardEvent::MTE2_V>(ev);
             if (pending_) ConsumeOne();
             pending_ = true;
             pendingStage_ = stage;
             pendingToken_ = token;
+            pendingGlobalToken_ = globalToken;
             pendingCol_ = col;
             pendingCols_ = cols;
             pendingMask_ = activeMask;
+            pendingMode_ = mode;
         }
     }
 
@@ -693,15 +762,38 @@ public:
         auto* bufPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(buf.GetPhyAddr());
         auto* wPtr = reinterpret_cast<__ubuf__ const float*>(weights_.GetPhyAddr()) + pendingToken_ * TopK;
         constexpr uint32_t kFullMask = (uint32_t{1} << TopK) - 1U;
-        if (pendingMask_ == kFullMask) {
-            asc_vf_call<ReduceTokenVF<TopK, FuseShared, S::kWeightsType == 0U>>(bufPtr, wPtr, pendingCols_, kChunkCols);
+        if constexpr (FuseShared) {
+            if (pendingMode_ == kModeAddShared) {
+                asc_vf_call<AddSharedOnlyVF>(bufPtr, pendingCols_, kChunkCols);
+            } else if (pendingMode_ == kModeRoutedOnly) {
+                if (pendingMask_ == kFullMask) {
+                    asc_vf_call<ReduceTokenVF<TopK, false, S::kWeightsType == 0U>>(bufPtr, wPtr, pendingCols_,
+                                                                                   kChunkCols);
+                } else {
+                    asc_vf_call<ReduceTokenMaskedVF<TopK, false, S::kWeightsType == 0U>>(bufPtr, wPtr, pendingMask_,
+                                                                                         pendingCols_, kChunkCols);
+                }
+                hasUnfencedPreReduceWrite_ = true;
+            } else {
+                if (pendingMask_ == kFullMask) {
+                    asc_vf_call<ReduceTokenVF<TopK, true, S::kWeightsType == 0U>>(bufPtr, wPtr, pendingCols_,
+                                                                                  kChunkCols);
+                } else {
+                    asc_vf_call<ReduceTokenMaskedVF<TopK, true, S::kWeightsType == 0U>>(bufPtr, wPtr, pendingMask_,
+                                                                                        pendingCols_, kChunkCols);
+                }
+            }
         } else {
-            asc_vf_call<ReduceTokenMaskedVF<TopK, FuseShared, S::kWeightsType == 0U>>(bufPtr, wPtr, pendingMask_,
+            if (pendingMask_ == kFullMask) {
+                asc_vf_call<ReduceTokenVF<TopK, false, S::kWeightsType == 0U>>(bufPtr, wPtr, pendingCols_, kChunkCols);
+            } else {
+                asc_vf_call<ReduceTokenMaskedVF<TopK, false, S::kWeightsType == 0U>>(bufPtr, wPtr, pendingMask_,
                                                                                      pendingCols_, kChunkCols);
+            }
         }
         SetFlag<HardEvent::V_MTE3>(ev);
         WaitFlag<HardEvent::V_MTE3>(ev);
-        DataCopy(output_[(firstToken_ + pendingToken_) * stride_ + pendingCol_], buf[0], pendingCols_);
+        DataCopy(output_[pendingGlobalToken_ * stride_ + pendingCol_], buf[0], pendingCols_);
         SetFlag<HardEvent::MTE3_MTE2>(ev);
         pending_ = false;
     }
@@ -728,9 +820,12 @@ private:
     bool pending_ = false;
     uint32_t pendingStage_ = 0U;
     uint32_t pendingToken_ = 0U;
+    uint64_t pendingGlobalToken_ = 0U;
     uint32_t pendingCol_ = 0U;
     uint32_t pendingCols_ = 0U;
     uint32_t pendingMask_ = 0U;
+    uint32_t pendingMode_ = 0U;
+    bool hasUnfencedPreReduceWrite_ = false;
     AscendC::GlobalTensor<Element> returned_;
     AscendC::GlobalTensor<Element> output_;
     AscendC::GlobalTensor<Element> sharedOut_;
@@ -746,13 +841,22 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
     constexpr uint32_t TopK = S::kTopK;
     using namespace AscendC;
     using Ub = ReduceUbContract;
-    const uint32_t owned =
-        static_cast<uint32_t>((args.config.bs / workers + (worker < args.config.bs % workers ? 1U : 0U)));
+    // Stride 4-token mini-blocks across M=256 sharedGroups when FuseShared is active
+    // and 4*TopK*4B is 32B-aligned (even TopK), so every AIV reduces ready early groups
+    // immediately instead of 4 AIVs stalling until the last SharedGmm2 group completes.
+    constexpr bool kEnableGroupInterleave = FuseShared && ((TopK & 1U) == 0U);
+    const uint32_t groupSpan = workers * 4U;
+    const uint32_t fullGroups = kEnableGroupInterleave ? (args.config.bs / groupSpan) : 0U;
+    const uint32_t fullGroupTokens = fullGroups * 4U;
+    const uint32_t tailBase = fullGroups * groupSpan;
+    const uint32_t tailCount = args.config.bs - tailBase;
+    const uint32_t tailOwned = static_cast<uint32_t>(tailCount / workers + (worker < tailCount % workers ? 1U : 0U));
+    const uint64_t tailFirst = static_cast<uint64_t>(tailBase) + uint64_t(worker) * (tailCount / workers) +
+                               (worker < tailCount % workers ? worker : tailCount % workers);
+    const uint32_t owned = fullGroupTokens + tailOwned;
     if (owned == 0U) return;
     const uint64_t reduceStart = timer.TraceBegin();
-    const uint64_t firstToken = (uint64_t(worker) * (args.config.bs / workers) +
-                                 (worker < args.config.bs % workers ? worker : args.config.bs % workers));
-    const uint64_t firstRoute = firstToken * TopK;
+    const uint64_t firstToken = GenericGlobalTokenOf(0U, fullGroupTokens, groupSpan, worker, tailFirst);
     GlobalTensor<int64_t> inverse;
     GlobalTensor<float> weights;
     inverse.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(args.reduceIndex));
@@ -763,7 +867,9 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
     LocalTensor<uint32_t> remoteCache(TPosition::VECCALC, Ub::remoteCacheOffset, Ub::remoteCacheBytes / 4U);
     LocalTensor<uint32_t> selfCache(TPosition::VECCALC, Ub::selfCacheOffset, Ub::selfCacheBytes / 4U);
     LocalTensor<uint32_t> issued(TPosition::VECCALC, Ub::issuedOffset, Ub::issuedBytes / 4U);
-    ReduceRoutePipeline<bfloat16_t, S, FuseShared, TopK> pipeline;
+    LocalTensor<uint32_t> preReduced(TPosition::VECCALC, Ub::preReducedOffset, Ub::preReducedBytes / 4U);
+    using PipelineT = ReduceRoutePipeline<bfloat16_t, S, FuseShared, TopK>;
+    PipelineT pipeline;
     pipeline.Init(args, firstToken, column, S::kHidden);
     bool allInputsReady = GenericAllReduceInputsReady<S>(args);
     if (allInputsReady) GenericGateReduceInputs();
@@ -771,33 +877,103 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
     static_assert(TopK >= 1U && TopK <= ReduceUbContract::topk);
     if (column == 0U) {
         WaitPackInverseReady<S>(args);
-        if constexpr (TopK == 8U) {
-            DataCopy(inverseUb, inverse[firstRoute], owned * TopK);
-            DataCopy(weightsUb, weights[firstRoute], owned * TopK);
-        } else {
-            const uint32_t routes = owned * TopK;
-            DataCopyPad(inverseUb, inverse[firstRoute], {1U, routes * 8U, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
-            DataCopyPad(weightsUb, weights[firstRoute], {1U, routes * 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0.0F});
+        GlobalTensor<uint8_t> ids;
+        ids.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.topkIds));
+        LocalTensor<uint8_t> rawIds(TPosition::VECCALC, 0U, owned * TopK * args.topkIdBytes);
+        for (uint32_t g = 0U; g < fullGroups; ++g) {
+            const uint32_t localRouteOff = g * 4U * TopK;
+            const uint64_t globalRouteOff =
+                (static_cast<uint64_t>(g) * groupSpan + static_cast<uint64_t>(worker) * 4U) * TopK;
+            constexpr uint32_t sliceRoutes = 4U * TopK;
+            if constexpr (TopK == 8U) {
+                DataCopy(inverseUb[localRouteOff], inverse[globalRouteOff], sliceRoutes);
+                DataCopy(weightsUb[localRouteOff], weights[globalRouteOff], sliceRoutes);
+            } else {
+                DataCopyPad(inverseUb[localRouteOff], inverse[globalRouteOff], {1U, sliceRoutes * 8U, 0U, 0U, 0U},
+                            {false, 0U, 0U, 0U});
+                DataCopyPad(weightsUb[localRouteOff], weights[globalRouteOff], {1U, sliceRoutes * 4U, 0U, 0U, 0U},
+                            {false, 0U, 0U, 0.0F});
+            }
+            DataCopyPad(rawIds[localRouteOff * args.topkIdBytes], ids[globalRouteOff * args.topkIdBytes],
+                        {1U, sliceRoutes * args.topkIdBytes, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+        }
+        if (tailOwned != 0U) {
+            const uint32_t localRouteOff = fullGroupTokens * TopK;
+            const uint64_t globalRouteOff = tailFirst * TopK;
+            const uint32_t tailRoutes = tailOwned * TopK;
+            if constexpr (TopK == 8U) {
+                DataCopy(inverseUb[localRouteOff], inverse[globalRouteOff], tailRoutes);
+                DataCopy(weightsUb[localRouteOff], weights[globalRouteOff], tailRoutes);
+            } else {
+                DataCopyPad(inverseUb[localRouteOff], inverse[globalRouteOff], {1U, tailRoutes * 8U, 0U, 0U, 0U},
+                            {false, 0U, 0U, 0U});
+                DataCopyPad(weightsUb[localRouteOff], weights[globalRouteOff], {1U, tailRoutes * 4U, 0U, 0U, 0U},
+                            {false, 0U, 0U, 0.0F});
+            }
+            DataCopyPad(rawIds[localRouteOff * args.topkIdBytes], ids[globalRouteOff * args.topkIdBytes],
+                        {1U, tailRoutes * args.topkIdBytes, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
         }
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        PrepareReduceMetadata<S>(args, firstRoute, owned * TopK, inverseUb, dependenciesUb, !allInputsReady);
+        auto words = rawIds.ReinterpretCast<uint32_t>();
+        const auto* info = RouteInfo(args);
+        const uint32_t wordStride = args.topkIdBytes / sizeof(uint32_t);
+        const uint32_t totalRoutes = owned * TopK;
+        const uint32_t cvRows = args.config.cvRows;
+        const bool cvPow2 = (cvRows != 0U) && ((cvRows & (cvRows - 1U)) == 0U);
+        uint32_t cvShift = 0U;
+        if (cvPow2) {
+            uint32_t tmp = cvRows;
+            while (tmp > 1U) {
+                tmp >>= 1U;
+                ++cvShift;
+            }
+        }
+        uint32_t peerOutgoingBase[S::kEp];
+        if (!allInputsReady) {
+            for (uint32_t p = 0U; p < S::kEp; ++p) {
+                peerOutgoingBase[p] = info->outgoing[p * S::kLocalExperts];
+            }
+        }
+        for (uint32_t i = 0U; i < totalRoutes; ++i) {
+            const uint32_t expert = words.GetValue(i * wordStride);
+            if (expert >= S::kExperts) {
+                inverseUb.SetValue(i, int64_t{-1});
+                if (!allInputsReady) dependenciesUb.SetValue(i, kReduceMaskedDependency);
+                continue;
+            }
+            if (!allInputsReady) {
+                const uint32_t peer = expert / S::kLocalExperts;
+                const uint32_t row = static_cast<uint32_t>(inverseUb.GetValue(i));
+                const uint32_t peerRow = row - peerOutgoingBase[peer];
+                const uint32_t cvIdx = cvPow2 ? (peerRow >> cvShift) : (peerRow / cvRows);
+                const uint64_t dependency = uint64_t(peer) * args.config.maxPeerChunks + cvIdx;
+                dependenciesUb.SetValue(i, dependency);
+            }
+        }
     }
     for (uint32_t word = 0U; word < Ub::issuedBytes / 4U; ++word) issued.SetValue(word, 0U);
+    if constexpr (FuseShared) {
+        for (uint32_t word = 0U; word < Ub::preReducedBytes / 4U; ++word) preReduced.SetValue(word, 0U);
+    }
     if (!allInputsReady) {
         for (uint32_t word = 0U; word < Ub::remoteCacheBytes / 4U; ++word) remoteCache.SetValue(word, 0U);
         for (uint32_t word = 0U; word < Ub::selfCacheBytes / 4U; ++word) selfCache.SetValue(word, 0U);
     }
 
     uint32_t admitted = 0U;
-    uint32_t probes = 0U;
     while (admitted != owned) {
         observer.Poll();
+        if (!allInputsReady) {
+            allInputsReady = GenericAllReduceInputsReady<S>(args);
+            if (allInputsReady) GenericGateReduceInputs();
+        }
         bool progress = false;
         for (uint32_t token = 0U; token < owned; ++token) {
             if (GenericReduceBitSet(issued, token)) continue;
+            const uint64_t globalToken = GenericGlobalTokenOf(token, fullGroupTokens, groupSpan, worker, tailFirst);
             if constexpr (FuseShared) {
-                const uint32_t sharedGroup = static_cast<uint32_t>((firstToken + token) / 256U);
+                const uint32_t sharedGroup = static_cast<uint32_t>(globalToken / 256U);
                 if ((sharedReadyMask & (uint64_t{1} << sharedGroup)) == 0U) {
                     auto* sharedFlag = reinterpret_cast<__gm__ int32_t*>(
                         args.sharedRoutedOutput + static_cast<uint64_t>(sharedGroup) * kFlagBytes);
@@ -808,24 +984,46 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
                     sharedReadyMask |= (uint64_t{1} << sharedGroup);
                     GenericGateReduceInputs();
                 }
-            }
-            if (!allInputsReady) {
-                if (probes != 0U && (probes & 7U) == 0U) {
-                    allInputsReady = GenericAllReduceInputsReady<S>(args);
-                    if (allInputsReady) GenericGateReduceInputs();
+                if (GenericReduceBitSet(preReduced, token)) {
+                    GenericSetReduceBit(issued, token);
+                    pipeline.SubmitToken(token, globalToken, PipelineT::kModeAddShared);
+                    ++admitted;
+                    progress = true;
+                    continue;
                 }
-                ++probes;
             }
-            if (!allInputsReady &&
-                !GenericTryReduceToken<S, TopK>(args, dependenciesUb, remoteCache, selfCache, token * TopK)) {
+            bool newlyObserved = false;
+            if (!allInputsReady && !GenericTryReduceToken<S, TopK>(args, dependenciesUb, remoteCache, selfCache,
+                                                                   token * TopK, newlyObserved)) {
                 if (pipeline.HasPending()) pipeline.ConsumeOne();
                 continue;
             }
-            if (!allInputsReady) GenericGateReduceInputs();
+            if (newlyObserved) GenericGateReduceInputs();
             GenericSetReduceBit(issued, token);
-            pipeline.SubmitToken(token);
+            pipeline.SubmitToken(token, globalToken, PipelineT::kModeFull);
             ++admitted;
             progress = true;
+        }
+        if constexpr (FuseShared) {
+            if (!progress && admitted != owned) {
+                uint32_t preCount = 0U;
+                for (uint32_t token = 0U; token < owned; ++token) {
+                    if (GenericReduceBitSet(issued, token) || GenericReduceBitSet(preReduced, token)) continue;
+                    bool newlyObserved = false;
+                    if (!allInputsReady && !GenericTryReduceToken<S, TopK>(args, dependenciesUb, remoteCache, selfCache,
+                                                                           token * TopK, newlyObserved)) {
+                        if (pipeline.HasPending()) pipeline.ConsumeOne();
+                        continue;
+                    }
+                    if (newlyObserved) GenericGateReduceInputs();
+                    const uint64_t globalToken =
+                        GenericGlobalTokenOf(token, fullGroupTokens, groupSpan, worker, tailFirst);
+                    GenericSetReduceBit(preReduced, token);
+                    pipeline.SubmitToken(token, globalToken, PipelineT::kModeRoutedOnly);
+                    progress = true;
+                    if (++preCount == 2U) break;
+                }
+            }
         }
         pipeline.SubmitPendingCompute();
         if (!progress && admitted != owned) {

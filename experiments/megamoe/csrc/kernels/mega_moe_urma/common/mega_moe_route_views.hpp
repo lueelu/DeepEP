@@ -109,13 +109,7 @@ template <class S>
 __aicore__ inline RuntimeGroupSegments RuntimeSegments(const Arguments& args, uint32_t expert, uint32_t first,
                                                        uint32_t rows)
 {
-    return {RouteInfo(args),
-            expert,
-            first,
-            first + rows,
-            S::kEp,
-            args.config.cvRows,
-            args.config.maxPeerChunks,
+    return {RouteInfo(args),      expert, first, first + rows, S::kEp, args.config.cvRows, args.config.maxPeerChunks,
             S::kSourceRowCapacity};
 }
 

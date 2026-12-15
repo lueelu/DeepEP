@@ -218,6 +218,9 @@ def backend(monkeypatch):
             out,
             generation=0,
             activation_clamp=None,
+            routed_table=None,
+            shared_table=None,
+            shared_is_nz=False,
         ):
             args = (
                 x,
@@ -237,6 +240,7 @@ def backend(monkeypatch):
                 generation,
             )
             events.append(("launch", args))
+            events.append(("tables", (routed_table, shared_table, shared_is_nz)))
             events.append(("activation_clamp", activation_clamp))
             output = out if out is not None else Tensor(np.zeros(x.shape), "bfloat16")
             output.data.fill(3)
@@ -420,7 +424,8 @@ def test_weight_list_selects_ep32_table_or_stable_planar_stack():
 
     owner = PreparedWeights.__new__(PreparedWeights)
     owner.shared = owner.list_mode = owner._valid = True
-    owner._stacked, owner._tables = {}, {True: object()}
+    planar_table = object()
+    owner._stacked, owner._tables = {}, {True: object(), False: planar_table}
     owner._records = []
     for base in (1, 3):
         def pair(value):
@@ -429,10 +434,103 @@ def test_weight_list_selects_ep32_table_or_stable_planar_stack():
         owner._records.append((pair(base), pair(base + 4), pair(base + 8)))
     first, _, table = owner.select(True)
     assert table is owner._tables[True] and first is owner._records[0][0]
+    first, _, table = owner.select(False)
+    assert table is planar_table and first is owner._records[0][2]
     first, _, table = owner.select(True, address_tables=False)
     assert table is None and first[0].view(torch.uint8)[:, 0].tolist() == [9, 11]
     assert first[1].view(torch.uint8)[:, 0].tolist() == [9, 11]
     assert owner.select(True, address_tables=False)[0][0].data_ptr() == first[0].data_ptr()
+
+
+def test_urma_forwards_routed_and_shared_address_tables_without_stacking(backend, monkeypatch):
+    from threading import RLock
+    from deep_ep_experimental.megamoe.weights import PreparedWeights, WeightHandle
+
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "urma")
+    b = api.SymmBuffer(backend.group_type(4), 8, 128, 2, 1024, 256, num_shared_experts=1)
+    b.topk_idx = Tensor(np.tile([0, 1], (128, 1)), "int64")
+    b.topk_weights = Tensor(np.ones((128, 2)), "float32")
+    routed_table = Tensor(np.zeros((4, 2), dtype=np.int64), "int64")
+    shared_table = Tensor(np.zeros((4, 1), dtype=np.int64), "int64")
+    w1 = (Tensor(np.zeros((1, 512, 512)), "uint8"), Tensor(np.ones((1, 512, 16, 2)), "float8_e8m0fnu"))
+    w2 = (Tensor(np.zeros((1, 1024, 128)), "uint8"), Tensor(np.ones((1, 1024, 4, 2)), "float8_e8m0fnu"))
+    w1[0].npu_format = w2[0].npu_format = 29
+
+    routed_owner = PreparedWeights.__new__(PreparedWeights)
+    routed_owner._lock = RLock()
+    routed_owner.shared = False
+    routed_owner.list_mode = routed_owner._valid = True
+    routed_owner.count = 2
+    routed_owner.storage_bases = set()
+    routed_owner._stacked = {}
+    routed_owner._tables = {True: routed_table, False: object()}
+    routed_owner._records = [(w1, w2, w1)]
+    routed_owner.l1, routed_owner.l2 = WeightHandle(routed_owner), WeightHandle(routed_owner)
+
+    sw1 = (
+        Tensor(np.zeros((1, 512, 1024)), "float8_e4m3fn"),
+        Tensor(np.ones((1, 512, 16, 2)), "float8_e8m0fnu"),
+    )
+    sw2 = (
+        Tensor(np.zeros((1, 1024, 256)), "float8_e4m3fn"),
+        Tensor(np.ones((1, 1024, 4, 2)), "float8_e8m0fnu"),
+    )
+    sw1[0].npu_format = sw2[0].npu_format = 2
+    shared_owner = PreparedWeights.__new__(PreparedWeights)
+    shared_owner._lock = RLock()
+    shared_owner.shared = True
+    shared_owner.list_mode = shared_owner._valid = True
+    shared_owner.is_bf16 = False
+    shared_owner.count = 1
+    shared_owner.storage_bases = set()
+    shared_owner._stacked = {}
+    shared_owner._tables = {True: object(), False: shared_table}
+    shared_owner._records = [(sw1, sw2, sw1)]
+    shared_owner.l1, shared_owner.l2 = WeightHandle(shared_owner), WeightHandle(shared_owner)
+
+    out = Tensor(np.zeros((64, 1024)), "bfloat16")
+    x = Tensor(np.ones((64, 1024)), "bfloat16")
+    api.fp8_fp4_mega_moe(
+        out,
+        routed_owner.l1,
+        routed_owner.l2,
+        b,
+        shared_l1_weights=shared_owner.l1,
+        shared_l2_weights=shared_owner.l2,
+        x=x,
+    )
+    launched_tables = [e[1] for e in backend.events if isinstance(e, tuple) and e[0] == "tables"][-1]
+    assert launched_tables == (routed_table, shared_table, False)
+    assert routed_owner._stacked == {} and shared_owner._stacked == {}
+    launched_args = [e[1] for e in backend.events if isinstance(e, tuple) and e[0] == "launch"][-1]
+    assert launched_args[9] is sw1[0]
+
+    bf16_sw1 = (Tensor(np.zeros((1, 512, 1024)), "bfloat16"), None)
+    bf16_sw2 = (Tensor(np.zeros((1, 1024, 256)), "bfloat16"), None)
+    bf16_sw1[0].npu_format = bf16_sw2[0].npu_format = 2
+    bf16_owner = PreparedWeights.__new__(PreparedWeights)
+    bf16_owner._lock = RLock()
+    bf16_owner.shared = True
+    bf16_owner.list_mode = bf16_owner._valid = bf16_owner.is_bf16 = True
+    bf16_owner.count = 1
+    bf16_owner.storage_bases = set()
+    bf16_owner._stacked = {}
+    bf16_owner._tables = {}
+    bf16_owner._records = [(bf16_sw1, bf16_sw2, bf16_sw1)]
+    bf16_owner.l1, bf16_owner.l2 = WeightHandle(bf16_owner), WeightHandle(bf16_owner)
+    api.fp8_fp4_mega_moe(
+        out,
+        routed_owner.l1,
+        routed_owner.l2,
+        b,
+        shared_l1_weights=bf16_owner.l1,
+        shared_l2_weights=bf16_owner.l2,
+        x=x,
+    )
+    launched_tables = [e[1] for e in backend.events if isinstance(e, tuple) and e[0] == "tables"][-1]
+    assert launched_tables == (routed_table, None, False)
+    launched_args = [e[1] for e in backend.events if isinstance(e, tuple) and e[0] == "launch"][-1]
+    assert launched_args[9] is bf16_sw1[0]
 
 
 @pytest.mark.parametrize("bf16", [False, True])

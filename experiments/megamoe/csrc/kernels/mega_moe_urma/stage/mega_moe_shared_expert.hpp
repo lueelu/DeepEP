@@ -44,20 +44,22 @@ static_assert(kSharedMaxOwnedTasks == 512U && kSharedDoneWords == 8U);
 }  // namespace MegaMoeUrma
 
 namespace MegaMoeUrma {
-// Shared-only FP8xFP8. Raw weights are contiguous ND [N,K], interpreted as
-// column-major [K,N]. AIC loads B directly; no AIV0 prologue or UB mailbox.
+// Shared-only FP8xFP8. Supports both contiguous ND [N,K] (interpreted as
+// column-major [K,N]) and FRACTAL_NZ [K,N] (Catlass::layout::nZ).
+// AIC loads B directly; no AIV0 prologue or UB mailbox.
 // One context lives across all tiles/groups in a shared GMM, with UnitFlag.
-template <bool First>
+template <bool First, bool WeightNz = false>
 class SharedMxGmm {
     using Arch = Catlass::Arch::Ascend950;
     using Row = Catlass::layout::RowMajor;
     using Col = Catlass::layout::ColumnMajor;
+    using BLayout = std::conditional_t<WeightNz, Catlass::layout::nZ, Catlass::layout::ColumnMajor>;
     using F = fp8_e4m3fn_t;
     using S = fp8_e8m0_t;
     using C = bfloat16_t;
     using SA = decltype(tla::MakeMxScaleLayout<S, Row, false>(uint32_t{}, uint32_t{}));
     using SB = decltype(tla::MakeMxScaleLayout<S, Col, true>(uint32_t{}, uint32_t{}));
-    using Copy = Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, F, Row, F, Col, S, SA, S, SB, C, Row, void>;
+    using Copy = Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, F, Row, F, BLayout, S, SA, S, SB, C, Row, void>;
     using Policy = Catlass::Gemm::MmadMx<Arch, true, 2, 1, false, 2, 2, 2, 2>;
     using L1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<256>>;
     using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
@@ -76,7 +78,7 @@ class SharedMxGmm {
     __aicore__ inline void Projection(uint32_t m, uint32_t n, uint32_t rows, uint32_t columns)
     {
         auto av = View<F>(addr_.aGlobal, tla::MakeLayout<F, Row>(m_, k_));
-        auto bv = View<F>(addr_.bGlobal, tla::MakeLayout<F, Col>(k_, n_));
+        auto bv = View<F>(addr_.bGlobal, tla::MakeLayout<F, BLayout>(k_, n_));
         auto sav = View<S>(addr_.aScaleGlobal, tla::MakeMxScaleLayout<S, Row, false>(m_, scaleK_));
         auto sbv = View<S>(addr_.bScaleGlobal, tla::MakeMxScaleLayout<S, Col, true>(scaleK_, n_));
         auto cv = View<C>(First ? addr_.gmm1OutGlobal : addr_.gmm2OutGlobal, tla::MakeLayout<C, Row>(m_, n_));
@@ -256,6 +258,7 @@ __aicore__ inline Arguments SharedView(const Arguments& a)
 {
     Arguments v = a;
     v.config.intermediate = a.sharedIntermediate;
+    v.config.isPerExpertWeightTensor = a.config.sharedWeightList;
     v.weight1 = a.sharedWeight1;
     v.weight2 = a.sharedWeight2;
     v.weightScale1 = a.sharedScale1;
@@ -292,7 +295,7 @@ struct SharedOutputBackend {
         timer.TraceEnd(First ? TraceEvent::SharedGmm1Drain : TraceEvent::SharedGmm2Drain, start, m);
         if constexpr (First) {
             if (waitVectorCores != 0U && !resetSeen) {
-                auto* f = reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync1 * kFlagBytes);
+                auto* f = reinterpret_cast<__gm__ int32_t*>(a.symmetric + a.config.epochOffset + 1U * kFlagBytes);
                 while (ReadGmByPassDCache(f) < static_cast<int32_t>(waitVectorCores)) {
                     const uint64_t tick = GetSystemCycle();
                     while (GetSystemCycle() - tick < 64U) {
@@ -328,9 +331,8 @@ __aicore__ inline bool RunSharedGmm1PreSync(const Arguments& a, uint32_t core, u
     const uint32_t count = a.sharedIntermediate / 256U;
     for (uint32_t group = 0; group < (a.config.bs + 255U) / 256U; ++group) {
         const auto f = SharedFragment<S>(a, group);
-        const uint32_t first =
-            FirstOwnedComputeTile(uint64_t(group) * count, RoutedOwnerResidue(true, core, S::kCubeCores),
-                                  S::kCubeCores);
+        const uint32_t first = FirstOwnedComputeTile(uint64_t(group) * count,
+                                                     RoutedOwnerResidue(true, core, S::kCubeCores), S::kCubeCores);
         if (first >= count) continue;
         SharedBf16Gmm<true> gmm;
         const UrmaMegaMoeImpl::BlockJobContext job{core, S::kCubeCores};
@@ -360,7 +362,7 @@ __aicore__ inline void RunSharedGmm(const Arguments& a, uint32_t core, T& timer,
                                     uint64_t preSyncTile = 0U, bool waitAivReset = false)
 {
     auto v = SharedView(a);
-    using GmmType = std::conditional_t<S::kSharedBf16, SharedBf16Gmm<First>, SharedMxGmm<First>>;
+    using GmmType = std::conditional_t<S::kSharedBf16, SharedBf16Gmm<First>, SharedMxGmm<First, S::kSharedFp8Nz>>;
     if constexpr (First && g_coreType == AIC) {
         if (hasPreSync) {
             WriteGmByPassDCache(ComputeFlag(a.sharedGmm1Done, preSyncTile), 1);
@@ -374,9 +376,8 @@ __aicore__ inline void RunSharedGmm(const Arguments& a, uint32_t core, T& timer,
     for (uint32_t group = 0; group < (a.config.bs + 255) / 256; ++group) {
         const auto f = SharedFragment<S>(a, group);
         const uint32_t count = First ? a.sharedIntermediate / 256 : S::kHidden / 256;
-        const uint32_t first =
-            FirstOwnedComputeTile(uint64_t(group) * count, RoutedOwnerResidue(First, core, S::kCubeCores),
-                                  S::kCubeCores);
+        const uint32_t first = FirstOwnedComputeTile(uint64_t(group) * count,
+                                                     RoutedOwnerResidue(First, core, S::kCubeCores), S::kCubeCores);
         if (first >= count) continue;
         uint32_t startTile = first;
         if constexpr (First) {
@@ -391,8 +392,8 @@ __aicore__ inline void RunSharedGmm(const Arguments& a, uint32_t core, T& timer,
             UrmaGmmConfig::BuildGmm1ProblemConfig(FragmentShape<S>(v, f, a.sharedIntermediate), job, kComputeTileM);
         // Both builders have the same ProblemConfig type; shared gate/up stays planar.
         if constexpr (!First)
-            config = UrmaGmmConfig::BuildGmm2ProblemConfig(FragmentShape<S>(v, f, a.sharedIntermediate), job,
-                                                           kComputeTileM);
+            config =
+                UrmaGmmConfig::BuildGmm2ProblemConfig(FragmentShape<S>(v, f, a.sharedIntermediate), job, kComputeTileM);
         auto addr = First ? Gmm1Addresses<S>(v, f, a.sharedIntermediate) : Gmm2Addresses<S>(v, f, a.sharedIntermediate);
         if constexpr (First) {
             if constexpr (S::kSharedBf16) {
@@ -404,8 +405,8 @@ __aicore__ inline void RunSharedGmm(const Arguments& a, uint32_t core, T& timer,
             }
         } else {
             if constexpr (S::kSharedBf16) {
-                addr.aGlobal = reinterpret_cast<GM_ADDR>(
-                    a.sharedActivation + f.rowBegin * a.sharedIntermediate * sizeof(bfloat16_t));
+                addr.aGlobal = reinterpret_cast<GM_ADDR>(a.sharedActivation +
+                                                         f.rowBegin * a.sharedIntermediate * sizeof(bfloat16_t));
                 addr.aScaleGlobal = nullptr;
             }
             addr.gmm2OutGlobal = reinterpret_cast<GM_ADDR>(a.sharedOutput + f.rowBegin * S::kHidden * 2);
@@ -506,8 +507,8 @@ public:
                     const uint32_t actual = rows - sub < kSubRows ? rows - sub : kSubRows;
                     const uint32_t count = actual * 256U;
                     const uint64_t input = (f.rowBegin + m + sub) * (2U * inter) + n;
-                    const DataCopyExtParams inCopy{
-                        static_cast<uint16_t>(actual), 512U, (2U * inter - 256U) * 2U, 0U, 0U};
+                    const DataCopyExtParams inCopy{static_cast<uint16_t>(actual), 512U, (2U * inter - 256U) * 2U, 0U,
+                                                   0U};
                     SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
                     WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
                     DataCopyPad(gateBf16, gm[input], inCopy, {false, 0U, 0U, 0U});
@@ -536,8 +537,7 @@ public:
                     SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                     WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                     const uint64_t output = (f.rowBegin + m + sub) * inter + n;
-                    const DataCopyExtParams outCopy{
-                        static_cast<uint16_t>(actual), 512U, 0U, (inter - 256U) * 2U, 0U};
+                    const DataCopyExtParams outCopy{static_cast<uint16_t>(actual), 512U, 0U, (inter - 256U) * 2U, 0U};
                     DataCopyPad(dstGm[output], outBf16, outCopy);
                     SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
                     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);

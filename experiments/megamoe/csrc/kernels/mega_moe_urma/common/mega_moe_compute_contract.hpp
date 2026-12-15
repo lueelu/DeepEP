@@ -211,8 +211,7 @@ MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t FirstOwnedComputeTile(uint64_t ti
 
 // Physical core -> forward tile-owner residue. GMM1 balances the opposite
 // end of the core array; GMM2 retains its ascending owner assignment.
-MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t RoutedOwnerResidue(bool gmm1, uint32_t core,
-                                                                  uint32_t cubeCores = kAic)
+MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t RoutedOwnerResidue(bool gmm1, uint32_t core, uint32_t cubeCores = kAic)
 {
     return gmm1 ? cubeCores - 1U - core : core;
 }
@@ -220,11 +219,9 @@ MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t RoutedOwnerResidue(bool gmm1, uin
 // Per-group coprime phase shift (+ group) breaks gcd(tilesPerGroup, cubeCores)
 // resonance (e.g. tilesPerGroup=12 or 16 on 32 AICs), evenly distributing full
 // M=256 groups and partial tail groups across all CubeCores.
-MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t FirstOwnedGroupTile(uint64_t groupTileBegin, uint32_t group,
-                                                                   bool gmm1, uint32_t core,
-                                                                   uint32_t cubeCores = kAic,
-                                                                   uint32_t commCores = 0U,
-                                                                   uint32_t tilesPerGroup = 0U)
+MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t FirstOwnedGroupTile(uint64_t groupTileBegin, uint32_t group, bool gmm1,
+                                                                   uint32_t core, uint32_t cubeCores = kAic,
+                                                                   uint32_t commCores = 0U, uint32_t tilesPerGroup = 0U)
 {
     (void)commCores;
     (void)tilesPerGroup;

@@ -71,8 +71,8 @@ __aicore__ inline void QuantizeInputBf16ToMxfp8(const Arguments& a, uint32_t wor
     uint64_t offset = 0U;
     uint32_t ping = 0U;
     while (offset < ownedRows) {
-        const uint32_t rows = static_cast<uint32_t>(
-            ownedRows - offset < kMaxChunkRows ? ownedRows - offset : kMaxChunkRows);
+        const uint32_t rows =
+            static_cast<uint32_t>(ownedRows - offset < kMaxChunkRows ? ownedRows - offset : kMaxChunkRows);
         const uint32_t elems = rows * kHidden;
         const uint32_t scaleCount = rows * kScaleCols;
         const uint16_t dataLoops = static_cast<uint16_t>(elems / 256U);

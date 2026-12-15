@@ -146,7 +146,8 @@ struct MegaMoeBlockMmadBf16 {
         const uint32_t nActual = actualShape.n();
         const uint32_t kActual = actualShape.k();
 
-        auto tensorL0C = tla::MakeTensor(l0CTensor_, tla::MakeLayoutL0C(mActual, nActual), Catlass::Arch::PositionL0C{});
+        auto tensorL0C =
+            tla::MakeTensor(l0CTensor_, tla::MakeLayoutL0C(mActual, nActual), Catlass::Arch::PositionL0C{});
         uint32_t kL1Actual = kActual < L1_TILE_K ? kActual : L1_TILE_K;
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList_[l1AListId_]);
@@ -171,10 +172,10 @@ struct MegaMoeBlockMmadBf16 {
                 kL1Next = (nextIdx + 1U < kL1Loop) ? L1_TILE_K : (kActual - nextIdx * L1_TILE_K);
                 auto nextL1A = tla::MakeTensor(l1ATensorList_[l1ANext], L1A_LAYOUT, Catlass::Arch::PositionL1{});
                 auto nextL1B = tla::MakeTensor(l1BTensorList_[l1BNext], L1B_LAYOUT, Catlass::Arch::PositionL1{});
-                auto nextTileA = tla::GetTile(tensorA, tla::MakeCoord(0U, nextIdx * L1_TILE_K),
-                                              tla::MakeShape(mActual, kL1Next));
-                auto nextTileB = tla::GetTile(tensorB, tla::MakeCoord(nextIdx * L1_TILE_K, 0U),
-                                              tla::MakeShape(kL1Next, nActual));
+                auto nextTileA =
+                    tla::GetTile(tensorA, tla::MakeCoord(0U, nextIdx * L1_TILE_K), tla::MakeShape(mActual, kL1Next));
+                auto nextTileB =
+                    tla::GetTile(tensorB, tla::MakeCoord(nextIdx * L1_TILE_K, 0U), tla::MakeShape(kL1Next, nActual));
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList_[l1ANext]);
                 copyGmToL1A(nextL1A, nextTileA);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList_[l1ANext]);
@@ -188,13 +189,12 @@ struct MegaMoeBlockMmadBf16 {
             auto curL1B = tla::MakeTensor(l1BTensorList_[l1BListId_], L1B_LAYOUT, Catlass::Arch::PositionL1{});
             const uint32_t kL0Loop = (kL1Actual + L0_TILE_K - 1U) / L0_TILE_K;
             for (uint32_t kL0Idx = 0; kL0Idx < kL0Loop; ++kL0Idx) {
-                const uint32_t kL0Actual =
-                    (kL0Idx + 1U < kL0Loop) ? L0_TILE_K : (kL1Actual - kL0Idx * L0_TILE_K);
+                const uint32_t kL0Actual = (kL0Idx + 1U < kL0Loop) ? L0_TILE_K : (kL1Actual - kL0Idx * L0_TILE_K);
                 auto tensorL0A = tla::MakeTensor(l0ATensorList_[l0AListId_],
                                                  tla::MakeLayout<ElementA, LayoutTagL0A>(mActual, kL0Actual),
                                                  Catlass::Arch::PositionL0A{});
-                auto subL1A = tla::GetTile(curL1A, tla::MakeCoord(0U, kL0Idx * L0_TILE_K),
-                                           tla::MakeShape(mActual, kL0Actual));
+                auto subL1A =
+                    tla::GetTile(curL1A, tla::MakeCoord(0U, kL0Idx * L0_TILE_K), tla::MakeShape(mActual, kL0Actual));
                 AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList_[l0AListId_]);
                 if (kL0Idx == 0U) {
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList_[l1AListId_]);
@@ -207,8 +207,8 @@ struct MegaMoeBlockMmadBf16 {
                 auto tensorL0B = tla::MakeTensor(l0BTensorList_[l0BListId_],
                                                  tla::MakeLayout<ElementB, LayoutTagL0B>(kL0Actual, nActual),
                                                  Catlass::Arch::PositionL0B{});
-                auto subL1B = tla::GetTile(curL1B, tla::MakeCoord(kL0Idx * L0_TILE_K, 0U),
-                                           tla::MakeShape(kL0Actual, nActual));
+                auto subL1B =
+                    tla::GetTile(curL1B, tla::MakeCoord(kL0Idx * L0_TILE_K, 0U), tla::MakeShape(kL0Actual, nActual));
                 AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventList_[l0BListId_]);
                 if (kL0Idx == 0U) {
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList_[l1BListId_]);
@@ -260,8 +260,8 @@ class CatlassBf16Matmul {
     using Arch = Catlass::Arch::Ascend950;
     using Row = Catlass::layout::RowMajor;
     using Col = Catlass::layout::ColumnMajor;
-    using TileCopy = Catlass::Gemm::Tile::PackedTileCopyTla<Arch, bfloat16_t, Row, bfloat16_t, Col, bfloat16_t, Row,
-                                                            void>;
+    using TileCopy =
+        Catlass::Gemm::Tile::PackedTileCopyTla<Arch, bfloat16_t, Row, bfloat16_t, Col, bfloat16_t, Row, void>;
     using Policy = Catlass::Gemm::MmadPingpong<Arch, true, false, 1, false, 2, 2, 2, 2>;
     using L1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
     using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<64>>;
@@ -283,9 +283,12 @@ public:
         gmA.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(aBase));
         gmB.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(bBase));
         gmC.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(cBase));
-        auto tensorA = tla::MakeTensor(gmA, tla::MakeLayout<bfloat16_t, Row>(fullM, fullK), Catlass::Arch::PositionGM{});
-        auto tensorB = tla::MakeTensor(gmB, tla::MakeLayout<bfloat16_t, Col>(fullK, fullN), Catlass::Arch::PositionGM{});
-        auto tensorC = tla::MakeTensor(gmC, tla::MakeLayout<bfloat16_t, Row>(fullM, fullN), Catlass::Arch::PositionGM{});
+        auto tensorA =
+            tla::MakeTensor(gmA, tla::MakeLayout<bfloat16_t, Row>(fullM, fullK), Catlass::Arch::PositionGM{});
+        auto tensorB =
+            tla::MakeTensor(gmB, tla::MakeLayout<bfloat16_t, Col>(fullK, fullN), Catlass::Arch::PositionGM{});
+        auto tensorC =
+            tla::MakeTensor(gmC, tla::MakeLayout<bfloat16_t, Row>(fullM, fullN), Catlass::Arch::PositionGM{});
         auto tileA = tla::GetTile(tensorA, tla::MakeCoord(mLoc, 0U), tla::MakeShape(mActual, fullK));
         auto tileB = tla::GetTile(tensorB, tla::MakeCoord(0U, nLoc), tla::MakeShape(fullK, nActual));
         auto tileC = tla::GetTile(tensorC, tla::MakeCoord(mLoc, nLoc), tla::MakeShape(mActual, nActual));

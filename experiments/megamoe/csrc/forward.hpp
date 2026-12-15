@@ -33,8 +33,8 @@ public:
         c10::optional<torch::Tensor> timer, c10::optional<torch::Tensor> shared_weight1,
         c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
         c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, int64_t generation = 0,
-        float activation_clamp = std::numeric_limits<float>::max(),
-        c10::optional<torch::Tensor> routed_table = {}, c10::optional<torch::Tensor> shared_table = {});
+        float activation_clamp = std::numeric_limits<float>::max(), c10::optional<torch::Tensor> routed_table = {},
+        c10::optional<torch::Tensor> shared_table = {}, bool shared_is_nz = false);
 
     int64_t workspace_bytes() const;
     uint32_t effective_wave() const;
@@ -65,5 +65,7 @@ torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend =
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
                     const std::string& backend = "mte", int64_t topk_weights_type = 0);
+
+void copy_prepared_storage(torch::Tensor dst, torch::Tensor src);
 
 }  // namespace deepep::megamoe
