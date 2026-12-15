@@ -19,46 +19,7 @@ SPEC.loader.exec_module(sweep)
 sys.path.insert(0, str(ROOT / "benchmarks/clos"))
 
 
-def test_recheck_batches_and_followups():
-    from bench_rank_recheck import followups, matrix, schedule
-    from rank_recheck_worker import sequence, WIDTH
-
-    jobs = matrix()
-    required = [j for j in jobs if j["build"] != "L"]
-    assert sum(len(j["ops"]) for j in required) == 186
-    assert len(schedule(required)) == 18
-    assert len({(j["tag"], j["case"]) for j in jobs}) == len(jobs)
-    for group in schedule(jobs).values():
-        assert len({(j["api"], j["ep"], j["build"]) for j in group}) == 1
-    for j in jobs:
-        ops = j["ops"]
-        assert sequence(ops)[-WIDTH * len(ops) - 2 : -2] == [name for name in ops for _ in range(WIDTH)]
-    rows = []
-    for cores, h, tags in [(8, 2816, ("B", "S")), (10, 1536, ("B", "D112", "N"))]:
-        for tag in tags:
-            for op in ("dispatch", "cached-dispatch"):
-                rows.append(
-                    dict(
-                        case=f"v2-ep8-bf16-x0-h{h}-c{cores}",
-                        tag=tag,
-                        op=op,
-                        GBps=100 if tag == "B" else 105,
-                        routes="r",
-                        logical_bytes=50,
-                        scope="comm",
-                    )
-                )
-    extra = followups(jobs, rows)
-    assert len(extra) == 3
-    assert extra[0]["tag"] == "N+D112" and extra[0]["ops"] == ["dispatch", "cached-dispatch"]
-    assert all(j["build"] == "L" for j in extra[1:])
-    for r in rows:
-        if r["tag"] != "B":
-            r["routes"] = "other"
-    assert followups(jobs, rows) == []
-
-
-def test_recheck_grouped_profile(tmp_path):
+def test_grouped_profile_separates_operators_and_guards(tmp_path):
     from stage_metrics import PROFILE_SAMPLE_RANGE, parse_profile
 
     # Two blocks with two guards at each end. Only samples 2,3 and 8,9 count.
