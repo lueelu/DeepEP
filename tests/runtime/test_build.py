@@ -163,27 +163,23 @@ def test_beta_requires_sdk_and_timer_requires_beta(build):
 
 
 @pytest.mark.parametrize(
-    "fault,version,accepted",
-    [(None, version, accepted) for version, accepted in CANN_VERSIONS]
+    "fault,version,error",
+    [(None, version, None if accepted else r"requires CANN >= 9\.2\.0") for version, accepted in CANN_VERSIONS]
     + [
-        (fault, "9.2.0", True)
-        for fault in (
-            "missing",
-            "json",
-            "list",
-            "revision",
-            "header",
-            "checksum",
-            "coverage",
-            "path",
-            "missing_library",
-            "missing_device_header",
-        )
+        ("missing", "9.2.0", "deepep-sdk.json"),
+        ("json", "9.2.0", "Expecting value"),
+        ("list", "9.2.0", "Invalid SHMEM SDK manifest"),
+        ("revision", "9.2.0", "source revision"),
+        ("header", "9.2.0", "public API differs"),
+        ("checksum", "9.2.0", "checksum mismatch"),
+        ("coverage", "9.2.0", "manifest must cover"),
+        ("path", "9.2.0", "manifest path"),
+        ("missing_library", "9.2.0", "missing"),
+        ("missing_device_header", "9.2.0", "missing"),
     ],
 )
-def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, version, accepted):
+def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, version, error):
     import hashlib
-    import warnings
     from types import SimpleNamespace
 
     cann, sdk = tmp_path / "cann", tmp_path / "shmem"
@@ -226,7 +222,7 @@ def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, vers
     elif fault == "checksum":
         (sdk / "lib/libshmem.so").write_text("changed library")
     elif fault == "coverage":
-        identity["sha256"] = {}
+        del identity["sha256"]["include/host/shmem_host_def.h"]
     elif fault == "path":
         identity["sha256"]["../outside"] = "0" * 64
     manifest = sdk / "deepep-sdk.json"
@@ -241,34 +237,24 @@ def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, vers
         "ASCEND_HOME_PATH": str(cann),
         "SHMEM_ROOT": str(sdk),
     }
-    with warnings.catch_warnings(record=True) as messages:
-        warnings.simplefilter("always")
-        if fault in ("missing_library", "missing_device_header"):
-            with pytest.raises(RuntimeError, match="missing"):
-                build.build_configuration(env)
-            return
-        if not accepted:
-            with pytest.raises(RuntimeError, match=r"requires CANN >= 9\.2\.0"):
-                build.build_configuration(env)
-            return
-        result = build.build_configuration(env)
+    if error is not None:
+        with pytest.raises((RuntimeError, ValueError), match=error):
+            build.build_configuration(env)
+        return
+    result = build.build_configuration(env)
     assert result["cann"]["version"] == version
     assert result["clos_debug"] is False
-    if fault is None:
-        debug = build.build_configuration({**env, "DEEPEP_CLOS_DEBUG": "ON"})
-        assert debug["clos_debug"] is True
-        assert debug["build_type"] == result["build_type"] == "Release"
-        assert build.build_cache_key(debug) != build.build_cache_key(result)
-        with pytest.raises(ValueError, match="DEEPEP_CLOS_DEBUG"):
-            build.build_configuration({**env, "DEEPEP_CLOS_DEBUG": "invalid"})
-    assert bool(messages) == (fault is not None)
-    assert all("continuing with SHMEM_ROOT=" in str(message.message) for message in messages)
+    debug = build.build_configuration({**env, "DEEPEP_CLOS_DEBUG": "ON"})
+    assert debug["clos_debug"] is True
+    assert debug["build_type"] == result["build_type"] == "Release"
+    assert build.build_cache_key(debug) != build.build_cache_key(result)
+    with pytest.raises(ValueError, match="DEEPEP_CLOS_DEBUG"):
+        build.build_configuration({**env, "DEEPEP_CLOS_DEBUG": "invalid"})
     assert (
         result["shmem"]["sha256"]["lib/libshmem.so"]
         == hashlib.sha256((sdk / "lib/libshmem.so").read_bytes()).hexdigest()
     )
-    assert result["shmem"]["revision"] == ("unknown" if fault in ("missing", "json", "list") else identity["revision"])
-    assert manifest.exists() == (fault != "missing")
+    assert result["shmem"]["revision"] == identity["revision"]
     before = build.build_cache_key(result)
     result["shmem"]["sha256"]["lib/libshmem.so"] = "0" * 64
     assert build.build_cache_key(result) != before
@@ -351,8 +337,8 @@ def test_pinned_shmem_source_supports_both_metadata_modes(build, tmp_path, dynam
         pytest.skip("SHMEM submodule not initialized")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
     lock = json.loads((ROOT / "dependencies.lock.json").read_text())
-    pinned = build.shmem_lock_for_revision(lock, revision)
-    assert pinned == lock["shmem"]
+    pinned = lock["shmem"]
+    assert pinned["revision"] == revision
     for header in pinned["header_sha256_lf"]:
         data = (source / "include" / header).read_bytes()
         if dynamic and header == "host_device/shmem_common_macros.h":

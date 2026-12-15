@@ -34,6 +34,7 @@ void check(int status, const char* operation)
 
 std::string check_peer_access(int rank, int world, uint64_t required_transports)
 {
+    // MegaMoE checks both transports. The SDK exposes the per-peer topology only in its internal host state.
     const auto* state = static_cast<const aclshmem_device_host_state_t*>(dlsym(RTLD_DEFAULT, "g_state"));
     if (state == nullptr) return "Cannot verify peer access: SHMEM lacks the pinned SDK's g_state symbol";
     if (state->mype != rank || state->npes != world)
@@ -158,22 +159,10 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     attr.option_attr.shm_init_timeout = timeout;
     attr.option_attr.shm_create_timeout = timeout;
     attr.option_attr.control_operation_timeout = timeout;
-#ifndef shmemx_abort
-    using SetPeerQpMasks = int (*)(const uint64_t*, uint32_t);
-    auto set_masks =
-        udma ? reinterpret_cast<SetPeerQpMasks>(dlsym(RTLD_DEFAULT, "aclshmemx_set_udma_peer_qp_masks")) : nullptr;
-    if (udma && !options.dedicated_peer_qp && dense != "1" && !set_masks) {
-        throw std::runtime_error(
-            "SHMEM lacks aclshmemx_set_udma_peer_qp_masks; use the SDK pinned in dependencies.lock.json, "
-            "or explicitly select dense channels with DEEPEP_SHMEM_DENSE_QPS=1");
-    }
-#endif
-#ifdef shmem_config_state_t
     if (udma) {
         attr.runtime_config.udma_shared_jetty =
             options.dedicated_peer_qp ? ACLSHMEM_CONFIG_DISABLED : ACLSHMEM_CONFIG_ENABLED;
     }
-#endif
     int32_t device = -1;
     check(aclrtGetDevice(&device), "aclrtGetDevice");
     std::ostringstream config;
@@ -184,43 +173,21 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     attr.instance_id = instance_id_;
     bool runtime_started = false;
     try {
-        const bool sparse = udma && !options.dedicated_peer_qp && dense != "1";
-        std::vector<uint64_t> masks;
-#ifdef shmemx_abort
-        constexpr bool per_instance_qps = true;
-#else
-        constexpr bool per_instance_qps = false;
-#endif
-        if (sparse && (first || per_instance_qps)) {
-            masks.resize(size);
-            for (int peer = 0; peer < size; ++peer)
-                masks[peer] = combine_only ? first_hit_schedule::CombineQpMask(rank, peer, size)
-                                           : udma_admission::PeerMask(rank, peer, size);
-        }
-        const uint32_t qp_count = options.dedicated_peer_qp ? 1U : ascend_deepep::udma_layout::kQpCount;
-#ifdef shmemx_abort
-        aclshmem_udma_qp_config_t qp_config{};
-        if (udma) attr.runtime_config.udma_qp_num = qp_count;
-        if (sparse) {
-            qp_config.peer_count = size;
-            qp_config.words_per_peer = 1;
-            qp_config.qp_bitmap = masks.data();
-            attr.runtime_config.udma_qp_config = &qp_config;
-        }
-#else
+        sparse_qp_enabled_ = udma && !options.dedicated_peer_qp && dense != "1";
         if (udma && first) {
+            // MegaMoE dedicated mode uses one independent QP per remote peer.
+            const uint32_t qp_count = options.dedicated_peer_qp ? 1U : ascend_deepep::udma_layout::kQpCount;
             check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, qp_count), "aclshmemx_set_qp_num");
-#ifndef shmem_config_state_t
-            check(aclshmemx_set_shared_jetty(ACLSHMEM_DATA_OP_UDMA, !options.dedicated_peer_qp),
-                  "aclshmemx_set_shared_jetty");
-#endif
-            if (set_masks) {
-                check(set_masks(masks.empty() ? nullptr : masks.data(), masks.size()),
-                      "aclshmemx_set_udma_peer_qp_masks");
+            std::vector<uint64_t> masks;
+            if (sparse_qp_enabled_) {
+                masks.resize(size);
+                for (int peer = 0; peer < size; ++peer)
+                    masks[peer] = combine_only ? first_hit_schedule::CombineQpMask(rank, peer, size)
+                                               : udma_admission::PeerMask(rank, peer, size);
             }
+            check(aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()),
+                  "aclshmemx_set_udma_peer_qp_masks");
         }
-#endif
-        sparse_qp_enabled_ = sparse;
         auto mode = mpi ? ACLSHMEMX_INIT_WITH_MPI : ACLSHMEMX_INIT_WITH_DEFAULT;
         if (!uid_bytes.empty()) {
             std::memcpy(&uid, uid_bytes.data(), sizeof(uid));

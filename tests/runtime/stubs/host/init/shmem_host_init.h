@@ -11,6 +11,11 @@ using data_op_engine_type_t = int;
 constexpr int ACLSHMEMX_INIT_WITH_DEFAULT = 1;
 constexpr int ACLSHMEMX_INIT_WITH_MPI = 2;
 constexpr int ACLSHMEMX_INIT_WITH_UNIQUEID = 4;
+enum aclshmem_config_state_t : uint32_t {
+    ACLSHMEM_CONFIG_DEFAULT,
+    ACLSHMEM_CONFIG_DISABLED,
+    ACLSHMEM_CONFIG_ENABLED,
+};
 struct aclshmemx_uniqueid_t {
     char bytes[128]{};
 };
@@ -25,6 +30,9 @@ struct aclshmemx_init_attr_t {
         int data_op_engine_type = 0;
         unsigned shm_init_timeout = 120, shm_create_timeout = 120, control_operation_timeout = 120;
     } option_attr;
+    struct {
+        aclshmem_config_state_t udma_shared_jetty = ACLSHMEM_CONFIG_DEFAULT;
+    } runtime_config;
 };
 int aclshmemx_init_status();
 int aclshmemx_init_attr(int, aclshmemx_init_attr_t*);
@@ -43,7 +51,7 @@ int aclshmemx_init_attr_with_buffers(int, aclshmemx_init_attr_t*, const aclshmem
 void* aclshmemx_get_buffer_ptr(const void*);
 int aclshmem_finalize();
 int aclshmemx_set_qp_num(data_op_engine_type_t, uint32_t);
-int aclshmemx_set_shared_jetty(data_op_engine_type_t, bool);
+int aclshmemx_set_udma_peer_qp_masks(const uint64_t*, uint32_t);
 
 int aclshmemx_instance_ctx_set(uint64_t);
 int aclshmemx_finalize(uint64_t);

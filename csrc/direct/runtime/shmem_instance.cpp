@@ -9,7 +9,6 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
-#include <dlfcn.h>
 #include <exception>
 #include <limits>
 #include <mutex>
@@ -282,11 +281,7 @@ void ShmemInstance::Init()
     }
 
     if ((data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0) {
-#ifdef ACLSHMEM_SYNC_TIMEOUT_MAX_US
         constexpr uint32_t kMaxSyncTimeoutSeconds = ACLSHMEM_SYNC_TIMEOUT_MAX_US / kMicrosecondsPerSecond;
-#else
-        constexpr uint32_t kMaxSyncTimeoutSeconds = 3600U;
-#endif
         const uint32_t seconds = ReadTimeoutSeconds("DEEPEP_NPU_TIMEOUT_SECONDS", 0, kMaxSyncTimeoutSeconds);
         // Zero is the SDK's inherit/default sentinel and is never a device-polling deadline.
         shmem_sync_timeout_us_ = static_cast<uint32_t>(seconds * kMicrosecondsPerSecond);
@@ -455,20 +450,8 @@ void ShmemInstance::InitRuntime()
     bool runtime_started = false;
     try {
         const bool udma = (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0;
-        if (first && shared_jetty_) {
-            if (world_size_ > static_cast<int>(ascend_deepep::udma::kQpCount * 8 + 1))
-                throw std::invalid_argument("shared Jetty supports at most 257 ranks");
-            // Refuse the SDK's independent-queue fallback on older HCOMM.
-            void* hcomm = dlopen("libhcomm.so", RTLD_NOW | RTLD_LOCAL);
-            if (!hcomm) throw std::runtime_error("shared Jetty requires libhcomm.so");
-            const char* missing = nullptr;
-            for (const char* symbol : {"HcommChannelConfigCreate", "HcommChannelConfigDestroy",
-                                       "HcommChannelConfigSetInt", "HcommChannelCreateWithConfig"}) {
-                if (!dlsym(hcomm, symbol)) missing = symbol;
-            }
-            dlclose(hcomm);
-            if (missing) throw std::runtime_error(std::string("shared Jetty requires HCOMM symbol ") + missing);
-        }
+        if (first && shared_jetty_ && world_size_ > static_cast<int>(ascend_deepep::udma::kQpCount * 8 + 1))
+            throw std::invalid_argument("shared Jetty supports at most 257 ranks");
         aclshmemx_init_attr_t attributes{};
         FillInitAttributes(rank_, world_size_, local_mem_size_, ip_port_, data_op_engine_type_, &attributes);
         // Keep an aligned, rank-local copy alive throughout both initialization paths.
@@ -486,49 +469,19 @@ void ShmemInstance::InitRuntime()
         attributes.option_attr.shm_init_timeout = shmem_init_timeout_secs_;
         attributes.option_attr.shm_create_timeout = shmem_init_timeout_secs_;
         attributes.option_attr.control_operation_timeout = shmem_init_timeout_secs_;
-#ifdef shmemx_abort
-        attributes.timeout_config.sync_timeout_us = shmem_sync_timeout_us_;
-#elif defined(ACLSHMEM_SYNC_TIMEOUT_MAX_US)
         attributes.runtime_config.sync_timeout_us = shmem_sync_timeout_us_;
-#endif
-        const auto qp_count = shared_jetty_ ? ascend_deepep::udma::kQpCount : kUdmaQpCount;
-#ifdef shmemx_abort
-        // The SDK borrows both the table and its descriptor until init returns.
-        std::vector<uint64_t> masks;
-        aclshmem_udma_qp_config_t qp_config{};
-        if (udma) {
-            attributes.runtime_config.udma_qp_num = qp_count;
-            if (shared_jetty_) {
-                masks = PeerQpMasks();
-                qp_config.peer_count = world_size_;
-                qp_config.words_per_peer = 1;
-                qp_config.qp_bitmap = masks.data();
-                attributes.runtime_config.udma_qp_config = &qp_config;
-            }
-        }
-#else
+        // SHMEM copies the masks and freezes process-wide QP settings on first init.
         if (first && udma) {
+            const auto qp_count = shared_jetty_ ? ascend_deepep::udma::kQpCount : kUdmaQpCount;
             ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, qp_count));
-#ifndef shmem_config_state_t
-            ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_shared_jetty(ACLSHMEM_DATA_OP_UDMA, shared_jetty_));
-#endif
-            // The dev SDK configures shared Jetty in runtime_config, but still
-            // copies peer masks through the process-wide setter before first init.
-            // Older SDKs without this setter retain their dense channel layout.
-            using SetPeerQpMasks = int (*)(const uint64_t*, uint32_t);
-            auto set_masks = reinterpret_cast<SetPeerQpMasks>(dlsym(RTLD_DEFAULT, "aclshmemx_set_udma_peer_qp_masks"));
-            if (set_masks) {
-                const auto masks = shared_jetty_ ? PeerQpMasks() : std::vector<uint64_t>{};
-                ASCEND_DEEPEP_CHECK_SHMEM(set_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
-            }
+            const auto masks = shared_jetty_ ? PeerQpMasks() : std::vector<uint64_t>{};
+            ASCEND_DEEPEP_CHECK_SHMEM(
+                aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
         }
-#endif
-#ifdef shmem_config_state_t
         if (udma) {
             attributes.runtime_config.udma_shared_jetty =
                 shared_jetty_ ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DISABLED;
         }
-#endif
         attributes.instance_id = instance_id_;
         deepep::InstanceEndpoint endpoint(attributes);
         {
@@ -622,10 +575,6 @@ void ShmemInstance::AbortLocal()
 {
     deepep::InstanceLock lock(deepep::instance_mutex());
     if (!acquired_global_runtime_) return;
-    // The dev SDK exports aclshmemx_abort without the shmemx_abort alias.
-    // Check support before changing the active instance or its lifecycle.
-    auto abort_instance = reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "aclshmemx_abort"));
-    TORCH_CHECK(abort_instance != nullptr, "abort_local requires a SHMEM SDK with aclshmemx_abort");
     aclrtContext current = nullptr;
     ASCEND_DEEPEP_CHECK_ACL(aclrtGetCurrentContext(&current));
     TORCH_CHECK(current && current == device_context_, "abort_local requires the original Buffer device context");
@@ -635,7 +584,7 @@ void ShmemInstance::AbortLocal()
     local_abort_started_ = true;
     initialized_ = false;
     if (!sdk_released_) {
-        ASCEND_DEEPEP_CHECK_SHMEM(abort_instance());
+        ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_abort());
         sdk_released_ = true;
     }
     ReleaseNotifyHostCounts();

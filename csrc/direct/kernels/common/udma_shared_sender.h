@@ -148,7 +148,7 @@ public:
                     trap();
                 }
                 auto* memory = aclshmemi_udma_get_mem_info(info, slot, qp);
-                auto* remote = deepep_udma_peer_address(workspace, peer, memory);
+                auto* remote = static_cast<__gm__ uint8_t*>(aclshmem_ptr(workspace, peer));
                 if (!remote) {
                     DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=peer_address rank=%u peer=%u qp=%u slot=%u\n",
                                     rank, peer, qp, slot);

@@ -102,7 +102,7 @@ __aicore__ inline void PublishFmSourceReady(DeepepSecondaryState& s, uint32_t pe
     auto* flag = GetPeerCompletionFlag(s.rank, GetGroupRankIndex(peer, s.world), 0U, s.sync);
     auto* value = GetPeerCompletionFlag(s.rank, GetGroupRankIndex(peer, s.world), kPeerCompletionValueSlot, s.sync);
     auto* memory = aclshmemi_udma_get_mem_info(info, slot, 0U);
-    auto* target = deepep_udma_peer_address(flag, peer, memory);
+    auto* target = static_cast<__gm__ uint8_t*>(aclshmem_ptr(flag, peer));
     // Immediate SDK put requires CQE=1, so build the unsignaled SO explicitly.
     aclshmemi_udma_fill_sqe_base_ctx<uint64_t, aclshmemi_udma_opcode_t::UDMA_OP_WRITE, __ubuf__ aclshmemi_sqe_ctx_t*,
                                      kFmReadySoNoCqeConfig>(reinterpret_cast<__ubuf__ aclshmemi_sqe_ctx_t*>(wqe),
