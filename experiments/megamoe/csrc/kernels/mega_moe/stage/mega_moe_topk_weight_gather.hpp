@@ -329,6 +329,32 @@ __aicore__ inline bool GatherTopkWeightsWindows(AscendC::TPipe& pipe, GM_ADDR we
     return true;
 }
 
+// Only packed indices have a -1 suffix. Keep the original source windows intact.
+template <typename Plan>
+__aicore__ inline Plan TrimDroppedRoutes(Plan plan, __gm__ int32_t* rows)
+{
+    if (plan.count == 0 || AscendC::ReadGmByPassDCache(rows + plan.begin + plan.count - 1) >= 0) {
+        return plan;
+    }
+    if (AscendC::ReadGmByPassDCache(rows + plan.begin) < 0) {
+        plan.count = 0;
+        return plan;
+    }
+    // Only the core straddling the boundary needs to find the first dropped row.
+    uint32_t first = 1;
+    uint32_t last = plan.count - 1;
+    while (first < last) {
+        const uint32_t mid = first + (last - first) / 2;
+        if (AscendC::ReadGmByPassDCache(rows + plan.begin + mid) < 0) {
+            last = mid;
+        } else {
+            first = mid + 1;
+        }
+    }
+    plan.count = first;
+    return plan;
+}
+
 // The gather pipe is released before Dispatch/transport allocates its UB.
 // The BF16 two-window implementation retains its established instruction path.
 template <typename TopkWeightT = bfloat16_t>
@@ -341,27 +367,13 @@ __aicore__ inline bool TryGatherTopkWeights(AscendC::TPipe& pipe, GM_ADDR weight
                   "TopK weights must be BF16 or FP32");
     using WeightBitsT = std::conditional_t<sizeof(TopkWeightT) == sizeof(uint16_t), uint16_t, uint32_t>;
     using Plan = TopkWeightGatherPlanFor<sizeof(TopkWeightT)>;
-    Plan plan(totalRoutes, coreIndex, coreCount, allowMultipleWindows);
+    const Plan plan = TrimDroppedRoutes(Plan(totalRoutes, coreIndex, coreCount, allowMultipleWindows),
+                                        reinterpret_cast<__gm__ int32_t*>(sortedIndicesAddr));
     if (!plan.enabled) {
         return false;
     }
-    // Only the packed index list has a -1 suffix. Source windows still span all original slots.
-    auto* rows = reinterpret_cast<__gm__ int32_t*>(sortedIndicesAddr);
-    if (plan.count == 0 || ReadGmByPassDCache(rows + plan.begin) < 0) {
+    if (plan.count == 0) {
         return true;
-    }
-    if (ReadGmByPassDCache(rows + plan.begin + plan.count - 1) < 0) {
-        uint32_t first = 1;
-        uint32_t last = plan.count - 1;
-        while (first < last) {
-            const uint32_t mid = first + (last - first) / 2;
-            if (ReadGmByPassDCache(rows + plan.begin + mid) < 0) {
-                last = mid;
-            } else {
-                first = mid + 1;
-            }
-        }
-        plan.count = first;
     }
     if constexpr (sizeof(TopkWeightT) == sizeof(uint16_t)) {
         if (plan.twoWindows) {
