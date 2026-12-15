@@ -147,6 +147,12 @@ DispatchWorkspaceLayout MakeDispatchWorkspaceLayout(int64_t base_offset, int64_t
     // UDMA markers live in the fixed header, outside notify and all payloads.
     // Their location must not change with shape, weights, or operator kind.
     layout.udma_completion_signal_offset = use_udma ? 0 : cursor;
+    TORCH_CHECK(workspace_bytes <= static_cast<std::size_t>(std::numeric_limits<int64_t>::max()) &&
+                    static_cast<std::size_t>(cursor) <= workspace_bytes,
+                "dispatch requires ", cursor, " bytes of symmetric workspace, but Buffer provides ", workspace_bytes,
+                " bytes");
+    layout.total_bytes = cursor - base_offset;
+    if (!cached_pack_capacity) return layout;
 
     // Local send sources grow down from the aligned end. Each (peer, channel)
     // owns a disjoint segment until sender.Quiet() in the dispatch kernel.
@@ -157,10 +163,9 @@ DispatchWorkspaceLayout MakeDispatchWorkspaceLayout(int64_t base_offset, int64_t
     const auto weight_bytes = CheckedMulInt64(packed_rows, topk_weights_row_bytes, "cached packed weights");
     cursor = AppendWorkspaceRegion(cursor, index_bytes, "cached packed indices");
     cursor = AppendWorkspaceRegion(cursor, weight_bytes, "cached packed weights");
-    TORCH_CHECK(workspace_bytes <= static_cast<std::size_t>(std::numeric_limits<int64_t>::max()) &&
-                    static_cast<std::size_t>(cursor) <= workspace_bytes,
-                "dispatch requires ", cursor, " bytes of symmetric workspace, but Buffer provides ", workspace_bytes,
-                " bytes");
+    // Older explicit capacities cover the receive regions but may lack this
+    // optional tail. Leave all three offsets zero unless both arrays fit.
+    if (static_cast<std::size_t>(cursor) > workspace_bytes) return layout;
     layout.packed_end_offset = static_cast<int64_t>(workspace_bytes - workspace_bytes % kDispatchWorkspaceAlignment);
     layout.packed_weights_offset = layout.packed_end_offset - weight_bytes;
     layout.packed_indices_offset = layout.packed_weights_offset - index_bytes;
@@ -441,11 +446,11 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     const bool can_pack_channels = use_udma && !shmem.TokenSchedule() && num_topk > 0 &&
                                    world_size <= ascend_deepep::kChannelMetadataMaxRanks &&
                                    num_topk <= ascend_deepep::kChannelMetadataMaxTopk;
-    const bool cached_weight_pack =
+    const bool request_cached_pack =
         cached_mode && topk_weights.has_value() &&
         enabled_option("DEEPEP_CLOS_CACHED_WEIGHT_PACK",
                        can_pack_channels && cached_dispatch_plan.has_value() && cached_send_head.has_value());
-    if (cached_weight_pack) {
+    if (request_cached_pack) {
         TORCH_CHECK(
             use_udma && !shmem.TokenSchedule() && cached_dispatch_plan.has_value() && cached_send_head.has_value(),
             "cached weight packing requires peer UDMA and handle-owned plan/send_head");
@@ -552,7 +557,16 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         CheckedMulInt64(
             // Reserve from capacity, including ranks with T=0.
             token_capacity, scale_row_bytes, "dispatch input scale staging buffer"),
-        use_udma, cached_weight_pack ? token_capacity : 0, symmetric_buffer_bytes);
+        use_udma, request_cached_pack ? token_capacity : 0, symmetric_buffer_bytes);
+    // Eager dispatch can use the same stream-owned staging tensors as fresh.
+    // During capture, use the original unpacked path if the tail is unavailable.
+    const bool pack_in_workspace = dispatch_workspace.packed_end_offset != 0;
+    const bool cached_weight_pack = request_cached_pack && (pack_in_workspace || !capturing);
+    if (request_cached_pack && !cached_weight_pack) {
+        TORCH_CHECK(!enabled_option("DEEPEP_CLOS_CACHED_WEIGHT_PACK"),
+                    "forced cached weight packing during graph capture requires a larger Buffer; "
+                    "use get_buffer_size_hint or unset DEEPEP_CLOS_CACHED_WEIGHT_PACK");
+    }
     TORCH_CHECK(dispatch_workspace.recv_channel_prefix_offset % kNotifyWorkspaceAlignment == 0,
                 "dispatch workspace must start at a 512-byte aligned offset");
     notify_workspace_bytes = static_cast<std::size_t>(reserved_notify_workspace_bytes);
@@ -687,7 +701,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         const int64_t row_bytes = CheckedMulInt64(num_topk, sizeof(ascend_deepep::topk_idx_t), "metadata index row");
         TORCH_CHECK(CheckedMulInt64(length, row_bytes, "metadata channel WQE bytes") <= UINT32_MAX,
                     "channel metadata exceeds WQE byte-count capacity");
-        if (cached_weight_pack) {
+        if (pack_in_workspace) {
             TORCH_CHECK(symmetric_buffer != nullptr, "cached weight packing requires a symmetric workspace");
             tiling.packed_channel_indices = workspace_base + dispatch_workspace.packed_indices_offset;
             tiling.packed_channel_weights = workspace_base + dispatch_workspace.packed_weights_offset;

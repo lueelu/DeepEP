@@ -9,6 +9,57 @@ import pytest
 from tests.utils.cpp import cpp_functions
 
 
+@pytest.mark.parametrize("index_bits", [32, 64])
+def test_cached_pack_tail_is_optional_for_explicit_buffers(tmp_path, index_bits):
+    """Compile the native layout with the old EP64 T1 TopK16 workspace and both tail boundaries."""
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if compiler is None:
+        pytest.skip("a C++17 compiler is required")
+    source = (Path(__file__).resolve().parents[2] / "csrc/direct/ops/dispatch.cpp").read_text()
+    layout = source[source.index("struct DispatchWorkspaceLayout {") : source.index("int64_t CheckedMulInt64(")]
+    functions = (
+        "CheckedMulInt64",
+        "CheckedAddInt64",
+        "AlignUpInt64",
+        "AppendWorkspaceRegion",
+        "MakeDispatchWorkspaceLayout",
+    )
+    path = tmp_path / "cached_workspace.cpp"
+    path.write_text(
+        r"""
+#include <cstdint>
+#include <limits>
+#define TORCH_CHECK(cond, ...) do { if (!(cond)) throw "capacity"; } while (0)
+namespace ascend_deepep { using topk_idx_t = INDEX_TYPE; }
+constexpr int64_t kDispatchLayoutAlignElems = 8, kDispatchWorkspaceAlignment = 32;
+"""
+        + layout
+        + "".join("constexpr " + cpp_functions(source, name) for name in functions)
+        + r"""
+constexpr int64_t base = 64*512 + 34304; // control + aligned fresh notify for 256 experts
+constexpr auto layout(int64_t bytes, bool pack) {
+    return MakeDispatchWorkspaceLayout(base, 64, 32, 64, 3072, 16, true, true, 0, 0, true, pack, bytes);
+}
+constexpr auto fresh = layout(2<<20, false);
+constexpr auto legacy = layout(2<<20, true);
+constexpr int64_t front = base + fresh.total_bytes;
+constexpr int64_t elements = 64*32*8*16;
+constexpr int64_t exact = front + elements*(sizeof(ascend_deepep::topk_idx_t)+4);
+static_assert(legacy.total_bytes == fresh.total_bytes && legacy.packed_end_offset == 0);
+static_assert(legacy.packed_weights_offset == 0 && legacy.packed_indices_offset == 0);
+static_assert(layout(exact-1, true).packed_end_offset == 0);
+static_assert(layout(exact, true).packed_indices_offset == front);
+static_assert(layout(exact, true).packed_weights_offset == exact - elements*4);
+static_assert(layout(8<<20, true).packed_end_offset == (8<<20));
+"""
+    )
+    subprocess.run(
+        [compiler, "-std=c++17", f"-DINDEX_TYPE=int{index_bits}_t", "-c", path, "-o", tmp_path / "cached.o"],
+        check=True,
+        timeout=60,
+    )
+
+
 def test_serial_unpermute_self_copy_native_gate(tmp_path):
     """Execute native tiling selection with serial and overlapping producers."""
     compiler = shutil.which("g++") or shutil.which("clang++")

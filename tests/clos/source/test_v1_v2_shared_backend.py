@@ -64,14 +64,18 @@ def check_cached_weight_replay(buffer, handle, x, weights, ref, args):
             allocate_on_comm_stream=args.allocate_on_comm_stream,
         )
 
-    dispatch()
+    count = ref["recv_src_idx"].numel()
+    eager_x, _, eager_weights, _, _ = dispatch()
     torch.npu.synchronize()
+    assert load_native_module().last_dispatch_metadata_options() & 1, "eager dispatch did not pack weights"
+    golden._assert_equal("cached payload", eager_x[:count], ref["recv_x"])
+    golden._assert_equal("cached weights", eager_weights[:count], ref["recv_topk_weights"])
     graph = torch.npu.NPUGraph()
     caller = torch.npu.Stream()
     with torch.npu.graph(graph, stream=caller):
         recv_x, _, recv_weights, _, _ = dispatch()
-    assert load_native_module().last_dispatch_metadata_options() & 1, "capture did not use cached weight packing"
-    count = ref["recv_src_idx"].numel()
+    packed = bool(load_native_module().last_dispatch_metadata_options() & 1)
+    assert packed == (not args.legacy_cached_workspace), "unexpected cached packing mode during capture"
     for factor in (2.0, 0.5, 4.0, 1.0):
         with torch.npu.stream(caller):
             static_x.copy_(x * factor)
@@ -182,6 +186,11 @@ def run_rank(rank, args):
         use_fp8_dispatch=False,
         machine_type=machine,
     )
+    if args.legacy_cached_workspace:
+        # 32 logical channels, each padded to eight rows for one input token.
+        capacity = 2 << 20
+        index_bytes = torch.empty((), dtype=golden.topk_idx_t).element_size()
+        assert args.ep_size * 32 * 8 * args.num_topk * (index_bytes + 4) >= capacity
     common = dict(
         explicitly_destroy=True,
         shmem_ip_port=args.shmem_ip_port,
@@ -414,7 +423,16 @@ def main():
     p.add_argument("--inject-error", action="store_true")
     p.add_argument("--check-events", action="store_true")
     p.add_argument("--check-cached-weight-replay", action="store_true")
+    p.add_argument(
+        "--legacy-cached-workspace",
+        action="store_true",
+        help="Check eager and graph fallback with 2 MiB, e.g. EP8, T1, H1536, TopK128",
+    )
     args = p.parse_args()
+    if args.legacy_cached_workspace:
+        if args.num_tokens != 1:
+            p.error("--legacy-cached-workspace requires --num-tokens 1")
+        args.check_cached_weight_replay = True
     if args.check_cached_weight_replay and (args.api != "v2" or args.transport == "mte"):
         p.error("cached weight replay requires V2 peer UDMA")
     if args.api != "v2" and (args.combine_num_sms or args.reduce_num_sms):
