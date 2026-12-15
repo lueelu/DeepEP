@@ -245,25 +245,6 @@ UDMA peer 路径的 fresh dispatch 默认使用32个 notify AIV 和32个逻辑 c
 通信与独立 layout 的核数仍由 `num_sms` 决定，permute 可通过 `permute_num_sms` 独立指定。融合 layout/notify 时整个融合
 kernel 使用 notify 核数；发送 P/W/Q、visit 和 QP 分配仍按通信核数选择。
 
-Global Clos 的 UDMA peer 自动策略按 EP 大小选取 rank 发送方案，同一 EP 的不同布卡共用一套规则。
-自动模式下 `udma_ranks_per_group` 是传给原生接口的逻辑值，EP4、EP8 分别取 4、8，EP16/32/64/128/256 取 16。
-固定 EP、hidden、通信核数和算子后，V1/V2、BF16/FP8 dispatch 和 V2 的 `do_expand=0/1`
-共用 P/W/Q、visit 和发送核分工。EP8 的 12 核 dispatch 使用 P1/W1/Q1、visit32，
-7 个发送核各负责一个远端 rank，另外 5 个核分担本卡工作。EP8 的 32 核及以上 dispatch 和无权 combine
-在 `hidden <= 2048` 时用 P1/W2/Q1，更宽的行用 P1/W1/Q1。dispatch 固定 visit16，
-combine 固定 visit32。EP8 带权 combine 保留 P1/W1/Q1，EP64 的带权和无权 combine 均用 visit32。
-
-EP16 的 Fresh 和 Cached dispatch 共用以下策略。Buffer 初始化时预留两档 hidden 所需的 QP，允许切换行宽和通信核数。
-
-| hidden | 8～30 核 | 32～64 核 |
-| --- | --- | --- |
-| ≤ 2048 | P2/W1/Q1，visit32 | P2/W2/Q1，visit16 |
-| > 2048 | P2/W1/Q1，visit16 | P4/W2/Q1，visit16 |
-
-V2 默认使用连续 UDMA 发送紧凑权重。V1 沿用原有权重布局，EP8 的 8 核
-`hidden <= 2048` 时由 payload 发送核通过 UDMA 发送权重。展开路径在 dispatch 通信后 permute，在 combine 通信前
-unpermute。实际行字节数仍决定传输大小和 combine 每次可合并的 payload 行数。
-
 ```python
 recv_x, recv_topk, recv_weights, handle, event = buffer.dispatch(
     x, topk_idx=topk_idx, topk_weights=topk_weights, num_experts=256,
