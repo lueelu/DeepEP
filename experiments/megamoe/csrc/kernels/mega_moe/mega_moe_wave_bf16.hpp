@@ -120,7 +120,7 @@ private:
     template <uint32_t SaveMode, bool TransW>
     __aicore__ inline void ProcessWave(TPipe& firstPipe);
     __aicore__ inline void FinishForward(int64_t oriOverflowMode);
-    __aicore__ inline void PrepareDispatchInputs(TPipe& pipe, uint32_t packedRows);
+    __aicore__ inline void PrepareDispatchInputs(TPipe& pipe);
     __aicore__ inline void FirstBuffInit(TPipe* tPipe);
     __aicore__ inline void ResetWorkSpaceFlagList();
     __aicore__ inline void GetCumsumForMMAIV();
@@ -128,7 +128,7 @@ private:
     __aicore__ inline void CrossRankSyncCntPerExpertCompact();
     __aicore__ inline void ExpertTokenNumCopyOut();
     __aicore__ inline void SaveForwardState();
-    __aicore__ inline void GatherRoutedTopkWeights(uint32_t packedRows);
+    __aicore__ inline void GatherRoutedTopkWeights();
     __aicore__ inline void ResetTokenPerExpert();
     __aicore__ inline void Unpermute();
     __aicore__ inline void CrossRankSyncInWorldSize();
@@ -172,6 +172,7 @@ private:
     uint32_t m_ = 0;
     uint32_t k_ = 0;
     uint32_t topK_ = 0;
+    uint32_t packedRows_ = 0;
     uint32_t rankId_ = 0;
     uint32_t worldSize_ = 0;
     uint32_t expertPerRank_ = 0;
@@ -330,22 +331,22 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::InitForwardWorkspace(GM_
 }
 
 template <typename TopkWeightT>
-__aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::PrepareDispatchInputs(TPipe& pipe, uint32_t packedRows)
+__aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::PrepareDispatchInputs(TPipe& pipe)
 {
     bool needsFallback = false;
     if constexpr (g_coreType == AscendC::AIV) {
-        if (params_.tilingData->routeWeightBeforeGmm2 && packedRows != 0) {
+        if (params_.tilingData->routeWeightBeforeGmm2 && packedRows_ != 0) {
             MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_GATHER_TOPK_WEIGHTS);
-            // The vector gather assumes the source weights and packed rows have the same extent.
-            needsFallback = packedRows != static_cast<uint64_t>(m_) * topK_ ||
+            // Vector gather assumes that source and packed route counts match.
+            needsFallback = packedRows_ != static_cast<uint64_t>(m_) * topK_ ||
                             !MegaMoeBF16Routing::TryGatherTopkWeights<TopkWeightT>(
                                 pipe, params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx,
-                                params_.peermemInfo.ptrRoutedTopkWeights, packedRows, aivCoreIdx_, blockAivNum_, true);
+                                params_.peermemInfo.ptrRoutedTopkWeights, packedRows_, aivCoreIdx_, blockAivNum_, true);
         }
     }
     FirstBuffInit(&pipe);
     if (needsFallback) {
-        GatherRoutedTopkWeights(packedRows);
+        GatherRoutedTopkWeights();
     }
 }
 
@@ -648,13 +649,13 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CrossRankSyncCntPerExper
 }
 
 template <typename TopkWeightT>
-__aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights(uint32_t packedRows)
+__aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights()
 {
     MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_GATHER_TOPK_WEIGHTS);
     if constexpr (g_coreType == AscendC::AIC) {
         return;
     }
-    const int64_t totalRoutes = packedRows;
+    const int64_t totalRoutes = packedRows_;
     const int64_t routesPerCore = Ops::Base::CeilDiv(totalRoutes, static_cast<int64_t>(blockAivNum_));
     const int64_t indexBase = static_cast<int64_t>(aivCoreIdx_) * routesPerCore;
     const int64_t elements = indexBase >= totalRoutes                  ? 0
@@ -794,20 +795,18 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
     }
     int64_t oriOverflowMode = GetCtrlSpr<kBf16OverflowModeBit, kBf16OverflowModeBit>();
     // Publish one BF16 row per source token and the route-to-token lookup.
-    uint32_t packedRows = 0;
     {
         MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_INIT_ROUTING);
         if constexpr (g_coreType == AscendC::AIV) {
-            packedRows =
-                InitBf16Routes(params_.expertIdxGmAddr, params_.aGmAddr, params_.peermemInfo.sourceTokens,
-                               params_.peermemInfo.routeIndices, tokenPerExpertCurRankAddr_,
-                               params_.workspaceInfo.expandedRowIdx, params_.workspaceInfo.expandedRowIdxGather,
-                               m_ * topK_, topK_, k_, worldSize_ * expertPerRank_, aivCoreIdx_, blockAivNum_);
+            InitBf16Routes(params_.expertIdxGmAddr, params_.aGmAddr, params_.peermemInfo.sourceTokens,
+                           params_.peermemInfo.routeIndices, tokenPerExpertCurRankAddr_,
+                           params_.workspaceInfo.expandedRowIdx, params_.workspaceInfo.expandedRowIdxGather, m_ * topK_,
+                           topK_, k_, worldSize_ * expertPerRank_, aivCoreIdx_, blockAivNum_, packedRows_);
         }
     }
 
     TPipe firstPipe;
-    PrepareDispatchInputs(firstPipe, packedRows);
+    PrepareDispatchInputs(firstPipe);
     SyncAll<true>();
 
     ResetWorkSpaceFlagList();

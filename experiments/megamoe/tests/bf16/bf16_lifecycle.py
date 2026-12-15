@@ -191,14 +191,16 @@ def main():
             for name in ("y", "dx"):
                 torch.testing.assert_close(compact[name], reference[name])
             torch.testing.assert_close(compact["dp"][~mask], reference["dp"][~mask])
-            assert torch.equal(actual["counts"], expected_counts[rank * e : (rank + 1) * e])
+            local_counts = expected_counts[rank * e : (rank + 1) * e]
+            assert torch.equal(actual["counts"], local_counts)
             assert torch.count_nonzero(actual["dp"][mask]) == 0
             fully_dropped = mask.all(dim=1)
             assert torch.count_nonzero(actual["y"][fully_dropped]) == 0
             assert torch.count_nonzero(actual["dx"][fully_dropped]) == 0
-            if fully_dropped.all():
-                assert torch.count_nonzero(actual["dw1"]) == 0
-                assert torch.count_nonzero(actual["dw2"]) == 0
+            # Local experts can receive peer tokens even if this rank dropped every route.
+            empty_experts = local_counts == 0
+            assert torch.count_nonzero(actual["dw1"][empty_experts]) == 0
+            assert torch.count_nonzero(actual["dw2"][empty_experts]) == 0
         check(index, backward(index, forward(op, index)), expected[index])
     op.destroy()
     op.destroy()

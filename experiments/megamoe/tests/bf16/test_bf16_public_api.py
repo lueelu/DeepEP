@@ -31,10 +31,7 @@ def buffer(monkeypatch):
         def prepare(self, *args):
             self.spec = args
 
-        def forward(
-            self, out, x, ids, p, w1, w2, capacity, limit, mode, capture_timer,
-            save_dispatched_x=True, activation="swiglu", beta2=0.0,
-        ):
+        def forward(self, out, x, ids, p, w1, w2, capacity, limit, mode, capture_timer, save_dispatched_x=True):
             calls.append((p.dtype, mode, self.before, limit))
             out.copy_(x)
             return SimpleNamespace(
@@ -45,11 +42,8 @@ def buffer(monkeypatch):
                 timer=torch.zeros(1, dtype=torch.int64) if capture_timer else torch.Tensor(),
             )
 
-        def backward(
-            self, dy, p, w1, w2, counts, saved, dispatch, capacity, limit, mode, capture_timer,
-            activation="swiglu", beta2=0.0,
-        ):
-            assert mode == self.spec[7]
+        def backward(self, dy, p, w1, w2, counts, saved, dispatch, capacity, limit, mode, capture_timer):
+            assert mode == self.spec[-2]
             return SimpleNamespace(
                 dx=dy,
                 dtopk_weights=torch.full_like(p, 2),
@@ -103,25 +97,6 @@ def call(b, w1, w2, **kwargs):
     y = torch.empty(3, 8, dtype=torch.bfloat16)
     assert api.bf16_mega_moe(y, w1, w2, b, **kwargs) is None
     return y
-
-
-@pytest.mark.parametrize(
-    ("ids", "error"),
-    [([-1, -1], None), ([-1, 1], None), ([-2, 1], "expert IDs"), ([0, 4], "expert IDs"), ([1, 1], "duplicate")],
-)
-def test_bf16_preflight_dropped_routes(buffer, monkeypatch, ids, error):
-    b, _, _ = buffer
-    inputs(b)
-    b.topk_idx[:] = torch.tensor(ids, dtype=torch.int32)
-
-    def check(group, stage, failure, signature):
-        if error is None:
-            assert failure is None
-        else:
-            assert error in failure
-
-    monkeypatch.setattr(api, "collective_check", check)
-    b.validate_inputs(3)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -281,14 +256,6 @@ def test_bf16_plan_uses_buffer_peer_topology(buffer, need_grad):
     assert [plan.ranks_per_node for plan in plans] == [0, 1]
 
 
-def test_ma_swiglu_plan_matches_explicit_activation(buffer):
-    b, _, _ = buffer
-    inputs(b)
-    plan = bf16.prepare_plan(b, 3, 10.0, "bf16")
-    assert plan is bf16.prepare_plan(b, 3, "swiglu", 10.0, 0.0, "bf16")
-    assert plan.spec[6:8] == (10.0, "bf16")
-
-
 def test_prepared_plan_is_reused_and_no_grad_keeps_preweight_semantics(buffer):
     b, calls, plans = buffer
     x, p, w1, w2 = inputs(b)
@@ -308,7 +275,7 @@ def test_inference_is_postweighted_and_rejects_requested_gradient(buffer):
     x, p, w1, w2 = inputs(b, grad=False)
     b.gmm1_save_type = "mxfp8"
     b._prepare(3)
-    assert plans[0].spec[7] == "none"
+    assert plans[0].spec[-2] == "none"
     y = call(b, w1, w2)
     assert len(plans) == 1
     assert calls[-1][1:3] == ("none", False) and not y.requires_grad

@@ -95,10 +95,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void InvertRows(__gm__ int32_t* 
 
 }  // namespace Bf16Route
 
-__aicore__ inline uint32_t InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR sourceTokens, GM_ADDR routeIndices,
-                                          GM_ADDR countsAddr, GM_ADDR rowsAddr, GM_ADDR inverseAddr, uint32_t items,
-                                          uint32_t topK, uint32_t hidden, uint32_t experts, uint32_t core,
-                                          uint32_t cores)
+__aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR sourceTokens, GM_ADDR routeIndices,
+                                      GM_ADDR countsAddr, GM_ADDR rowsAddr, GM_ADDR inverseAddr, uint32_t items,
+                                      uint32_t topK, uint32_t hidden, uint32_t experts, uint32_t core, uint32_t cores,
+                                      uint32_t& packedRows)
 {
     using namespace AscendC;
     using namespace Bf16Route;
@@ -109,7 +109,6 @@ __aicore__ inline uint32_t InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR so
     GlobalTensor<int32_t> ids, rows;
     ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(idsAddr));
     rows.SetGlobalBuffer(rowPtr);
-    uint32_t packedRows = 0;
     {
         TPipe pipe;
         TBuf<> storage;
@@ -146,7 +145,6 @@ __aicore__ inline uint32_t InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR so
                          storage.Get<uint8_t>());
     PipeBarrier<PIPE_ALL>();
     pipe.Destroy();
-    return packedRows;
 }
 
 }  // namespace MegaMoeImpl

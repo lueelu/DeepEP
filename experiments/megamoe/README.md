@@ -134,7 +134,7 @@ def bf16_mega_moe(
 | 参数 | 类型、形状与用途 |
 | --- | --- |
 | `sym_buffer.x` / `y` | 连续 BF16 `[B,H]`。`y` 使用独立存储，调用前 `requires_grad=False`。传给 `y.backward(grad_y)` 的 `grad_y` 也为 BF16 `[B,H]` |
-| `sym_buffer.topk_idx` | 连续 int32 `[B,K]`，同一 token 的有效专家 ID 不重复。BF16 允许用 `-1` 填补多个或全部槽位，忽略对应权重，路由权重梯度为零 |
+| `sym_buffer.topk_idx` | 连续 int32 `[B,K]`，存放全局专家 ID |
 | `sym_buffer.topk_weights` | 连续 BF16 或 FP32 `[B,K]`。每个 TopK slot 对应一个权重 `p`，返回的 `dP` 与 `p` 同类型 |
 | `l1_weights` / `l2_weights` | 连续 BF16 张量，成对使用 `[L,2I,H]` / `[L,H,I]` 或 `[L,H,2I]` / `[L,I,H]` |
 | `cumulative_local_expert_recv_stats` | 可选的 int32 `[L]`，在原值上累加各本地专家接收的行数 |

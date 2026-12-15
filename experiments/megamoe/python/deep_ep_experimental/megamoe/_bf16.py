@@ -93,12 +93,8 @@ def validate_buffer_inputs(b, bs):
         raise ValueError("topk_weights must be bfloat16 or float32")
 
 
-def prepare_plan(b, bs, activation, beta1, beta2=None, save_type=None):
+def prepare_plan(b, bs, activation, beta1, beta2, save_type):
     from .api import _extension
-
-    # MA and SymmBuffer._prepare still pass (buffer, bs, swiglu_limit, save_type).
-    if not isinstance(activation, str) and beta2 is None:
-        activation, beta1, beta2, save_type = "swiglu", activation, 0.0, beta1
 
     mode = b.gmm1_save_type if save_type is None else save_type
     if not b.need_grad:
