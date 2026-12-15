@@ -656,8 +656,8 @@ class ElasticBuffer(BufferLifecycle):
         synchronization-only notify kernel follows the resolved num_sms.
         Cached UDMA peer calls may override num_sms without modifying the
         handle's default core count or logical channels. Zero reuses that default.
-        Cached weight packing during graph capture uses the Buffer workspace.
-        With a smaller explicit workspace, capture defaults to unpacked dispatch.
+        Cached weight packing uses the SHMEM workspace tail in eager and graph
+        mode. If it does not fit, dispatch raises before launching cached notify.
         Keep the Buffer and handle alive until the last replay completes.
         """
 
@@ -774,8 +774,9 @@ class ElasticBuffer(BufferLifecycle):
             self.transport,
         )
         if self.num_bytes < required_num_bytes and self.transport == "udma":
-            # Only the cached pack tail is optional. Native dispatch selects
-            # staging from the exact channel layout before launching notify.
+            # Explicitly sized Buffers can fit this call without fitting every
+            # possible channel count. Native dispatch checks its exact packed
+            # tail before launching cached notify. Keep the other reservations.
             hidden = int(x_tensor.size(1))
             required_num_bytes = _direct_buffer_size_hint(
                 self.num_ranks,

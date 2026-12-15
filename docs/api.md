@@ -154,7 +154,7 @@ V1 路由 handle 和 V2 `EPHandle` 都会保留所属 Buffer 的引用。handle 
 
 V1 保留布尔参数 `zero_copy` 以兼容已有调用。省略、传 `True` 或传 `False` 都走同一实现。Global Clos UDMA 把 payload 直接写入接收方的输出 Tensor，Mesh+PCIe MTE 使用中转区。
 
-Global Clos V2 的带权 cached dispatch 优先在 Buffer 尾部打包。若显式指定的旧容量能容纳收发区但放不下打包区，普通调用沿用临时 Tensor，图捕获默认走非打包路径。图捕获时若强制设置 `DEEPEP_CLOS_CACHED_WEIGHT_PACK=1`，请按 `ElasticBuffer.get_buffer_size_hint()` 分配足够空间。
+Global Clos V2 的带权 cached dispatch 启用打包时，普通执行和图捕获都在 SHMEM 工作区尾部打包 TopK 索引和权重。`ElasticBuffer.get_buffer_size_hint()` 已计入打包区及对齐空间。若手动指定的容量不足，dispatch 会在启动 cached notify 前报错。
 
 同一进程、同一设备上的 Direct V1/V2 Buffer 共用一条通信 stream，SHMEM 实例及存储仍各自独立。销毁一个 Buffer 不会销毁共享 stream。计算 stream 可以不同，输入就绪和输出完成仍通过事件衔接；异步调用允许通信与计算重叠，不表示两个 Buffer 的通信 kernel 同时执行。
 

@@ -10,8 +10,8 @@ from tests.utils.cpp import cpp_functions
 
 
 @pytest.mark.parametrize("index_bits", [32, 64])
-def test_cached_pack_tail_is_optional_for_explicit_buffers(tmp_path, index_bits):
-    """Compile the native layout with the old EP64 T1 TopK16 workspace and both tail boundaries."""
+def test_cached_pack_requires_sufficient_workspace(tmp_path, index_bits):
+    """Check the native EP64 T1 TopK16 layout with a legacy capacity and an exact fit."""
     compiler = shutil.which("g++") or shutil.which("clang++")
     if compiler is None:
         pytest.skip("a C++17 compiler is required")
@@ -29,7 +29,8 @@ def test_cached_pack_tail_is_optional_for_explicit_buffers(tmp_path, index_bits)
         r"""
 #include <cstdint>
 #include <limits>
-#define TORCH_CHECK(cond, ...) do { if (!(cond)) throw "capacity"; } while (0)
+// Represent a rejected layout by an empty result during constant evaluation.
+#define TORCH_CHECK(cond, ...) do { if (!(cond)) return {}; } while (0)
 namespace ascend_deepep { using topk_idx_t = INDEX_TYPE; }
 constexpr int64_t kDispatchLayoutAlignElems = 8, kDispatchWorkspaceAlignment = 32;
 """
@@ -45,9 +46,12 @@ constexpr auto legacy = layout(2<<20, true);
 constexpr int64_t front = base + fresh.total_bytes;
 constexpr int64_t elements = 64*32*8*16;
 constexpr int64_t exact = front + elements*(sizeof(ascend_deepep::topk_idx_t)+4);
-static_assert(legacy.total_bytes == fresh.total_bytes && legacy.packed_end_offset == 0);
-static_assert(legacy.packed_weights_offset == 0 && legacy.packed_indices_offset == 0);
-static_assert(layout(exact-1, true).packed_end_offset == 0);
+static_assert(fresh.total_bytes > 0 && layout(front, false).total_bytes == fresh.total_bytes);
+static_assert(fresh.packed_end_offset == 0);
+static_assert(layout(front-1, false).total_bytes == 0);
+static_assert(legacy.total_bytes == 0);
+static_assert(layout(exact-1, true).total_bytes == 0);
+static_assert(layout(exact, true).total_bytes == exact-base);
 static_assert(layout(exact, true).packed_indices_offset == front);
 static_assert(layout(exact, true).packed_weights_offset == exact - elements*4);
 static_assert(layout(8<<20, true).packed_end_offset == (8<<20));
