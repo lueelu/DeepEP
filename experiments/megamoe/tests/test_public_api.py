@@ -160,3 +160,71 @@ def test_bf16_receive_capacity(backend, need_grad, capacity):
         backend.ext.bf16_buffer_size.assert_called_once_with(17, 1024, 256, 3, 2, 4, buf.max_recv_tokens, need_grad)
     finally:
         buf.destroy()
+
+
+def test_urma_clos_env_validation_and_consensus(backend, monkeypatch):
+    class Group4(backend.dist.ProcessGroup):
+        def size(self):
+            return 4
+
+    def gather4(out, val, **kwargs):
+        out[:] = [val] * 4
+
+    monkeypatch.setattr(backend.dist, "get_world_size", lambda _: 4)
+    monkeypatch.setattr(backend.dist, "all_gather_object", gather4)
+    monkeypatch.setattr("deep_ep_experimental.megamoe.backend._board_supports_udma", lambda: True)
+    orig_plan = backend.ext.Plan
+    backend.ext.Plan = lambda example, *args, **kwargs: orig_plan(example, *args)
+    backend.ext.urma_shape_supported = lambda *args: True
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "urma")
+
+    def make_urma_buf():
+        buf = api.SymmBuffer(Group4(), 16, 128, 2, 1024, 256)
+        buf.topk_idx.data[:] = [0, 1]
+        buf.topk_weights.data[:] = [0.4, 0.6]
+        return buf
+
+    monkeypatch.delenv("DEEPEP_MEGAMOE_URMA_CLOS", raising=False)
+    b0 = make_urma_buf()
+    try:
+        assert b0._urma_clos is False
+        b0.prepare(16)
+        monkeypatch.setenv("DEEPEP_MEGAMOE_URMA_CLOS", "1")
+        with pytest.raises(ValueError, match="DEEPEP_MEGAMOE_URMA_CLOS changed"):
+            b0.prepare(16)
+        with pytest.raises(ValueError, match="DEEPEP_MEGAMOE_URMA_CLOS changed"):
+            b0.prepare(32)
+    finally:
+        b0.destroy()
+
+    monkeypatch.setenv("DEEPEP_MEGAMOE_URMA_CLOS", "0")
+    b_zero = make_urma_buf()
+    try:
+        assert b_zero._urma_clos is False
+    finally:
+        b_zero.destroy()
+
+    monkeypatch.setenv("DEEPEP_MEGAMOE_URMA_CLOS", " 1 ")
+    b1 = make_urma_buf()
+    try:
+        assert b1._urma_clos is True
+    finally:
+        b1.destroy()
+
+    monkeypatch.setenv("DEEPEP_MEGAMOE_URMA_CLOS", "invalid")
+    with pytest.raises(ValueError, match="DEEPEP_MEGAMOE_URMA_CLOS must be 0 or 1"):
+        make_urma_buf()
+
+    monkeypatch.setenv("DEEPEP_MEGAMOE_URMA_CLOS", "1")
+    orig_gather = backend.dist.all_gather_object
+
+    def disagree(dest, value, **kwargs):
+        other = (value[0], value[1][:-1] + (False,)) if isinstance(value[1], tuple) else value
+        dest[:] = [value, other] + [value] * (len(dest) - 2)
+
+    backend.dist.all_gather_object = disagree
+    try:
+        with pytest.raises(ValueError, match="ranks disagree"):
+            make_urma_buf()
+    finally:
+        backend.dist.all_gather_object = orig_gather

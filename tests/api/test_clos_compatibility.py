@@ -1519,8 +1519,10 @@ def test_v1_zero_copy_values_use_the_same_native_dispatch():
 def test_local_abort_is_instance_scoped_and_skips_collectives(api):
     run_host(f"""
         import pytest
+        from unittest.mock import Mock
         from deep_ep.backends.direct import api as public, buffer as v1
         from deep_ep.backends.direct.resources import Slot, SlotState
+        from deep_ep.utils import kernel_trace
 
         class Native:
             def __init__(self):
@@ -1558,14 +1560,20 @@ def test_local_abort_is_instance_scoped_and_skips_collectives(api):
 
         v1._is_capturing = lambda: False
         a, b = create(), create()
+        detach = kernel_trace.detach_trace_session = Mock()
+        a._kernel_trace = b._kernel_trace = source = object()
+        a._trace_session, b._trace_session = sessions = (object(), object())
         first, second = a._native, b._native
         first.fail = 'preflight'
         with pytest.raises(RuntimeError, match='wrong context'):
             a.abort_local()
         assert not a._destroyed and a._native is first
+        detach.assert_not_called()
         first.fail = None
         a.abort_local()
         a.abort_local()
+        detach.assert_called_once_with(source, sessions[0], synchronized=True)
+        assert b._trace_session is sessions[1]
         assert first.calls == 2 and second.calls == 0 and second.live
         assert a._destroyed and a._native is a._communication_stream is None
         if {api!r} == 'Buffer':
@@ -1578,6 +1586,7 @@ def test_local_abort_is_instance_scoped_and_skips_collectives(api):
             a.get_comm_stream()
 
         second.fail = 'cleanup'
+        detach.reset_mock()
         with pytest.raises(RuntimeError, match='teardown incomplete'):
             b.abort_local()
         assert b._destroyed and b._native is second
@@ -1587,6 +1596,7 @@ def test_local_abort_is_instance_scoped_and_skips_collectives(api):
             b.reinitialize()
         second.fail = None
         b.abort_local()
+        detach.assert_called_once_with(source, sessions[1], synchronized=True)
         assert second.calls == 2 and b._native is None
     """)
 

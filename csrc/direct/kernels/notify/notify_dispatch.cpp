@@ -1,3 +1,4 @@
+#include "kernels/common/kernel_trace.h"
 #include <cstdint>
 
 #include "kernels/common/ub_workspace.h"
@@ -104,7 +105,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     }
 
     const int32_t core_idx = get_block_idx() * get_subblockdim() + get_subblockid();
+    const bool notify_probe = tiling.notify_probe_slot != 0 && core_idx == 0;
     const int32_t core_num = get_block_num() * get_subblockdim();
+    const bool traced = tiling.kernel_trace_slot && uint32_t(core_num) == tiling.block_dim;
+    const uint64_t trace_start = (traced || notify_probe) ? AscendC::GetSystemCycle() : 0;
+    uint64_t probe_sync_ns[8] = {}, probe_sync_calls[8] = {};
+    uint64_t probe_sync_begin = 0;
     const int32_t rank = static_cast<int32_t>(tiling.rank);
     const int32_t world_size = static_cast<int32_t>(tiling.world_size);
     const int32_t num_tokens = static_cast<int32_t>(tiling.num_tokens);
@@ -152,6 +158,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
 
     ascend_deepep::UbWorkspace resource;
     AscendC::LocalTensor<int32_t> accumulator_ub = resource.template GetBufferByByte<int32_t>(0);
+    if (traced) {
+        const auto line = tiling.kernel_trace_slot + uint64_t(core_idx) * ascend_deepep::trace::kTraceCoreBytes;
+        ascend_deepep::trace::PublishBegin(line, accumulator_ub.ReinterpretCast<uint64_t>(),
+                                          tiling.kernel_trace_seq, trace_start);
+    }
     AscendC::LocalTensor<int32_t> temporary_ub =
         resource.template GetBufferByByte<int32_t>(kMaxVectorTileElems * kNotifyInt32Bytes);
     AscendC::LocalTensor<uint8_t> route_row_ub = resource.template GetBufferByByte<uint8_t>(kRouteRowUbOffset);
@@ -164,7 +175,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     // still be read by a slower rank's previous combine reduction. Skip this
     // only for the Buffer's first workspace use.
     if (tiling.needs_notify_entry_barrier != 0) {
+        if (notify_probe) probe_sync_begin = AscendC::GetSystemCycle();
         aclshmemx_sync_vec_all();
+        if (notify_probe) {
+            probe_sync_ns[0] += AscendC::GetSystemCycle() - probe_sync_begin;
+            ++probe_sync_calls[0];
+        }
     }
 
     // One AIV owns one logical channel and accumulates complete rank vectors.
@@ -200,7 +216,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     AscendC::DataCopyExtParams channel_count_store_params(
         1, static_cast<uint32_t>(rank_stride * kNotifyInt32Bytes), 0, 0, 0);
     AscendC::DataCopyPad(channel_values_gm[core_idx * rank_stride], accumulator_ub, channel_count_store_params);
+    if (notify_probe) probe_sync_begin = AscendC::GetSystemCycle();
     AscendC::SyncAll<true>();
+    if (notify_probe) {
+        probe_sync_ns[1] += AscendC::GetSystemCycle() - probe_sync_begin;
+        ++probe_sync_calls[1];
+    }
 
     if (tiling.fused_layout_notify != 0) {
         ascend_deepep::ReduceFusedLayoutPartials(resource,
@@ -257,7 +278,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         }
     }
+    if (notify_probe) probe_sync_begin = AscendC::GetSystemCycle();
     AscendC::SyncAll<true>();
+    if (notify_probe) {
+        probe_sync_ns[2] += AscendC::GetSystemCycle() - probe_sync_begin;
+        ++probe_sync_calls[2];
+    }
 
     // Transpose [channel, rank] into [rank, channel] and publish a padded copy.
     for (int32_t dst_rank = channel_matrix_elems <= kMaxVectorTileElems ? world_size : core_idx; dst_rank < world_size;
@@ -352,7 +378,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         expert_current += len;
         expert_remaining -= len;
     }
+    if (notify_probe) probe_sync_begin = AscendC::GetSystemCycle();
     aclshmemx_sync_vec_all();
+    if (notify_probe) {
+        probe_sync_ns[3] += AscendC::GetSystemCycle() - probe_sync_begin;
+        ++probe_sync_calls[3];
+    }
 
     // Source owners gather complete rank rows once. rank_prefix_matrix holds
     // raw counts until each column tile is snapshotted before overwriting it.
@@ -392,7 +423,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
             }
         }
+        if (notify_probe) probe_sync_begin = AscendC::GetSystemCycle();
         AscendC::SyncAll<true>();
+        if (notify_probe) {
+            probe_sync_ns[4] += AscendC::GetSystemCycle() - probe_sync_begin;
+            ++probe_sync_calls[4];
+        }
         if (core_idx == 0) {
             for (uint32_t begin = 0; begin < uint32_t(world_size); begin += rank_tile) {
                 const uint32_t columns = NotifyIntMin(rank_tile, world_size - begin);
@@ -423,7 +459,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             if (begin != 0) {
                 // Finish consumers before scratch reuse. Empty-work AIVs
                 // participate in both joins, just like source owners.
+                if (notify_probe) probe_sync_begin = AscendC::GetSystemCycle();
                 AscendC::SyncAll<true>();
+                if (notify_probe) {
+                    probe_sync_ns[5] += AscendC::GetSystemCycle() - probe_sync_begin;
+                    ++probe_sync_calls[5];
+                }
                 const AscendC::DataCopyExtParams copy(1, columns * kNotifyInt32Bytes, 0, 0, 0);
                 for (uint32_t source = core_idx; source < uint32_t(world_size); source += core_num) {
                     auto* remote_base = static_cast<__gm__ int32_t*>(aclshmem_ptr(shmem_base, source));
@@ -437,7 +478,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
                 }
+                if (notify_probe) probe_sync_begin = AscendC::GetSystemCycle();
                 AscendC::SyncAll<true>();
+                if (notify_probe) {
+                    probe_sync_ns[6] += AscendC::GetSystemCycle() - probe_sync_begin;
+                    ++probe_sync_calls[6];
+                }
             }
             if (core_idx == 0) {
                 const AscendC::DataCopyExtParams copy(1, world_size * expert_tile * kNotifyInt32Bytes, 0, 0, 0);
@@ -532,9 +578,16 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             local_expert_remaining -= len;
         }
     }
+    if (notify_probe) probe_sync_begin = AscendC::GetSystemCycle();
     AscendC::SyncAll<true>();
+    if (notify_probe) {
+        probe_sync_ns[7] += AscendC::GetSystemCycle() - probe_sync_begin;
+        ++probe_sync_calls[7];
+    }
 
     if (tiling.notify_host_counts != 0 && core_idx == 0) {
+        const uint64_t counts_ready = notify_probe ? AscendC::GetSystemCycle() : 0;
+        uint64_t publish_begin = 0, publish_end = 0;
         // The mapped host address is only accessed by MTE3. Core 0 owns all
         // slots and reuses its aligned accumulator after the local barrier.
         AscendC::GlobalTensor<uint32_t> host_counts_gm;
@@ -552,10 +605,28 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID6);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID6);
             AscendC::DataCopyExtParams copy(1, length * kNotifyInt32Bytes, 0, 0, 0);
+            if (notify_probe && offset == 0) publish_begin = AscendC::GetSystemCycle();
             AscendC::DataCopyPad(host_counts_gm[offset], packed_ub, copy);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID6);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID6);
+            if (notify_probe && offset == 0) publish_end = AscendC::GetSystemCycle();
             offset += length;
+        }
+        if (notify_probe) {
+            // All count stores have completed. Core 0 alone owns this diagnostic slot.
+            // Reuse the drained, aligned accumulator; payload precedes done_seq.
+            auto scratch = packed_ub.ReinterpretCast<uint64_t>();
+            ascend_deepep::trace::PublishTraceTick(tiling.notify_probe_slot, scratch, trace_start,
+                                                  counts_ready, publish_begin, publish_end);
+            for (uint32_t group = 0; group < 2; ++group) {
+                const uint32_t i = group * 4;
+                ascend_deepep::trace::PublishTraceTick(tiling.notify_probe_slot + 32 + group * 32, scratch,
+                    probe_sync_ns[i], probe_sync_ns[i + 1], probe_sync_ns[i + 2], probe_sync_ns[i + 3]);
+                ascend_deepep::trace::PublishTraceTick(tiling.notify_probe_slot + 96 + group * 32, scratch,
+                    probe_sync_calls[i], probe_sync_calls[i + 1], probe_sync_calls[i + 2], probe_sync_calls[i + 3]);
+            }
+            ascend_deepep::trace::PublishTraceTick(
+                tiling.notify_probe_slot + ascend_deepep::trace::kNotifyProbeDoneOffset, scratch, tiling.notify_probe_seq);
         }
     }
     if (tiling.v2_rank_prefix != 0 && core_idx == 0) {
@@ -594,6 +665,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         ascend_deepep::BuildDispatchPlan(resource, is_token_in_rank, dispatch_plan, send_head, tiling, core_idx);
     }
     // Metadata packing is owned by dispatch after its payload submission.
+    if (traced) {
+        const auto line = tiling.kernel_trace_slot + uint64_t(core_idx) * ascend_deepep::trace::kTraceCoreBytes;
+        auto scratch = accumulator_ub.ReinterpretCast<uint64_t>();
+        ascend_deepep::trace::PublishEnd(line, scratch, tiling.kernel_trace_seq, AscendC::GetSystemCycle());
+    }
 }
 
 extern "C" ASCEND_DEEPEP_EXPORT void notify_dispatch_plan_kernel_do(
@@ -610,18 +686,22 @@ extern "C" ASCEND_DEEPEP_EXPORT void notify_dispatch_plan_kernel_do(
 }
 
 extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void cached_notify_dispatch_kernel(
-    uint64_t ffts_addr, uint32_t instance_id)
+    uint64_t ffts_addr, uint32_t instance_id, uint64_t slot, uint64_t sequence, uint32_t cores)
 {
+    const uint64_t start = slot ? AscendC::GetSystemCycle() : 0;
     aclshmemx_instance_ctx_set(instance_id);
     util_set_ffts_config(ffts_addr);
+    ascend_deepep::trace::Begin(slot, sequence, cores, start);
     aclshmemx_sync_vec_all();
+    ascend_deepep::trace::Finish(slot, sequence, cores);
 }
 
 extern "C" ASCEND_DEEPEP_EXPORT void cached_notify_dispatch_kernel_do(
     uint32_t block_dim, void* stream, uint8_t* tiling_host, uint64_t ffts_addr)
 {
     auto* td = reinterpret_cast<ascend_deepep::DispatchTilingData*>(tiling_host);
-    cached_notify_dispatch_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(0), stream>>>(ffts_addr, td->instance_id);
+    cached_notify_dispatch_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(td->kernel_trace_slot ? 32 : 0), stream>>>(
+        ffts_addr, td->instance_id, td->kernel_trace_slot, td->kernel_trace_seq, block_dim);
 }
 
 // Legacy six-tensor handles have no private plan. Rebuild locally on the same

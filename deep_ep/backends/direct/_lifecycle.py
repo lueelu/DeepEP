@@ -1,5 +1,6 @@
 """Cancellation, local teardown and collective replacement of direct-backend Buffers."""
 
+from contextlib import suppress
 from functools import wraps
 from threading import RLock
 
@@ -88,11 +89,16 @@ class BufferLifecycle:
                 # teardown, suppress ordinary destruction, including Python GC.
                 if self._native.local_abort_started():
                     self._destroyed = self._locally_aborted = True
+                    # Preserve the native failure if trace cleanup also fails.
+                    with suppress(Exception):
+                        self._detach_trace(synchronized=True)
                 raise
             self._destroyed = self._locally_aborted = True
             self._release_local_references()
             self._native = None
             self._communication_stream = None
+            # The caller has already drained this Buffer before local teardown.
+            self._detach_trace(synchronized=True)
 
     @exclusive
     def reinitialize(self):

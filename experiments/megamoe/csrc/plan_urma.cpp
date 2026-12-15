@@ -255,11 +255,22 @@ int64_t urma_buffer_size(int64_t world, int64_t local_experts, int64_t max_token
         UrmaLayout(world, max_tokens, topk, hidden, world * max_tokens * topk, 128, weights_type).symmetricBytes);
 }
 
-bool is_pod_direct_urma_machine()
+bool is_pod_direct_urma_machine(int64_t world, int64_t ranks_per_node)
 {
-    EndpointDesc desc{};
-    EndpointDescInit(&desc, 1U);
-    return DirectUrmaContext::FindLocalPodWidestEndpoint(desc);
+    if (world > 8 || (ranks_per_node > 0 && world > 0 && ranks_per_node < world)) return false;
+    bool use_clos = false;
+    try {
+        use_clos = UseClosDirectUrma();
+    } catch (...) {
+        return false;
+    }
+    int32_t local_id = -1;
+    EndpointDesc clos_desc{};
+    EndpointDescInit(&clos_desc, 1U);
+    std::unordered_map<int32_t, EndpointDesc> mesh_descs;
+    if (!DirectUrmaContext::ProbeLocalPodTopology(use_clos, local_id, clos_desc, mesh_descs)) return false;
+    if (!use_clos && world > 1 && static_cast<size_t>(world) > mesh_descs.size() + 1U) return false;
+    return true;
 }
 
 int64_t urma_workspace_bytes(int64_t world, int64_t intermediate, int64_t topk, int64_t max_tokens, int64_t hidden,

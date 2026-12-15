@@ -16,9 +16,11 @@ def public_runtime(monkeypatch, api):
     from deep_ep import buffer as legacy
     from deep_ep.buffers import elastic
     from deep_ep.backends.direct import buffer as source_v1, elastic as source_v2
+    from deep_ep.utils import kernel_trace
 
     calls = []
     group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    trace_native = object()
 
     def gather_selection(group, record):
         assert isinstance(record, dict) and "selection" in record, "unexpected host placement collective"
@@ -55,9 +57,21 @@ def public_runtime(monkeypatch, api):
             assert kwargs["udma_auto_options"][0] == "clos-v10"
         return [], "test"
 
+    def attach_trace_session(native, trace_group, rank, ep_size, all_gather, *, comm=None):
+        assert native is trace_native
+        assert trace_group is group and comm is None
+        assert (rank, ep_size) == (group.rank(), group.size())
+        assert all_gather is source_v1._bootstrap_all_gather
+        calls.append(("trace",))
+        return None, None
+
+    monkeypatch.setenv("DEEPEP_TRACE_RECORDER_ENABLE", "1")
+    monkeypatch.setenv("DEEPEP_TRACE_DIR", "unused")
+    monkeypatch.setattr(kernel_trace, "attach_trace_session", attach_trace_session)
     monkeypatch.setattr(source_v1, "_is_capturing", lambda: False)
     for module in (source_v1, source_v2):
         monkeypatch.setattr(module, "get_native_class", lambda _: Native)
+        monkeypatch.setattr(module, "load_native_module", lambda: trace_native)
         monkeypatch.setattr(module, "_prepare_shmem_bootstrap", bootstrap)
         monkeypatch.setattr(module, "get_global_comm_stream", lambda: SimpleNamespace(synchronize=lambda: None))
     monkeypatch.setattr(source_v2, "_validate_group_consensus", lambda *args: None)
@@ -100,6 +114,7 @@ def test_machine_fixes_engine_before_bootstrap(
             [("bootstrap", engine), ("native", engine)]
             + ([("mapping",)] if machine == "mesh_pcie" else [])
             + ([("barrier",)] if api == "ElasticBuffer" else [])
+            + ([("trace",)] if machine == "global_clos" else [])
         )
     finally:
         # CPU doubles own no native resources.
@@ -114,10 +129,11 @@ def test_machine_fixes_engine_before_bootstrap(
 def test_global_clos_auto_resources_ignore_rank_placement(
     public_runtime, monkeypatch, api, host_sizes, cores, operation, group_field, schedule
 ):
-    package, _, _ = public_runtime
+    package, group, _ = public_runtime
     ep = sum(host_sizes)
     rank = 0
-    group = SimpleNamespace(rank=lambda: rank, size=lambda: ep)
+    group.rank = lambda: rank
+    group.size = lambda: ep
     for local_size in host_sizes:
         monkeypatch.setenv("LOCAL_WORLD_SIZE", str(local_size))
         for local_rank in range(local_size):

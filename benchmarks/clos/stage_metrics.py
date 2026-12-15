@@ -242,7 +242,9 @@ def _profile_events(trace):
     return events
 
 
-def select_profile_samples(rows, trace, iterations, device, *, allow_shmem_barrier=False, allow_elastic_barrier=False):
+def select_profile_samples(
+    rows, trace, iterations, device, *, allow_shmem_barrier=False, allow_elastic_barrier=False, allow_v1_barrier=False
+):
     """Select fixed IDs 0..N-1 using caller-stream device events, not row count.
 
     Guards may be clipped by capture boundaries. A missing marker/kernel in a
@@ -328,21 +330,18 @@ def select_profile_samples(rows, trace, iterations, device, *, allow_shmem_barri
         if not overlap:
             if begin < intervals[0][0] or begin >= intervals[-1][1]:
                 continue  # explicitly outside the fixed measured interval
-            # Only benchmark alignment in a gap is excluded. ElasticBuffer's
-            # one-AIV barrier shares the internal combine-notify kernel name:
-            # an in-sample notify must remain measured, never filtered by name.
+            # Only benchmark alignment in a gap is excluded. The same kernel
+            # names can appear in actual API work within a measured sample.
+            name = row["Name"]
+            one_block = str(row.get("Block Num", "")).strip() == "1"
             if (
                 (
-                    (allow_shmem_barrier and row["Name"] == "_Z24barrier_on_stream_kernelim")
+                    (allow_shmem_barrier and name == "_Z24barrier_on_stream_kernelim")
+                    or (allow_elastic_barrier and name == "cached_notify_combine_kernel" and one_block)
                     or (
-                        allow_shmem_barrier
-                        and row["Name"] == "deepep_instance_sync_kernel"
-                        and str(row["Block Num"]).strip() == "1"
-                    )
-                    or (
-                        allow_elastic_barrier
-                        and row["Name"] == "cached_notify_combine_kernel"
-                        and str(row["Block Num"]).strip() == "1"
+                        (allow_v1_barrier or allow_elastic_barrier)
+                        and name == "deepep_instance_sync_kernel"
+                        and one_block
                     )
                 )
                 and str(row["Device_id"]).strip() == str(device)
@@ -543,13 +542,15 @@ def parse_profile(
             rows, trace, iterations, device, sample_host_ranges=host_ranges, before_samples=True
         )
     if sample_markers:
+        has_combine = any(key.startswith("combine") for key in ops)
         rows, sample_intervals, sample_host_ranges, discarded = select_profile_samples(
             rows,
             trace,
             iterations,
             device,
-            allow_shmem_barrier=any(key.startswith("combine") for key in ops) or all_rank_sync_each_iteration,
+            allow_shmem_barrier=has_combine or all_rank_sync_each_iteration,
             allow_elastic_barrier=all_rank_sync_each_iteration,
+            allow_v1_barrier=api == "v1" and has_combine,
         )
     if flush_l2_cache and not all_rank_sync_each_iteration:
         rows, flush_intervals, flush_kernels = split_cache_flush(
