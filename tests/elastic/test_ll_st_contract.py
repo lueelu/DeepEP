@@ -289,42 +289,35 @@ int main() {
     subprocess.run([str(binary)], check=True)
 
 
-@pytest.mark.parametrize("hidden", [256, 3840, 4096])
-def test_ep16_gm_partition_and_urma_addresses(tmp_path, hidden):
+def test_ep16_gm_partition_and_combine_schedule(tmp_path):
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ compiler unavailable")
     root = Path(st.__file__).resolve().parents[2]
-    urma = (root / "csrc/ubx/kernels/combine_pair8_urma.h").read_text()
-    constants = urma[urma.index("constexpr uint32_t kHidden"):urma.index("#if defined(__CCE_AICORE__)")]
-    addresses = urma[urma.index("    __aicore__ static constexpr uint64_t DirectOff"):
-                     urma.index("    __aicore__ inline void WaitCredit")]
     source = tmp_path / "ep16_gm_partition.cpp"
-    source.write_text(
-        "#include <cassert>\n#include <algorithm>\n#include <initializer_list>\n"
-        "#include <utility>\n#include <vector>\n"
-        "#include <ubx/kernels/combine_pair8_layout.h>\n"
-        f"#define DEEPEP_PAIR8_ROW_HIDDEN {hidden}U\n"
-        "namespace UbxCombine::PayloadProbe {\n"
-        "constexpr uint32_t tileWidth = Pair8Layout::TileWidth(DEEPEP_PAIR8_ROW_HIDDEN);\n}\n"
-        "namespace UbxCombine::Pair8Urma {\n" + constants +
-        "\nstruct AddressView {\n" + addresses + "\n};\n}\n" + r"""
+    source.write_text(r"""
+#include <cassert>
+#include <initializer_list>
+#include <ubx/kernels/combine_ep16_layout.h>
 int main() {
     using namespace deep_ep;
-    namespace Mem = UbxCombine::Pair8Layout;
-    namespace U = UbxCombine::Pair8Urma;
-    using A = U::AddressView;
+    namespace Mem = UbxCombine::Ep16Layout;
     constexpr uint64_t mib = 1ULL << 20U;
     static_assert(kEp16DispatchBankBytes == 256U * mib);
     static_assert(kEp16CombineMemBase == 1024U * mib);
     static_assert(kEp16CombineMemBankBytes == 3326U * mib);
-    static_assert(U::kUrmaBase == 7676U * mib);
-    static_assert(U::kUrmaBase + kEp16CombineUrmaBytes == 8188U * mib);
+    static_assert(kEp16CombineUrmaBase == 7676U * mib);
+    static_assert(kEp16CombineUrmaBase + kEp16CombineUrmaBytes == 8188U * mib);
     static_assert(kEp16FlagTailBytes == 4U * mib);
     static_assert(layout::kEp16MaxSlotBytes == 8704U);
-    static_assert(U::kUrmaBatch <= U::kMaxMatched);
-    static_assert(U::kScanChunkRows <= U::kScanMaxPerReducer);
-    static_assert(U::kUbBytes <= 192U * 1024U);
+    static_assert(!Mem::UsePacked(0, 0) && !Mem::UsePacked(1, 1) && !Mem::UsePacked(31, 31));
+    static_assert(Mem::UsePacked(32, 32) && Mem::UsePacked(512, 512));
+    static_assert(Mem::UsePacked(0, 1) && Mem::UsePacked(1, 31) && Mem::UsePacked(0, 512));
+    static_assert(Mem::UsePacked(31, 32) && Mem::UsePacked(511, 512));
+    static_assert(Mem::WaveCount(0) == 0 && Mem::WaveCount(64) == 1);
+    static_assert(Mem::WaveCount(65) == 2 && Mem::WaveCount(512) == 8);
+    static_assert(Mem::ShareReducers(128) && !Mem::ShareReducers(129));
+    static_assert(Mem::packedArenaBytes <= Mem::batchedArenaBytes);
     for (uint32_t m = 1U; m <= 512U; ++m)
         for (uint32_t global = 0U; global < 16U * m; ++global) {
             const uint32_t source = (global * (((1U << 24U) + m - 1U) / m)) >> 24U;
@@ -353,63 +346,24 @@ int main() {
     for (uint32_t rank = 0U; rank < 16U; ++rank) {
         const uint64_t bias = uint64_t(rank) * 1024U;
         for (uint32_t core = 0U; core < 56U; ++core) {
-            assert(Mem::CounterOffset(core) + bias >= kEp16CombineMemBase);
-            assert(Mem::CounterOffset(core) + bias + 32U <= Mem::BankOffset(0U));
+            const uint64_t counter = Mem::CounterOffset(core) + bias;
+            assert(counter >= kEp16CombineMemBase && counter + 32U <= Mem::BankOffset(0U));
+            assert(counter + 32U <= Mem::CounterOffset(core + 1U) + bias);
         }
         for (uint32_t b : {0U, 1U}) {
             const uint64_t limit = kEp16CombineMemBase + (b + 1ULL) * kEp16CombineMemBankBytes;
-            assert(Mem::BankOffset(b) + bias + 2U * kPair8ShapeStripe <= limit);
+            const uint64_t extent = uint64_t(Mem::rowsPerStripe) * Mem::mailboxBytes;
+            assert(Mem::BankOffset(b) + 2U * kPair8ShapeStripe <= Mem::PackedOffset(b, 0U));
             for (uint32_t tile : {0U, 1U}) {
-                const uint64_t begin = Mem::BankOffset(b) + bias + tile * kPair8ShapeStripe;
-                const uint64_t end = begin + uint64_t(Mem::rowsPerStripe) * Mem::mailboxBytes;
-                assert(end <= begin + kPair8ShapeStripe);
+                const uint64_t compact = Mem::BankOffset(b) + bias + tile * kPair8ShapeStripe;
+                const uint64_t packed = Mem::PackedOffset(b, tile) + bias;
+                assert(compact % 512U == 0U && packed % 512U == 0U);
+                assert(compact + extent <= compact + kPair8ShapeStripe);
+                assert(packed + extent <= Mem::PackedOffset(b, tile + 1U) + bias);
+                assert(packed + kPair8ShapeStripe <= limit);
             }
         }
     }
-    using Range = std::pair<uint64_t, uint64_t>;
-    auto disjoint = [](std::vector<Range> ranges, uint64_t lo, uint64_t hi) {
-        std::sort(ranges.begin(), ranges.end());
-        for (const auto& r : ranges) {
-            assert(lo <= r.first && r.first < r.second && r.second <= hi);
-            lo = r.second;
-        }
-    };
-    std::vector<Range> data, control, scans;
-    for (uint32_t b : {0U, 1U}) {
-        data.push_back({A::DirectOff(b, 0U, 0U), A::DirectOff(b, 511U, 7U) + U::kRowBytes});
-        data.push_back({A::RelayOff(b, 0U, 0U), A::RelayOff(b, 511U, 7U) + U::kRowBytes});
-        data.push_back({A::StageOff(b, 0U), A::StageOff(b, 511U) + U::kRowBytes});
-        data.push_back({A::RetOff(b, 0U), A::RetOff(b, 511U) + U::kRowBytes});
-        data.push_back({A::ExpertStageOff(b, 0U, 0U),
-                        A::ExpertStageOff(b, 6U, 2047U) + U::kRowBytes});
-    }
-    // Credit banks are interleaved by peer, so check their full shared region.
-    control.push_back({A::EpochOff(0U), A::EpochOff(55U) + U::kLine});
-    control.push_back({A::EpochSrcOff(0U), A::EpochSrcOff(55U) + U::kLine});
-    control.push_back({A::CreditOff(0U, 0U), A::CreditOff(15U, 1U) + U::kLine});
-    control.push_back({A::ConsumerDoneOff(0U, 0U), A::ConsumerDoneOff(1U, 55U) + U::kLine});
-    control.push_back({A::WaveRelayOff(0U, 0U, 0U), A::WaveRelayOff(1U, 15U, 7U) + U::kLine});
-    control.push_back({A::WaveDirectOff(0U, 0U, 0U), A::WaveDirectOff(1U, 15U, 7U) + U::kLine});
-    control.push_back({A::WaveStage1Off(0U, 0U), A::WaveStage1Off(1U, 7U) + U::kLine});
-    control.push_back({A::PartialDoneOff(0U, 0U, 0U), A::PartialDoneOff(1U, 31U, 7U) + U::kLine});
-    control.push_back({A::PartialWaveReadyOff(0U, 0U), A::PartialWaveReadyOff(1U, 7U) + U::kLine});
-    control.push_back({A::WaveRelayReadyOff(0U, 0U, 0U), A::WaveRelayReadyOff(1U, 7U, 15U) + U::kLine});
-    control.push_back({A::WaveFinalReadyOff(0U, 0U, 0U), A::WaveFinalReadyOff(1U, 7U, 15U) + U::kLine});
-    control.push_back({A::StageReadyOff(0U, 0U, 0U), A::StageReadyOff(1U, 6U, 15U) + U::kLine});
-    control.push_back({A::ScanMetaOff(0U, 0U), A::ScanMetaOff(1U, 31U) + 64U});
-    control.push_back({A::StageW0ProgOff(0U, 0U), A::StageW0ProgOff(1U, 6U) + U::kLine});
-    disjoint(data, 0U, U::kControlOffset);
-    disjoint(control, U::kControlOffset, U::kScanDataOffset);
-    for (uint32_t b : {0U, 1U}) {
-        scans.push_back({A::ScanDataOff(b, 0U, 0U),
-                         A::ScanDataOff(b, 15U, 31U) + 2048U * sizeof(uint32_t)});
-        scans.push_back({A::ScanCompactOff(b, 0U, 0U),
-                         A::ScanCompactOff(b, 15U, 31U) + 32U * sizeof(uint32_t)});
-    }
-    disjoint(scans, U::kScanDataOffset, kEp16CombineUrmaBytes);
-    assert(A::ScanCompactOff(1U, 15U, 31U) + 128U == 492U * mib + 128U * 1024U);
-    assert(U::kUrmaBase + A::ScanCompactOff(1U, 15U, 31U) + 128U <
-           kEpServerDedupPeerBytes - kEp16FlagTailBytes);
 }
 """)
     binary = tmp_path / "ep16_gm_partition"

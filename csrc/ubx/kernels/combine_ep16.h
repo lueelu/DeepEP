@@ -1,12 +1,12 @@
 // Copyright (c) 2026, Lu Lu
 #pragma once
 
-#include <ubx/kernels/combine_pair8.h>
-#ifdef DEEPEP_PAIR8_WAVE_MAILBOX
-#include <ubx/kernels/combine_pair8_urma.h>
+#include <ubx/kernels/combine_ep16_compact.h>
+#ifdef DEEPEP_EP16_PACKED
+#include <ubx/kernels/combine_ep16_packed.h>
 #endif
 
-namespace UbxCombine::Pair8 {
+namespace UbxCombine::Ep16 {
 // One 64-byte Dispatch vector per rank. Only the first 16 lanes are
 // initialized. Keep the VF load and both reduction outputs in separate lines.
 __simd_vf__ inline void LengthBounds(__ubuf__ uint32_t* table, __ubuf__ uint32_t* out)
@@ -54,17 +54,15 @@ __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinati
     const auto* args = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
     const uint32_t rank = args->rank, core = GetBlockIdx();
     const auto local = args->peerMems[rank];
-    Kernel::PrefetchBank(local, core);
-    bool needsRows = core < senders;
-#ifdef DEEPEP_PAIR8_WAVE_MAILBOX
-    LocalTensor<uint64_t> epoch(TPosition::VECCALC, 352U, 4U);
-    // Every rank running the wave protocol has own > 416 and bs >= own.
-    // A small physical output can still receive rows from a long peer.
-    if (bs > Pair8Layout::compactTokenLimit) {
-        Pair8Urma::Kernel::PrefetchEpoch(epoch, local, rank, core);
-        needsRows = needsRows || (core >= 10U && core < 42U);
-    }
+#ifdef DEEPEP_EP16_PACKED
+    constexpr uint32_t stateOffset = Ep16Packed::localState;
+#else
+    constexpr uint32_t stateOffset = CompactExchange::stateOffset;
 #endif
+    auto counter = UbxTransport::Tensor(local + Ep16Layout::CounterOffset(core), true);
+    LocalTensor<uint8_t> state(TPosition::VECCALC, stateOffset, 32U);
+    DataCopy(state, counter, 32U);
+    const bool needsRows = core < senders;
     LocalTensor<int32_t> last(TPosition::VECCALC, 320U, 8U);
     if (needsRows) {
         GlobalTensor<int32_t> prefix;
@@ -81,29 +79,33 @@ __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinati
     const uint32_t rows = needsRows ? uint32_t(last.GetValue(0U)) : 0U;
     UbxTransport::Sync<HardEvent::V_S>(7);
     const uint32_t low = bounds.GetValue(0U), high = bounds.GetValue(8U);
-    if (high > pitch || own > bs) {
+    if (high > pitch || own > bs || rows > rowLimit) {
         Trap();
         return;
     }
-#ifdef DEEPEP_PAIR8_URMA_STRIPE
-    constexpr bool fullArena = true;
+    // Every core advances the selected counter, including idle cores. A
+    // graph can change lengths, roles or wire format on the next replay.
+#ifdef DEEPEP_EP16_PACKED
+    const bool packed = Ep16Layout::UsePacked(low, high);
 #else
-    constexpr bool fullArena = false;
+    constexpr bool packed = false;
 #endif
-    const auto schedule = Pair8Layout::MakeSchedule(own, peer, low, high, fullArena);
-#ifdef DEEPEP_PAIR8_WAVE_MAILBOX
-    if (schedule.waveMailbox) {
-        const uint64_t previousEpoch = epoch.GetValue(0U);
-        UbxTransport::Sync<HardEvent::S_MTE2>(7);
-        Pair8Urma::Kernel wave(previousEpoch, rows);
-        wave.Run(comm, expert, destinations, plan, output, own, peer, rowLimit, pitch);
+    auto counters = state.ReinterpretCast<uint64_t>();
+    const uint64_t epoch = counters.GetValue(uint32_t(packed)) + 1ULL;
+    counters.SetValue(uint32_t(packed), epoch);
+    UbxTransport::Sync<HardEvent::S_MTE3>(7);
+    DataCopy(counter, state, 32U);
+    UbxTransport::Sync<HardEvent::S_MTE2>(7);
+#ifdef DEEPEP_EP16_PACKED
+    if (packed) {
+        Ep16Packed::PackedExchange exchange;
+        exchange.Run(args, expert, destinations, plan, output, own, peer, high, rows, pitch, epoch);
     } else
 #endif
     {
-        UbxTransport::Sync<HardEvent::S_MTE2>(7);
-        Kernel compact(schedule, rows);
-        compact.Run(comm, expert, destinations, plan, output, own, rowLimit, peer, pitch);
+        CompactExchange exchange;
+        exchange.Run(args, expert, destinations, plan, output, own, peer, high, rows, pitch, epoch & 1U);
     }
     if (bs > own) ZeroTail(output, own, bs);
 }
-}  // namespace UbxCombine::Pair8
+}  // namespace UbxCombine::Ep16

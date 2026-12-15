@@ -5,9 +5,9 @@
 #include <c_api/sync/sync.h>
 #include <ubx/kernels/combine_payload_probe.h>
 
-namespace UbxCombine::Pair8Reduce {
+namespace UbxCombine::Ep16Reduce {
 
-#if DEEPEP_PAIR8_FP16
+#if DEEPEP_EP16_FP16
 using Element = half;
 using VectorElement = vector_half;
 #else
@@ -17,7 +17,7 @@ using VectorElement = vector_bfloat16_t;
 
 __simd_callee__ inline void ToFloat(vector_float& out, VectorElement in, vector_bool mask)
 {
-#if DEEPEP_PAIR8_FP16
+#if DEEPEP_EP16_FP16
     asc_half2float(out, in, mask, ASC_POSITION_EVEN);
 #else
     asc_bfloat162float(out, in, mask, ASC_POSITION_EVEN);
@@ -98,4 +98,4 @@ public:
         used_ = 0;
     }
 };
-}  // namespace UbxCombine::Pair8Reduce
+}  // namespace UbxCombine::Ep16Reduce
