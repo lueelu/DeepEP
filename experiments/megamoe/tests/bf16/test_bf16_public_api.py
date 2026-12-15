@@ -124,6 +124,22 @@ def test_bf16_preflight_dropped_routes(buffer, monkeypatch, ids, error):
     b.validate_inputs(3)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_bf16_preflight_compact_routes(buffer, monkeypatch, dtype):
+    b, _, _ = buffer
+    inputs(b, dtype=dtype)
+    b.topk_idx[:] = torch.tensor([[0, 3], [1, -1], [-1, -1]], dtype=torch.int32)
+    b.topk_weights = torch.tensor([[0.5, 0.5], [1, 0], [0, 0]], dtype=dtype)
+    checks = []
+
+    def check(group, stage, failure, signature):
+        checks.append((failure, signature))
+
+    monkeypatch.setattr(api, "collective_check", check)
+    b.validate_inputs(3)
+    assert checks == [(None, 3)]
+
+
 def test_public_signature_and_export():
     assert inspect.signature(api.SymmBuffer).parameters["save_dispatched_x"].default is True
     assert list(inspect.signature(api.bf16_mega_moe).parameters) == [
