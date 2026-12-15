@@ -14,6 +14,14 @@ EP16/32/64/128/256；每 rank 一个 NPU，rank 按物理主机连续排列。�
 
 ## 导入与调用
 
+单机 EP16、预量化 FP8/H3584/E384/K8 可以在所有 rank 构造 Buffer 前设置
+`DEEPEP_EP16_PACKED_TILE4=1`，试用保留目标卡去重的直发。默认值 `0` 使用原 Group4。
+该选项要求匹配的 native 扩展；各 rank 模式或协议不一致会在初始化时被拒绝。
+短包在 112 B 有效 scale 后利用 16 B 对齐空间存储 8 个专家号与行号，线上行由
+4,096 B 缩短到 3,712 B；行号超过 127 时其连续发送段使用完整包。每个发送核在
+最多 4 行内合写连续命中同一卡的行，不跨空洞，不改变 Pair8 的 Combine 接口。
+源卡负载倾斜时直发可能比镜像转发慢；选择前应在目标设备验证精度、P50 和 P95。
+
 ```python
 from deep_ep import ElasticBuffer, EPHandle, EventHandle, EventOverlap
 
