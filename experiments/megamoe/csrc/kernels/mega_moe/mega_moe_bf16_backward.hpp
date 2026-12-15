@@ -1435,7 +1435,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
             auto scratch = StageUb(MegaMoeImpl::kCopyBufferBytes).template ReinterpretCast<uint8_t>();
             Bf16Route::PublishDispatchInput(params_.aGmAddr, params_.peermemInfo.sourceTokens,
                                             params_.workspaceInfo.expandedRowIdx, params_.peermemInfo.routeIndices, m_,
-                                            k_, m_ * topK_, aivCoreIdx_, blockAivNum_, scratch);
+                                            k_, topK_, aivCoreIdx_, blockAivNum_, scratch);
         }
 
         SyncAll<true>();

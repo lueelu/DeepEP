@@ -16,11 +16,11 @@ constexpr uint32_t kIndexBatch = 64;
 
 // Publish this call's route table, including when backward follows a newer microbatch.
 __aicore__ inline void PublishDispatchInput(GM_ADDR input, GM_ADDR sourceTokens, GM_ADDR rows, GM_ADDR routeIndices,
-                                            uint32_t m, uint32_t hidden, uint32_t packedRows, uint32_t core,
-                                            uint32_t cores, LocalTensor<uint8_t> scratch)
+                                            uint32_t m, uint32_t hidden, uint32_t topK, uint32_t core, uint32_t cores,
+                                            LocalTensor<uint8_t> scratch)
 {
     MegaMoeImpl::CopyContiguous(sourceTokens, input, uint64_t(m) * hidden * sizeof(bfloat16_t), core, cores, scratch);
-    MegaMoeImpl::CopyContiguous(routeIndices, rows, uint64_t(packedRows) * sizeof(int32_t), core, cores, scratch);
+    MegaMoeImpl::CopyContiguous(routeIndices, rows, uint64_t(m) * topK * sizeof(int32_t), core, cores, scratch);
 }
 
 template <class Visit>
@@ -83,7 +83,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void InvertRows(__gm__ int32_t* 
         if (i < packedRows) {
             inverse[rows[i]] = i;
         } else {
-            // Backward republishes the saved table at its full allocated extent.
+            // Both passes publish the full route table, including its unused tail.
             rows[i] = -1;
         }
         // Dropped routes have no packed row and may reuse an old inverse slot.
@@ -97,8 +97,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void InvertRows(__gm__ int32_t* 
 
 __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR sourceTokens, GM_ADDR routeIndices,
                                       GM_ADDR countsAddr, GM_ADDR rowsAddr, GM_ADDR inverseAddr, uint32_t items,
-                                      uint32_t topK, uint32_t hidden, uint32_t experts, uint32_t core, uint32_t cores,
-                                      uint32_t& packedRows)
+                                      uint32_t topK, uint32_t hidden, uint32_t experts, uint32_t core, uint32_t cores)
 {
     using namespace AscendC;
     using namespace Bf16Route;
@@ -109,6 +108,7 @@ __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR source
     GlobalTensor<int32_t> ids, rows;
     ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(idsAddr));
     rows.SetGlobalBuffer(rowPtr);
+    uint32_t packedRows = 0;
     {
         TPipe pipe;
         TBuf<> storage;
@@ -139,9 +139,14 @@ __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR source
                                   begin, end, packedRows, items, experts);
     }
     TPipe pipe;
+    // Publishing and gathering may read tail entries written by a different core.
+    if (packedRows < items) {
+        PipeBarrier<PIPE_ALL>();
+        SyncAll();
+    }
     TBuf<> storage;
     pipe.InitBuffer(storage, MegaMoeImpl::kCopyBufferBytes);
-    PublishDispatchInput(x, sourceTokens, rowsAddr, routeIndices, items / topK, hidden, packedRows, core, cores,
+    PublishDispatchInput(x, sourceTokens, rowsAddr, routeIndices, items / topK, hidden, topK, core, cores,
                          storage.Get<uint8_t>());
     PipeBarrier<PIPE_ALL>();
     pipe.Destroy();

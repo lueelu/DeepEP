@@ -172,7 +172,6 @@ private:
     uint32_t m_ = 0;
     uint32_t k_ = 0;
     uint32_t topK_ = 0;
-    uint32_t packedRows_ = 0;
     uint32_t rankId_ = 0;
     uint32_t worldSize_ = 0;
     uint32_t expertPerRank_ = 0;
@@ -335,13 +334,18 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::PrepareDispatchInputs(TP
 {
     bool needsFallback = false;
     if constexpr (g_coreType == AscendC::AIV) {
-        if (params_.tilingData->routeWeightBeforeGmm2 && packedRows_ != 0) {
+        if (params_.tilingData->routeWeightBeforeGmm2) {
             MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_GATHER_TOPK_WEIGHTS);
-            // Vector gather assumes that source and packed route counts match.
-            needsFallback = packedRows_ != static_cast<uint64_t>(m_) * topK_ ||
-                            !MegaMoeBF16Routing::TryGatherTopkWeights<TopkWeightT>(
-                                pipe, params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx,
-                                params_.peermemInfo.ptrRoutedTopkWeights, packedRows_, aivCoreIdx_, blockAivNum_, true);
+            // A negative tail marks a short packed list. Vector gather requires all indices to be valid.
+            auto* rows = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.expandedRowIdx);
+            const uint64_t totalRoutes = static_cast<uint64_t>(m_) * topK_;
+            if (totalRoutes != 0 && ReadGmByPassDCache(rows + totalRoutes - 1) < 0) {
+                needsFallback = true;
+            } else {
+                needsFallback = !MegaMoeBF16Routing::TryGatherTopkWeights<TopkWeightT>(
+                    pipe, params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx,
+                    params_.peermemInfo.ptrRoutedTopkWeights, totalRoutes, aivCoreIdx_, blockAivNum_, true);
+            }
         }
     }
     FirstBuffInit(&pipe);
@@ -655,7 +659,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights(
     if constexpr (g_coreType == AscendC::AIC) {
         return;
     }
-    const int64_t totalRoutes = packedRows_;
+    const int64_t totalRoutes = static_cast<int64_t>(m_) * topK_;
     const int64_t routesPerCore = Ops::Base::CeilDiv(totalRoutes, static_cast<int64_t>(blockAivNum_));
     const int64_t indexBase = static_cast<int64_t>(aivCoreIdx_) * routesPerCore;
     const int64_t elements = indexBase >= totalRoutes                  ? 0
@@ -682,12 +686,19 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights(
     const int64_t processCount = Ops::Base::CeilDiv(elements, static_cast<int64_t>(TOPK_WEIGHT_COPY_ELEMENTS));
     for (int64_t processIndex = 0; processIndex < processCount; ++processIndex) {
         const int64_t chunkOffset = processIndex * TOPK_WEIGHT_COPY_ELEMENTS;
-        const int64_t chunkElements =
+        int64_t chunkElements =
             chunkOffset + TOPK_WEIGHT_COPY_ELEMENTS > elements ? elements - chunkOffset : TOPK_WEIGHT_COPY_ELEMENTS;
         for (int64_t index = 0; index < chunkElements; ++index) {
             const int64_t sortedRow = indexBase + chunkOffset + index;
             const int32_t originalRoute = expandedRowIdx.GetValue(sortedRow);
+            if (originalRoute < 0) {
+                chunkElements = index;
+                break;
+            }
             buffer.SetValue(index, topkWeights.GetValue(originalRoute));
+        }
+        if (chunkElements == 0) {
+            break;
         }
         SyncFunc<AscendC::HardEvent::S_MTE3>();
         DataCopyExtParams copyParams{1U, static_cast<uint32_t>(chunkElements * sizeof(TopkWeightBitsT)), 0U, 0U, 0U};
@@ -801,7 +812,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
             InitBf16Routes(params_.expertIdxGmAddr, params_.aGmAddr, params_.peermemInfo.sourceTokens,
                            params_.peermemInfo.routeIndices, tokenPerExpertCurRankAddr_,
                            params_.workspaceInfo.expandedRowIdx, params_.workspaceInfo.expandedRowIdxGather, m_ * topK_,
-                           topK_, k_, worldSize_ * expertPerRank_, aivCoreIdx_, blockAivNum_, packedRows_);
+                           topK_, k_, worldSize_ * expertPerRank_, aivCoreIdx_, blockAivNum_);
         }
     }
 
