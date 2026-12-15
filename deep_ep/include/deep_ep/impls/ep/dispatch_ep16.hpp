@@ -885,7 +885,7 @@ __aicore__ inline void ep16_urma_send_and_relay(__gm__ uint8_t* expert_scales, _
             asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
             asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
             asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
-            queues[q_i] = udma_sgl::bind_queue(peer, qp);
+            queues[q_i] = udma_sgl::bind_queue(peer, qp, peer_unbiased[rank]);
             udma_sgl::submit_2sge_batch(queues[q_i], task_tokens, count, mem.mirror + L::kUrmaOffset, L::kTokenGmStride,
                                         mem.staged_payload, L::kPayloadBytes, L::kPayloadBytes, mem.urma_controls,
                                         layout::kControlBytes, layout::kControlBytes, true,
@@ -905,7 +905,7 @@ __aicore__ inline void ep16_urma_send_and_relay(__gm__ uint8_t* expert_scales, _
                 task_tokens[count++] = t;
             }
             if (count > 0U) {
-                queues[q_i] = udma_sgl::bind_queue(peer, qp);
+                queues[q_i] = udma_sgl::bind_queue(peer, qp, peer_unbiased[rank]);
                 udma_sgl::submit_2sge_batch(queues[q_i], task_tokens, count,
                                             mem.get_recv_slot_offset(rank, 0U) + L::kUrmaOffset, L::kTokenGmStride,
                                             mem.staged_payload, L::kPayloadBytes, L::kPayloadBytes, mem.urma_controls,

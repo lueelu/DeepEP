@@ -10,6 +10,7 @@
 #if defined(__CCE_AICORE__) || defined(__CCE__) || defined(__NPU_ARCH__)
 #define DEEPEP_UDMA_INLINE __aicore__ inline
 #include <c_api/sync/sync.h>
+#include <deep_ep/common/exception.hpp>
 #include <device/gm2gm/engine/shmem_device_udma.h>
 #else
 #define DEEPEP_UDMA_INLINE inline
@@ -101,6 +102,8 @@ DEEPEP_UDMA_INLINE void encode_write_1sge(QwordPtr dst64, const MemView& mem, ui
 
 static_assert(kOpcodeWrite == static_cast<uint32_t>(aclshmemi_udma_opcode_t::UDMA_OP_WRITE),
               "UDMA write opcode must match SHMEM enum");
+static_assert(kRemoteJettyType == ACLSHMEM_UDMA_REMOTE_JETTY_TYPE,
+              "UDMA remote jetty type must match SHMEM constant");
 static_assert(kOdrNo == ACLSHMEMX_UDMA_ODR_NO && kOdrRo == ACLSHMEMX_UDMA_ODR_RO && kOdrSo == ACLSHMEMX_UDMA_ODR_SO,
               "UDMA ODR encodings must match SHMEM constants");
 
@@ -113,7 +116,7 @@ struct QueueHandle {
     __gm__ aclshmemi_udma_wq_ctx_t* wq_ctx = nullptr;
 };
 
-__aicore__ inline QueueHandle bind_queue(uint32_t peer, uint32_t qp_idx)
+__aicore__ inline QueueHandle bind_queue(uint32_t peer, uint32_t qp_idx, uint64_t local_workspace)
 {
     QueueHandle handle{};
     handle.slot = aclshmemi_udma_compute_slot(peer, static_cast<uint32_t>(-1));
@@ -123,6 +126,9 @@ __aicore__ inline QueueHandle bind_queue(uint32_t peer, uint32_t qp_idx)
     handle.wq_ctx = aclshmemi_udma_get_qp_ctx(info, handle.slot, qp_idx);
     auto* rmt = aclshmemi_udma_get_mem_info(info, handle.slot, qp_idx);
     auto* eid = reinterpret_cast<__gm__ uint64_t*>(rmt->eid_addr);
+    const uint64_t heap_base = reinterpret_cast<uint64_t>(device_state->heap_base);
+    EP_DEVICE_ASSERT(local_workspace >= heap_base);
+    const uint64_t ws_offset = local_workspace - heap_base;
     handle.mem = MemView{
         uint32_t(rmt->token_value_valid),
         uint32_t(rmt->target_hint),
@@ -131,10 +137,50 @@ __aicore__ inline QueueHandle bind_queue(uint32_t peer, uint32_t qp_idx)
         uint32_t(rmt->rmt_token_value),
         eid[0],
         eid[1],
-        rmt->addr,
-        reinterpret_cast<uint64_t>(device_state->heap_base),
+        rmt->addr + ws_offset,
+        local_workspace,
     };
     return handle;
+}
+
+// Flush `bb_count` 64B BBs from UB to the circular SQ ring with a single doorbell ring.
+// Unlike `aclshmemi_udma_flush_aggregate_wqes`, when a multi-BB batch wraps around the end
+// of the SQ ring we copy BOTH wrap segments before ringing the doorbell so a 2-BB 2-SGE WQE
+// starting at `sq_slot == depth - 1` is never split across two doorbells.
+__aicore__ inline void flush_wqes_atomic(__ubuf__ uint8_t* ub_wqe_buf, const QueueHandle& q, uint32_t bb_count,
+                                         uint32_t sync_id)
+{
+    if (!bb_count) return;
+    constexpr uint32_t depth = shm::UDMA_SQ_BASKBLK_CNT;
+    auto* state = reinterpret_cast<__gm__ aclshmemi_udma_queue_state_t*>(q.wq_ctx->state_addr);
+    const uint32_t cur_head = state->sq_head;
+    const uint32_t sq_slot = cur_head % depth;
+    const uint32_t first_bbs = depth - sq_slot;
+    if (bb_count <= first_bbs) {
+        aclshmemi_udma_flush_aggregate_wqes(ub_wqe_buf, q.wq_ctx, q.slot, q.qp_idx, sync_id, bb_count, kBbBytes);
+        return;
+    }
+    const uint32_t prev_cqe_cnt = state->cqe_cnt;
+    const uint32_t batch_cqe_cnt = prev_cqe_cnt + 1U;
+    aclshmemi_udma_poll_before_aggregate_flush(state, q.slot, q.qp_idx, bb_count, prev_cqe_cnt);
+
+    const uint32_t second_bbs = bb_count - first_bbs;
+    auto* sq_first = reinterpret_cast<__gm__ uint8_t*>(q.wq_ctx->buf_addr + uint64_t(sq_slot) * kBbBytes);
+    auto* sq_second = reinterpret_cast<__gm__ uint8_t*>(q.wq_ctx->buf_addr);
+    AscendC::LocalTensor<uint8_t> ub_first;
+    ub_first.address_.logicPos = static_cast<uint8_t>(AscendC::TPosition::VECOUT);
+    ub_first.address_.bufferAddr = reinterpret_cast<uint64_t>(ub_wqe_buf);
+    aclshmemi_udma_copy_wqe_from_ub_async(sq_first, ub_first, first_bbs * kBbBytes, sync_id);
+    aclshmemi_udma_wait_wqe_copy_from_ub(sync_id);
+
+    const uint32_t next_head = cur_head + bb_count;
+    AscendC::LocalTensor<uint8_t> ub_second;
+    ub_second.address_.logicPos = static_cast<uint8_t>(AscendC::TPosition::VECOUT);
+    ub_second.address_.bufferAddr = reinterpret_cast<uint64_t>(ub_wqe_buf + uint64_t(first_bbs) * kBbBytes);
+    aclshmemi_udma_copy_wqe_from_ub_async(sq_second, ub_second, second_bbs * kBbBytes, sync_id);
+    aclshmemi_udma_publish_queue_state(state, next_head, batch_cqe_cnt);
+    aclshmemi_udma_wait_wqe_copy_from_ub(sync_id);
+    aclshmemi_udma_ring_sq_doorbell(next_head, q.wq_ctx);
 }
 
 // Submit `count` 2-SGE data writes indexed by `tokens[0..count-1]` (in UB, zero stack arrays)
@@ -149,8 +195,11 @@ __aicore__ inline void submit_2sge_batch(QueueHandle& q, const __ubuf__ uint32_t
                                          __ubuf__ uint8_t* ub_wqe_buf, uint32_t ub_capacity_bbs, uint32_t sync_id = 3U)
 {
     if (!count && !append_ctrl) return;
+    // Cap chunk BBs below both UB capacity and SHMEM's single-flush SQ credit guard.
+    constexpr uint32_t sq_max_bbs = shm::UDMA_SQ_BASKBLK_CNT - ACLSHMEM_UDMA_AGGREGATE_CREDIT_GUARD;
+    const uint32_t eff_bbs = ub_capacity_bbs < sq_max_bbs ? ub_capacity_bbs : sq_max_bbs;
     // Leave room for trailing 1-BB control write inside the final chunk.
-    const uint32_t max_wrs_per_chunk = (ub_capacity_bbs >= 3U) ? ((ub_capacity_bbs - 1U) / 2U) : 1U;
+    const uint32_t max_wrs_per_chunk = (eff_bbs >= 3U) ? ((eff_bbs - 1U) / 2U) : 1U;
     uint32_t sent = 0U;
     while (sent < count) {
         const uint32_t remaining = count - sent;
@@ -175,7 +224,7 @@ __aicore__ inline void submit_2sge_batch(QueueHandle& q, const __ubuf__ uint32_t
         }
         asc_sync_notify(PIPE_S, PIPE_MTE3, static_cast<event_t>(sync_id));
         asc_sync_wait(PIPE_S, PIPE_MTE3, static_cast<event_t>(sync_id));
-        aclshmemi_udma_flush_aggregate_wqes(ub_wqe_buf, q.wq_ctx, q.slot, q.qp_idx, sync_id, bb, kBbBytes);
+        flush_wqes_atomic(ub_wqe_buf, q, bb, sync_id);
         sent += chunk;
     }
     if (append_ctrl) {
@@ -183,7 +232,7 @@ __aicore__ inline void submit_2sge_batch(QueueHandle& q, const __ubuf__ uint32_t
         encode_write_1sge(dst, q.mem, ctrl_remote_offset, ctrl_local_offset, ctrl_bytes, kOdrRo, true);
         asc_sync_notify(PIPE_S, PIPE_MTE3, static_cast<event_t>(sync_id));
         asc_sync_wait(PIPE_S, PIPE_MTE3, static_cast<event_t>(sync_id));
-        aclshmemi_udma_flush_aggregate_wqes(ub_wqe_buf, q.wq_ctx, q.slot, q.qp_idx, sync_id, 1U, kBbBytes);
+        flush_wqes_atomic(ub_wqe_buf, q, 1U, sync_id);
     }
     auto* state = reinterpret_cast<__gm__ aclshmemi_udma_queue_state_t*>(q.wq_ctx->state_addr);
     q.expected_cqe = state->cqe_cnt;
