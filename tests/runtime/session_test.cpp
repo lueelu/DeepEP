@@ -3,20 +3,30 @@
 // Link-time SDK doubles test ownership decisions, never ABI/device support.
 #include "runtime/session.hpp"
 #include "runtime/instances.hpp"
+#include "runtime/megamoe_session.hpp"
+#include "runtime/udma_peer_masks.hpp"
 #include <array>
 #include <memory>
 #include "host/init/shmem_host_init.h"
+#include "host/shmem_host_def.h"
+#include "host_device/shmem_common_types.h"
 #include <cassert>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+// Export the same host state that the MegaMoE transport check reads from SHMEM.
+aclshmem_device_host_state_t g_state{};
+
 namespace {
 int initialized = 0, allocations = 0, frees = 0, finalized = 0, barriers = 0, memsets = 0;
 int init_status = 0, memset_status = 0, finalize_status = 0;
 bool allocation_failure = false;
 int qp_count = 0;
+int mask_calls = 0;
+std::vector<uint64_t> peer_masks;
+aclshmem_config_state_t shared_jetty = ACLSHMEM_CONFIG_DEFAULT;
 int expected_world = 2;
 uint64_t expected_bytes = 2 << 20;
 int storage[128]{}, context_token = 0, another_context = 0;
@@ -125,6 +135,7 @@ int aclrtFreePhysical(aclrtDrvMemHandle handle)
 int aclshmemx_init_attr_with_buffers(int mode, aclshmemx_init_attr_t* attr, const aclshmemx_buffer_desc_t* descriptors,
                                      size_t count)
 {
+    assert(attr->runtime_config.udma_shared_jetty == ACLSHMEM_CONFIG_ENABLED);
     assert(mode == ACLSHMEMX_INIT_WITH_DEFAULT || mode == ACLSHMEMX_INIT_WITH_MPI);
     aclshmemx_instance_ctx_set(attr->instance_id);
     assert(attr->n_pes == expected_world && attr->local_mem_size == 0 && count == 1);
@@ -154,6 +165,8 @@ int aclshmemx_init_status()
 int aclshmemx_init_attr(int, aclshmemx_init_attr_t* attr)
 {
     aclshmemx_instance_ctx_set(attr->instance_id);
+    shared_jetty = attr->runtime_config.udma_shared_jetty;
+    if (!qp_count) assert(shared_jetty == ACLSHMEM_CONFIG_DEFAULT && mask_calls == 0);
     assert(attr->n_pes == expected_world && attr->local_mem_size == expected_bytes);
     assert(attr->option_attr.data_op_engine_type == (ACLSHMEM_DATA_OP_MTE | (qp_count ? ACLSHMEM_DATA_OP_UDMA : 0)));
     if (init_status == 0) {
@@ -161,16 +174,20 @@ int aclshmemx_init_attr(int, aclshmemx_init_attr_t* attr)
     }
     return init_status;
 }
-int aclshmemx_set_shared_jetty(data_op_engine_type_t engine, bool enabled)
-{
-    assert(engine == ACLSHMEM_DATA_OP_UDMA && enabled);
-    return 0;
-}
 int aclshmemx_set_qp_num(data_op_engine_type_t engine, uint32_t count)
 {
-    assert(engine == ACLSHMEM_DATA_OP_UDMA && count == 32 && initialized == 0);
+    assert(engine == ACLSHMEM_DATA_OP_UDMA && (count == 1 || count == 32) && initialized == 0);
     qp_count = count;
     return 0;
+}
+int aclshmemx_set_udma_peer_qp_masks(const uint64_t* masks, uint32_t count)
+{
+    assert(initialized == 0 && qp_count > 0);
+    assert((masks == nullptr) == (count == 0));
+    ++mask_calls;
+    peer_masks.clear();
+    if (masks) peer_masks.assign(masks, masks + count);
+    return fault == "masks" ? -1 : 0;
 }
 int aclshmem_finalize()
 {
@@ -243,7 +260,6 @@ extern "C" void deepep_instance_sync_do(void*, uint32_t id, uint64_t, bool)
 int main(int argc, char** argv)
 {
     assert(argc == 2);
-    // These SDK doubles intentionally exercise the explicit dense compatibility path.
     setenv("DEEPEP_SHMEM_DENSE_QPS", "1", 1);
     const std::string mode = argv[1];
     auto create = []() { return deepep::Session(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30); };
@@ -369,7 +385,70 @@ int main(int argc, char** argv)
     } else if (mode == "udma") {
         deepep::Session session(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30, true);
         assert(session.udma() && qp_count == 32);
+        assert(shared_jetty == ACLSHMEM_CONFIG_ENABLED && mask_calls == 1 && peer_masks.empty());
         session.close();
+        assert(!deepep::Session::busy());
+    } else if (mode == "qp-masks") {
+        for (int world : {128, 256, 512}) {
+            expected_world = world;
+            for (bool dense : {false, true}) {
+                for (bool combine : {true, false}) {
+                    setenv("DEEPEP_SHMEM_DENSE_QPS", dense ? "1" : "0", 1);
+                    const auto previous = mask_calls;
+                    auto make = [&]() {
+                        return deepep::Session(0, world, expected_bytes, "tcp://127.0.0.1:19091", 30, true, false,
+                                               false, combine);
+                    };
+                    auto a = make();
+                    auto b = make();
+                    assert(a.combine_only() == combine && b.combine_only() == combine);
+                    assert(a.sparse_qp_enabled() == !dense && b.sparse_qp_enabled() == !dense);
+                    assert(qp_count == 32 && shared_jetty == ACLSHMEM_CONFIG_ENABLED && mask_calls == previous + 1);
+                    assert(peer_masks.size() == (dense ? 0U : static_cast<uint32_t>(world)));
+                    assert(dense || peer_masks.front() == 0);
+                    for (uint32_t peer = 1; peer < peer_masks.size(); ++peer)
+                        assert(peer_masks[peer] == (combine ? first_hit_schedule::CombineQpMask(0, peer, world)
+                                                            : deepep::udma_admission::PeerMask(0, peer, world)));
+                    b.close();
+                    a.close();
+                    assert(!deepep::Session::busy());
+                }
+            }
+        }
+        setenv("DEEPEP_SHMEM_DENSE_QPS", "invalid", 1);
+        fails([]() { deepep::Session s(0, 2, expected_bytes, "tcp://127.0.0.1:19091", 30, true); });
+        assert(!deepep::Session::busy());
+    } else if (mode == "qp-mask-fault") {
+        unsetenv("DEEPEP_SHMEM_DENSE_QPS");
+        fault = "masks";
+        fails([]() { deepep::Session s(0, 2, expected_bytes, "tcp://127.0.0.1:19091", 30, true); });
+        assert(mask_calls == 1 && allocations == 0 && !deepep_has_instances());
+        fault.clear();
+        deepep::Session session(0, 2, expected_bytes, "tcp://127.0.0.1:19091", 30, true);
+        assert(session.sparse_qp_enabled() && mask_calls == 2);
+        session.close();
+        assert(!deepep::Session::busy());
+    } else if (mode == "megamoe-urma" || mode == "megamoe-urma-elastic") {
+        const bool dedicated = mode == "megamoe-urma";
+        unsetenv("DEEPEP_SHMEM_DENSE_QPS");
+        unsetenv("DEEPEP_MEGAMOE_RESOURCE_MODE");
+        if (!dedicated) setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "elastic", 1);
+        expected_world = 16;
+        g_state.npes = expected_world;
+        for (int peer = 1; peer < expected_world; ++peer)
+            g_state.topo_list[peer] = ACLSHMEM_TRANSPORT_MTE | ACLSHMEM_TRANSPORT_UDMA;
+        auto session = deepep::megamoe::create_runtime(0, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30,
+                                                       false, "urma");
+        assert(session->udma() && session->peer_access_error().empty());
+        assert(qp_count == (dedicated ? 1 : 32) && mask_calls == 1);
+        assert(shared_jetty == (dedicated ? ACLSHMEM_CONFIG_DISABLED : ACLSHMEM_CONFIG_ENABLED));
+        assert(session->sparse_qp_enabled() == !dedicated && peer_masks.empty() == dedicated);
+        session->close();
+        g_state.topo_list[1] = ACLSHMEM_TRANSPORT_MTE;
+        auto missing = deepep::megamoe::create_runtime(0, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30,
+                                                       false, "urma");
+        assert(missing->peer_access_error().find("without UDMA transport: 1") != std::string::npos);
+        missing->close();
         assert(!deepep::Session::busy());
     } else if (mode == "megamoe-train") {
         // Training has its own range/window contract and shares process exclusion.
@@ -398,6 +477,11 @@ int main(int argc, char** argv)
         assert(session.rank() == 0 && session.world() == 2);
         session.close();
         fails([&]() { session.workspace_address(); });
+        assert(!deepep::Session::busy());
+        auto mte = deepep::megamoe::create_runtime(0, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30,
+                                                   false, "mte");
+        assert(!mte->udma() && qp_count == 0 && mask_calls == 0);
+        mte->close();
         assert(!deepep::Session::busy());
     } else if (mode == "invalid") {
         fails([]() { deepep::Session s(0, 2, 3, "x", 0); });

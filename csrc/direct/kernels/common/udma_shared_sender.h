@@ -4,6 +4,7 @@
 #include "shmem.h"
 #include "simt_api/device_sync_functions.h"
 #include "kernels/dispatch/dispatch_device_trace.h"
+#include "kernels/dispatch/dispatch_diagnostics.h"
 #define ASCEND_DEEPEP_DEVICE_SCHEDULE
 #include "common/udma_schedule.h"
 #undef ASCEND_DEEPEP_DEVICE_SCHEDULE
@@ -47,7 +48,11 @@ __aicore__ inline void Begin(
     GM_ADDR base, uint64_t offset, uint32_t rank, uint32_t world, uint32_t core, uint32_t cores,
     AscendC::LocalTensor<uint64_t> scratch, uint32_t marker_count = 1)
 {
-    if (marker_count > kQpCount) { trap(); return; }
+    if (marker_count > kQpCount) {
+        DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=begin rank=%u core=%u markers=%u qp_capacity=%u\n",
+                        rank, core, marker_count, kQpCount);
+        trap(); return;
+    }
     for (uint32_t source = core; source < world; source += cores) {
         for (uint32_t worker = 0; worker < marker_count; ++worker)
             scratch.SetValue(worker, source == rank ? 1U : 0U);
@@ -108,15 +113,23 @@ public:
         : qp_(owner * Qps), qp_base_(owner * Qps), scratch_(scratch), local_base_(reinterpret_cast<uint64_t>(workspace)), rank_(rank)
     {
         auto* info = aclshmemi_udma_qp_info_fetch();
-        if (info->qp_num != kQpCount)
+        if (info->qp_num != kQpCount) {
+            DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=sender_init rank=%u owner=%u qp_count=%u expected=%u\n",
+                            rank, owner, uint32_t(info->qp_num), kQpCount);
             trap();
+        }
         const uint32_t peer_owner = owner / workers_per_peer;
         const uint32_t first = peer_start == UINT32_MAX ? owner * group : peer_start;
         const uint32_t count = peer_start == UINT32_MAX
             ? WorkerCount(rank, world, peer_owner, group, peer_order, ranks_per_group)
             : (first < world - 1 ? ((world - 1 - first < group) ? world - 1 - first : group) : 0);
         // Idle/helper AIVs may have owner >= 32, but never access a QP.
-        if (count > Capacity || (count && qp_base_ + Qps > kQpCount)) { trap(); return; }
+        if (count > Capacity || (count && qp_base_ + Qps > kQpCount)) {
+            DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=sender_capacity rank=%u owner=%u peers=%u capacity=%u "
+                            "qp_base=%u qps=%u qp_capacity=%u\n",
+                            rank, owner, count, Capacity, qp_base_, Qps, kQpCount);
+            trap(); return;
+        }
         count_ = count;
         for (uint32_t lane = 0; lane < Qps; ++lane) {
             const uint32_t qp = qp_base_ + lane;
@@ -127,12 +140,20 @@ public:
                 const uint32_t slot = aclshmemi_udma_compute_slot(peer, static_cast<uint32_t>(-1));
                 auto* ctx = aclshmemi_udma_get_qp_ctx(info, slot, qp);
                 if (!ctx->state_addr || !ctx->buf_addr || ctx->depth != shm::UDMA_SQ_BASKBLK_CNT ||
-                    ctx->wqe_size != kWqeBytes)
+                    ctx->wqe_size != kWqeBytes) {
+                    DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=qp_context rank=%u peer=%u qp=%u slot=%u "
+                                    "has_state=%u has_buf=%u depth=%u wqe_size=%u\n",
+                                    rank, peer, qp, slot, uint32_t(ctx->state_addr != 0), uint32_t(ctx->buf_addr != 0),
+                                    uint32_t(ctx->depth), uint32_t(ctx->wqe_size));
                     trap();
-                auto* remote = reinterpret_cast<__gm__ uint8_t*>(aclshmem_ptr(workspace, peer));
-                if (!remote)
-                    trap();
+                }
                 auto* memory = aclshmemi_udma_get_mem_info(info, slot, qp);
+                auto* remote = static_cast<__gm__ uint8_t*>(aclshmem_ptr(workspace, peer));
+                if (!remote) {
+                    DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=peer_address rank=%u peer=%u qp=%u slot=%u\n",
+                                    rank, peer, qp, slot);
+                    trap();
+                }
                 const uint32_t index = lane * Capacity + i;
                 auto* headers = scratch_ + kHeadersOffset + index * 2U * kWqeBytes;
                 aclshmemi_udma_fill_sqe_base_ctx<
@@ -142,8 +163,15 @@ public:
                 // Independent QP lanes must never alias the same SQ state, even
                 // when two peer endpoints within one lane share a Jetty.
                 if constexpr (Qps == 2) {
-                    if (lane) for (uint32_t before = 0; before < count; ++before)
-                        if (peers_[before].state == ctx->state_addr) trap();
+                    if (lane) {
+                        for (uint32_t before = 0; before < count; ++before) {
+                            if (peers_[before].state != ctx->state_addr) continue;
+                            DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=sq_alias rank=%u peer=%u qp=%u "
+                                            "other_peer=%u other_qp=%u\n",
+                                            rank, peer, qp, peers_[before].peer, qp_base_);
+                            trap();
+                        }
+                    }
                 }
             }
         }
@@ -193,7 +221,12 @@ public:
                 aclshmemx_udma_qp_quiet(peers_[p].peer, qp);
             }
             if (!aclshmemi_udma_sq_has_credit(state, required_bb)) {
-                if (!aclshmemi_udma_sq_has_credit(state, 1U)) { trap(); return; }
+                if (!aclshmemi_udma_sq_has_credit(state, 1U)) {
+                    DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=checkpoint_credit rank=%u peer=%u qp=%u "
+                                    "sq_head=%u sq_tail=%u required=1\n",
+                                    rank_, peers_[p].peer, qp, uint32_t(state->sq_head), uint32_t(state->sq_tail));
+                    trap(); return;
+                }
                 // Full Clos reserves its control header at workspace offset 0.
                 // Own-rank readiness word zero is immutable one until the next
                 // Begin. The outgoing source is released by the quiet below.
@@ -207,7 +240,11 @@ public:
                 TraceCount(Trace::CreditQuietCalls);
                 aclshmemx_udma_qp_quiet(peers_[p].peer, qp);
             }
-            if (!aclshmemi_udma_sq_has_credit(state, required_bb)) { trap(); return; }
+            if (!aclshmemi_udma_sq_has_credit(state, required_bb)) {
+                DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=batch_credit rank=%u peer=%u qp=%u sq_head=%u sq_tail=%u required=%u\n",
+                                rank_, peers_[p].peer, qp, uint32_t(state->sq_head), uint32_t(state->sq_tail), required_bb);
+                trap(); return;
+            }
         }
         if constexpr (Trace::enabled) {
             const uint64_t elapsed = trace_->Now() - start;
@@ -241,6 +278,8 @@ public:
         // Admission preceded VF; no other AIV writes this physical SQ. Do not
         // use aggregate flush: it unconditionally counts a CQE for each batch.
         if (!count || count > kBatchWqes || !aclshmemi_udma_sq_has_credit(state, count + 1U)) {
+            DEEPEP_TRAP_LOG("[DEEPEP_UDMA] stage=submit rank=%u queue_slot=%u qp=%u count=%u capacity=%u spans=%u\n",
+                            rank_, last_, qp_base_ + last_ / Capacity, count, kBatchWqes, spans);
             trap(); return;
         }
         const uint32_t head = state->sq_head;

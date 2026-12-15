@@ -3,6 +3,7 @@
 #include "common/simt_layout.h"
 #include "common/platform.h"
 #include "common/types.h"
+#include "kernels/dispatch/dispatch_diagnostics.h"
 
 namespace ascend_deepep {
 // These VFs deliberately accept UB pointers only. All GM movement belongs to
@@ -28,7 +29,8 @@ __simt_vf__ __launch_bounds__(128) inline void LayoutRoutesVf(const __ubuf__ top
             const auto e = topk[t * k + j];
             if (e == -1) continue;
             if (e < 0 || uint64_t(e) >= experts) {
-                __asc_simt_vf::__trap();
+                DEEPEP_DISPATCH_SIMT_TRAP("stage=layout_route tile_token=%u slot=%u expert=%lld experts=%u",
+                                          t, j, static_cast<long long>(e), experts);
                 return;
             }
             const uint32_t expert = uint32_t(e);
@@ -60,6 +62,8 @@ __aicore__ inline void BuildSimtLayoutPartials(Resource& resource, GM_ADDR topk_
     const auto plan =
         MakeSimtLayoutUbPlan(td.world_size, td.num_experts, td.num_topk, sizeof(topk_idx_t), platform::kKernelUbBytes);
     if (!plan.tile) {
+        DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=layout_tile core=%u cores=%u world=%u experts=%u topk=%u\n",
+                        core, cores, td.world_size, td.num_experts, td.num_topk);
         trap();
         return;
     }

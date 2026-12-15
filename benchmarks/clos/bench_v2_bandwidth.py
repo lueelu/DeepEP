@@ -113,7 +113,7 @@ def arguments(argv=None, *, description=None):
     p.add_argument(
         "--huge-pages",
         action="store_true",
-        help="request 1 GiB SHMEM pages; eligible FP8 dispatches also use packed scale staging",
+        help="request 1 GiB pages for the SHMEM workspace",
     )
     p.add_argument(
         "--output", type=Path, default=Path("bandwidth_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
@@ -327,7 +327,7 @@ def effective_udma_config(
                     num_aiv,
                     row_bytes if op == "dispatch" else (combine_row_bytes or row_bytes),
                     op,
-                    bf16=bf16 if op == "dispatch" else True,
+                    element_bytes=1 if op == "dispatch" and not bf16 else 2,
                     expanded=expanded and (op == "dispatch" or not v2),
                     v2=v2,
                 )

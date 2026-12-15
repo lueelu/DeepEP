@@ -149,7 +149,6 @@ class Buffer(BufferLifecycle):
             operation_config=True,
         )
         if self._udma_auto_policy is not None:
-            self._udma_auto_policy = self._udma_auto_policy.bind_group(resolved_group)
             udma_schedule = "peer"
             udma_dispatch_peer_order = udma_combine_peer_order = "rank"
             udma_ranks_per_group = self._udma_auto_policy.ranks_per_group
@@ -389,6 +388,10 @@ class Buffer(BufferLifecycle):
         self._ensure_alive(allow_aborted=True)
         self._native.barrier()
 
+    def _release_local_references(self) -> None:
+        self._slot._discard()
+        self._failed_event_tensors = None
+
     def _destroy_for_reinitialize(self) -> None:
         self.destroy()
 
@@ -399,6 +402,8 @@ class Buffer(BufferLifecycle):
         if _is_capturing():
             raise RuntimeError("destroy Buffer outside NPU graph capture")
         with _BOOTSTRAP_LOCK, self._lock:
+            if self._local_abort_incomplete():
+                raise RuntimeError("Cannot collectively destroy a Buffer with incomplete local abort")
             if self._destroyed:
                 return
             if self._slot.state is not SlotState.FREE:
@@ -555,20 +560,19 @@ class Buffer(BufferLifecycle):
     ]:
         """Dispatch tokens with the DeepEP V1 Python signature.
 
-        Payload outputs own independent GM storage by default, including in
-        cached mode. With zero_copy=True they instead alias this Buffer's
-        symmetric workspace: consume or materialize them before the next
-        dispatch/combine, and keep this Buffer alive while using the views.
+        Fresh and cached dispatch return independently owned GM tensors.
+        Both values of the legacy zero_copy argument use the same dispatch path.
+        UDMA writes payloads directly into the output tensors.
         Non-cached fixed output requires num_worst_tokens == group_size * C,
         where C is num_max_tokens_per_rank (or local T with the equal-T default).
         A smaller bound is rejected before any communication is launched.
         """
 
         self._ensure_alive()
-        _validate_operation_flags(async_finish, allocate_on_comm_stream)
-        allocation_stream_id = _get_allocation_stream_id(allocate_on_comm_stream)
         if not isinstance(zero_copy, bool):
             raise TypeError("zero_copy must be a bool")
+        _validate_operation_flags(async_finish, allocate_on_comm_stream)
+        allocation_stream_id = _get_allocation_stream_id(allocate_on_comm_stream)
         _validate_previous_event(previous_event)
         x_tensor, x_scales = _split_x_and_scales(x)
         if self.num_max_tokens_per_rank is not None and x_tensor.size(0) > self.num_max_tokens_per_rank:
@@ -594,6 +598,7 @@ class Buffer(BufferLifecycle):
                 num_aiv,
                 int(x_tensor.size(1)) * x_tensor.element_size(),
                 "dispatch",
+                element_bytes=x_tensor.element_size(),
                 v2=False,
             )
             if self._udma_auto_policy is not None
@@ -662,7 +667,7 @@ class Buffer(BufferLifecycle):
                         num_aiv,
                         nvl_send,
                         nvl_recv,
-                        zero_copy,
+                        False,  # Reserved in the native dispatch schema.
                         allocation_stream_id,
                         self.num_max_tokens_per_rank,
                         config.udma_peers_per_worker,
@@ -673,8 +678,7 @@ class Buffer(BufferLifecycle):
                 except Exception as exc:
                     raise_if_notify_aborted(self, exc)
                     raise
-            if not zero_copy:
-                _record_recv_outputs_on_current_stream(recv_x, recv_x_scales)
+            _record_recv_outputs_on_current_stream(recv_x, recv_x_scales)
             plan_refs = () if dispatch_plan is None else (dispatch_plan,)
             if plan_refs:
                 _record_recv_outputs_on_current_stream(*plan_refs)
@@ -741,7 +745,7 @@ class Buffer(BufferLifecycle):
                     num_aiv,
                     nvl_send,
                     nvl_recv,
-                    zero_copy,
+                    False,
                     allocation_stream_id,
                     self.num_max_tokens_per_rank,
                     config.udma_peers_per_worker,
@@ -752,8 +756,7 @@ class Buffer(BufferLifecycle):
             except Exception as exc:
                 raise_if_notify_aborted(self, exc)
                 raise
-        if not zero_copy:
-            _record_recv_outputs_on_current_stream(recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights)
+        _record_recv_outputs_on_current_stream(recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights)
         v1_handle = _V1Handle(
             (
                 rank_prefix_matrix,
@@ -1155,8 +1158,7 @@ def _pack_x_and_scales(x: Any, x_scales: Optional[Any], return_tuple: bool) -> U
 
 
 def _record_recv_outputs_on_current_stream(*tensors: Any, streams: Optional[dict] = None) -> None:
-    # Register owned outputs/handles for caller use, independently of the
-    # allocation stream. SHMEM payload views must never enter this path.
+    # Register owned outputs and handles on the caller stream regardless of which stream allocated them.
     import torch
 
     # Share only within one caller-stream scope, never across API calls or a

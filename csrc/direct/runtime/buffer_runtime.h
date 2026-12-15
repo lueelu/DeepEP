@@ -48,6 +48,8 @@ public:
     void Destroy();
     void AbortInitialization();
     void AbortHostWait();
+    void AbortLocal();
+    bool LocalAbortStarted() const;
     std::vector<std::string> MteMappingErrors() const;
     int64_t CommMetaPtr() const;
     int64_t WorkspacePtr() const;

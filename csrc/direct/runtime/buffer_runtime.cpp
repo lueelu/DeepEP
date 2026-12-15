@@ -28,7 +28,7 @@
 #include "shmem.h"
 #include "tiling/platform/platform_ascendc.h"
 
-extern "C" uint64_t direct_multi_instance_abi_4();
+extern "C" uint64_t direct_multi_instance_abi_5();
 
 namespace ascend_deepep::runtime {
 namespace {
@@ -149,7 +149,7 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
           combine_notify, fused_layout_notify, shmem_init_timeout_secs)),
       notify_host_wait_(shmem_->HostWaitControl())
 {
-    TORCH_CHECK(direct_multi_instance_abi_4() == ((uint64_t(sizeof(ascend_deepep::DispatchTilingData)) << 32) |
+    TORCH_CHECK(direct_multi_instance_abi_5() == ((uint64_t(sizeof(ascend_deepep::DispatchTilingData)) << 32) |
                                                   uint64_t(sizeof(ascend_deepep::CombineTilingData))),
                 "Kernel/native tiling ABI mismatch; rebuild and install with scripts/build.sh");
 
@@ -211,6 +211,24 @@ void BufferRuntime::Destroy()
     ReleaseResources(true);
 }
 
+void BufferRuntime::AbortLocal()
+{
+    if (!shmem_) return;
+    shmem_->AbortLocal();
+    kernel_trace_.reset();
+    // The SDK reclaimed the whole symmetric heap. aclshmem_free is collective.
+    dispatch_output_control_ = nullptr;
+    comm_meta_ptr_ = nullptr;
+    workspace_ptr_ = nullptr;
+    initialized_ = false;
+    shmem_.reset();
+}
+
+bool BufferRuntime::LocalAbortStarted() const
+{
+    return shmem_ && shmem_->LocalAbortStarted();
+}
+
 void BufferRuntime::AbortHostWait()
 {
     // No instance mutex, device call or synchronization: callable by a stop thread.
@@ -225,8 +243,7 @@ void BufferRuntime::AbortInitialization()
 std::vector<std::string> BufferRuntime::MteMappingErrors() const
 {
     deepep::InstanceLock lock(deepep::instance_mutex());
-    deepep::select_instance(shmem_->InstanceId());
-    RequireShmem();
+    deepep::select_instance(RequireShmem().InstanceId());
     TORCH_CHECK(data_op_engine_type_ == ACLSHMEM_DATA_OP_MTE, "mapping preflight requires MTE-only transport");
     std::vector<std::string> errors;
     for (int peer = 0; peer < num_ranks_; ++peer) {
@@ -247,6 +264,7 @@ std::vector<std::string> BufferRuntime::MteMappingErrors() const
 void BufferRuntime::ReleaseResources(bool synchronize)
 {
     if (shmem_ == nullptr) return;
+    TORCH_CHECK(!shmem_->LocalAbortStarted(), "cannot collectively release a locally aborted Buffer");
     if (initialized_) {
         if (synchronize) shmem_->Barrier();
         kernel_trace_.reset();
@@ -367,7 +385,7 @@ BufferRuntime::FreshDispatchHostResult BufferRuntime::IntranodeDispatchFromTopk(
     auto result = ascend_deepep::ops::Dispatch(
         x, x_scales, topk_idx, topk_weights, std::get<0>(layout), std::get<3>(layout), std::get<2>(layout), 0,
         c10::nullopt, c10::nullopt, expert_alignment, num_worst_tokens, num_aiv, num_max_nvl_chunked_send_tokens,
-        num_max_nvl_chunked_recv_tokens, false, static_cast<int>(rank_), static_cast<int>(num_ranks_),
+        num_max_nvl_chunked_recv_tokens, static_cast<int>(rank_), static_cast<int>(num_ranks_),
         static_cast<std::size_t>(num_bytes_ > 0 ? num_bytes_ : kCommMetaBytes), notify_workspace_bytes_,
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
         KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
@@ -410,7 +428,7 @@ BufferRuntime::IntranodeDispatchWithPlan(
     torch::Tensor is_token_in_rank, c10::optional<torch::Tensor> num_tokens_per_expert, int64_t cached_num_recv_tokens,
     c10::optional<torch::Tensor> cached_rank_prefix_matrix, c10::optional<torch::Tensor> cached_channel_prefix_matrix,
     int64_t expert_alignment, int64_t num_worst_tokens, int64_t num_aiv, int64_t num_max_nvl_chunked_send_tokens,
-    int64_t num_max_nvl_chunked_recv_tokens, bool zero_copy, c10::optional<int64_t> allocation_stream_id,
+    int64_t num_max_nvl_chunked_recv_tokens, bool /*zero_copy*/, c10::optional<int64_t> allocation_stream_id,
     c10::optional<int64_t> num_max_tokens_per_rank, int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit,
     c10::optional<torch::Tensor> cached_dispatch_plan, const std::vector<int64_t>& launch_plan,
     c10::optional<torch::Tensor> cached_send_head, bool allow_omit_topk_output, int64_t notify_num_aiv)
@@ -423,7 +441,7 @@ BufferRuntime::IntranodeDispatchWithPlan(
     auto result = ascend_deepep::ops::Dispatch(
         x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank, num_tokens_per_expert,
         cached_num_recv_tokens, cached_rank_prefix_matrix, cached_channel_prefix_matrix, expert_alignment,
-        num_worst_tokens, num_aiv, num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, zero_copy,
+        num_worst_tokens, num_aiv, num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens,
         static_cast<int>(rank_), static_cast<int>(num_ranks_),
         static_cast<std::size_t>(num_bytes_ > 0 ? num_bytes_ : kCommMetaBytes), notify_workspace_bytes_,
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
@@ -444,7 +462,7 @@ BufferRuntime::IntranodeDispatchWithHandle(
     torch::Tensor is_token_in_rank, c10::optional<torch::Tensor> num_tokens_per_expert, int64_t cached_num_recv_tokens,
     c10::optional<torch::Tensor> cached_rank_prefix_matrix, c10::optional<torch::Tensor> cached_channel_prefix_matrix,
     int64_t expert_alignment, int64_t num_worst_tokens, int64_t num_aiv, int64_t num_max_nvl_chunked_send_tokens,
-    int64_t num_max_nvl_chunked_recv_tokens, bool zero_copy, c10::optional<int64_t> allocation_stream_id,
+    int64_t num_max_nvl_chunked_recv_tokens, bool /*zero_copy*/, c10::optional<int64_t> allocation_stream_id,
     c10::optional<int64_t> num_max_tokens_per_rank, int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit,
     c10::optional<torch::Tensor> cached_dispatch_plan, bool defer_public_expert_prefix,
     const std::vector<int64_t>& launch_plan, int64_t notify_num_aiv)
@@ -458,7 +476,7 @@ BufferRuntime::IntranodeDispatchWithHandle(
     auto result = ascend_deepep::ops::Dispatch(
         x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank, num_tokens_per_expert,
         cached_num_recv_tokens, cached_rank_prefix_matrix, cached_channel_prefix_matrix, expert_alignment,
-        num_worst_tokens, num_aiv, num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, zero_copy,
+        num_worst_tokens, num_aiv, num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens,
         static_cast<int>(rank_), static_cast<int>(num_ranks_),
         static_cast<std::size_t>(num_bytes_ > 0 ? num_bytes_ : kCommMetaBytes), notify_workspace_bytes_,
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),

@@ -52,11 +52,21 @@ publish_shmem_sdk() (
     mv -T -- "$local_stage/sdk" "$SHMEM_ROOT"
 )
 
-printf '%s\n' 'Building the SHMEM SDK pinned by trusted CI'
-env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$trusted_root" submodule update --init --recursive -- third-party/shmem
-"$ci_python" "$trusted_root/scripts/build_shmem.py" --rebuild
-mkdir -p -- "$(dirname -- "$SHMEM_ROOT")"
-publish_shmem_sdk
+trusted_pin=$(env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$trusted_root" rev-parse --verify HEAD:third-party/shmem)
+source_pin=$(env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$1" rev-parse --verify HEAD:third-party/shmem)
+if [[ "$source_pin" == "$trusted_pin" ]]; then
+    printf '%s\n' 'Building the SHMEM SDK pinned by trusted CI'
+    env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$trusted_root" submodule update --init --recursive -- third-party/shmem
+    "$ci_python" "$trusted_root/scripts/build_shmem.py" --rebuild
+    mkdir -p -- "$(dirname -- "$SHMEM_ROOT")"
+    publish_shmem_sdk
+else
+    # Dependency updates may only use an SDK staged by the runner maintainer.
+    # Never build a PR-supplied submodule or overwrite the default SDK here.
+    [[ "$source_pin" =~ ^[0-9a-f]{40}$ ]] || exit 1
+    export SHMEM_ROOT="$HOME/deepep-ci/shmem-sdks/$source_pin"
+    printf 'Checking preinstalled SHMEM SDK for %s\n' "$source_pin"
+fi
 if [[ "${CI_MODE:-}" == auto ]]; then
     export DEEPEP_BUILD_MEGAMOE=OFF
 else
@@ -65,6 +75,5 @@ else
     env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$trusted_root" submodule update --init -- third-party/catlass
     export CATLASS_ROOT="$trusted_root/third-party/catlass"
 fi
-export LD_LIBRARY_PATH="$SHMEM_ROOT/lib:${LD_LIBRARY_PATH:-}"
 unset PYTHONPATH PYTHONOPTIMIZE
 "$ci_python" "$trusted_root/ci/run_a5.py" --source "$1" --output "$2"

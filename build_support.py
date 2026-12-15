@@ -14,7 +14,6 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
-import warnings
 
 from setuptools.command.build_ext import build_ext
 from setuptools.command.build import build
@@ -237,8 +236,9 @@ def validate_shmem_sdk(root, expected):
             raise RuntimeError("Invalid SHMEM SDK manifest path")
         if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             raise RuntimeError(f"SHMEM SDK checksum mismatch: {relative}")
-    if "lib/libshmem.so" not in sdk["sha256"] or not any(key.startswith("include/") for key in sdk["sha256"]):
-        raise RuntimeError("SHMEM SDK manifest must cover headers and libshmem.so")
+    required = {"lib/libshmem.so", *("include/" + name for name in expected["header_sha256_lf"])}
+    if not required.issubset(sdk["sha256"]):
+        raise RuntimeError("SHMEM SDK manifest must cover the locked headers and libshmem.so")
     return sdk
 
 
@@ -300,6 +300,7 @@ def build_configuration(environment=None):
     default_shmem = ROOT / "third-party/shmem/install/shmem"
 
     result["build_type"] = env.get("DEEPEP_BUILD_TYPE", "RelWithDebInfo" if lineinfo else "Release")
+    result["clos_debug"] = enabled("DEEPEP_CLOS_DEBUG", env)
     if result["build_type"] not in {"Release", "RelWithDebInfo", "Debug"}:
         raise RuntimeError("DEEPEP_BUILD_TYPE must be Release, RelWithDebInfo or Debug")
     for name, header in (
@@ -311,36 +312,18 @@ def build_configuration(environment=None):
             hint = "; for bundled SHMEM run python scripts/build_shmem.py first" if name == "SHMEM_ROOT" else ""
             raise RuntimeError(f"{name} must name an installed SDK containing {header}{hint}")
         result[name] = str(Path(value).resolve())
-    manifest = Path(result["SHMEM_ROOT"]) / "deepep-sdk.json"
+    sdk_root = Path(result["SHMEM_ROOT"])
     lock = json.loads((ROOT / "dependencies.lock.json").read_text(encoding="utf-8"))
-    sdk = {}
-    try:
-        if not manifest.is_file():
-            raise RuntimeError("SHMEM SDK has no deepep-sdk.json")
-        sdk = json.loads(manifest.read_text(encoding="utf-8"))
-        if not isinstance(sdk, dict):
-            raise ValueError("Invalid SHMEM SDK manifest")
-        expected_shmem = (
-            lock["shmem_urma"]
-            if "shmem_urma" in lock and sdk.get("revision") == lock["shmem_urma"]["revision"]
-            else lock["shmem"]
-        )
-        validate_shmem_sdk(manifest.parent, expected_shmem)
-    except (OSError, ValueError, TypeError, RuntimeError) as exc:
-        if megamoe_enabled or shmem_metadata_mode(manifest.parent) == "dynamic":
-            raise
-        warnings.warn(f"{exc}; continuing with SHMEM_ROOT={manifest.parent}", RuntimeWarning, stacklevel=2)
-    library = manifest.parent / "lib/libshmem.so"
+    library = sdk_root / "lib/libshmem.so"
     if not library.is_file():
         raise RuntimeError(f"SHMEM SDK is missing {library}")
-    files = shmem_sdk_inputs(manifest.parent)
-    # Record actual inputs so replacing an unpinned SDK invalidates the build cache.
+    sdk = validate_shmem_sdk(sdk_root, lock["shmem"])
     result["shmem"] = {
-        "metadata_mode": shmem_metadata_mode(manifest.parent),
-        "revision": sdk.get("revision", "unknown") if isinstance(sdk, dict) else "unknown",
+        "metadata_mode": sdk.get("metadata_mode", "fixed"),
+        "revision": sdk["revision"],
         "sha256": {
-            path.relative_to(manifest.parent).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in files
+            path.relative_to(sdk_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in shmem_sdk_inputs(sdk_root)
         },
     }
     result["pybind11"] = __import__("pybind11").__version__
@@ -419,7 +402,6 @@ def build_configuration(environment=None):
     if not device_compiler.is_file():
         raise RuntimeError("Device kernels require CANN Bisheng with -xasc support")
     result["device_compiler_sha256"] = hashlib.sha256(device_compiler.read_bytes()).hexdigest()
-    sdk_root = Path(result["SHMEM_ROOT"])
     for relative in ("include/shmem.h", "src/device/gm2gm/shmemi_device_cc.h"):
         if not (sdk_root / relative).is_file():
             raise RuntimeError(f"Kernels require the full installed SHMEM Device SDK: missing {relative}")
@@ -440,7 +422,7 @@ def build_configuration(environment=None):
             torch=torch.__version__,
             torch_npu=torch_npu.__version__,
             torch_cxx11_abi=bool(torch._C._GLIBCXX_USE_CXX11_ABI),
-            shmem_revision=lock["shmem"]["revision"],
+            shmem_revision=result["shmem"]["revision"],
         )
         source = Path(env.get("SHMEM_SOURCE_PATH", ROOT / "third-party/shmem"))
         result["ep_gmm_fused_paths"] = {
@@ -592,6 +574,7 @@ class CMakeBuild(build_ext):
             directory,
             f"-DCMAKE_BUILD_TYPE={configuration['build_type']}",
             f"-DDEEPEP_DEVICE_JOBS={jobs}",
+            f"-DDEEPEP_CLOS_DEBUG={'ON' if configuration.get('clos_debug') else 'OFF'}",
             f"-DPython_EXECUTABLE={sys.executable}",
             f"-Dpybind11_DIR={pybind11.get_cmake_dir()}",
             f"-DCMAKE_CXX_COMPILER={configuration['compiler_path']}",

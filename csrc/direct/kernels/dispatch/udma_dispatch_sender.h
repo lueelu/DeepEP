@@ -2,8 +2,8 @@
 
 #include "kernels/common/udma_shared_sender.h"
 #include "common/types.h"
+#include "kernels/dispatch/dispatch_diagnostics.h"
 #include "kernels/dispatch/udma_dispatch_output.h"
-#include "utils/debug/asc_assert.h"
 
 namespace ascend_deepep::udma {
 inline constexpr uint32_t kDispatchBasesOffset = kSenderScratchBytes;
@@ -24,7 +24,7 @@ __simt_vf__ __launch_bounds__(32) inline void BuildDispatchWqes(
     if (i >= count)
         return;
     if (!span_count || (fields != 1U && fields != 2U)) {
-        __asc_simt_vf::__trap();
+        DEEPEP_DISPATCH_SIMT_TRAP("stage=wqe_batch spans=%u fields=%u count=%u", span_count, fields, count);
         return;
     }
     // The common single-span batch needs no lookup. Multi-span starts are
@@ -41,7 +41,7 @@ __simt_vf__ __launch_bounds__(32) inline void BuildDispatchWqes(
     const uint32_t begin = static_cast<uint32_t>(span[3]);
     const uint32_t length = static_cast<uint32_t>(span[1] >> 32U);
     if (i < begin || i - begin >= length) {
-        __asc_simt_vf::__trap();
+        DEEPEP_DISPATCH_SIMT_TRAP("stage=wqe_span span=%u begin=%u length=%u count=%u", first, begin, length, count);
         return;
     }
     const uint32_t peer = static_cast<uint32_t>(span[2]);
@@ -52,14 +52,17 @@ __simt_vf__ __launch_bounds__(32) inline void BuildDispatchWqes(
         reinterpret_cast<const __ubuf__ int32_t*>(span[0])[index] :
         reinterpret_cast<const __gm__ int32_t*>(span[0])[index];
     if (token < 0 || static_cast<uint32_t>(token) >= tokens) {
-        __asc_simt_vf::__trap();
+        DEEPEP_DISPATCH_SIMT_TRAP("stage=wqe_source queue_slot=%u span=%u index=%u token=%d tokens=%u",
+                                  peer, first, index, token, tokens);
         return;
     }
     const bool scale = fields == 2U && (position & 1U);
     const uint32_t bytes = scale ? scale_bytes : x_bytes;
     auto* output = remote_bases + peer * kOutputRecordWords;
     if (uint64_t(row) >= output[2]) {
-        __asc_simt_vf::__trap();
+        DEEPEP_DISPATCH_SIMT_TRAP("stage=wqe_destination queue_slot=%u token=%d row=%llu capacity=%llu",
+                                  peer, token, static_cast<unsigned long long>(row),
+                                  static_cast<unsigned long long>(output[2]));
         return;
     }
     auto* header = headers + peer * 2U * 8U;
@@ -173,7 +176,11 @@ public:
             const uint32_t field = static_cast<uint32_t>(span[2] >> 32U);
             const uint32_t count = static_cast<uint32_t>(span[1] >> 32U);
             const uint32_t tokens = (field + count + fields - 1U) / fields;
-            if (saved_indices_ + tokens > kBatchWqes) { trap(); return; }
+            if (saved_indices_ + tokens > kBatchWqes) {
+                DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=save_indices rank=%u span=%u saved=%u tokens=%u capacity=%u\n",
+                                td_.rank, s, saved_indices_, tokens, kBatchWqes);
+                trap(); return;
+            }
             auto* indices = reinterpret_cast<const __ubuf__ int32_t*>(span[0]);
             // At most 31 live indices at a refill, not a payload-sized scalar copy.
             for (uint32_t t = 0; t < tokens; ++t) saved[saved_indices_ + t] = indices[t];
@@ -256,7 +263,13 @@ public:
         const uint64_t row = uint64_t(rank_base) + first;
         auto* output = reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kDispatchBasesOffset) + p * kOutputRecordWords;
         if (uint64_t(first) + count > td_.num_tokens || row + count > output[2] ||
-            uint64_t(count) * bytes > UINT32_MAX) { trap(); return; }
+            uint64_t(count) * bytes > UINT32_MAX) {
+            DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=put_scales rank=%u peer=%u first=%u count=%u tokens=%u "
+                            "row=%llu capacity=%llu row_bytes=%llu\n",
+                            td_.rank, peers_[p].peer, first, count, td_.num_tokens, static_cast<unsigned long long>(row),
+                            static_cast<unsigned long long>(output[2]), static_cast<unsigned long long>(bytes));
+            trap(); return;
+        }
         active_state_ = peers_[p].state;
         Base::Admit(p);
         auto* request = reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kRequestsOffset);
@@ -292,6 +305,10 @@ public:
             td_.num_topk * (field == kOutputTopkWord ? sizeof(topk_idx_t) : sizeof(float));
         if ((field != kOutputSrcWord && field != kOutputWeightWord && field != kOutputTopkWord) || row > output[2] ||
             count > output[2] - row || uint64_t(count) * width > UINT32_MAX || (count && !output[field])) {
+            DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=put_metadata rank=%u peer=%u field=%u row=%llu count=%u "
+                            "capacity=%llu row_bytes=%u\n",
+                            td_.rank, peers_[queue].peer, field, static_cast<unsigned long long>(row), count,
+                            static_cast<unsigned long long>(output[2]), width);
             trap(); return;
         }
         Base::PutAbsolute(p, output[field] + row * width, reinterpret_cast<__gm__ uint8_t*>(source), count * width);

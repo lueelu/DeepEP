@@ -11,7 +11,8 @@ MegaMoE 和 EpGmmFused 各有一个可选构建开关。启用 MegaMoE 后，推
 
 ## 可选动态 SHMEM metadata
 
-默认仍使用固定 metadata 地址。需要动态地址时，先构建锁定的 SHMEM：
+固定地址和动态地址模式共用 `dependencies.lock.json` 中锁定的 SHMEM dev 提交，均支持按实例单边释放。
+默认使用固定地址。构建动态地址 SDK 时执行以下命令。
 
 ```bash
 git submodule update --init --recursive
@@ -19,7 +20,7 @@ python scripts/build_shmem.py --enable-device-symbol
 ```
 
 已有 SDK 要切换模式时，停止使用该 SDK 的进程后加 `--rebuild`，然后重新构建并安装
-DeepEP wheel。切回固定模式时不传 `--enable-device-symbol`。模式参与 SDK 身份和构建缓存，
+DeepEP wheel。切回固定模式时执行 `python scripts/build_shmem.py --rebuild`。模式参与 SDK 身份和构建缓存，
 不能只替换 `libshmem.so`。使用外部动态 SDK 时，先用 `scripts/record_shmem_sdk.py`
 登记与锁定提交一致的安装包；动态模式要求同包的 `libshmem_device.a` 和设备头文件。
 
@@ -132,8 +133,8 @@ sdist 不携带子模块，解包后构建需显式设置 SHMEM_ROOT，以及启
 下方自动化验证入口会将原 checkout 的默认依赖路径固定为绝对路径，确保 sdist 重建使用相同 SDK。
 
 版本声明由 SDK 提供方负责，脚本校验固定公共头文件、记录头文件及库的校验和；不把“头文件一致”等同于“二进制来源可信”。
-基础构建对 SDK 身份或校验和不匹配发出警告，并记录实际头文件和库的校验和；缺少必需文件仍会失败。
-MegaMoE 构建及仓内 SDK 复用保持严格校验，SDK 必须与锁文件匹配，不能修改 manifest 绕过检查。
+基础包、MegaMoE（含 URMA）和 EpGmmFused 共用锁文件中的 SHMEM dev 提交。
+使用外部 SDK 时必须先登记。缺少 `deepep-sdk.json`、提交不匹配或校验和不一致时，构建会停止。
 
 `setup.py` 元数据查询不需要 SDK/框架。实际构建只经 `build_support.py` 调用根 CMake。
 不同工具链、SDK、Python 环境和构建模式使用不同指纹目录；源码哈希仅用于标识产物，
@@ -194,6 +195,17 @@ python -m pip install --force-reinstall --no-deps /path/to/shared/wheels/实际�
 export CMAKE_BUILD_PARALLEL_LEVEL=8
 export DEEPEP_BUILD_TYPE=RelWithDebInfo  # Release / RelWithDebInfo / Debug
 ```
+
+排查 Global Clos dispatch 或 UDMA 发送异常时，可在构建前执行
+`export DEEPEP_CLOS_DEBUG=ON`，然后重新构建并安装。此开关独立于
+`DEEPEP_BUILD_TYPE`，可在 Release 下开启。开启后，设备端会额外检查
+metadata 打包窗口的 token 范围和顺序、channel 前缀与发送计数、本卡复制索引、
+SIMT 元数据写入范围及 scale 的 channel 跨度，并在相关 trap 前打印定位信息。
+同一 SIMT warp 中同时触发同一检查的线程只打印一次。
+默认值为 `OFF`，跳过上述额外检查。请保持路由、前缀及缓存 plan 一致，
+不要修改 handle 内部张量。WQE 源和目标、接收输出容量、scale 前缀和 token
+范围等基础检查及通信超时日志在两种构建下均保留。
+可通过 `_build_info.json` 的 `clos_debug` 字段核实实际构建选项。
 
 支持 Ninja、Unix Makefiles 等单配置生成器。不同构建模式保留各自的缓存。
 并行度改变不会切换缓存；内外层并行任务可能重叠，内存不足时降低并行度。

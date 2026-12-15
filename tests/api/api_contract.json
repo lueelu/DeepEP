@@ -1406,6 +1406,21 @@
               "name": "num_tokens",
               "kind": "POSITIONAL_OR_KEYWORD",
               "default": 8192
+            },
+            {
+              "name": "num_topk",
+              "kind": "KEYWORD_ONLY",
+              "default": 0
+            },
+            {
+              "name": "use_fp8_dispatch",
+              "kind": "KEYWORD_ONLY",
+              "default": null
+            },
+            {
+              "name": "machine_type",
+              "kind": "KEYWORD_ONLY",
+              "default": null
             }
           ]
         },
@@ -1445,6 +1460,21 @@
               "name": "num_tokens",
               "kind": "POSITIONAL_OR_KEYWORD",
               "default": 8192
+            },
+            {
+              "name": "num_topk",
+              "kind": "KEYWORD_ONLY",
+              "default": 0
+            },
+            {
+              "name": "use_fp8_dispatch",
+              "kind": "KEYWORD_ONLY",
+              "default": null
+            },
+            {
+              "name": "machine_type",
+              "kind": "KEYWORD_ONLY",
+              "default": null
             }
           ]
         },

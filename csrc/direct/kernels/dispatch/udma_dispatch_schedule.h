@@ -1,6 +1,8 @@
 #pragma once
 
 #include "kernels/dispatch/dispatch_device_trace.h"
+#include "kernels/dispatch/dispatch_diagnostics.h"
+#include "kernels/dispatch/dispatch_scale_pack.h"
 
 #include "kernels/dispatch/udma_dispatch_sender.h"
 #include "kernels/dispatch/channel_metadata.h"
@@ -119,7 +121,7 @@ struct SubmitDispatchChannelMetadata {
 };
 
 // Each producer owns one 512-byte local flag slot. Before Begin, zero is
-// drained by every core. After both SIMT outputs drain, producers publish one.
+// drained by every core. After their packed scale writes drain, producers publish one.
 template <class Resource>
 __aicore__ inline void StorePackedScaleReady(Resource& resource, const DispatchTilingData& td,
     uint32_t core, uint64_t value)
@@ -225,8 +227,19 @@ __aicore__ inline void DispatchRemoteImpl(
             const uint32_t peer = sender.Rank(p);
             plan_base[p] = (uint64_t(peer) * td.num_channels + ch) * plan_stride;
             const uint32_t previous = prefixes.First(p, ch);
-            total[p] = prefixes.End(p, ch) - previous;
-            row[p] = prefixes.RankBase(peer) + previous;
+            const uint32_t last = prefixes.End(p, ch);
+            const uint32_t base = prefixes.RankBase(peer);
+#if DEEPEP_CLOS_DEBUG
+            if (!ValidDispatchChannel(begin, end, previous, last, base, td.num_max_tokens_per_rank)) {
+                DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=send_prefix rank=%u core=%u peer=%u channel=%u "
+                                "begin=%u end=%u previous=%u last=%u base=%u capacity=%u\n",
+                                td.rank, core, peer, ch, begin, end, previous, last, base, td.num_max_tokens_per_rank);
+                trap();
+                return;
+            }
+#endif
+            total[p] = last - previous;
+            row[p] = base + previous;
         }
         for (uint32_t start = begin; start < end; start += max_tile) {
             const uint32_t size = end - start < max_tile ? end - start : max_tile;
@@ -277,6 +290,17 @@ __aicore__ inline void DispatchRemoteImpl(
                         loaded_count[p] - offset, start + size);
                     remaining += counts[p];
                     consumed[p] += counts[p];
+#if DEEPEP_CLOS_DEBUG
+                    // Negative padding compares above the tile's upper bound.
+                    // Diagnose a skipped suffix before publishing the channel.
+                    if (start + size == end && consumed[p] != total[p]) {
+                        DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=channel_drain rank=%u core=%u peer=%u channel=%u "
+                                        "cached=%u begin=%u end=%u consumed=%u expected=%u\n",
+                                        td.rank, core, sender.Rank(p), ch, td.cached_mode, begin, end, consumed[p], total[p]);
+                        trap();
+                        return;
+                    }
+#endif
                 }
                 trace.Add(DispatchDeviceTrace::ListCycles, list_started);
             }
@@ -335,6 +359,20 @@ __aicore__ inline void DispatchRemoteImpl(
         for (uint32_t p = 0; p < sender.Count(); ++p) {
             const uint32_t peer = sender.Rank(p);
             const uint32_t base = prefixes.RankBase(peer);
+            if (!td.packed_scale_ready && prefixes.End(p, td.num_channels - 1)) {
+                // The sender owns these channels. Pack after submitting payload and
+                // drain this VF before ringing the doorbell for its scale intervals.
+                asc_vf_call<PackDispatchPeerScalesVf>(dim3(kDispatchScalePackThreads),
+                    reinterpret_cast<const __gm__ uint32_t*>(scales),
+                    reinterpret_cast<__gm__ uint32_t*>(td.packed_peer_scales),
+                    reinterpret_cast<const __gm__ int32_t*>(plan), reinterpret_cast<const __gm__ int32_t*>(channel_prefix),
+                    td.rank, td.num_channels, plan_stride, td.num_tokens, td.num_scales,
+                    td.scale_token_stride, td.scale_hidden_stride,
+                    peer * td.num_channels + core % td.udma_workers_per_peer, (peer + 1U) * td.num_channels,
+                    td.udma_workers_per_peer);
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
+            }
             for (uint32_t ch = core % td.udma_workers_per_peer; ch < td.num_channels;
                  ch += td.udma_workers_per_peer) {
                 const uint32_t first = prefixes.First(p, ch);

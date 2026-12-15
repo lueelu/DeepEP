@@ -38,13 +38,7 @@ target_compile_options(deepep_kernels PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O2>" -x
     "-ffile-prefix-map=${ASCEND_HOME_PATH}=CANN_SDK"
     "-ffile-prefix-map=${SHMEM_ROOT}=SHMEM_SDK")
 target_compile_definitions(deepep_kernels PRIVATE MULTI_INSTANCE CATLASS_ARCH=3510 USE_SIMT L2_CACHE_HINT)
-set(_shmem_compat_include)
-if(NOT EXISTS "${SHMEM_ROOT}/include/device_simt/shmem_device_simt_instance.h" AND
-   NOT EXISTS "${SHMEM_ROOT}/src/device_simt/shmem_device_simt_instance.h")
-    list(APPEND _shmem_compat_include "${DEEPEP_SOURCE_DIR}/csrc/kernels/common/shmem_v180_compat")
-endif()
 target_include_directories(deepep_kernels PRIVATE
-    ${_shmem_compat_include}
     "${_sdk_include}" "${_arch_include}"
     "${_tikcpp}" "${_tikcpp}/tikcfw"
     "${_tikcpp}/tikcfw/impl" "${_tikcpp}/tikcfw/interface"
@@ -75,7 +69,8 @@ target_compile_options(deepep_clos_kernels PRIVATE ${_direct_options} -Xhost-sta
 target_include_directories(deepep_clos_kernels PRIVATE ${_direct_includes}
     "${_direct}")
 target_compile_definitions(deepep_clos_kernels PRIVATE MULTI_INSTANCE ASCEND_DEEPEP_ARCH=3510 EP_NUM_TOPK_IDX_BITS=64 USE_SIMT L2_CACHE_HINT
-    ASCEND_DEEPEP_COMBINE_SIMT_WEIGHTS=1)
+    ASCEND_DEEPEP_COMBINE_SIMT_WEIGHTS=1
+    DEEPEP_CLOS_DEBUG=$<BOOL:${DEEPEP_CLOS_DEBUG}>)
 target_link_options(deepep_clos_kernels PRIVATE --cce-fatobj-link)
 target_link_libraries(deepep_clos_kernels PRIVATE ascend_runtime ascendcl shmem ${CMAKE_DL_LIBS})
 set_target_properties(deepep_clos_kernels PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE

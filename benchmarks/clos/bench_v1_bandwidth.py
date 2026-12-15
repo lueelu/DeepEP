@@ -11,7 +11,6 @@ not separable: report fused_combine_us, never fabricate a communication timer.
 from __future__ import annotations
 
 import datetime
-from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -47,7 +46,7 @@ class V1Operations:
         self.num_experts, self.expanded = num_experts, expanded
 
     def dispatch(self, x, handles=None):
-        options = dict(config=self.config, async_finish=True, zero_copy=False, allocate_on_comm_stream=False)
+        options = dict(config=self.config, async_finish=True, allocate_on_comm_stream=False)
         layout = None
         if handles is None:
             layout = self.buffer.get_dispatch_layout(self.idx, self.num_experts, async_finish=True)
@@ -114,7 +113,7 @@ def worker(args):
     ):
         raise RuntimeError("torchrun local/global rank mapping does not match this node")
     args.num_aiv, args.dtype, expanded = args.aiv[0], args.dtypes[0], bool(args.expand[0])
-    args.expert_alignment, args.zero_copy = 1, False
+    args.expert_alignment = 1
     args.profile_warmup, args.profile_iters = args.warmup, args.iterations
     args.profile_sample_markers = True
     args.combine_notify = True
@@ -137,8 +136,15 @@ def worker(args):
         torch.npu.set_device(device)
         dist.init_process_group("gloo", timeout=datetime.timedelta(seconds=args.rendezvous_timeout))
         config = Config(args.num_aiv)
-        # Dispatch FP8 is smaller than the BF16 combine workspace; reserve for both.
-        args.num_bytes = config.get_nvl_buffer_size_hint(args.hidden * 2, args.ep_size, num_tokens=args.num_tokens)
+        fp8 = args.dtype == "fp8"
+        args.num_bytes = config.get_nvl_buffer_size_hint(
+            args.hidden * (1 if fp8 else 2),
+            args.ep_size,
+            args.num_tokens,
+            num_topk=args.num_topk,
+            use_fp8_dispatch=fp8,
+            machine_type="global_clos",
+        )
         buffer = Buffer(
             dist.group.WORLD,
             combine_notify=True,
@@ -147,10 +153,15 @@ def worker(args):
             transport="udma",
             use_1g_huge_pages=args.huge_pages,
         )
-        args.resolved_udma_policy = asdict(
-            buffer.udma_auto_policy.for_launch(config.num_aiv, args.hidden * 2, "dispatch", v2=False)
+        args.effective_udma_config = shared.effective_udma_config(
+            buffer,
+            config,
+            row_bytes=args.hidden * (1 if fp8 else 2),
+            combine_row_bytes=args.hidden * 2,
+            bf16=not fp8,
+            v2=False,
         )
-        args.effective_udma_config = shared.effective_udma_config(buffer, config, row_bytes=args.hidden * 2, v2=False)
+        args.resolved_udma_policy = args.effective_udma_config["operation_plans"]["dispatch"]
         if rank == 0:
             print("EFFECTIVE_UDMA_CONFIG", json.dumps(args.effective_udma_config, sort_keys=True), flush=True)
         identity = shared.loaded_identity()
@@ -187,7 +198,11 @@ def worker(args):
             ref = golden._dispatch_reference(rank, args, delta=delta)
             golden._assert_equal("dispatch payload/scales", dispatched[0], ref["recv_x"])
             if check_storage:
-                golden._assert_recv_storage("dispatch payload", dispatched[0], buffer, False)
+                golden._assert_recv_storage("dispatch payload", dispatched[0], buffer)
+                if not cached:
+                    golden._assert_recv_storage("dispatch indices", dispatched[1], buffer)
+                    golden._assert_recv_storage("dispatch weights", dispatched[2], buffer)
+                    golden._assert_recv_storage("dispatch source indices", dispatched[4][3], buffer)
             if not cached:
                 golden._assert_equal("dispatch indices", dispatched[1], ref["recv_topk_idx"])
                 golden._assert_equal("dispatch weights", dispatched[2], ref["recv_topk_weights"])

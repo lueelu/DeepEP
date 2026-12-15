@@ -1,28 +1,12 @@
 """Full-CLOS host scheduling. Core counts remain operation inputs."""
 
 import logging
-import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 from .config import Config, _MAX_NUM_AIV
 
-
-def _simt_weight_row_fits(world_size, row_bytes):
-    # Prefer SIMT through H4096 BF16 for EP16/32, independent of core budget
-    # and topology. EP16 has measured gains; EP32 shares this configured limit.
-    # The caller still requires a spare AIV. H6144 keeps its UDMA preference.
-    if world_size in (16, 32):
-        return row_bytes <= 8192
-    # Other small EPs retain their row limit; EP64 measured SIMT wins
-    # through 12288 B. Extend those anchors by EP bands, not payload profiles.
-    # EP128 reports use SIMT when auxiliary AIVs exist; larger EPs follow that
-    # preference without an unmeasured upper cutoff. These are heuristic fits.
-    if world_size < 64:
-        return row_bytes <= 7168
-    if world_size < 128:
-        return row_bytes <= 12288
-    return True
+_NARROW_HIDDEN = 2048
 
 
 @lru_cache(maxsize=128)
@@ -91,15 +75,15 @@ class UdmaPolicy:
     workers_per_peer: int
     qps_per_worker: int
     wqes_per_visit: int
-    version: str = "clos-v4"
-    ranks_per_group: int = 0
-    topology_known: bool = False
+    version: str = "clos-v10"
+    ranks_per_group: int = field(init=False)
     peer_order: int = 0
     self_copy: int = 2  # 1: spare AIVs; 2: after submit; legacy 0 aliases 2.
     weight_mode: int = 0  # 0: legacy; 1: UDMA; 2: SIMT when spare AIVs exist.
-    extend_large_rows: bool = False  # Additional EP4 extension; EP8/16 inherit wide-row plans by default.
 
     def __post_init__(self):
+        # The native rank-plan ABI requires a fixed divisor of EP.
+        object.__setattr__(self, "ranks_per_group", _logical_group(self.world_size))
         # Historical profiles/manual callers may still supply 0. Never report
         # or submit a copy-before-send plan, including the fixed EP128 profile.
         if self.peer_order != 0:
@@ -120,34 +104,24 @@ class UdmaPolicy:
             self.qps_per_worker,
             self.wqes_per_visit,
             self.ranks_per_group,
-            self.topology_known,
-            self.extend_large_rows,
             self.reservation_spec(),
         )
 
     @lru_cache(maxsize=128)
     def reservation_spec(self):
-        """Union all automatic ownership mappings for this Buffer's topology.
-
-        Core counts remain dynamic. Baseline plans cover V1, non-BF16 and
-        expanded paths; BF16 V2 plans cover every row-size policy interval.
-        Visit, copy/weight mode and payload coalescing do not change QP masks.
-        """
+        """Reserve every reachable rank mapping once across both hidden ranges."""
         mappings = set()
-        # Representatives of the selector's <=4096 bucket, 2048..12288
-        # profile range and 8192..12288 weighted range, including fallbacks.
-        row_sizes = (1, 2048, 4096, 4097, 8192, 12288, 12289)
         for cores in range(8, _MAX_NUM_AIV + 1, 2):
             try:
-                baseline = self.for_num_aiv(cores)
+                self.for_num_aiv(cores)
             except ValueError:
-                continue  # This topology cannot launch at this core budget.
-            plans = [baseline]
-            for size in row_sizes:
-                for operation in ("dispatch", "combine", "weighted"):
-                    plans.append(self.for_launch(cores, size, operation, bf16=True))
-            for plan in plans:
-                mappings.add((plan.peer_order, plan.peers_per_worker, plan.workers_per_peer, plan.qps_per_worker))
+                continue  # This EP cannot launch at this core budget.
+            # EP8/16 dispatch and EP8 unweighted combine depend on hidden.
+            # Weighted combine always uses the wide-row mapping.
+            for hidden in (_NARROW_HIDDEN, _NARROW_HIDDEN + 1):
+                for operation in ("dispatch", "combine"):
+                    plan = self.for_launch(cores, hidden * 2, operation, element_bytes=2)
+                    mappings.add((plan.peer_order, plan.peers_per_worker, plan.workers_per_peer, plan.qps_per_worker))
         return ";".join(f"rank:{p}:{w}:{q}" for _, p, w, q in sorted(mappings))
 
     def validate_num_aiv(self, num_aiv):
@@ -198,172 +172,62 @@ class UdmaPolicy:
             self.weight_mode,
         ]
 
-    def bind_group(self, group):
-        """Collect host identities once at construction, in EP-rank order."""
-        from pathlib import Path
-        import uuid
-        from ..._machine import gather_records
-
-        # Boot identity is shared across containers on the same Linux host.
-        # Never guess G from the process count or a user-overridden hostname.
-        try:
-            host = uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())
-            identity = str(host) if host.int else None
-        except (OSError, ValueError):
-            identity = None
-        hosts = gather_records(group, identity)
-        if len(hosts) != self.world_size:
-            raise ValueError("topology records do not match the EP group")
-        size = _contiguous_group_size(hosts)
-        return replace(self, ranks_per_group=size or _logical_group(self.world_size), topology_known=bool(size))
-
     @lru_cache(maxsize=1024, typed=True)
-    def for_launch(self, num_aiv, row_bytes, operation, *, bf16=False, expanded=False, v2=True):
-        """Select using rank-invariant metadata only; never read tensor values.
+    def for_launch(self, num_aiv, row_bytes, operation, *, element_bytes=2, bf16=None, expanded=False, v2=True):
+        """Select rank ownership by EP and communication budget, independently of routing.
 
-        Profiles are in-sample BF16 fits, not performance guarantees. Unmeasured
-        dtypes/expanded/V1 paths retain the baseline algorithm. Token/receive
-        counts deliberately do not participate, so skew cannot split protocols.
+        element_bytes distinguishes FP8 from 16-bit payloads at the EP8/16 hidden
+        boundary. The legacy bf16 and expanded keywords do not select a profile.
         """
         if operation not in ("dispatch", "combine", "weighted"):
             raise ValueError("unknown UDMA operation")
         if isinstance(row_bytes, bool) or not isinstance(row_bytes, int) or row_bytes <= 0:
             raise ValueError("payload row bytes must be a positive integer")
+        if isinstance(element_bytes, bool) or not isinstance(element_bytes, int) or element_bytes <= 0:
+            raise ValueError("payload element bytes must be a positive integer")
         base = self.for_num_aiv(num_aiv)
-        cores = num_aiv or 32
-        if cores > 32:
-            # Every automatic launch above 32 AIVs uses the complete 32-AIV
-            # plan for the same operation, row width, API and dtype. Additional
-            # AIVs do not reselect ownership, visit or copy/weight preferences.
-            plan = self.for_launch(32, row_bytes, operation, bf16=bf16, expanded=expanded, v2=v2)
-            plan.validate_num_aiv(num_aiv)
-            return plan
-        if (
-            (self.extend_large_rows or self.world_size in (8, 16))
-            and self.world_size in (4, 8, 16)
-            and v2
-            and not expanded
-            and bf16
-            and 8 <= cores <= 64
-            and row_bytes > 12288
-        ):
-            # EP8/16 retain the H6144 plan for wider rows by default. The
-            # compatibility option also extends the remaining EP4 paths.
-            # Only inherit scheduling. Actual tensor sizes, transfer bounds and
-            # payload coalescing remain based on the real row width in the Host/kernel.
-            return self.for_launch(num_aiv, 12288, operation, bf16=True)
-        inherit_sender_tier = (
-            v2
-            and not expanded
-            and bf16
-            and 8 <= cores < 32
-            and (
-                (operation == "dispatch" and self.world_size in (4, 8, 16, 32, 64))
-                or (operation in ("combine", "weighted") and self.world_size in (8, 16, 64))
-            )
+        cores = min(num_aiv or 32, 32)
+        tier = 8 if cores < 32 else 32
+        ep = self.world_size
+        if operation == "dispatch":
+            profile = _DISPATCH_PROFILES.get((ep, cores)) or _DISPATCH_PROFILES.get((ep, tier))
+        else:
+            profile = _COMBINE_PROFILES.get((ep, tier))
+        if profile is None:
+            # Other EP sizes grow P only to fit the sender/QP budget. EP128
+            # and EP256 retain the 16-sender tier from 16 AIVs onwards.
+            p, w, q = base.peers_per_worker, base.workers_per_peer, base.qps_per_worker
+            visit = 16 if ep in (128, 256) and cores >= 16 else 32
+        else:
+            p, w, q, visit = profile
+        narrow = row_bytes <= _NARROW_HIDDEN * element_bytes
+        narrow_ep8 = ep == 8 and narrow
+        if narrow_ep8 and tier == 32 and operation != "weighted":
+            # Fourteen payload senders for narrow dispatch and unweighted
+            # combine. Keep each operation's visit size and weighted W1 plan.
+            w = 2
+        if ep == 16 and narrow and operation == "dispatch":
+            if tier == 32:
+                p = 2  # Split 15 peers across 16 senders at W2, retaining visit16.
+            else:
+                visit = 32  # Keep eight P2/W1 senders and submit larger batches.
+        # With seven senders on eight AIVs only one helper would send all
+        # legacy V1 weights. Post them via UDMA alongside the payload instead.
+        udma_weights = operation == "weighted" and (v2 or (narrow_ep8 and cores == 8))
+        plan = replace(
+            base,
+            peers_per_worker=p,
+            workers_per_peer=w,
+            qps_per_worker=q,
+            wqes_per_visit=visit,
+            self_copy=2,
+            weight_mode=int(udma_weights),
         )
-        if inherit_sender_tier:
-            tier = 8
-            if cores != tier:
-                # Select the complete sender plan at the measured core budget.
-                # Extra cores may assist local work, but cannot change ownership,
-                # peer order, visit, or the weight transport preference.
-                plan = self.for_launch(tier, row_bytes, operation, bf16=bf16, expanded=expanded, v2=v2)
-                if operation == "combine":
-                    plan = replace(plan, self_copy=1 if cores - plan.send_workers >= plan.send_workers else 2)
-                plan.validate_num_aiv(num_aiv)
-                return plan
-        plan = replace(base, wqes_per_visit=32, self_copy=0, weight_mode=0)
-        auxiliary_sender_budget = 0
-        if self.world_size in (128, 256) and cores >= 16:
-            # EP128 retains rank/P8; EP256 extends it to P16. Both use
-            # W1/Q1/visit16 at 16+ cores, independently of shape/API.
-            # Budgets 8..14 retain P16/P32 with visit32, respectively.
-            plan = replace(
-                base,
-                peer_order=0,
-                peers_per_worker=self.world_size // 16,
-                workers_per_peer=1,
-                qps_per_worker=1,
-                wqes_per_visit=16,
-                self_copy=0,
-                weight_mode=0,
-            )
-            plan.validate_num_aiv(num_aiv)
-            return plan
-        if v2 and not expanded and bf16:
-            bucket = "small" if row_bytes <= 4096 else "large"
-            # EP32 unweighted combine has no fitted override: every core budget
-            # retains rank/P4/W1/Q1/visit32, with spare cores used independently.
-            # Larger budgets already inherit the complete 32-core plan above.
-            # Uncovered intermediate budgets retain their existing selection.
-            profile_cores = 8 if 8 <= cores < 16 else 32 if cores == 32 else None
-            entry = _PROFILES.get((self.world_size, profile_cores, bucket, operation))
-            # EP4's low-core dispatch keeps three payload owners and leaves
-            # the remaining AIVs for metadata/self-copy at wider row sizes too.
-            # Only scheduling is extended; actual transfer sizes remain intact.
-            profile_row_fits = 2048 <= row_bytes and (
-                row_bytes <= 12288 or (self.world_size == 4 and profile_cores == 8 and operation == "dispatch")
-            )
-            if entry is not None and profile_row_fits and self.topology_known and self.ranks_per_group in entry[0]:
-                _, p, w, q, visit, copy, auxiliary_sender_budget = entry
-                plan = replace(
-                    self,
-                    peer_order=0,
-                    peers_per_worker=p,
-                    workers_per_peer=w,
-                    qps_per_worker=q,
-                    wqes_per_visit=visit,
-                    self_copy=copy,
-                )
-            elif operation != "dispatch":
-                plan = replace(plan, self_copy=2)
-            if operation in ("dispatch", "weighted") and cores >= 16 and 0 < cores - plan.send_workers <= 2:
-                # Avoid assigning all metadata/weights to just one or two AIVs.
-                # First remove duplicate payload workers, then grow peer ownership
-                # only as needed. No fixed sender/helper ratio or low-core change.
-                candidate = replace(plan, workers_per_peer=1)
-                max_peers = 8
-                while 0 < cores - candidate.send_workers <= 2 and candidate.peers_per_worker < max_peers:
-                    candidate = replace(candidate, peers_per_worker=candidate.peers_per_worker * 2)
-                if cores - candidate.send_workers > 2:
-                    plan = candidate
-            if operation == "combine":
-                # Keep the accepted profile's auxiliary-core threshold. Rank
-                # ownership may omit a self-only slot; that must not change
-                # copy/weight preference while cleaning up the scheduling table.
-                copy_budget = max(plan.send_workers, auxiliary_sender_budget)
-                plan = replace(plan, self_copy=1 if cores >= 2 * copy_budget else 2)
-            if operation == "weighted":
-                # Explicit rank plans retain the accepted weighted visit bands.
-                # Auxiliary budgets in the profiles preserve the measured weight
-                # preference even when a self-only sender slot is eliminated.
-                measured_weight_fit = (
-                    self.topology_known
-                    and (self.world_size, self.ranks_per_group) in ((32, 8), (64, 16))
-                    and cores == 32
-                    and 8192 <= row_bytes <= 12288
-                )
-                if measured_weight_fit:
-                    plan = replace(
-                        plan,
-                        peer_order=0,
-                        peers_per_worker=4,
-                        workers_per_peer=1,
-                        qps_per_worker=1,
-                        wqes_per_visit=8,
-                        self_copy=2,
-                    )
-                # SIMT needs an AIV outside the payload sending plan.
-                use_simt_weights = (
-                    _simt_weight_row_fits(self.world_size, row_bytes)
-                    and max(plan.send_workers, auxiliary_sender_budget) < cores
-                )
-                plan = replace(plan, weight_mode=2 if use_simt_weights else 1)
-            if self.world_size == 64 and cores == 32 and operation == "dispatch":
-                # Keep eight payload owners and leave 24 AIVs for local work.
-                # Channel count and visit remain launch inputs, unchanged here.
-                plan = replace(plan, peer_order=0, peers_per_worker=8, workers_per_peer=1, qps_per_worker=1)
+        if operation == "combine" and ep not in (128, 256):
+            # Preserve EP4's eight-AIV budget even though rank order skips self.
+            copy_budget = 8 if ep == 4 else plan.send_workers
+            if cores >= 2 * copy_budget:
+                plan = replace(plan, self_copy=1)
         plan.validate_num_aiv(num_aiv)
         return plan
 
@@ -449,11 +313,12 @@ def resolve_udma_policy(
         p *= 2
     if ((world_size - 2) // p + 1) * w * q > 32:
         raise ValueError("automatic UDMA policy cannot fit the 32-QP budget with P<=32")
+    policy = UdmaPolicy(world_size, p, w, q, visit)
     for name, supplied, effective in (
         ("udma_schedule", schedule, "peer"),
         ("udma_dispatch_peer_order", dispatch_order, "rank"),
         ("udma_combine_peer_order", combine_order, "rank"),
-        ("udma_ranks_per_group", ranks_per_group, None),
+        ("udma_ranks_per_group", ranks_per_group, policy.ranks_per_group),
         ("udma_peers_per_group_per_worker", peers_per_group_per_worker, None),
         ("udma_workers_per_peer", workers, w),
         ("udma_qps_per_worker", qps, q),
@@ -461,73 +326,38 @@ def resolve_udma_policy(
         ("udma_wqes_per_visit", wqes, visit),
     ):
         _check_override(name, supplied, effective, rank)
-    extend = os.environ.get("DEEPEP_CLOS_EXTEND_LARGE_ROW_POLICY", "0")
-    if extend not in ("0", "1"):
-        raise ValueError("DEEPEP_CLOS_EXTEND_LARGE_ROW_POLICY must be 0 or 1")
-    return UdmaPolicy(world_size, p, w, q, visit, extend_large_rows=extend == "1")
+    return policy
 
 
 def _logical_group(world):
     return next((g for g in (16, 8, 4, 2) if world % g == 0), world)
 
 
-def _contiguous_group_size(hosts):
-    if not hosts or any(not isinstance(host, str) or not host for host in hosts):
-        return 0
-    blocks = []
-    for host in hosts:
-        if not blocks or blocks[-1][0] != host:
-            blocks.append([host, 1])
-        else:
-            blocks[-1][1] += 1
-    sizes = {count for _, count in blocks}
-    if len(sizes) != 1 or len({host for host, _ in blocks}) != len(blocks):
-        return 0
-    return blocks[0][1]
-
-
-# In-sample conservative fits: BF16, non-expanded, EP4/8/16/32,
-# 2 KiB / 5.5 KiB / 12 KiB rows, random routing. Group sizes are
-# eligibility constraints, NOT an assumed physical rank-to-server mapping.
-# key: EP, communication AIVs, row-byte bucket, operation.
-# The large-row EP8/16 rank candidates share parameters across the measured
-# H2816/4096/6144 interval; no token-count or exact-hidden exceptions.
-# value: measured G, rank P, W, Q, visit, self-copy, sender budget for auxiliary-core selection.
-# No intermediate group/RR plan or post-selection rank conversion is used.
-_PROFILES = {
-    (4, 8, "large", "dispatch"): ((4,), 1, 1, 2, 32, 0, 3),
-    (4, 8, "large", "combine"): ((4,), 1, 2, 1, 32, 2, 8),
-    (4, 8, "large", "weighted"): ((4,), 1, 2, 1, 32, 2, 8),
-    (4, 8, "small", "dispatch"): ((4,), 1, 2, 1, 32, 0, 8),
-    (4, 8, "small", "combine"): ((4,), 1, 2, 1, 32, 2, 8),
-    (4, 8, "small", "weighted"): ((4,), 1, 1, 2, 32, 2, 3),
-    (4, 32, "small", "dispatch"): ((4,), 1, 2, 1, 32, 0, 6),
-    (4, 32, "small", "combine"): ((4,), 1, 2, 1, 32, 1, 8),
-    (4, 32, "small", "weighted"): ((4,), 1, 2, 1, 32, 2, 8),
-    (8, 8, "large", "dispatch"): ((8,), 2, 2, 1, 32, 0, 8),
-    (8, 8, "large", "combine"): ((8,), 1, 1, 1, 32, 2, 7),
-    (8, 8, "large", "weighted"): ((8,), 1, 1, 1, 32, 2, 8),
-    (8, 8, "small", "dispatch"): ((8,), 1, 1, 2, 32, 0, 8),
-    (8, 8, "small", "combine"): ((8,), 1, 1, 2, 32, 2, 7),
-    (8, 8, "small", "weighted"): ((8,), 1, 1, 2, 32, 2, 8),
-    (8, 32, "large", "dispatch"): ((8,), 1, 1, 1, 16, 0, 7),
-    (8, 32, "large", "combine"): ((8,), 1, 1, 1, 32, 1, 7),
-    (8, 32, "large", "weighted"): ((8,), 1, 1, 1, 32, 0, 7),
-    (8, 32, "small", "dispatch"): ((8,), 1, 2, 1, 16, 0, 16),
-    (8, 32, "small", "combine"): ((8,), 1, 2, 1, 8, 1, 14),
-    (8, 32, "small", "weighted"): ((8,), 1, 1, 1, 16, 2, 8),
-    (16, 8, "large", "dispatch"): ((8, 16), 2, 1, 1, 16, 0, 8),
-    (16, 8, "large", "combine"): ((8, 16), 2, 1, 1, 8, 2, 8),
-    (16, 8, "large", "weighted"): ((8, 16), 2, 1, 1, 8, 2, 8),
-    (16, 8, "small", "dispatch"): ((8, 16), 2, 1, 2, 32, 0, 8),
-    (16, 8, "small", "combine"): ((8, 16), 2, 1, 2, 32, 2, 8),
-    (16, 8, "small", "weighted"): ((8, 16), 4, 2, 1, 32, 2, 8),
-    (16, 32, "large", "dispatch"): ((8, 16), 4, 2, 1, 16, 0, 8),
-    (16, 32, "large", "combine"): ((8, 16), 2, 1, 1, 8, 1, 8),
-    (16, 32, "large", "weighted"): ((8, 16), 2, 1, 1, 8, 0, 8),
-    (16, 32, "small", "dispatch"): ((8, 16), 2, 2, 1, 8, 0, 16),
-    (16, 32, "small", "combine"): ((8, 16), 2, 1, 1, 32, 1, 8),
-    (16, 32, "small", "weighted"): ((8, 16), 2, 2, 1, 4, 0, 16),
-    (32, 32, "large", "dispatch"): ((8,), 4, 1, 1, 32, 0, 8),
-    (32, 32, "large", "weighted"): ((8,), 4, 1, 1, 4, 0, 8),
+# (EP, communication AIV tier) -> rank P, W, Q, visit.
+# Extra AIVs may assist local work without changing peer or queue ownership.
+_DISPATCH_PROFILES = {
+    (4, 8): (1, 1, 2, 32),
+    (4, 32): (1, 2, 1, 32),
+    (8, 8): (2, 2, 1, 32),
+    # At 12 AIVs, give each remote rank one sender and leave five helpers.
+    (8, 12): (1, 1, 1, 32),
+    (8, 32): (1, 1, 1, 16),
+    (16, 8): (2, 1, 1, 16),
+    (16, 32): (4, 2, 1, 16),
+    (32, 8): (4, 1, 1, 32),
+    (32, 32): (4, 1, 1, 32),
+    (64, 8): (8, 1, 1, 32),
+    (64, 32): (8, 1, 1, 32),
+}
+_COMBINE_PROFILES = {
+    (4, 8): (1, 2, 1, 32),
+    (4, 32): (1, 2, 1, 32),
+    (8, 8): (1, 1, 1, 32),
+    (8, 32): (1, 1, 1, 32),
+    (16, 8): (2, 1, 1, 8),
+    (16, 32): (2, 1, 1, 8),
+    (32, 8): (4, 1, 1, 32),
+    (32, 32): (4, 1, 1, 32),
+    (64, 8): (8, 1, 1, 32),
+    (64, 32): (4, 1, 1, 32),
 }

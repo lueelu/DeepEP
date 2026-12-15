@@ -41,6 +41,11 @@ public:
     // BufferRuntime has already synchronized before freeing its allocations.
     // Unlike the destructor, propagate cleanup errors to the caller.
     void DestroyAfterBarrier();
+    void AbortLocal();
+    bool LocalAbortStarted() const
+    {
+        return local_abort_started_;
+    }
     std::shared_ptr<ascend_deepep::runtime::NotifyHostWait> HostWaitControl() const
     {
         return notify_host_wait_;
@@ -124,9 +129,14 @@ private:
     uint32_t shmem_sync_timeout_us_ = 0;
     uint32_t notify_host_timeout_seconds_ = 0;
 
+    std::vector<uint64_t> PeerQpMasks() const;
     void InitRuntime();
+    aclrtContext device_context_ = nullptr;
     void AllocateHugePageWorkspace();
     void ReleaseHugePageWorkspace();
+    void ReleaseNotifyHostCounts();
+    bool local_abort_started_ = false;
+    bool sdk_released_ = false;
     void DestroyImpl(bool synchronize);
     void DestroyNoThrow() noexcept;
 

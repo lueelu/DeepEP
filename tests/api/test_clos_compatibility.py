@@ -49,6 +49,67 @@ def test_multi_buffer_bootstrap_uses_fresh_uid_and_capacity_independent_identity
     """)
 
 
+def test_direct_workspace_hints_retain_combine_and_scale_capacity():
+    run_host("""
+        from deep_ep import Config, _machine
+        from deep_ep.backends.direct import config
+        from deep_ep.buffers import elastic as public
+        from deep_ep.backends.direct import elastic as direct
+        direct._resolve_group_or_comm = lambda world, comm: (0, world, None)
+        config.topk_idx_bytes = 8
+        public.require_native = lambda name: None
+        _machine.select = lambda machine, **kwargs: dict(machine_type=machine)
+        # Values are MiB per rank for T=4096 and int64 top-k. The FP8
+        # H128 case is limited by dispatch metadata, H1536 by BF16 combine.
+        for world, hidden, topk, fp8, mte, udma in [
+            (8, 1536, 8, False, 100, 98), (8, 1536, 8, True, 98, 98),
+            (64, 1536, 8, False, 794, 778), (64, 1536, 8, True, 778, 778),
+            (64, 128, 8, True, 188, 182), (64, 1536, 0, True, 900, 936 if config._MAX_NUM_AIV == 64 else 930),
+        ]:
+            for machine, expected in [('mesh_pcie', mte), ('global_clos', udma)]:
+                size = public.ElasticBuffer.get_buffer_size_hint(world, 4096, hidden, topk, fp8, machine_type=machine)
+                assert size == expected << 20, (machine, world, hidden, topk, fp8, size)
+                assert size >= world * 4096 * (hidden * 2 + (topk or 128) * 4)
+                assert Config(8).get_nvl_buffer_size_hint(hidden * (1 if fp8 else 2), world, 4096,
+                    num_topk=topk, use_fp8_dispatch=fp8, machine_type=machine) == size
+                assert Config(32).get_scaleup_buffer_size_hint(hidden * 2, world, 4096) >= size
+    """)
+
+
+def test_cached_workspace_covers_channel_padding_and_both_index_widths():
+    run_host("""
+        from deep_ep.backends.direct import config as c
+        world, topk = 128, 16
+        for index_bytes in (4, 8):
+            c.topk_idx_bytes = index_bytes
+            for max_channels in (48, 64):
+                c._MAX_NUM_AIV = max_channels
+                for tokens in (1, 7, 17, 65, 513, 4096):
+                    def hint(transport):
+                        return c._direct_buffer_size_hint(world, tokens, 32, 32, topk,
+                            reserve_scales=False, transport=transport)
+                    udma = hint("udma")
+                    assert hint(None) == max(udma, hint("mte"))
+                    # Match the native slot address for the last peer/channel.
+                    # The final index row and weight row must both fit.
+                    highest = 0
+                    for channels in range(8, max_channels + 1, 2):
+                        channel_tokens = (tokens + channels - 1) // channels
+                        stride = (channel_tokens + 7) // 8 * 8
+                        rows = world * channels * stride
+                        highest = max(highest, channels * stride)
+                        packed = rows * topk * (index_bytes + 4)
+                        channel_stride = (channels + 7) // 8 * 8
+                        notify = 4 * (world**2 + world * channel_stride + world + world * 1024 + channels * world)
+                        reserved = world * 512 + (notify + 511) // 512 * 512
+                        live = reserved + world * channels * 4 + world * tokens * (4 + topk * (index_bytes + 4))
+                        assert live + packed <= udma, (tokens, channels, index_bytes)
+                    assert c._max_packed_rows_per_rank(tokens, max_channels) == highest
+                    if tokens == 4096 and max_channels == 64:
+                        assert highest > tokens  # 64 channels alone would underestimate the hint.
+    """)
+
+
 @pytest.mark.parametrize("peer_state", [-1, 7])
 def test_multi_buffer_bootstrap_rejects_incompatible_or_divergent_ids_before_uid(peer_state):
     run_host(f"""
@@ -721,7 +782,6 @@ def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
 def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
     run_host("""
         from contextlib import nullcontext
-        from dataclasses import replace
         from deep_ep.backends.direct import elastic as m
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
         m._validate_combine_tensors = lambda *a: None
@@ -743,8 +803,7 @@ def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
         h = SimpleNamespace(num_sms=32,do_expand=True,num_max_tokens_per_rank=128,
             _dispatch_layout=tuple(object() for _ in range(6)),
             _permute_layout=(None,None,object(),None),_single_source_slots=object())
-        base = replace(resolve_udma_policy(True,4,'udma',None,None,None,None,None),
-                       ranks_per_group=4,topology_known=True)
+        base = resolve_udma_policy(True,4,'udma',None,None,None,None,None)
         b._udma_auto_policy = base
         for early, chunk in ((False,0),(True,0),(False,32)):
             b._use_early_single_source_combine = early
@@ -785,285 +844,146 @@ def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
     """)
 
 
-def test_launch_profiles_are_immutable_cached_and_topology_scoped():
+def test_theoretical_communication_count_can_be_launched():
     run_host("""
-        from dataclasses import replace, FrozenInstanceError
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy, _PROFILES
-        for (ep, cores, bucket, op), (groups, p, w, q, visit, copy, auxiliary_budget) in _PROFILES.items():
-            for group in groups:
-                base = replace(resolve_udma_policy(True, ep, 'udma', None, None, None, None, None),
-                               ranks_per_group=group, topology_known=True)
-                before = base.signature()
-                args = (cores, 2048 if bucket == 'small' else 5632, op)
-                plan = base.for_launch(*args, bf16=True)
-                assert plan is base.for_launch(*args, bf16=True)
-                expected_order = 0
-                rank_p = p
-                assert plan.native_plan()[:7] == [1, expected_order, group, rank_p, w, q, visit]
-                assert plan.self_copy == (copy or 2)
-                assert plan.send_workers <= cores and plan.send_workers * q <= 32
-                assert (plan.peer_order == 0 and plan.peers_per_worker <= 32)
-                assert base.signature() == before
-                try: plan.peers_per_worker = 8
-                except FrozenInstanceError: pass
-                else: raise AssertionError('mutable launch policy')
-                for kwargs in ({'expanded': True}, {'v2': False}, {'bf16': False}):
-                    options = {'bf16': True, **kwargs}
-                    fallback = base.for_launch(*args, **options)
-                    assert fallback.peer_order == 0 and fallback.self_copy == 2 and fallback.weight_mode == 0
-        base = resolve_udma_policy(True, 32, 'udma', None, None, None, None, None)
-        for known, group in ((True,16), (False,8)):
-            policy = replace(base, ranks_per_group=group, topology_known=known)
-            assert policy.for_launch(32,5632,'combine',bf16=True).peer_order == 0
+        from deep_ep.backends.direct.elastic import ElasticBuffer, _validate_num_sms
+        for overlap in (True,False):
+            for available in (6,7,8,9,16,48,64):
+                b = SimpleNamespace(num_ranks=4,num_device_aiv=available,prefer_overlap_with_compute=overlap)
+                try:
+                    result = ElasticBuffer.get_theoretical_num_sms(b,256,1,nvlink_gbs=1)
+                except RuntimeError as exc:
+                    assert available < 8 and 'at least 8' in str(exc)
+                else:
+                    _validate_num_sms(result,available)
+                    assert result == (8 if overlap else available - available % 2)
     """)
 
 
-def test_weighted_combine_uses_row_bytes_and_spare_aivs():
+def test_launch_profiles_are_immutable_cached_and_ep_scoped():
     run_host("""
-        from dataclasses import replace
+        from dataclasses import FrozenInstanceError
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
 
-        for ep, group, cores in ((4,2,8), (8,8,20), (16,8,20), (32,8,32), (64,8,48), (128,16,64)):
+        # Independent references for low/high dispatch and low/high combine.
+        for ep, d8, d32, c8, c32 in (
+            (4, (1,1,2,32), (1,2,1,32), (1,2,1,32), (1,2,1,32)),
+            (8, (2,2,1,32), (1,1,1,16), (1,1,1,32), (1,1,1,32)),
+            (16,(2,1,1,16), (4,2,1,16), (2,1,1,8),  (2,1,1,8)),
+            (32,(4,1,1,32), (4,1,1,32), (4,1,1,32), (4,1,1,32)),
+            (64,(8,1,1,32), (8,1,1,32), (8,1,1,32), (4,1,1,32)),
+            (128,(16,1,1,32),(8,1,1,16),(16,1,1,32),(8,1,1,16)),
+            (256,(32,1,1,32),(16,1,1,16),(32,1,1,32),(16,1,1,16)),
+        ):
             base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
-            policy = replace(base, ranks_per_group=group, topology_known=True)
-            for row_bytes, mode in ((5632,2), (7168,2), (7170,1), (8192,1), (12288,1)):
-                plan = policy.for_launch(cores,row_bytes,'weighted',bf16=True)
-                assert plan.send_workers < cores, (ep, cores, plan)
-                expected = 0 if ep == 128 else 2 if ep == 64 or (ep in (16,32) and row_bytes <= 8192) else mode
-                if ep in (8,16):
-                    expected = policy.for_launch(8 if cores < 32 else 32,row_bytes,'weighted',bf16=True).weight_mode
-                assert plan.weight_mode == expected, (ep, cores, row_bytes, plan)
-        # Rank ordering frees the RR self-owner slot without changing UDMA.
-        base = resolve_udma_policy(True,8,'udma',None,None,None,None,None)
-        policy = replace(base, ranks_per_group=8, topology_known=True)
-        plan = policy.for_launch(8,7168,'weighted',bf16=True)
-        assert plan.send_workers == 7 and plan.weight_mode == 1
-
-        base = resolve_udma_policy(True,64,'udma',None,None,None,None,None)
-        for group, known, cores in ((16,True,32), (8,True,32), (16,False,32), (16,True,48)):
-            policy = replace(base, ranks_per_group=group, topology_known=known)
-            for row_bytes in (8192, 9216, 12288):
-                plan = policy.for_launch(cores,row_bytes,'weighted',bf16=True)
-                assert plan.weight_mode == 2
-    """)
-
-
-def test_ep16_weight_row_limit_preserves_payload_plan_across_core_budgets():
-    run_host("""
-        from dataclasses import replace
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
-
-        base = resolve_udma_policy(True,16,'udma',None,None,None,None,None)
-        for group in (1,2,4,8,16):
-            for known in (False,True):
-                policy = replace(base,ranks_per_group=group,topology_known=known)
-                for cores in range(8,65,2):
-                    reference = policy.for_launch(cores,12288,'weighted',bf16=True)
-                    assert reference.weight_mode == 1
-                    for size in (5632,7168,7170,8190,8192,8194,12288):
-                        plan = policy.for_launch(cores,size,'weighted',bf16=True)
-                        tier = 8 if cores < 32 else 32
-                        expected = 2 if size <= 8192 and plan.send_workers < tier else 1
-                        assert plan.weight_mode == expected, (group,known,cores,size,plan)
-                        assert replace(plan,weight_mode=1) == reference
-        # The updated visit applies throughout the existing 32-core tier.
-        policy = replace(base,ranks_per_group=8,topology_known=True)
-        assert policy.for_launch(48,8192,'weighted',bf16=True).native_plan() == [1,0,8,2,1,1,8,2,2]
-        assert policy.for_launch(48,12288,'weighted',bf16=True).native_plan() == [1,0,8,2,1,1,8,2,1]
-    """)
-
-
-def test_fitted_weight_payload_plans_and_reports_follow_row_preference():
-    run_host("""
-        from dataclasses import asdict, replace
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
-        sys.path.insert(0, 'benchmarks/clos')
-        from bench_v2_bandwidth import effective_udma_config
-
-        for ep, group, mode in ((32,8,1), (64,16,2)):
-            base = replace(resolve_udma_policy(True,ep,'udma',None,None,None,None,None),
-                           ranks_per_group=group, topology_known=True)
             before = base.signature()
-            for cores in ((0,32,34,48,62) if ep == 32 else (0,32,34,48,62,64)):
-                for row_bytes in (8192,8193,8194,9216,10240,12286,12287,12288):
-                    plan = base.for_launch(cores,row_bytes,'weighted',bf16=True)
-                    expected_mode = 2 if row_bytes <= 8192 else mode
-                    expected_order, expected_p = (0,4)
-                    assert plan.native_plan() == [1,expected_order,group,expected_p,1,1,8,2,expected_mode]
-                    assert plan.send_workers == group
-                    assert plan.send_workers < 32 and (plan.peer_order == 0 and plan.peers_per_worker <= 32)
-                    assert plan is base.for_launch(cores,row_bytes,'weighted',bf16=True)
-                    buffer = SimpleNamespace(udma_auto_policy=base, udma_schedule='peer',
-                        udma_dispatch_peer_order='rank',udma_combine_peer_order='rank',
-                        udma_ranks_per_group=group,udma_peers_per_group_per_worker=None,
-                        udma_workers_per_peer=1,udma_qps_per_worker=1)
-                    report = effective_udma_config(buffer,num_aiv=cores,row_bytes=row_bytes,bf16=True)
-                    assert report['operation_plans']['weighted'] == asdict(plan)
-            # Unweighted and dispatch retain their existing plans at both widths.
-            for op in ('dispatch','combine'):
-                assert base.for_launch(32,8192,op,bf16=True) == base.for_launch(32,5632,op,bf16=True)
-                assert base.for_launch(32,12288,op,bf16=True) == base.for_launch(32,5632,op,bf16=True)
-            # Width/topology scopes remain unchanged; EP32 combine is not inherited.
-            for size in (7168,7170,8190,8191,12289,12290):
-                p = base.for_launch(32,size,'weighted',bf16=True)
-                assert p.peer_order == 0
-            for cores in ((8,20,64) if ep == 32 else (8,20)):
-                p = base.for_launch(cores,8192,'weighted',bf16=True)
-                assert p.peer_order == 0
-                weight_cores = (8 if cores < 32 else 32) if ep == 64 else cores
-                assert p.weight_mode == (2 if p.send_workers < weight_cores else 1)
-            for other in (replace(base,topology_known=False), replace(base,ranks_per_group=24-group)):
-                p = other.for_launch(32,8192,'weighted',bf16=True)
-                assert p.peer_order == 0 and p.weight_mode == 2
-            for opts in ({'expanded':True}, {'v2':False}, {'bf16':False}):
-                p = base.for_launch(32,8192,'weighted',**{'bf16':True,**opts})
-                assert p.native_plan()[1:] == [0,group,4,1,1,32,2,0]
+            for cores in (0,*range(8,65,2)):
+                high = (cores or 32) >= (16 if ep >= 128 else 32)
+                dispatch, combine = (d32,c32) if high else (d8,c8)
+                if ep == 8 and cores == 12:
+                    dispatch = (1,1,1,32)
+                for op in ('dispatch','combine','weighted'):
+                    args = (cores,5632,op)
+                    plan = base.for_launch(*args,bf16=True)
+                    assert plan is base.for_launch(*args,bf16=True)
+                    expected = dispatch if op == 'dispatch' else combine
+                    assert plan.native_plan()[:7] == [1,0,min(ep,16),*expected]
+                    assert plan.weight_mode == int(op == 'weighted')
+                    assert base.config(cores).num_aiv == cores
             assert base.signature() == before
+            try: plan.peers_per_worker = 8
+            except FrozenInstanceError: pass
+            else: raise AssertionError('mutable launch policy')
     """)
 
 
-def test_weight_preference_does_not_return_to_simt_as_rows_grow():
+def test_rank_plans_consistent_across_dtype_api_expansion_and_width_boundaries():
     run_host("""
         from dataclasses import replace
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy, _simt_weight_row_fits
-
-        for ep, limit in ((4,7168),(16,8192),(32,8192),(48,7168),(64,12288),(96,12288)):
-            assert _simt_weight_row_fits(ep,limit)
-            assert not _simt_weight_row_fits(ep,limit+1)
-        for ep in (128,192,256):
-            assert _simt_weight_row_fits(ep,1<<20)
-        sizes = sorted(set(range(256,32769,256)) | {2047,2049,4095,4097,7167,7169,8191,8193,12287,12289})
-        for ep in (4,8,16,32,48,64,96,128,192,256):
-            for group in (1,2,4,8,16):
-                if ep % group: continue
-                for known in (False,True):
-                    base = replace(resolve_udma_policy(True,ep,'udma',None,None,None,None,None),
-                                   ranks_per_group=group,topology_known=known)
-                    for cores in range(8,65,2):
-                        try: base.for_num_aiv(cores)
-                        except ValueError: continue
-                        udma_seen = False
-                        for size in sizes:
-                            plan = base.for_launch(cores,size,'weighted',bf16=True)
-                            # Legacy mode 0 uses SIMT when a helper exists,
-                            # under the normal SIMT-enabled peer kernel build.
-                            preferred = _simt_weight_row_fits(ep,size)
-                            weight_cores = (8 if cores < 32 else 32) if ep in (8,16,64) else min(cores,32)
-                            simt = plan.weight_mode != 1 and plan.send_workers < weight_cores
-                            # The low-core rank override preserves the weight
-                            # mode selected before removing the RR self owner.
-                            rank_keeps_udma = weight_cores == 8 and known and (
-                                (ep == 8 and group == 8 and 2048 <= size <= 12288) or
-                                (ep == 4 and group == 4 and 4096 < size <= 12288))
-                            assert simt == (preferred and plan.send_workers < weight_cores and not rank_keeps_udma)
-                            # Capacity fallback is separate from the row rule:
-                            # no helper must remain legal even in the SIMT band.
-                            assert not (udma_seen and preferred), (ep,size)
-                            udma_seen |= not preferred
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        for ep in (2,4,8,16,32,48,64,128,256):
+            base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
+            for cores in (0,8,10,12,14,16,18,30,32,34,48,64):
+                for op in ('dispatch','combine','weighted'):
+                    anchor = base.for_launch(cores,5632,op,bf16=True)
+                    for h in (1,512,1024,1536,2047,2048,2049,2816,3584,4095,4096,4097,6144,6145,7168,8192,16384,32768):
+                        expected = anchor
+                        if ep == 8 and op in ('dispatch','combine') and (cores or 32) >= 32 and h <= 2048:
+                            expected = replace(anchor,workers_per_peer=2)
+                        if ep == 16 and op == 'dispatch' and h <= 2048:
+                            high = (cores or 32) >= 32
+                            expected = replace(anchor,peers_per_worker=2,workers_per_peer=2 if high else 1,
+                                               qps_per_worker=1,wqes_per_visit=16 if high else 32)
+                            assert expected.send_workers == (16 if high else 8)
+                        for width in (1,2) if op == 'dispatch' else (2,):
+                            for v2,expand in ((True,False),(True,True),(False,False)):
+                                plan = base.for_launch(cores,h*width,op,element_bytes=width,v2=v2,expanded=expand)
+                                udma = v2 or (ep == 8 and cores == 8 and h <= 2048)
+                                assert plan == (expected if udma else replace(expected,weight_mode=0)), (ep,h,cores,op)
     """)
 
 
 def test_core_tiers_preserve_actual_budgets_and_capacity():
     run_host("""
-        from dataclasses import replace
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy, _PROFILES
-
-        for (ep, tier, bucket, op), (groups, p, w, q, visit, copy, auxiliary_budget) in _PROFILES.items():
-            for group in groups:
-                base = replace(resolve_udma_policy(True,ep,'udma',None,None,None,None,None),
-                               ranks_per_group=group, topology_known=True)
-                for cores in (range(8,16,2) if tier == 8 else range(32,64,2)):
-                    plan = base.for_launch(cores,2048 if bucket == 'small' else 5632,op,bf16=True)
-                    rank_p = p
-                    assert plan.native_plan()[:7] == [1,0,group,rank_p,w,q,visit]
-                    assert base.config(cores).num_aiv == cores
-                    selected_senders = auxiliary_budget
-                    if op == 'combine':
-                        assert plan.self_copy == (1 if cores >= 2*selected_senders else 2)
-                    if op == 'weighted':
-                        weight_cores = tier if ep in (8,16) else cores
-                        assert plan.weight_mode == (2 if weight_cores > selected_senders else 1)
-        # Scan legal budgets and both sides of row-width boundaries, including
-        # unknown topology and widths outside the measured profiles.
-        for ep in (4,8,16,32,64,128,256):
-            for group in (1,min(ep,8),min(ep,16)):
-                for known in (False,True):
-                    base = replace(resolve_udma_policy(True,ep,'udma',None,None,None,None,None),
-                                   ranks_per_group=group, topology_known=known)
-                    for cores in range(2,65,2):
-                        for size in (2048,4096,5632,7168,8190,8192,10240,12288,12290,14336):
-                            for op in ('dispatch','combine','weighted'):
-                                try:
-                                    plan = base.for_launch(cores,size,op,bf16=True)
-                                except ValueError:
-                                    # A budget rejected by the base allocator is
-                                    # not a new tier-selection failure.
-                                    try: base.for_num_aiv(cores)
-                                    except ValueError: continue
-                                    raise
-                                if ep <= 128 and cores >= 8:
-                                    assert plan.peer_order == 0
-                                assert plan.send_workers <= cores
-                                assert plan.send_workers*plan.qps_per_worker <= 32
-                                assert (plan.peer_order == 0 and plan.peers_per_worker <= 32)
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        for ep in range(2,258):
+            base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
+            reachable = set()
+            previous = {}
+            for cores in range(8,65,2):
+                for op, size in (('dispatch',4096),('dispatch',4098),('combine',4096),('combine',5632),('weighted',12288)):
+                    plan = base.for_launch(cores,size,op,bf16=True)
+                    assert plan.send_workers <= cores and plan.send_workers*plan.qps_per_worker <= 32
+                    assert plan.peer_order == 0 and plan.peers_per_worker <= 32
+                    if plan.send_workers < previous.get((op,size),0):
+                        assert ep == 8 and op == 'dispatch' and (cores == 12 or (cores == 32 and size == 4098))
+                        assert plan.send_workers == 7
+                    previous[op,size] = plan.send_workers
+                    reachable.add(f'rank:{plan.peers_per_worker}:{plan.workers_per_peer}:{plan.qps_per_worker}')
+                    if cores > 32:
+                        assert plan == base.for_launch(32,size,op,bf16=True)
+            assert set(base.reservation_spec().split(';')) == reachable
+            if ep == 16:
+                assert reachable == {'rank:2:1:1','rank:2:2:1','rank:4:2:1'}
     """)
 
 
-def test_metadata_starvation_adjustment_preserves_low_core_and_unweighted_plans():
+def test_benchmark_reports_auto_weight_transport_and_hidden_boundaries():
     run_host("""
-        from dataclasses import replace
+        from dataclasses import asdict
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        sys.path.insert(0, 'benchmarks/clos')
+        from bench_v2_bandwidth import effective_udma_config
 
-        for ep, group, p, workers in ((8,2,2,2), (16,4,2,1)):
-            base = replace(resolve_udma_policy(True,ep,'udma',None,None,None,None,None),
-                           ranks_per_group=group,topology_known=True)
-            before = base.signature()
-            for size in (2048,5632,12288,14336):
-                for op in ('dispatch','weighted'):
-                    plan = base.for_launch(16,size,op,bf16=True)
-                    assert plan.native_plan()[:7] == [1,0,group,p,workers,1,32]
-                    assert plan.send_workers == 8
-                    assert (plan.peer_order == 0 and plan.peers_per_worker <= 32)
-                    assert plan is base.for_launch(16,size,op,bf16=True)
-                    if op == 'weighted':
-                        assert plan.self_copy == 2
-                        assert plan.weight_mode == 1
-                    # A different API/dtype/expansion still uses the old baseline.
-                    for options in ({'expanded':True}, {'v2':False}, {'bf16':False}):
-                        old = base.for_launch(16,size,op,**{'bf16':True,**options})
-                        assert old.send_workers == (14 if ep == 8 else 15)
-                unweighted = base.for_launch(16,size,'combine',bf16=True)
-                assert unweighted.send_workers == 8
-                assert unweighted.self_copy == 1
-            assert base.signature() == before
-            assert base.config(16).num_aiv == 16
-
-        # Actual four-node topologies: keep all AIV8 launch plans unchanged.
-        for ep, group, order, p, w in ((4,1,0,1,2), (8,2,0,2,2), (16,4,0,2,1),
-                                      (32,8,0,4,1), (64,16,0,8,1), (128,16,0,16,1)):
-            base = replace(resolve_udma_policy(True,ep,'udma',None,None,None,None,None),
-                           ranks_per_group=group,topology_known=True)
-            for op in ('dispatch','combine','weighted'):
-                for size in (2048,5632,12288,14336):
-                    plan = base.for_launch(8,size,op,bf16=True)
-                    mode = (2 if ep == 4 and size <= 7168 else 1) if op == 'weighted' else 0
-                    assert plan.native_plan() == [1,order,group,p,w,1,32,2,mode]
-
-        # EP64 dispatch retains eight senders throughout the supported core range.
-        base = replace(resolve_udma_policy(True,64,'udma',None,None,None,None,None),
-                       ranks_per_group=16,topology_known=True)
-        assert base.for_launch(16,5632,'dispatch',bf16=True).send_workers == 8
-        assert base.for_launch(18,5632,'dispatch',bf16=True).send_workers == 8
-        assert base.for_launch(20,5632,'dispatch',bf16=True).send_workers == 8
+        for ep in (8,16,32,64):
+            base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
+            buffer = SimpleNamespace(udma_auto_policy=base, udma_schedule='peer',
+                udma_dispatch_peer_order='rank',udma_combine_peer_order='rank',
+                udma_ranks_per_group=min(ep,16),udma_peers_per_group_per_worker=None,
+                udma_workers_per_peer=1,udma_qps_per_worker=1)
+            for cores in (8,12,32,64):
+                for h in (1536,2048,2049,2816,4096,6144,7168):
+                    for v2 in (False,True):
+                        for width in (1,2):
+                            report = effective_udma_config(buffer,num_aiv=cores,row_bytes=h*width,
+                                bf16=width==2,v2=v2,combine_row_bytes=h*2)
+                            plans = report['operation_plans']
+                            for op in ('dispatch','combine','weighted'):
+                                assert plans[op] == asdict(base.for_launch(cores,h*2,op,bf16=True,v2=v2))
+                            assert plans['weighted']['weight_mode'] == int(v2 or (ep == 8 and cores == 8 and h <= 2048))
+                            if ep == 8 and cores >= 32:
+                                assert plans['combine']['workers_per_peer'] == (2 if h <= 2048 else 1)
+                                assert plans['weighted']['workers_per_peer'] == 1
+                                assert plans['combine']['wqes_per_visit'] == 32
+                            if ep == 64:
+                                assert plans['weighted']['wqes_per_visit'] == 32
     """)
 
 
 def test_combine_copy_uses_sender_and_spare_aivs_instead_of_fixed_core_count():
     run_host("""
-        from dataclasses import replace
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
-        base = replace(resolve_udma_policy(True,4,'udma',None,None,None,None,None),
-                       ranks_per_group=4, topology_known=True)
+        base = resolve_udma_policy(True,4,'udma',None,None,None,None,None)
         for cores in (20,32,48,64):
             plan = base.for_launch(cores,5632,'combine',bf16=True)
             assert plan.send_workers == 6 and plan.self_copy == 1
@@ -1071,7 +991,7 @@ def test_combine_copy_uses_sender_and_spare_aivs_instead_of_fixed_core_count():
         assert base.for_launch(14,5632,'combine',bf16=True).self_copy == 2
         assert base.for_launch(16,5632,'combine',bf16=True).self_copy == 1
         for ep in (4,8,16,32,64,128):
-            policy = replace(base, world_size=ep, ranks_per_group=min(ep,16))
+            policy = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
             for cores in (8,20,32,48,64):
                 for row_bytes in (2048,5632,12288):
                     plan = policy.for_launch(cores,row_bytes,'combine',bf16=True)
@@ -1079,12 +999,11 @@ def test_combine_copy_uses_sender_and_spare_aivs_instead_of_fixed_core_count():
                     if ep == 128 and cores >= 16:
                         expected = 2  # Fixed rank/P8/visit16, but never copy before sending.
                     assert plan.self_copy == expected
-        # Two QPs still belong to one payload sender AIV.
-        q2 = replace(base, workers_per_peer=1, qps_per_worker=2, topology_known=False)
-        plan = q2.for_launch(12,5632,'combine',bf16=True)
-        assert plan.send_workers == 3 and plan.self_copy == 1
+        # EP4 low-core dispatch uses two QPs per sender, including wide rows.
+        plan = base.for_launch(8,14336,'dispatch',bf16=True)
+        assert plan.send_workers == 3 and plan.qps_per_worker == 2
         # EP128 keeps the complete fixed candidate with larger core budgets.
-        large = replace(base, world_size=128, ranks_per_group=16)
+        large = resolve_udma_policy(True,128,'udma',None,None,None,None,None)
         plan = large.for_launch(48,5632,'combine',bf16=True)
         assert plan.send_workers == 16 and plan.self_copy == 2
     """)
@@ -1092,65 +1011,54 @@ def test_combine_copy_uses_sender_and_spare_aivs_instead_of_fixed_core_count():
 
 def test_ep128_defaults_preserve_fixed_candidate_across_shapes_and_budgets():
     run_host("""
-        from dataclasses import replace
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
-        base = replace(resolve_udma_policy(True,128,'udma',None,None,None,None,None),
-                       ranks_per_group=16, topology_known=True)
+        base = resolve_udma_policy(True,128,'udma',None,None,None,None,None)
         before = base.signature()
-        native = [1,0,16,8,1,1,16,2,0]
         assert (base.peers_per_worker, base.wqes_per_visit) == (8,16)
         for op in ('dispatch','combine','weighted'):
+            native = [1,0,16,8,1,1,16,2,int(op == 'weighted')]
             for cores in (0,16,20,30,32,34,48,64):
                 for size in (2048,5600,5632,5664,7168,8192,12288,14336):
                     plan = base.for_launch(cores,size,op,bf16=True)
                     assert plan.native_plan() == native
                     assert plan.send_workers == 16 and (plan.peer_order == 0 and plan.peers_per_worker <= 32)
                     assert plan is base.for_launch(cores,size,op,bf16=True)
-            # Unknown locality does not alter rank order; the low-core path
-            # still chooses a legal fallback instead of exceeding its budget.
-            assert replace(base,topology_known=False).for_launch(32,5632,op,bf16=True).native_plan() == native
             small = base.for_launch(8,5632,op,bf16=True)
             assert small.send_workers <= 8 and (small.peer_order == 0 and small.peers_per_worker <= 32)
-            for other in (replace(base,world_size=64), replace(base,world_size=256)):
+            for ep in (64,256):
+                other = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
                 assert other.for_launch(32,5632,op,bf16=True).native_plan() != native
             for options in ({'bf16':False}, {'expanded':True}, {'v2':False}):
-                assert base.for_launch(32,5632,op,**{'bf16':True,**options}).native_plan() == native
+                expected = native if options.get('v2',True) else [*native[:-1],0]
+                assert base.for_launch(32,5632,op,**{'bf16':True,**options}).native_plan() == expected
         assert base.signature() == before
     """)
 
 
-def test_auto_topology_uses_ep_rank_order_and_collects_only_at_construction():
+def test_auto_rank_group_is_derived_from_ep_size():
     run_host("""
-        from deep_ep import _machine
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy, _contiguous_group_size
-        assert _contiguous_group_size(['a']*16 + ['b']*16) == 16
-        assert _contiguous_group_size(['a','b','a','b']) == 0
-        assert _contiguous_group_size(['a']*8 + ['b']*16) == 0
-        assert _contiguous_group_size([None]*8) == 0
-        calls = []
-        group = object()
-        def gather(g, record):
-            assert g is group
-            calls.append(record)
-            return ['a']*16 + ['b']*16
-        _machine.gather_records = gather
-        policy = resolve_udma_policy(True,32,'udma',None,None,None,None,None).bind_group(group)
-        assert policy.ranks_per_group == 16 and policy.topology_known
-        for cores in (8,20,32,64):
-            for op in ('dispatch','combine','weighted'):
-                policy.for_launch(cores,5632,op,bf16=True)
-        assert len(calls) == 1
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        for ep, logical_group in ((2,2), (3,3), (4,4), (8,8), (12,4), (16,16),
+                                  (24,8), (32,16), (64,16), (128,16), (256,16)):
+            base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
+            assert base.ranks_per_group == logical_group
+            for hint in (1, logical_group, ep):
+                policy = resolve_udma_policy(True,ep,'udma',None,None,None,hint,None)
+                assert policy.signature() == base.signature()
+                for cores in (8,32):
+                    for op in ('dispatch','combine','weighted'):
+                        plan = policy.for_launch(cores,5632,op,bf16=True)
+                        assert plan.native_plan()[2] == logical_group
+                        assert plan == base.for_launch(cores,5632,op,bf16=True)
     """)
 
 
 def test_benchmark_reports_separate_launch_plans():
     run_host("""
-        from dataclasses import replace
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
         sys.path.insert(0, 'benchmarks/clos')
         from bench_v2_bandwidth import effective_udma_config
-        base = replace(resolve_udma_policy(True,8,'udma',None,None,None,None,None),
-                       ranks_per_group=8,topology_known=True)
+        base = resolve_udma_policy(True,8,'udma',None,None,None,None,None)
         b = SimpleNamespace(udma_auto_policy=base, udma_schedule='peer',
             udma_dispatch_peer_order='rank',udma_combine_peer_order='rank',udma_ranks_per_group=8,
             udma_peers_per_group_per_worker=None,udma_workers_per_peer=2,udma_qps_per_worker=1)
@@ -1164,12 +1072,9 @@ def test_benchmark_reports_separate_launch_plans():
         for early, chunk in ((False,0),(True,0),(False,32)):
             b._use_early_single_source_combine = early
             b._unpermute_pipeline_chunk_tokens = chunk
-            report = effective_udma_config(b,num_aiv=8,row_bytes=5632,bf16=True,expanded=True)
-            from dataclasses import asdict
-            for op in ('dispatch','combine','weighted'):
-                expected = base.for_launch(8,5632,op,bf16=True,
-                    expanded=op == 'dispatch')
-                assert report['operation_plans'][op] == asdict(expected)
+            for width in (1024,3072,5632):
+                report = effective_udma_config(b,num_aiv=8,row_bytes=width,bf16=True,expanded=True)
+                assert report['operation_plans'] == plans
     """)
 
 
@@ -1179,7 +1084,7 @@ def test_benchmark_worker_reports_the_expand_mode_passed_to_dispatch(expand):
         f"expand = {expand}\n"
         + textwrap.dedent("""
         import os
-        from dataclasses import asdict, replace
+        from dataclasses import asdict
         from tempfile import TemporaryDirectory
         from pathlib import Path
         from unittest.mock import Mock
@@ -1191,8 +1096,7 @@ def test_benchmark_worker_reports_the_expand_mode_passed_to_dispatch(expand):
         class DispatchReached(Exception):
             pass
 
-        policy = replace(resolve_udma_policy(True,32,'udma',None,None,None,None,None),
-                         ranks_per_group=8, topology_known=True)
+        policy = resolve_udma_policy(True,32,'udma',None,None,None,None,None)
         buffer = Mock(udma_auto_policy=policy)
         buffer.num_device_aiv = 48
         buffer._use_early_single_source_combine = False
@@ -1320,7 +1224,8 @@ def test_fused_layout_is_buffer_local_and_forwarded_to_native(fused):
         b._destroyed = True
         assert b.fused_layout_notify is {fused!r}
         assert calls[0]['fused_layout_notify'] is {fused!r}
-        assert len(calls[1]) == 22 and calls[1][20] is {fused!r}
+        assert calls[1][20] is {fused!r}
+        assert len(calls[1]) == 22 and calls[1][21] == 600
         try:
             b.fused_layout_notify = not {fused!r}
         except AttributeError:
@@ -1375,7 +1280,7 @@ def test_shmem_init_timeout_constructor_forwarding_and_validation(api, timeout):
         m._prepare_shmem_bootstrap = bootstrap
         class Native:
             def __init__(self, *args):
-                calls.append(args[-1])
+                calls.append(args[21])
             def num_device_aiv(self):
                 return 64
         m.get_native_class = lambda _: Native
@@ -1571,6 +1476,128 @@ def test_notify_abort_and_collective_reinitialize(api):
         d = c.reinitialize()
         assert not d._destroyed and not d._host_wait_aborted
         d._destroy_for_reinitialize()
+    """)
+
+
+def test_v1_zero_copy_values_use_the_same_native_dispatch():
+    run_host("""
+        from contextlib import nullcontext
+        from deep_ep.backends.direct import buffer as v1
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        v1._is_capturing = lambda: False
+        v1._get_allocation_stream_id = lambda *_: None
+        v1._use_comm_stream_after_dependency = lambda *_: nullcontext()
+        v1._record_recv_outputs_on_current_stream = lambda *_: None
+        x = SimpleNamespace(size=lambda dim: (16, 1536)[dim], element_size=lambda: 1)
+        scales, recv, recv_scales = object(), object(), object()
+        calls = []
+        def native(*args):
+            calls.append(args)
+            return recv, recv_scales, None, None, [], None, None, None, x, None, None
+        buf = SimpleNamespace(_ensure_alive=lambda: None, _communication_stream=None,
+            num_max_tokens_per_rank=16, rank=0, _finish_comm_event=lambda *_: None,
+            _udma_auto_policy=resolve_udma_policy(True, 8, 'udma', None, None, None, None, None),
+            _native=SimpleNamespace(intranode_dispatch_with_plan=native))
+        layout = dict(num_tokens_per_rank=object(), num_tokens_per_expert=object(), is_token_in_rank=object())
+        for kwargs in ({}, {'zero_copy': False}, {'zero_copy': True}):
+            fresh = v1.Buffer.dispatch(buf, (x, scales), **layout, **kwargs)
+            cached = v1.Buffer.dispatch(buf, (x, scales), handle=fresh[4], **kwargs)
+            assert fresh[0] == cached[0] == (recv, recv_scales)
+        assert len(calls) == 6
+        assert calls[:2] == calls[2:4] == calls[4:]
+        try:
+            v1.Buffer.dispatch(buf, (x, scales), zero_copy=1, **layout)
+        except TypeError as exc:
+            assert 'zero_copy' in str(exc)
+        else:
+            raise AssertionError('non-boolean zero_copy accepted')
+        assert len(calls) == 6
+    """)
+
+
+@pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])
+def test_local_abort_is_instance_scoped_and_skips_collectives(api):
+    run_host(f"""
+        import pytest
+        from unittest.mock import Mock
+        from deep_ep.backends.direct import api as public, buffer as v1
+        from deep_ep.backends.direct.resources import Slot, SlotState
+        from deep_ep.utils import kernel_trace
+
+        class Native:
+            def __init__(self):
+                self.calls = 0
+                self.live = True
+                self.fail = None
+            def abort_local(self):
+                self.calls += 1
+                if self.fail == 'preflight':
+                    raise RuntimeError('unsupported SDK or wrong context')
+                self.live = False
+                if self.fail:
+                    raise RuntimeError('local teardown incomplete')
+            def local_abort_started(self):
+                return not self.live
+            def destroy(self):
+                raise AssertionError('collective teardown was called')
+
+        def create():
+            b = object.__new__(getattr(public, {api!r}))
+            b._native = Native()
+            b._destroyed = False
+            b.explicitly_destroy = True
+            b._communication_stream = object()  # no synchronize method
+            if {api!r} == 'Buffer':
+                from threading import RLock
+                b._lock = RLock()
+                b._slot = Slot(owner=b, native_resources=b._native)
+                b._slot.acquire()
+                b._slot.hold(object())
+                b._failed_event_tensors = (object(),)
+            else:
+                b.runtime = b._native
+            return b
+
+        v1._is_capturing = lambda: False
+        a, b = create(), create()
+        detach = kernel_trace.detach_trace_session = Mock()
+        a._kernel_trace = b._kernel_trace = source = object()
+        a._trace_session, b._trace_session = sessions = (object(), object())
+        first, second = a._native, b._native
+        first.fail = 'preflight'
+        with pytest.raises(RuntimeError, match='wrong context'):
+            a.abort_local()
+        assert not a._destroyed and a._native is first
+        detach.assert_not_called()
+        first.fail = None
+        a.abort_local()
+        a.abort_local()
+        detach.assert_called_once_with(source, sessions[0], synchronized=True)
+        assert b._trace_session is sessions[1]
+        assert first.calls == 2 and second.calls == 0 and second.live
+        assert a._destroyed and a._native is a._communication_stream is None
+        if {api!r} == 'Buffer':
+            assert a._slot.state is SlotState.FREE and not a._slot.held_resources
+        else:
+            assert a.runtime is None
+        with pytest.raises(RuntimeError, match='recovered group'):
+            a.reinitialize()
+        with pytest.raises(RuntimeError, match='destroyed'):
+            a.get_comm_stream()
+
+        second.fail = 'cleanup'
+        detach.reset_mock()
+        with pytest.raises(RuntimeError, match='teardown incomplete'):
+            b.abort_local()
+        assert b._destroyed and b._native is second
+        with pytest.raises(RuntimeError, match='incomplete local abort'):
+            b.destroy()
+        with pytest.raises(RuntimeError, match='recovered group'):
+            b.reinitialize()
+        second.fail = None
+        b.abort_local()
+        detach.assert_called_once_with(source, sessions[1], synchronized=True)
+        assert second.calls == 2 and b._native is None
     """)
 
 
