@@ -55,6 +55,9 @@ constexpr uint32_t kSharedLocalFlagCount = SharedLocalFlagCount(kAic);
 constexpr uint32_t kLocalFlagRouteExpertsDone = 8U;  // committed AIV0 expert shards
 constexpr uint32_t kLocalFlagAivRouteSync1 = 9U;     // AIV-only barrier after Reset/Quant/RouteOwnedExperts
 constexpr uint32_t kLocalFlagAivRouteSync2 = 10U;    // AIV-only barrier after RouteExpertPrefix
+// EP4 dual-QP Combine: secondary AIV1 (QP1, odd CVs) signals after draining its QP so primary (QP0) can publish
+// finished.
+constexpr uint32_t kLocalFlagCombineSecondaryDone = 11U;  // slots 11, 12, 13 (3 peers for EP4)
 // Reduce dependency values are uint64 bit patterns stored in an int64 tensor.
 // Low values address a producer/CV completion flag; tagged values address a
 // local GMM2 group that writes its self return rows directly.
@@ -274,7 +277,9 @@ struct Config {
     uint32_t cubeCores = kAic;
     uint32_t vectorCores = 2U * kAic;
     uint32_t inputIsBf16 = 0U;
-    uint32_t sharedIsBf16 = 0U;
+    uint32_t sharedMode = 0U;  // 0: FP8 ND, 1: BF16 ND, 2: FP8 NZ
+    uint32_t isPerExpertWeightTensor = 0U;
+    uint32_t sharedWeightList = 0U;
 };
 
 // This POD is copied as kernel launch arguments; every address is device GM.
@@ -332,12 +337,12 @@ struct Arguments {
     uint64_t topkIds, routeHistogram, routeInfo, routeConfig, routeCounts, routeOffsets;
     uint64_t expertCountsOutput;
     uint32_t topkIdBytes;
-    uint64_t sharedRoutedOutput;  // S1 FP32 routed sum; round only after adding shared result.
-    uint64_t gmmIssued;           // per-AIC monotonic routed output submission count
-    uint64_t expertRoutes;        // int32 [384, sourceRowCapacity], one owner per expert
-    uint64_t rawBf16X;            // BF16 [BS, H] input (original x when inputIsBf16, or dequantized for BF16 shared)
-    uint64_t quantX;              // workspace FP8 E4M3 [maxTokens, H] for on-the-fly quantization
-    uint64_t quantXScale;         // workspace E8M0 [maxTokens, H/32] for on-the-fly quantization
+    uint64_t sharedRoutedOutput;    // S1 FP32 routed sum; round only after adding shared result.
+    uint64_t gmmIssued;             // per-AIC monotonic routed output submission count
+    uint64_t expertRoutes;          // int32 [384, sourceRowCapacity], one owner per expert
+    uint64_t rawBf16X;              // BF16 [BS, H] input (original x when inputIsBf16, or dequantized for BF16 shared)
+    uint64_t quantX;                // workspace FP8 E4M3 [maxTokens, H] for on-the-fly quantization
+    uint64_t quantXScale;           // workspace E8M0 [maxTokens, H/32] for on-the-fly quantization
     uint64_t directUrmaChannels;    // device ChannelHandle table[world] for widest UBC_CTP plane
     uint64_t directUrmaEpoch;       // per-worker contiguous 8*128B epoch template for multi-CV publish
     uint64_t gmm2SlotFree;          // per-(remotePeer, ringSlot) CQE-retired CV counter (128B slots)

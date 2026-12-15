@@ -19,7 +19,7 @@ namespace MegaMoeUrma {
 
 template <uint32_t Capacity, uint32_t Hidden, uint32_t Intermediate, uint32_t TopKCount, uint32_t LocalExperts,
           uint32_t Ep, uint32_t WeightsType, uint32_t CubeCores = kAic, uint32_t VectorCores = 2U * kAic,
-          uint32_t SharedBf16 = 0U>
+          uint32_t SharedMode = 0U>
 struct MegaMoeSpec {
     static_assert(Ep >= kMinWorld && Ep <= kWorld, "URMA requires EP4/EP8/EP16");
     static_assert(LocalExperts >= 1U && LocalExperts <= kMaxLocalExperts);
@@ -33,7 +33,7 @@ struct MegaMoeSpec {
     static_assert(CubeCores >= kMinAic && CubeCores <= kMaxAic && VectorCores == 2U * CubeCores,
                   "URMA requires supported AIC/AIV core counts with 1:2 mix ratio");
     static_assert(CubeCores > Ep - 1U, "URMA requires at least one activation core beyond communication peers");
-    static_assert(SharedBf16 <= 1U);
+    static_assert(SharedMode <= 2U);
 
     static constexpr uint32_t kSourceRowCapacity = Capacity;
     static constexpr uint32_t kHidden = Hidden;
@@ -53,7 +53,8 @@ struct MegaMoeSpec {
     static constexpr uint32_t kCommunicationWorkers = Ep - 1U;
     static constexpr uint32_t kActivationWorkers = CubeCores - kCommunicationWorkers;
     static constexpr uint32_t kReduceWorkers = VectorCores - kCommunicationWorkers;
-    static constexpr bool kSharedBf16 = SharedBf16 != 0U;
+    static constexpr bool kSharedBf16 = SharedMode == 1U;
+    static constexpr bool kSharedFp8Nz = SharedMode == 2U;
 };
 
 }  // namespace MegaMoeUrma

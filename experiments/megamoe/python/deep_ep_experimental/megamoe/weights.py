@@ -75,6 +75,14 @@ def _copy_prepared(dst, src):
         if dst.shape != src.shape:
             # Shape changes on ND bytes are unambiguous; CANN sees actual NZ allocation shapes at both ends.
             src = _fp4_cast(_fp4_cast(src, 2).reshape(dst.shape), 29)
+    if _format_class(dst) != 2 or _format_class(src) != 2:
+        try:
+            ext = api._extension()
+        except Exception:
+            ext = None
+        if ext is not None and hasattr(ext, "copy_prepared_storage"):
+            ext.copy_prepared_storage(dst, src)
+            return
     dst.copy_(src)
 
 
@@ -105,10 +113,30 @@ def _reorder(pair, inverse):
     return nz, linear(scale)
 
 
-def _validate(l1, l2, planar):
+def _validate(l1, l2, planar, *, shared=False, allow_fp8_nz=False):
     import torch
 
     w1, w2 = l1[0], l2[0]
+    if shared and w1.dtype == torch.bfloat16:
+        if (
+            l1[1] is not None
+            or l2[1] is not None
+            or planar[1] is not None
+            or w1.ndim != 3
+            or w2.ndim != 3
+            or w2.dtype != torch.bfloat16
+        ):
+            raise ValueError("invalid prepared BF16 shared projection shape or dtype")
+        e, n, h = w1.shape
+        if min(e, n, h) <= 0 or n % 256 or h % 64 or tuple(w2.shape) != (e, h, n // 2):
+            raise ValueError("incompatible prepared BF16 shared projection dimensions")
+        for w, _ in (l1, l2, planar):
+            if w.device.type != "npu" or w.device != w1.device or not w.is_contiguous() or _format_class(w) != 2:
+                raise ValueError("BF16 shared weights require contiguous ND NPU storage")
+        if planar[0].shape != w1.shape or planar[0].dtype != w1.dtype:
+            raise ValueError("planar and fused GMM1 must match")
+        return
+
     fp4 = w1.dtype == torch.uint8
     if w1.ndim != 3 or w2.ndim != 3 or w2.dtype != w1.dtype or (not fp4 and w1.dtype != torch.float8_e4m3fn):
         raise ValueError("invalid prepared projection shape or dtype")
@@ -119,10 +147,14 @@ def _validate(l1, l2, planar):
     for w, scale in (l1, l2, planar):
         if fp4:
             _check_fp4_weight_format(w, "prepared")
+        elif allow_fp8_nz and shared:
+            if _format_class(w) not in (2, 29):
+                raise ValueError("shared FP8 weights require ND or FRACTAL_NZ storage")
         elif _format_class(w) != 2:
             raise ValueError("FP8 weights require ND storage")
         if (
-            w.device.type != "npu"
+            scale is None
+            or w.device.type != "npu"
             or w.device != w1.device
             or scale.device != w.device
             or not w.is_contiguous()
@@ -139,8 +171,28 @@ def _validate(l1, l2, planar):
 def _prepare(l1, l2, shared, layout, planar_l1, *, single_expert=False):
     import torch
 
+    def _raw_pair(value):
+        if isinstance(value, torch.Tensor):
+            return value, None
+        return value
+
+    l1_raw, l2_raw = _raw_pair(l1), _raw_pair(l2)
+    if shared and isinstance(l1_raw[0], torch.Tensor) and l1_raw[0].dtype == torch.bfloat16:
+        if layout not in ("nd", "prepared") or planar_l1 is not None:
+            raise ValueError("BF16 shared weights require nd/prepared layout without planar_l1")
+        if l1_raw[1] is not None or l2_raw[1] is not None or not isinstance(l2_raw[0], torch.Tensor):
+            raise ValueError("BF16 shared weights must not supply scale tensors")
+        w1, w2 = l1_raw[0], l2_raw[0]
+        if not single_expert and w1.ndim == 2 and w2.ndim == 2:
+            w1, w2 = w1.unsqueeze(0), w2.unsqueeze(0)
+        bf16_l1, bf16_l2 = (w1.contiguous(), None), (w2.contiguous(), None)
+        _validate(bf16_l1, bf16_l2, bf16_l1, shared=True)
+        return bf16_l1, bf16_l2, bf16_l1
+
     def pair(value):
         w, s = value
+        if s is None:
+            raise TypeError("non-BF16 expert entries require scale tensors")
         if layout != "nd" and s.dtype in (torch.int16, torch.int32):
             if w.ndim != 3:
                 raise ValueError("prepared weights must have three dimensions")
@@ -158,6 +210,7 @@ def _prepare(l1, l2, shared, layout, planar_l1, *, single_expert=False):
 
     l1, l2 = pair(l1), pair(l2)
     dual = not shared and l1[0].dtype in (torch.uint8, torch.int8)
+    allow_fp8_nz = False
     if layout == "nd":
         if planar_l1 is not None:
             raise ValueError("planar_l1 belongs to prepared input")
@@ -167,7 +220,7 @@ def _prepare(l1, l2, shared, layout, planar_l1, *, single_expert=False):
         if l1[0].dtype != torch.uint8 or planar_l1 is not None:
             raise ValueError("planar_nz requires packed NZ weights")
         planar = l1
-        _validate(planar, l2, planar)
+        _validate(planar, l2, planar, shared=shared)
         if dual:
             l1 = _reorder(planar, False)
     elif layout == "prepared":
@@ -175,10 +228,14 @@ def _prepare(l1, l2, shared, layout, planar_l1, *, single_expert=False):
             raise ValueError("prepared routed FP4 requires planar_l1")
         planar = pair(planar_l1) if dual else l1
         if shared and l1[0].dtype == torch.float8_e4m3fn:
-            planar = _reorder(l1, inverse=True)
+            if _format_class(l1[0]) == 29:
+                allow_fp8_nz = True
+                planar = l1
+            else:
+                planar = _reorder(l1, inverse=True)
     else:
         raise ValueError("input_layout must be nd, planar_nz or prepared")
-    _validate(l1, l2, planar)
+    _validate(l1, l2, planar, shared=shared, allow_fp8_nz=allow_fp8_nz)
     if shared and l1[0].dtype == torch.float8_e4m3fn:
         if not isinstance(l1, _SharedFp8Pair):
             l1 = _SharedFp8Pair(l1)
@@ -189,14 +246,24 @@ def _prepare(l1, l2, shared, layout, planar_l1, *, single_expert=False):
 
 
 def _expert_group(pair):
-    """Lists contain expert pairs. A tuple groups parallel weights and scales."""
+    """Lists contain expert pairs (or bare BF16 shared expert tensors). A tuple groups parallel weights and scales."""
+    import torch
+
     sequences = (list, tuple)
     if isinstance(pair, list):
-        if not pair or any(not isinstance(item, sequences) or len(item) != 2 for item in pair):
+        if not pair:
+            raise ValueError("supply a nonempty list of expert weight/scale pairs")
+        if all(isinstance(item, torch.Tensor) for item in pair):
+            return [(item, None) for item in pair]
+        if any(not isinstance(item, sequences) or len(item) != 2 for item in pair):
             raise ValueError("supply a nonempty list of expert weight/scale pairs")
         return pair
     if isinstance(pair, tuple) and len(pair) == 2:
         weights, scales = pair
+        if scales is None and isinstance(weights, sequences):
+            if not weights or any(not isinstance(w, torch.Tensor) for w in weights):
+                raise ValueError("supply nonempty BF16 expert weight sequence")
+            return [(w, None) for w in weights]
         if isinstance(weights, sequences) or isinstance(scales, sequences):
             if (
                 not isinstance(weights, sequences)
@@ -212,9 +279,28 @@ def _expert_group(pair):
 def _single(pair, layout):
     import torch
 
+    w, s = pair
+    if isinstance(w, torch.Tensor) and w.dtype == torch.bfloat16 and s is None:
+        if _format_class(w) != 2:
+            raise ValueError("BF16 expert entries require linear ND storage")
+        if w.ndim == 3 and w.shape[0] == 1:
+            view = w
+        elif w.ndim == 2:
+            view = w.unsqueeze(0)
+        else:
+            raise ValueError("list entries require a single expert with an optional leading dimension of one")
+        if (
+            view.data_ptr() != w.data_ptr()
+            or view.untyped_storage().data_ptr() != w.untyped_storage().data_ptr()
+            or view.dtype != w.dtype
+            or _format_class(w) != _format_class(view)
+            or (layout != "nd" and not w.is_contiguous())
+        ):
+            raise ValueError("adding the expert dimension must preserve storage and format")
+        return view, None
+
     if any(not isinstance(t, torch.Tensor) for t in pair):
         raise TypeError("expert entries require weight and scale tensors")
-    w, s = pair
     if layout == "nd" and any(_format_class(t) != 2 for t in pair):
         raise ValueError("raw weight and scale entries require linear ND storage")
 
@@ -262,7 +348,9 @@ def _records(l1, l2, shared, layout, planar):
 
         def signature(entry):
             # Stride of a size-one expert dimension has no effect on address calculation.
-            return tuple((t.shape, t.dtype, t.device, t.stride()[1:], _format_class(t)) for t in entry)
+            return tuple(
+                None if t is None else (t.shape, t.dtype, t.device, t.stride()[1:], _format_class(t)) for t in entry
+            )
 
         expected = signature(entries[0])
         if any(signature(entry) != expected for entry in entries[1:]):
@@ -303,7 +391,9 @@ def _mutation(method):
 
 def _slots(record, dual):
     for pair in record[: 3 if dual else 2]:
-        yield from pair
+        for t in pair:
+            if t is not None:
+                yield t
 
 
 def _extent(tensor):
@@ -326,7 +416,9 @@ def _validate_slots(records, dual):
 
 def _signature(record):
     return tuple(
-        (t.shape, t.dtype, t.device, t.stride()[1:] if t.shape[0] == 1 else t.stride()) for pair in record for t in pair
+        None if t is None else (t.shape, t.dtype, t.device, t.stride()[1:] if t.shape[0] == 1 else t.stride())
+        for pair in record
+        for t in pair
     )
 
 
@@ -335,7 +427,12 @@ class PreparedWeights:
         import torch
 
         group = _expert_group(l1)
-        weight = (group[0] if group is not None else api._pair(l1, "l1_weights"))[0]
+        if group is not None:
+            weight = group[0][0]
+        elif isinstance(l1, torch.Tensor):
+            weight = l1
+        else:
+            weight = api._pair(l1, "l1_weights")[0]
         if not isinstance(weight, torch.Tensor) or weight.device.type != "npu":
             raise ValueError("expert weights require an NPU tensor")
         self._device = weight.device
@@ -348,6 +445,9 @@ class PreparedWeights:
         _validate_slots(self._records, self._dual)
         self._remember_storage()
         self.count = len(self._records) if self.list_mode else self._records[0][0][0].shape[0]
+        self.is_bf16 = self._records[0][0][0].dtype == torch.bfloat16
+        if self.is_bf16 and self.list_mode and self.count != 1:
+            raise ValueError("BF16 shared expert TensorList supports at most 1 shared expert")
         self.l1, self.l2 = WeightHandle(self), WeightHandle(self)
         self._tables = {}
         self._stacked = {}
@@ -375,7 +475,7 @@ class PreparedWeights:
 
     def _check_bindings(self):
         if any(
-            t.data_ptr() != ptr or t.untyped_storage().data_ptr() != base
+            t is not None and (t.data_ptr() != ptr or t.untyped_storage().data_ptr() != base)
             for views in self._exported.values()
             for pair in views.values()
             for t, ptr, base in pair
@@ -391,8 +491,13 @@ class PreparedWeights:
     def _publish_tables(self):
         import torch
 
+        if getattr(self, "is_bf16", False):
+            return
         for fused, index in ((True, 0), (False, 2)):
-            rows = [[r[p][s].data_ptr() for r in self._records] for p, s in ((index, 0), (1, 0), (index, 1), (1, 1))]
+            rows = [
+                [(r[p][s].data_ptr() if r[p][s] is not None else 0) for r in self._records]
+                for p, s in ((index, 0), (1, 0), (index, 1), (1, 1))
+            ]
             host = torch.tensor(rows, dtype=torch.int64, device="cpu", pin_memory=True)
             self._retired.append(host)
             if fused not in self._tables:
@@ -410,7 +515,11 @@ class PreparedWeights:
                 weight = _fp4_cast(torch.cat(flat), 29)
             else:
                 weight = torch.cat(weights)
-            scale = torch.cat([s.view(torch.uint8) for s in scales]).view(torch.float8_e8m0fnu)
+            scale = (
+                None
+                if scales[0] is None
+                else torch.cat([s.view(torch.uint8) for s in scales]).view(torch.float8_e8m0fnu)
+            )
             pairs.append((weight, scale))
         return pairs
 
@@ -423,7 +532,7 @@ class PreparedWeights:
             return self._stacked[fused][0], self._stacked[fused][1], None
         first, second, planar = self._records[0]
         if self.shared:
-            first = first if address_tables else planar
+            first = first if (address_tables and fused) else planar
         elif not fused:
             first = planar
         return first, second, self._tables.get(fused)
@@ -460,8 +569,11 @@ class PreparedWeights:
             single_nz = self.list_mode and weight.dtype == torch.uint8
             physical = _bound_weight(weight) if single_nz else weight
             w = physical if single_nz and physical.ndim == 2 else weight[i]
-            slices = w, scale[i]
-            if any(v.untyped_storage().data_ptr() != t.untyped_storage().data_ptr() for v, t in zip(slices, pair)):
+            slices = (w, None) if scale is None else (w, scale[i])
+            if any(
+                v is not None and v.untyped_storage().data_ptr() != t.untyped_storage().data_ptr()
+                for v, t in zip(slices, pair)
+            ):
                 raise RuntimeError("backend did not return a zero-copy expert view")
             if w.dtype == torch.uint8:
                 _check_fp4_weight_format(w, "exported expert view")
@@ -469,12 +581,18 @@ class PreparedWeights:
                     w._megamoe_nz_owner = physical
             views[name] = slices
         self._exported[expert] = {
-            name: tuple((t, t.data_ptr(), t.untyped_storage().data_ptr()) for t in pair) for name, pair in views.items()
+            name: tuple((None, 0, 0) if t is None else (t, t.data_ptr(), t.untyped_storage().data_ptr()) for t in pair)
+            for name, pair in views.items()
         }
         return views
 
     def _versions(self):
-        return tuple(t._version if not t.is_inference() else None for r in self._records for p in r for t in p)
+        return tuple(
+            t._version if (t is not None and not t.is_inference()) else None
+            for r in self._records
+            for p in r
+            for t in p
+        )
 
     def check_versions(self):
         self._check_bindings()
@@ -489,7 +607,8 @@ class PreparedWeights:
         for fused, pairs in self._stacked.items():
             for dest, source in zip(pairs, self._stack_pairs(fused)):
                 for dst, src_tensor in zip(dest, source):
-                    _copy_prepared(dst, src_tensor)
+                    if dst is not None and src_tensor is not None:
+                        _copy_prepared(dst, src_tensor)
         if self._dirty_tables:
             self._publish_tables()
             self._dirty_tables = False

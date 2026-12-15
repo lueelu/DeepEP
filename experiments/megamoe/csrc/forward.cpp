@@ -337,7 +337,11 @@ Config UrmaLayout(int64_t world, int64_t max_tokens, int64_t topk, int64_t hidde
     config.routeEntryOffset = Align(config.routeInboxOffset + world * MegaMoeUrma::kRouteMailboxBytes);
     config.routeReadyOffset = config.routeEntryOffset + world * MegaMoeUrma::kFlagBytes;
     config.epochOffset = config.routeReadyOffset + world * MegaMoeUrma::kFlagBytes;
-    config.symmetricBytes = Align(config.epochOffset + MegaMoeUrma::kFlagBytes, 2ULL << 20);
+    // Reserve 3 persistent local slots in URMA symmetric memory:
+    //   +0: device-side monotonic epoch (uint64_t)
+    //   +1: decoupledShared AIV route sync1 (int32_t)
+    //   +2: decoupledShared AIV route sync2 (int32_t)
+    config.symmetricBytes = Align(config.epochOffset + 3ULL * MegaMoeUrma::kFlagBytes, 2ULL << 20);
     return config;
 }
 
@@ -538,6 +542,9 @@ struct UrmaWorkspace {
         }
         ASCEND_DEEPEP_CHECK_ACL(
             aclrtMemset(reinterpret_cast<void*>(args_.directUrmaEpoch), direct_epoch_bytes, 0, direct_epoch_bytes));
+        const uint64_t epoch_sync_bytes = 3ULL * MegaMoeUrma::kFlagBytes;
+        ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(symmetric_address + config.epochOffset),
+                                            epoch_sync_bytes, 0, epoch_sync_bytes));
     }
 
     // Rebuild only the active URMA configuration. All local tensors and the
@@ -546,7 +553,7 @@ struct UrmaWorkspace {
     void reconfigure(int64_t bs, int64_t world, int64_t intermediate, int64_t topk, int64_t cv_rows,
                      int64_t max_tokens, int64_t rank, int64_t shared_experts, int64_t shared_intermediate,
                      int64_t num_experts, int64_t topk_weights_type, const PlatformInfo& platform, bool input_is_bf16,
-                     bool shared_is_bf16)
+                     uint32_t shared_mode)
     {
         const int64_t max_recv_rows = world * max_tokens * topk;
         args_.config = UrmaLayout(world, max_tokens, topk, args_.config.hidden, max_recv_rows, cv_rows,
@@ -562,7 +569,7 @@ struct UrmaWorkspace {
         args_.config.cubeCores = platform.aic;
         args_.config.vectorCores = platform.aiv;
         args_.config.inputIsBf16 = input_is_bf16 ? 1U : 0U;
-        args_.config.sharedIsBf16 = shared_is_bf16 ? 1U : 0U;
+        args_.config.sharedMode = shared_mode;
         args_.sharedExperts = static_cast<uint32_t>(shared_experts);
         args_.sharedIntermediate = shared_experts ? static_cast<uint32_t>(shared_intermediate) : 0U;
     }
@@ -695,8 +702,9 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     torch::Tensor weight1, torch::Tensor weight2, torch::Tensor weight_scales1, torch::Tensor weight_scales2,
     c10::optional<torch::Tensor> timer, c10::optional<torch::Tensor> shared_weight1,
     c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
-    c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, int64_t generation, float activation_clamp,
-    c10::optional<torch::Tensor> routed_table, c10::optional<torch::Tensor> shared_table)
+    c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, int64_t generation,
+    float activation_clamp, c10::optional<torch::Tensor> routed_table, c10::optional<torch::Tensor> shared_table,
+    bool shared_is_nz)
 {
     CheckTensor(x, 2, "x");
     CheckTensor(topk_ids, 2, "topk_ids");
@@ -705,8 +713,10 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     CheckTensor(weight2, 3, "weight2");
     CheckTensor(weight_scales1, 4, "weight_scales1");
     CheckTensor(weight_scales2, 4, "weight_scales2");
-    TORCH_CHECK(ep32_ || (!routed_table && !shared_table), "Expert address tables require the hierarchical EP32 backend");
     const bool urma = backend_ == Backend::Urma;
+    TORCH_CHECK(ep32_ || urma || (!routed_table && !shared_table),
+                "Expert address tables require the URMA or hierarchical EP32 backend");
+    TORCH_CHECK(!shared_is_nz || urma, "NZ shared FP8 weights require the URMA backend");
     const int64_t bs = x.size(0), h = x.size(1), hidden = 2 * intermediate_;
     TORCH_CHECK(x.device() == example_.device() && bs > 0 && bs <= max_tokens_ && h == example_.size(1),
                 "Input shape/device exceeds prepared plan capacity");
@@ -750,7 +760,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     for (const auto* tensor : {&topk_ids, &topk_weights, &weight1, &weight2, &weight_scales1, &weight_scales2})
         TORCH_CHECK(tensor->device() == x.device(), "MegaMoE tensors must be on the same NPU");
     for (const auto* tensor :
-         {&x_scales, &timer, &out, &shared_weight1, &shared_weight2, &shared_weight_scales1, &shared_weight_scales2})
+         {&x_scales, &timer, &out, &shared_weight1, &shared_weight2, &shared_weight_scales1, &shared_weight_scales2,
+          &routed_table, &shared_table})
         TORCH_CHECK(!tensor->has_value() || tensor->value().device() == x.device(),
                     "Optional MegaMoE tensors must be on the same NPU");
 
@@ -759,9 +770,12 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     TORCH_CHECK(shared_weight2.has_value() == has_shared && has_shared == (shared_experts_ > 0),
                 "Shared weight tensors must match the configured shared expert count");
     TORCH_CHECK(!shared_table || has_shared, "Shared address table requires shared weights");
+    TORCH_CHECK(!shared_is_nz || (has_shared && !shared_is_bf16),
+                "NZ shared weight mode requires FP8 shared weights");
     if (shared_is_bf16) {
-        TORCH_CHECK(!shared_weight_scales1.has_value() && !shared_weight_scales2.has_value(),
-                    "BF16 shared weights must not provide weight scales");
+        TORCH_CHECK(!shared_weight_scales1.has_value() && !shared_weight_scales2.has_value() &&
+                        !shared_table.has_value() && !shared_is_nz,
+                    "URMA BF16 shared weights do not take scales, NZ format, or address tables");
     } else {
         TORCH_CHECK(shared_weight_scales1.has_value() == has_shared && shared_weight_scales2.has_value() == has_shared,
                     "All shared weight/scale tensors must match the configured shared expert count");
@@ -845,9 +859,10 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         }
         // Select CV from (world_, max_tokens_) rather than per-rank bs so sender
         // and receiver always agree on cvRows when ranks supply different BS values.
-        urma_->reconfigure(bs, world_, intermediate_, topk_, SelectCv(world_, max_tokens_), max_tokens_, aclshmem_my_pe(),
-                           shared_experts_, shared_i, world_ * experts_, topk_weights_type_, platform_, !prequantized,
-                           shared_is_bf16);
+        const uint32_t urma_shared_mode = has_shared ? (shared_is_bf16 ? 1U : (shared_is_nz ? 2U : 0U)) : 0U;
+        urma_->reconfigure(bs, world_, intermediate_, topk_, SelectCv(world_, max_tokens_), max_tokens_,
+                           aclshmem_my_pe(), shared_experts_, shared_i, world_ * experts_, topk_weights_type_,
+                           platform_, !prequantized, urma_shared_mode);
         // Invocation flags are reset by AIV workers before the first route join.
         if (timer) {
             ASCEND_DEEPEP_CHECK_ACL(
@@ -874,6 +889,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         args.activationClamp = tiling_.clampLimit;
         // Device kernel derives epoch monotonically from its own symmetric slot (ACLGraph-safe).
         args.config.epoch = 0;
+        args.config.isPerExpertWeightTensor = routed_table.has_value() ? 1U : 0U;
+        args.config.sharedWeightList = shared_table.has_value() ? 1U : 0U;
         if (prequantized) {
             args.x = Address(x);
             args.xScale = Address(*x_scales);
@@ -886,10 +903,22 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         args.topkIds = Address(topk_ids);
         args.topkIdBytes = topk_ids.element_size();
         args.weights = Address(topk_weights);
-        args.weight1 = Address(weight1);
-        args.weight2 = Address(weight2);
-        args.weightScale1 = Address(weight_scales1);
-        args.weightScale2 = Address(weight_scales2);
+        if (routed_table.has_value()) {
+            CheckTensor(*routed_table, 2, "routed_table");
+            TORCH_CHECK(routed_table->scalar_type() == torch::kInt64 &&
+                            routed_table->sizes() == torch::IntArrayRef({4, experts_}),
+                        "Invalid routed expert address table");
+            const auto* rows = routed_table->data_ptr<int64_t>();
+            args.weight1 = reinterpret_cast<uint64_t>(rows);
+            args.weight2 = reinterpret_cast<uint64_t>(rows + experts_);
+            args.weightScale1 = reinterpret_cast<uint64_t>(rows + 2 * experts_);
+            args.weightScale2 = reinterpret_cast<uint64_t>(rows + 3 * experts_);
+        } else {
+            args.weight1 = Address(weight1);
+            args.weight2 = Address(weight2);
+            args.weightScale1 = Address(weight_scales1);
+            args.weightScale2 = Address(weight_scales2);
+        }
         args.output = Address(y);
         args.expertCountsOutput = Address(expert_tokens);
         // Aggregate counters occupy the trailer of the same public timer buffer.
@@ -899,10 +928,24 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         args.coarseTrace = 0;
         args.directUrmaChannels = direct_urma_channels_;
         if (has_shared) {
-            args.sharedWeight1 = Address(*shared_weight1);
-            args.sharedWeight2 = Address(*shared_weight2);
-            args.sharedScale1 = shared_weight_scales1 ? Address(*shared_weight_scales1) : 0;
-            args.sharedScale2 = shared_weight_scales2 ? Address(*shared_weight_scales2) : 0;
+            if (shared_table.has_value()) {
+                CheckTensor(*shared_table, 2, "shared_table");
+                TORCH_CHECK(shared_table->scalar_type() == torch::kInt64 &&
+                                shared_table->sizes() == torch::IntArrayRef({4, shared_experts_}),
+                            "Invalid shared expert address table");
+                const auto* rows = shared_table->data_ptr<int64_t>();
+                args.sharedWeight1 = reinterpret_cast<uint64_t>(rows);
+                args.sharedWeight2 = reinterpret_cast<uint64_t>(rows + shared_experts_);
+                args.sharedScale1 = reinterpret_cast<uint64_t>(rows + 2 * shared_experts_);
+                args.sharedScale2 = reinterpret_cast<uint64_t>(rows + 3 * shared_experts_);
+            } else {
+                args.sharedWeight1 = Address(*shared_weight1);
+                args.sharedWeight2 = Address(*shared_weight2);
+                args.sharedScale1 = shared_weight_scales1 ? Address(*shared_weight_scales1) : 0;
+                args.sharedScale2 = shared_weight_scales2 ? Address(*shared_weight_scales2) : 0;
+            }
+        } else {
+            args.sharedWeight1 = args.sharedWeight2 = args.sharedScale1 = args.sharedScale2 = 0;
         }
         urma_args = &args;
     } else {
@@ -995,6 +1038,23 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
         tokens, topk, hidden, experts, world, 2, 1, topk_weights_type == 1, false, MegaMoeImpl::TOPO_TYPE_MTE, true};
     return AlignUp<int64_t>(MegaMoeImpl::EXCEPTION_DUMP_REGION_SIZE + MegaMoeImpl::CalcPeermemLeastSize(params),
                             2LL << 20);
+}
+
+void copy_prepared_storage(torch::Tensor dst, torch::Tensor src)
+{
+    const size_t bytes = dst.storage().nbytes();
+    TORCH_CHECK(dst.is_contiguous() && src.is_contiguous() && dst.device() == src.device() &&
+                    dst.device().is_privateuseone() && dst.storage_offset() == 0 && src.storage_offset() == 0 &&
+                    dst.data_ptr() == dst.storage().data_ptr().get() &&
+                    src.data_ptr() == src.storage().data_ptr().get() &&
+                    bytes == src.storage().nbytes(),
+                "copy_prepared_storage requires zero-offset NPU tensors with equal physical storage sizes");
+    if (bytes == 0 || dst.data_ptr() == src.data_ptr()) return;
+    const auto stream = c10_npu::getCurrentNPUStream(dst.device().index());
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpyAsync(dst.data_ptr(), bytes, src.data_ptr(), bytes, ACL_MEMCPY_DEVICE_TO_DEVICE,
+                                             stream.stream()));
+    c10_npu::NPUCachingAllocator::recordStream(dst.storage().data_ptr(), stream);
+    c10_npu::NPUCachingAllocator::recordStream(src.storage().data_ptr(), stream);
 }
 
 }  // namespace deepep::megamoe

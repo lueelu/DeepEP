@@ -389,8 +389,12 @@ def transform_weights_for_mega_moe(
 
     if activation != "swiglu":
         raise NotImplementedError("Only SwiGLU is supported")
-    if _expert_group(l1_weights) is not None or _expert_group(l2_weights) is not None:
-        owner = prepare_weights_for_mega_moe(l1_weights, l2_weights)
+    g1, g2 = _expert_group(l1_weights), _expert_group(l2_weights)
+    if g1 is not None or g2 is not None:
+        is_bf16_shared = (
+            g1 is not None and isinstance(g1[0][0], torch.Tensor) and g1[0][0].dtype == torch.bfloat16
+        )
+        owner = prepare_weights_for_mega_moe(l1_weights, l2_weights, shared=is_bf16_shared)
         return owner.l1, owner.l2
 
     def _weight_pair(value, name):
@@ -601,8 +605,11 @@ def _run_locked(
         size = sym_buffer.num_shared_experts if shared else sym_buffer.num_experts // sym_buffer.group.size()
         if size != owner.count:
             raise ValueError("Expert count differs from prepared owner")
-        fused = sym_buffer._backend_name == "urma" or data.shape[0] <= _extension().small_batch_max_tokens
-        pair1, pair2, table = owner.select(fused, address_tables=sym_buffer._backend_name == "ep32")
+        if shared:
+            fused = sym_buffer._backend_name == "ep32"
+        else:
+            fused = sym_buffer._backend_name == "urma" or data.shape[0] <= _extension().small_batch_max_tokens
+        pair1, pair2, table = owner.select(fused, address_tables=sym_buffer._backend_name in ("ep32", "urma"))
         tables.append(table)
         owners.append(owner)
         return pair1, pair2
@@ -694,7 +701,9 @@ def _run_locked(
             raise ValueError("call tensors overlap prepared expert storage")
     if topk_idx.dtype not in (torch.int64, torch.int32):
         raise TypeError("topk_idx must be int64 or int32; convert explicitly before timing")
+    shared_is_nz = False
     if w1.dtype == torch.uint8:
+        shared_nz_flags = []
         for name, weight in (
             ("l1_weights", w1),
             ("l2_weights", w2),
@@ -705,14 +714,26 @@ def _run_locked(
                 if urma and name.startswith("shared_"):
                     import torch_npu
 
-                    if (
-                        weight.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
-                        or not weight.is_contiguous()
-                        or torch_npu.get_npu_format(weight) != 2
-                    ):
-                        raise ValueError("URMA shared weights require contiguous ND FP8 E4M3 or BF16")
+                    fmt = torch_npu.get_npu_format(weight)
+                    if weight.dtype == torch.bfloat16:
+                        if not weight.is_contiguous() or fmt != 2:
+                            raise ValueError("URMA BF16 shared weights require contiguous ND storage")
+                        shared_nz_flags.append(False)
+                    elif weight.dtype == torch.float8_e4m3fn:
+                        is_nz = fmt in (29, 50, 51)
+                        if not weight.is_contiguous() or (not is_nz and fmt != 2):
+                            raise ValueError("URMA FP8 shared weights require contiguous ND or FRACTAL_NZ storage")
+                        shared_nz_flags.append(is_nz)
+                    else:
+                        raise ValueError("URMA shared weights require FP8 E4M3 or BF16")
                 elif weight.dtype == torch.uint8:
                     _check_fp4_weight_format(weight, name)
+        if shared_nz_flags:
+            if len(set(shared_nz_flags)) != 1:
+                raise ValueError(
+                    "URMA shared L1 and L2 FP8 weights must use the same storage format (both ND or both NZ)"
+                )
+            shared_is_nz = shared_nz_flags[0]
     if cumulative_stats is not None:
         stats = cumulative_stats
         if (
@@ -742,9 +763,14 @@ def _run_locked(
                 b._prepare(data.shape[0])
                 b._generation += 1
                 b._owners.update(owners)
+                extra_args = (
+                    (*tables, True)
+                    if shared_is_nz
+                    else (tuple(tables) if any(table is not None for table in tables) else ())
+                )
                 result = b._plan.forward(
                     data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out, b._generation, clamp,
-                    *(tables if any(table is not None for table in tables) else ()),
+                    *extra_args,
                 )
             except Exception as error:
                 if urma:

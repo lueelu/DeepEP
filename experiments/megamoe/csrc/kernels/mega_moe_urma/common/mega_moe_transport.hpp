@@ -97,10 +97,10 @@ struct DirectUrmaLane {
     uint64_t tokenValue = 0;
     uint64_t remoteBase = 0;
 
-    __aicore__ inline void Init(uint64_t tableAddr, uint32_t peer)
+    __aicore__ inline void Init(uint64_t tableAddr, uint32_t peer, uint32_t qpIdx = 0U, uint32_t world = 0U)
     {
         auto* table = reinterpret_cast<__gm__ uint64_t*>(tableAddr);
-        auto* ch = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(asc_load_dev(table + peer));
+        auto* ch = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(asc_load_dev(table + qpIdx * world + peer));
         const auto sq = ch->sqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfs;
         const auto cq = ch->cqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfc;
         const auto remote = ch->remoteBufferAddr[0].bufferInfo.rma;
@@ -138,14 +138,14 @@ struct DirectUrmaLane {
     __aicore__ inline bool PollOne()
     {
         if (completed == completions) return false;
-        auto* cqe = reinterpret_cast<__gm__ uint32_t*>(
-            cqVa + static_cast<uint64_t>(completed & (cqDepth - 1U)) * cqeBytes);
+        auto* cqe =
+            reinterpret_cast<__gm__ uint32_t*>(cqVa + static_cast<uint64_t>(completed & (cqDepth - 1U)) * cqeBytes);
         const uint32_t hdr = asc_load_dev(cqe);
         const uint32_t expectedOwner = (completed & cqDepth) == 0U ? 1U : 0U;
         if (((hdr >> 2) & 1U) != expectedOwner) return false;
         if ((hdr >> 16) != 0U) {
-            aclshmemi_kernel_abort("DirectUrma CQE error: hdr=0x%x completed=%u completions=%u\n",
-                                   hdr, completed, completions);
+            aclshmemi_kernel_abort("DirectUrma CQE error: hdr=0x%x completed=%u completions=%u\n", hdr, completed,
+                                   completions);
             return false;
         }
         // CQE entry_idx (DW1[15:0]) is the 16-bit monotonic next-WQE-BB index.
@@ -211,14 +211,14 @@ struct DirectUrmaLane {
     }
 };
 
-__aicore__ inline void DirectUrmaQuiet(const Arguments& a, uint32_t owner)
+__aicore__ inline void DirectUrmaQuiet(const Arguments& a, uint32_t owner, uint32_t qpIdx = 0U)
 {
     const uint32_t peer = PeerForOwner(a.config.rank, owner);
     if (a.directUrmaChannels != 0U) {
         DirectUrmaLane lane;
-        lane.Init(a.directUrmaChannels, peer);
+        lane.Init(a.directUrmaChannels, peer, qpIdx, a.config.world);
         lane.Drain();
-    } else {
+    } else if (qpIdx == 0U) {
         Quiet(peer);
     }
 }
@@ -240,6 +240,7 @@ __aicore__ inline void PublishDone(__gm__ uint8_t* symmetricBase, uint64_t signa
     auto* remoteSlot = reinterpret_cast<__gm__ uint64_t*>(aclshmem_ptr(symmetricBase + signalOffset, peer));
     AscendC::GlobalTensor<uint64_t> done;
     done.SetGlobalBuffer(remoteSlot);
+    done.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     AscendC::DataCopy(done, signalUb, kSignalCopyBytes / sizeof(uint64_t));
     AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(eventId);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(eventId);

@@ -87,6 +87,7 @@ __aicore__ inline void RouteLoad(uint64_t gm, uint32_t ub, uint32_t bytes)
     RouteFence<HardEvent::S_MTE2>();
     GlobalTensor<uint8_t> src;
     src.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(gm));
+    src.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     LocalTensor<uint8_t> dst(TPosition::VECCALC, ub, bytes);
     DataCopyPad(dst, src, {1U, bytes, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
     RouteFence<HardEvent::MTE2_S>();
@@ -96,6 +97,7 @@ __aicore__ inline void RouteSave(uint64_t gm, uint32_t ub, uint32_t bytes)
     if (!bytes) return;
     GlobalTensor<uint8_t> dst;
     dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(gm));
+    dst.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     LocalTensor<uint8_t> src(TPosition::VECCALC, ub, bytes);
     RouteFence<HardEvent::S_MTE3>();
     DataCopyPad(dst, src, {1U, bytes, 0U, 0U, 0U});
@@ -137,8 +139,12 @@ __aicore__ inline void ResetInvocationFlags(const Arguments& a, uint32_t worker)
     if (a.gmm2SlotFree != 0U && a.gmm2RingCvs != 0U) {
         ResetFlagRegion<S>(a.gmm2SlotFree, uint64_t(kWorld) * uint64_t(a.gmm2RingCvs) * kFlagBytes, worker);
     }
+    if (a.directUrmaChannels != 0U && a.directUrmaEpoch != 0U) {
+        ResetFlagRegion<S>(a.directUrmaEpoch, uint64_t(kWorld) * 8ULL * kFlagBytes, worker);
+    }
     ResetFlagRegion<S>(a.gmmIssued, S::kCubeCores * kFlagBytes, worker);
     ResetFlagRegion<S>(a.localFlags, 9U * kFlagBytes, worker);
+    ResetFlagRegion<S>(a.localFlags + kLocalFlagCombineSecondaryDone * kFlagBytes, 3U * kFlagBytes, worker);
     if (a.sharedExperts) {
         ResetFlagRegion<S>(a.localFlags + kLocalFlagSharedL1Released * kFlagBytes,
                            (SharedLocalFlagCount(S::kCubeCores) - kLocalFlagSharedL1Released) * kFlagBytes, worker);
@@ -160,6 +166,9 @@ __aicore__ inline void ResetInvocationFlags(const Arguments& a, uint32_t worker)
     RouteFence<HardEvent::V_MTE2>();
     RouteFence<HardEvent::V_S>();
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+    // RouteSave drains each MTE3 write. The existing first route SyncAll joins
+    // every reset worker before any Start, route-ready or compute publication.
+    // Persistent Start and route epoch slots deliberately remain untouched.
 }
 
 // Caller provides one S_MTE3 edge before the batch and one MTE3_S edge after
@@ -183,10 +192,13 @@ __aicore__ inline void RouteStore(uint64_t address, uint32_t index, const T& val
 }
 __aicore__ inline void RouteFlush(uint64_t address, uint64_t bytes)
 {
-    // DCache lines are 64B on Ascend 950; a 128B signal/mailbox slot is NOT
-    // the cache-line size. Missing alternate lines leaves dirty count stores
-    // alive across the DMA rewrite to prefixes and corrupts route addresses.
     if (bytes == 0U) return;
+    if (bytes >= 512U) {
+        GlobalTensor<uint32_t> dummy;
+        dummy.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(address));
+        DataCacheCleanAndInvalid<uint32_t, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(dummy);
+        return;
+    }
     constexpr uint64_t lineBytes = 64U;
     for (uint64_t p = address & ~(lineBytes - 1U); p < address + bytes; p += lineBytes) {
         GlobalTensor<uint32_t> line;
@@ -262,7 +274,19 @@ private:
 __aicore__ inline void InvalidateRouteSummary(const Arguments& a)
 {
     RouteFlush(a.routeInfo, sizeof(DeviceRouteInfo));
-    RouteFlush(a.routeConfig, sizeof(Config));
+}
+
+__aicore__ inline void RoutePublishDynamicConfig(const Arguments& a)
+{
+    const auto& c = a.config;
+    auto* dst = reinterpret_cast<__gm__ uint64_t*>(a.routeConfig);
+    AscendC::WriteGmByPassDCache(dst + 0U, uint64_t(c.fragmentCount) | (uint64_t(c.computeTaskCount) << 32U));
+    AscendC::WriteGmByPassDCache(dst + 1U, uint64_t(c.packRoundCount) | (uint64_t(c.sendChunkCount) << 32U));
+    AscendC::WriteGmByPassDCache(dst + 2U, uint64_t(c.recvChunkCount) | (uint64_t(c.receiveRows) << 32U));
+    AscendC::WriteGmByPassDCache(dst + 3U, uint64_t(c.gmm1Tiles) | (uint64_t(c.gmm2Tiles) << 32U));
+    AscendC::WriteGmByPassDCache(dst + 4U, uint64_t(c.selfSendRow) | (uint64_t(c.selfRows) << 32U));
+    AscendC::WriteGmByPassDCache(dst + 5U, c.selfRecvRow);
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
 }
 
 template <class S>
@@ -411,16 +435,32 @@ __aicore__ inline void RouteSummary(Arguments& a)
     RouteScheduleOutput out(a);
     EmitRouteTasks<S>(a.config, *r, out, wave12);
     out.Finish();
-    RouteStore(a.routeConfig, 0U, a.config);
-    RouteFlush(a.routeConfig, sizeof(Config));
+    RoutePublishDynamicConfig(a);
 }
 
 __aicore__ inline void RouteReloadConfig(Arguments& a)
 {
-    RouteFlush(a.routeConfig, sizeof(Config));
-    auto* dst = reinterpret_cast<uint32_t*>(&a.config);
-    const volatile __gm__ uint32_t* src = reinterpret_cast<const volatile __gm__ uint32_t*>(a.routeConfig);
-    for (uint32_t i = 0; i < sizeof(Config) / sizeof(uint32_t); ++i) dst[i] = src[i];
+    auto& c = a.config;
+    auto* src = reinterpret_cast<__gm__ uint64_t*>(a.routeConfig);
+    const uint64_t w0 = AscendC::ReadGmByPassDCache(src + 0U);
+    const uint64_t w1 = AscendC::ReadGmByPassDCache(src + 1U);
+    const uint64_t w2 = AscendC::ReadGmByPassDCache(src + 2U);
+    const uint64_t w3 = AscendC::ReadGmByPassDCache(src + 3U);
+    const uint64_t w4 = AscendC::ReadGmByPassDCache(src + 4U);
+    const uint64_t w5 = AscendC::ReadGmByPassDCache(src + 5U);
+    c.fragmentCount = static_cast<uint32_t>(w0);
+    c.computeTaskCount = static_cast<uint32_t>(w0 >> 32U);
+    c.packRoundCount = static_cast<uint32_t>(w1);
+    c.sendChunkCount = static_cast<uint32_t>(w1 >> 32U);
+    c.recvChunkCount = static_cast<uint32_t>(w2);
+    c.receiveRows = static_cast<uint32_t>(w2 >> 32U);
+    c.gmm1Tiles = static_cast<uint32_t>(w3);
+    c.gmm2Tiles = static_cast<uint32_t>(w3 >> 32U);
+    c.selfSendRow = static_cast<uint32_t>(w4);
+    c.selfRows = static_cast<uint32_t>(w4 >> 32U);
+    c.selfRecvRow = w5;
+    c.routeSegmentCount = 0U;
+    c.routeLinkCount = 0U;
 }
 
 // Only local counts are required to issue Pack/Dispatch, including self rows.
@@ -429,9 +469,9 @@ __aicore__ inline void RouteReloadConfig(Arguments& a)
 template <class S>
 __aicore__ inline void RouteLocalConfig(Arguments& a)
 {
-    // Invalidate outgoing prefix lines after RouteExpertPrefix publishes them via MTE3 DMA,
-    // guarding against speculative scalar fetches between kernel-entry invalidate and publish.
-    RouteFlush(a.routeInfo, offsetof(DeviceRouteInfo, incoming));
+    // Single ENTIRE_DATA_CACHE invalidate covers outgoing (just DMA-published) AND
+    // pre-cleans [incoming..end) + computeBatches/Tasks before RouteSummary writes them.
+    RouteFlush(a.routeInfo, sizeof(DeviceRouteInfo));
     const auto* info = RouteInfo(a);
     a.config.packRoundCount = 0U;
     a.config.sendChunkCount = 0U;
@@ -453,7 +493,7 @@ __aicore__ inline void RouteLocalConfig(Arguments& a)
 template <class S>
 __aicore__ inline void WaitAivResetDone(const Arguments& a)
 {
-    auto* f = reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync1 * kFlagBytes);
+    auto* f = reinterpret_cast<__gm__ int32_t*>(a.symmetric + a.config.epochOffset + 1U * kFlagBytes);
     while (AscendC::ReadGmByPassDCache(f) < static_cast<int32_t>(S::kVectorCores)) {
         const uint64_t tick = AscendC::GetSystemCycle();
         while (AscendC::GetSystemCycle() - tick < 64U) {
@@ -470,7 +510,6 @@ __aicore__ inline void PrepareDeviceRoutesAivOnly(Arguments& a, Timer& timer)
     const uint64_t start = timer.TraceBegin();
     const uint32_t block = GetBlockIdx() / GetTaskRation();
     const uint32_t worker = LocalWorkerIndex(block, GetSubBlockIdx());
-    InvalidateRouteSummary(a);
     ResetInvocationFlags<S>(a, worker);
     if (a.config.inputIsBf16 != 0U) {
         QuantizeInputBf16ToMxfp8<S>(a, worker);
@@ -480,14 +519,14 @@ __aicore__ inline void PrepareDeviceRoutesAivOnly(Arguments& a, Timer& timer)
     RouteOwnedExperts<S>(a, worker);
     // AIV-only barrier #1: all flag resets, input quant/dequant, and route counts complete.
     AscendC::PipeBarrier<PIPE_ALL>();
-    auto* sync1 = reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync1 * kFlagBytes);
+    auto* sync1 = reinterpret_cast<__gm__ int32_t*>(a.symmetric + a.config.epochOffset + 1U * kFlagBytes);
     AscendC::AtomicAdd(sync1, 1);
     WaitAivResetDone<S>(a);
     if (a.config.inputIsBf16 != 0U) {
         a.x = a.quantX;
         a.xScale = a.quantXScale;
     }
-    auto* sync2 = reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagAivRouteSync2 * kFlagBytes);
+    auto* sync2 = reinterpret_cast<__gm__ int32_t*>(a.symmetric + a.config.epochOffset + 2U * kFlagBytes);
     if (block == 0U && GetSubBlockIdx() == 0U) {
         RouteExpertPrefix<S>(a);
         AscendC::PipeBarrier<PIPE_ALL>();
@@ -518,7 +557,9 @@ __aicore__ inline void PrepareDeviceRoutes(Arguments& a, Timer& timer, PreSyncHo
     uint64_t start = 0U;
     if constexpr (g_coreType == AIV) start = timer.TraceBegin();
     const uint32_t block = GetBlockIdx() / GetTaskRation();
-    InvalidateRouteSummary(a);
+    if constexpr (g_coreType != AIV) {
+        InvalidateRouteSummary(a);
+    }
     // No entry rank barrier: before this owner's previous invocation returned,
     // every peer owner observed that peer's finished epoch, including empty
     // edges. A peer publishes finished only AFTER RouteSummary copied all
@@ -607,7 +648,7 @@ __aicore__ inline void BuildOwnedRouteExperts(const Arguments& a, uint32_t core)
         // Only incoming is needed and it is immutable after SourcesDone.
         // Do not read the per-expert output arrays while other workers write.
         constexpr uint32_t incomingOffset = offsetof(DeviceRouteInfo, incoming);
-        constexpr uint32_t incomingBytes = kWorld * (kMaxLocalExperts + 1U) * sizeof(uint32_t);
+        constexpr uint32_t incomingBytes = S::kEp * (kMaxLocalExperts + 1U) * sizeof(uint32_t);
         RouteLoad(a.routeInfo + incomingOffset, kRouteInfoUb + incomingOffset, incomingBytes);
         auto* r = reinterpret_cast<__ubuf__ DeviceRouteInfo*>(static_cast<uint64_t>(kRouteInfoUb));
         SummarizeRouteExperts<S>(a.config, *r, begin, end);
@@ -643,16 +684,14 @@ __aicore__ inline void FinishParallelRouteSummary(Arguments& a)
     const bool wave12 = S::kEp == 4U && (!MEGAMOE_URMA_ROUTE_REORDER || a.sharedExperts != 0U);
     FinishRouteSummaryPrefix<S>(a.config, *r, wave12);
     LocalTensor<int32_t> exported(TPosition::VECCALC, 0U, kMaxLocalExperts);
-    for (uint32_t e = 0; e < S::kLocalExperts; ++e)
-        exported.SetValue(e, static_cast<int32_t>(r->sources[e][S::kEp]));
+    for (uint32_t e = 0; e < S::kLocalExperts; ++e) exported.SetValue(e, static_cast<int32_t>(r->sources[e][S::kEp]));
     RouteSave(a.expertCountsOutput, 0U, S::kLocalExperts * sizeof(int32_t));
     constexpr uint32_t receiveOffset = offsetof(DeviceRouteInfo, incoming);
     RouteSave(a.routeInfo + receiveOffset, kRouteInfoUb + receiveOffset, sizeof(DeviceRouteInfo) - receiveOffset);
     RouteScheduleOutput out(a);
     EmitRouteTasks<S>(a.config, *r, out, wave12);
     out.Finish();
-    RouteStore(a.routeConfig, 0U, a.config);
-    RouteFlush(a.routeConfig, sizeof(Config));
+    RoutePublishDynamicConfig(a);
     AscendC::PipeBarrier<PIPE_ALL>();
     AscendC::WriteGmByPassDCache(RoutePhaseFlag(a, kLocalFlagRouteSummaryDone), int32_t{1});
 }
@@ -685,16 +724,15 @@ __aicore__ inline bool RouteSummaryReady(const Arguments& a)
 {
     return AscendC::ReadGmByPassDCache(RouteSummaryFlag(a)) == 1;
 }
-__aicore__ inline void AcquireRouteSummary(Arguments& a)
+__aicore__ inline void AcquireRouteSummary(Arguments& a, bool skipRouteInfoFlush = false)
 {
-    // Both outgoing and incoming halves of DeviceRouteInfo are immutable once
-    // RouteSummaryDone is published; invalidate the full struct so engines that
-    // skipped RouteLocalConfig (e.g. AICs under decoupledBf16) also see fresh lines.
-    RouteFlush(a.routeInfo, sizeof(DeviceRouteInfo));
+    if (!skipRouteInfoFlush) {
+        RouteFlush(a.routeInfo, sizeof(DeviceRouteInfo));
+    }
     RouteReloadConfig(a);
     RouteFence<AscendC::HardEvent::S_MTE2>();
 }
-__aicore__ inline void WaitRouteSummary(Arguments& a, Timer& timer)
+__aicore__ inline void WaitRouteSummary(Arguments& a, Timer& timer, bool skipRouteInfoFlush = false)
 {
     const uint64_t start = timer.TraceWaitBegin();
     while (!RouteSummaryReady(a)) {
@@ -702,7 +740,7 @@ __aicore__ inline void WaitRouteSummary(Arguments& a, Timer& timer)
         while (AscendC::GetSystemCycle() - tick < 64U) {
         }
     }
-    AcquireRouteSummary(a);
+    AcquireRouteSummary(a, skipRouteInfoFlush);
 }
 
 // Called after the existing startup quotas. Pack assignments never change:

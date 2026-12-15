@@ -27,6 +27,7 @@ PYBIND11_MODULE(_C, module)
     module.def("buffer_size", &deepep::megamoe::buffer_size, py::arg("world"), py::arg("experts"), py::arg("tokens"),
                py::arg("topk"), py::arg("hidden"), py::arg("backend") = "mte", py::arg("topk_weights_type") = 0);
     module.def("allocate_timer", &deepep::megamoe::allocate_timer, py::arg("example"), py::arg("backend") = "mte");
+    module.def("copy_prepared_storage", &deepep::megamoe::copy_prepared_storage, py::arg("dst"), py::arg("src"));
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
                       uint64_t, int64_t, const std::string&, int64_t, int64_t, uint32_t, Plan*>(),
@@ -37,8 +38,9 @@ PYBIND11_MODULE(_C, module)
         .def("forward", &Plan::forward, py::arg("x"), py::arg("x_scales"), py::arg("topk_ids"), py::arg("topk_weights"),
              py::arg("weight1"), py::arg("weight2"), py::arg("weight_scales1"), py::arg("weight_scales2"),
              py::arg("timer"), py::arg("shared_weight1"), py::arg("shared_weight2"), py::arg("shared_weight_scales1"),
-             py::arg("shared_weight_scales2"), py::arg("out"), py::arg("generation") = 0, py::arg("activation_clamp") = std::numeric_limits<float>::max(),
-             py::arg("routed_table") = py::none(), py::arg("shared_table") = py::none())
+             py::arg("shared_weight_scales2"), py::arg("out"), py::arg("generation") = 0,
+             py::arg("activation_clamp") = std::numeric_limits<float>::max(), py::arg("routed_table") = py::none(),
+             py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false)
         .def_property_readonly("effective_wave", &Plan::effective_wave)
         .def_property_readonly("bf16_decode_active", [](const Plan& plan) { return plan.bf16_decode_active(); })
         .def_property_readonly("bf16_bs96_active", [](const Plan& plan) { return plan.bf16_decode_active(96); })
