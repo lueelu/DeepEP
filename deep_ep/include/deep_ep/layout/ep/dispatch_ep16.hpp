@@ -529,7 +529,7 @@ struct DispatchLayout {
         uint32_t routes[kRouteWords];
         uint32_t seen[math::align<uint64_t>(uint64_t(Experts) * 4U, 256U) / 4U];
         uint32_t selected[math::align<uint64_t>(uint64_t(Capacity) * 4U, 256U) / 4U];
-        RoutingControl ctrl_out[2];
+        RoutingControl ctrl_out[2][2];
         MirrorBitmapFrame bitmap_out;
         MirrorBitmapFrame bitmap_in;
         uint32_t stage_flags[kEp16SendersPerGroup][8];
@@ -592,7 +592,7 @@ __aicore__ inline constexpr uint64_t WorkspaceBytes(uint32_t hidden, uint32_t ca
     const uint64_t seen = math::align<uint64_t>(uint64_t(experts) * 4U, 256U);
     const uint64_t selected = math::align<uint64_t>(uint64_t(capacity) * 4U, 256U);
     const uint64_t sender_state = math::align<uint64_t>(
-        routes + seen + selected + 2U * sizeof(RoutingControl) + 2U * sizeof(MirrorBitmapFrame) +
+        routes + seen + selected + 4U * sizeof(RoutingControl) + 2U * sizeof(MirrorBitmapFrame) +
             kEp16SendersPerGroup * 32U + 256U,
         256U);
     const uint64_t stage_bytes =

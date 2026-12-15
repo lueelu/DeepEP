@@ -694,6 +694,8 @@ __aicore__ inline void ep16_stage_group_inputs(__gm__ uint8_t* x, __gm__ uint8_t
                 asc_sync_wait(PIPE_MTE3, PIPE_S, static_cast<event_t>(slot));
                 pending_slots &= ~(1U << slot);
             }
+            asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID0);
+            asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID0);
             auto* payload_ub = ub->work.phase.stage.payload[slot];
             if constexpr (L::kInputMode == layout::InputMode::SharedSmoothInt8) {
                 const uint32_t in_lane = token & 1U;
@@ -733,9 +735,10 @@ __aicore__ inline void ep16_stage_group_inputs(__gm__ uint8_t* x, __gm__ uint8_t
             asc_copy_ub2gm_align(mem.get_staged_payload_ptr(local_unbiased, token), payload_ub, 1U, L::kPayloadBytes,
                                  asc_store_l2_cache_mode::NOTALLOC_CLEAN, L::kPayloadBytes, L::kPayloadBytes);
 
-            // Build 96B RoutingControl for URMA (and RDMA if token is RDMA-selected).
+            // Build 96B RoutingControl for URMA (and RDMA if token is RDMA-selected),
+            // ping-ponged by `slot` so PIPE_S never overwrites an in-flight MTE3 control copy.
             uint32_t destinations = 0U, duplicate_cards = 0U, cross_targets = 0U;
-            auto& uctrl = ub->state.ctrl_out[0];
+            auto& uctrl = ub->state.ctrl_out[slot][0];
             for (uint32_t k = 0U; k < 8U; ++k) {
                 uctrl.expert_id[k] = Wire::kInvalidExpertId;
                 uctrl.expert_ordinal[k] = Wire::kInvalidExpertOrdinal;
@@ -761,7 +764,7 @@ __aicore__ inline void ep16_stage_group_inputs(__gm__ uint8_t* x, __gm__ uint8_t
             for (uint32_t i = 0U; i < 5U; ++i) uctrl.reserved[i] = 0U;
             for (uint32_t i = 0U; i < 8U; ++i) uctrl.trailer[i] = token;
             if (is_rdma) {
-                auto& rctrl = ub->state.ctrl_out[1];
+                auto& rctrl = ub->state.ctrl_out[slot][1];
                 for (uint32_t k = 0U; k < 8U; ++k) {
                     rctrl.expert_id[k] = uctrl.expert_id[k];
                     rctrl.expert_ordinal[k] = uctrl.expert_ordinal[k];
@@ -779,7 +782,7 @@ __aicore__ inline void ep16_stage_group_inputs(__gm__ uint8_t* x, __gm__ uint8_t
                                  asc_store_l2_cache_mode::NOTALLOC_CLEAN, layout::kControlBytes, layout::kControlBytes);
             if (is_rdma) {
                 asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(mem.get_rdma_control_ptr(local_unbiased, token)),
-                                     reinterpret_cast<__ubuf__ uint8_t*>(&ub->state.ctrl_out[1]), 1U,
+                                     reinterpret_cast<__ubuf__ uint8_t*>(&ub->state.ctrl_out[slot][1]), 1U,
                                      layout::kControlBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN,
                                      layout::kControlBytes, layout::kControlBytes);
             }
