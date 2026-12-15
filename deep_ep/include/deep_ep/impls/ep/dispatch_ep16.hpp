@@ -29,6 +29,7 @@
 #include <deep_ep/comm/rdma.hpp>
 #include <deep_ep/comm/udma_sgl.hpp>
 #include <deep_ep/common/compiled.hpp>
+#include <deep_ep/common/exception.hpp>
 #include <deep_ep/common/math.hpp>
 #include <deep_ep/layout/ep/dispatch_ep16.hpp>
 #include <deep_ep/layout/ep/ep16_rdma_state.hpp>
@@ -808,7 +809,7 @@ __aicore__ inline void ep16_stage_group_inputs(__gm__ uint8_t* x, __gm__ uint8_t
         asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub->state.stage_flags),
                              reinterpret_cast<__gm__ uint8_t*>(mem.get_stage_done_ptr(local_unbiased, g, 0U)), 1U,
                              kEp16SendersPerGroup * layout::kStageFlagBytes, 0U, 0U, false,
-                             asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                             asc_load_l2_cache_mode::NOTALLOC_CLEAN,
                              kEp16SendersPerGroup * layout::kStageFlagBytes,
                              kEp16SendersPerGroup * layout::kStageFlagBytes);
         asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
@@ -923,7 +924,7 @@ __aicore__ inline void ep16_urma_send_and_relay(__gm__ uint8_t* expert_scales, _
         asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID0);
         asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(&ub->state.bitmap_in),
                              reinterpret_cast<__gm__ uint8_t*>(mem.get_bitmap_recv_ptr(local, g)), 1U,
-                             layout::kBitmapFrameBytes, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                             layout::kBitmapFrameBytes, 0U, 0U, false, asc_load_l2_cache_mode::NOTALLOC_CLEAN,
                              layout::kBitmapFrameBytes, layout::kBitmapFrameBytes);
         asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
         asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
@@ -1075,15 +1076,17 @@ __aicore__ inline void ep16_rdma_send_and_collect(__gm__ uint8_t* pair8_plan_out
                 reinterpret_cast<uint64_t>(rdma_stage_base) + ep16_rdma::QueueStateOffset(q_idx);
             const uint64_t pending_addr =
                 reinterpret_cast<uint64_t>(rdma_stage_base) + ep16_rdma::QueuePendingOffset(q_idx);
-            if (rdma::bind_queue(ctxs[p_i], peer, qp, local_ptr, kEp16DispatchBytes, local_ptr, kEp16DispatchBytes,
-                                 state_addr, pending_addr, gid_index, ep16_rdma::kPendingCapacity, max_send_sge) ==
-                rdma::Status::success) {
-                (void)rdma::post_batch_2sge(ctxs[p_i], task_tokens, count,
-                                            mem.get_recv_slot_offset(rank, 0U) + L::kRdmaOffset, L::kTokenGmStride,
-                                            mem.staged_payload, L::kPayloadBytes, L::kPayloadBytes, mem.rdma_controls,
-                                            layout::kControlBytes, layout::kControlBytes, ub->work.phase.active.wqe_buf,
-                                            ub->work.phase.active.rdma_ctrl, 32U);
-            }
+            const auto bind_status =
+                rdma::bind_queue(ctxs[p_i], peer, qp, local_ptr, kEp16DispatchBytes, local_ptr, kEp16DispatchBytes,
+                                 state_addr, pending_addr, gid_index, ep16_rdma::kPendingCapacity, max_send_sge);
+            EP_DEVICE_ASSERT(bind_status == rdma::Status::success);
+            const auto post_status =
+                rdma::post_batch_2sge(ctxs[p_i], task_tokens, count,
+                                      mem.get_recv_slot_offset(rank, 0U) + L::kRdmaOffset, L::kTokenGmStride,
+                                      mem.staged_payload, L::kPayloadBytes, L::kPayloadBytes, mem.rdma_controls,
+                                      layout::kControlBytes, layout::kControlBytes, ub->work.phase.active.wqe_buf,
+                                      ub->work.phase.active.rdma_ctrl, 32U);
+            EP_DEVICE_ASSERT(post_status == rdma::Status::success);
         }
     }
 
@@ -1091,8 +1094,10 @@ __aicore__ inline void ep16_rdma_send_and_collect(__gm__ uint8_t* pair8_plan_out
     Ep16CollectPairPlansFromSender<L>(pair8_plan_out, local_unbiased, rank, rdma_idx, ub, mem, cleanup);
 
     // Reclaim own RDMA CQs.
-    (void)rdma::quiet_raw(ctxs[0], ub->work.phase.active.wqe_buf, ub->work.phase.active.rdma_ctrl);
-    (void)rdma::quiet_raw(ctxs[1], ub->work.phase.active.wqe_buf, ub->work.phase.active.rdma_ctrl);
+    EP_DEVICE_ASSERT(rdma::quiet_raw(ctxs[0], ub->work.phase.active.wqe_buf, ub->work.phase.active.rdma_ctrl) ==
+                     rdma::Status::success);
+    EP_DEVICE_ASSERT(rdma::quiet_raw(ctxs[1], ub->work.phase.active.wqe_buf, ub->work.phase.active.rdma_ctrl) ==
+                     rdma::Status::success);
 }
 
 template <class L>
@@ -1227,7 +1232,7 @@ __aicore__ inline void ep16_wait_local_staged(__gm__ uint8_t* local_unbiased, ui
         asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub->stage_flags),
                              reinterpret_cast<__gm__ uint8_t*>(mem.get_stage_done_ptr(local_unbiased, 0U, 0U)), 1U,
                              kTotalSenders * layout::kStageFlagBytes, 0U, 0U, false,
-                             asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, kTotalSenders * layout::kStageFlagBytes,
+                             asc_load_l2_cache_mode::NOTALLOC_CLEAN, kTotalSenders * layout::kStageFlagBytes,
                              kTotalSenders * layout::kStageFlagBytes);
         asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
         asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
