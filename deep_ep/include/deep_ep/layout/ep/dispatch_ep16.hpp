@@ -426,10 +426,10 @@ struct DispatchLayout {
         int64_t totals[math::align<uint64_t>(uint64_t(kExpertsPerRank) * 8U, 256U) / 8U];
         uint32_t source_prefix[64];
         uint32_t pending[math::align<uint64_t>(uint64_t(kMaxTasks) * 4U, 256U) / 4U];
-        // Ready snapshot row index; each record has its own 32 B stride.
+        // Ready snapshot row index at word 1; ready[0][0] holds the number of output keys.
         uint32_t ready[kReceiverSlots][8];
         uint32_t row_meta[kReceiverBanks * kReceiverSlots][Topk][8];
-        uint32_t row_keys[kReceiverBanks * kReceiverSlots][8];
+        uint32_t row_keys[kReceiverBanks][kReceiverSlots * 8U];
     };
     struct alignas(256) DispatchUBLayout {
         union {

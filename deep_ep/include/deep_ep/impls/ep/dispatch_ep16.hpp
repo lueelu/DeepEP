@@ -1007,9 +1007,11 @@ __simd_vf__ inline void ep16_build_pending_slots_vf(__ubuf__ uint32_t* bitmap, _
 
 template <class L>
 __simd_vf__ inline void ep16_expand_batch_vf(__ubuf__ uint8_t* packets, __ubuf__ uint32_t* prefix,
-                                             __ubuf__ uint32_t* ready,
-                                             __ubuf__ uint32_t* rows, __ubuf__ uint32_t* meta,
-                                             uint32_t count, uint32_t rank, bool unique = false) {
+                                             __ubuf__ uint32_t* ready, __ubuf__ uint32_t* rows, __ubuf__ uint32_t* meta,
+                                             uint32_t count, uint32_t rank)
+{
+    static_assert(kReceiverSlots * L::kTopK <= 64U);
+    static_assert(uint64_t(L::kCapacity) * L::kNumRanks * L::kTopK <= (1ULL << 26U));
     const auto all = asc_create_mask_b32(PAT_ALL);
     vector_int32_t lane = asc_arange(0);
     uint32_t words = count * L::kTopK;
@@ -1024,12 +1026,11 @@ __simd_vf__ inline void ep16_expand_batch_vf(__ubuf__ uint8_t* packets, __ubuf__
     asc_add_scalar(packet_base, packet_base, 1U, all);
     packet_base = asc_gather(ready, packet_base, active);
     asc_mul_scalar(packet_base, packet_base, L::kTokenUbStride / 4U, all);
-    vector_uint32_t word, shift, route, local, card, index, zero, one, low, invalid, current, row,
+    vector_uint32_t word, shift, route, local, card, index, zero, one, low, current, row,
         source, expert_ordinal, token;
     asc_duplicate_scalar(zero, 0U, all);
     asc_duplicate_scalar(one, 1U, all);
     asc_duplicate_scalar(low, 0xFFFFU, all);
-    asc_duplicate_scalar(invalid, UINT32_MAX, all);
     asc_shiftright_scalar(word, k, int16_t(1), all);
     asc_add(word, word, packet_base, all);
     auto* ids = reinterpret_cast<__ubuf__ uint32_t*>(
@@ -1074,16 +1075,20 @@ __simd_vf__ inline void ep16_expand_batch_vf(__ubuf__ uint8_t* packets, __ubuf__
     current = asc_gather(prefix, index, here);
     asc_select(current, zero, current, first);
     asc_add(row, current, expert_ordinal, all);
-    if (unique) {
-        asc_mul_scalar(index, batch_token, 8U, all);
-        asc_scatter(rows, row, index, here);
-        asc_scatter(rows + 1U, k, index, here);
-    } else {
-        asc_select(row, row, invalid, here);
-        asc_mul_scalar(index, batch_token, 8U, all);
-        asc_add(index, index, k, all);
-        asc_scatter(rows, row, index, active);
-    }
+    // Pack only local expert rows in lane order. The low six bits recover the
+    // packet and top-k slot; the remaining bits identify the output row.
+    vector_uint32_t hits, scan, packed, total;
+    asc_select(hits, one, zero, here);
+    scan = hits;
+    ep16_prefix_sum_regs(scan);
+    asc_add_scalar(index, scan, UINT32_MAX, all);
+    asc_shiftleft_scalar(packed, row, int16_t(6), all);
+    asc_or(packed, packed, reinterpret_cast<vector_uint32_t&>(lane), all);
+    asc_scatter(rows, packed, index, here);
+    asc_reduce_sum(total, hits, all);
+    uint32_t count_lane = 1U;
+    // The first word of ready[0] is spare; the staging slot stays at word 1.
+    asc_storealign(ready, total, asc_update_mask_b32(count_lane));
 
     asc_mul_scalar(index, reinterpret_cast<vector_uint32_t&>(lane), 8U, all);
     asc_scatter(meta, source, index, here);
@@ -1125,46 +1130,43 @@ __aicore__ inline void ep16_receive_full_packets(__gm__ uint8_t* expand_x, __gm_
                 L::kTokenProbeCount, L::kTokenUbStride / 4U, L::kProbeWordShift);
             asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
             asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
-            uint32_t count = 0U, duplicate = 0U;
+            uint32_t count = 0U;
             for (uint32_t i = 0U; i < sampled; ++i) {
                 if (ub->probe_results[i][0]) {
                     ub->pending[deferred++] = entries[i];
                     continue;
                 }
                 ub->ready[count++][1U] = i;
-                const layout::TokenLayout<> token(L::kHiddenElems, L::kInputMode,
-                    math::advance_ptr<uint8_t>(ub->staging.tokens[base + i], 0U));
-                duplicate |= token.template get_global_id_ptr<__ubuf__ uint32_t>()[1U];
             }
             if (!count) continue;
             ++next_bank;
-            const bool unique = (duplicate & (1U << rank)) == 0U;
             asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID0);
             asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID0);
-            ep16_expand_batch_vf<L>(ub->staging.tokens[base], ub->prefix, ub->ready[0],
-                ub->row_keys[base], ub->row_meta[base][0], count, rank, unique);
+            ep16_expand_batch_vf<L>(ub->staging.tokens[base], ub->prefix, ub->ready[0], ub->row_keys[bank],
+                                    ub->row_meta[base][0], count, rank);
             asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
             asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
             asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
             asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            for (uint32_t slot = 0U; slot < count; ++slot) {
+            const uint32_t writes = ub->ready[0][0];
+            const auto* keys = ub->row_keys[bank];
+            for (uint32_t i = 0U; i < writes; ++i) {
+                const uint32_t key = keys[i];
+                const uint32_t lane = key & 63U, row = key >> 6U;
+                const uint32_t slot = lane / L::kTopK, k = lane % L::kTopK;
                 const layout::TokenLayout<> token(
                     L::kHiddenElems, L::kInputMode,
                     math::advance_ptr<uint8_t>(ub->staging.tokens[base + ub->ready[slot][1U]], 0U));
-                for (uint32_t i = 0U; i < (unique ? 1U : L::kTopK); ++i) {
-                    const uint32_t k = unique ? ub->row_keys[base + slot][1] : i;
-                    const uint32_t row = ub->row_keys[base + slot][unique ? 0U : k];
-                    if (row == UINT32_MAX) continue;
-                    const uint32_t h = L::kHiddenBytes, s = L::kScaleBytes;
-                    asc_copy_ub2gm_align(expand_x + uint64_t(row) * h, token.template get_hidden_ptr<__ubuf__ uint8_t>(), 1U, h,
-                        asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, h, math::align(h, 32U));
-                    if constexpr (L::kScaleBytes)
-                        asc_copy_ub2gm_align(dynamic_scales + uint64_t(row) * s, token.template get_sf_ptr<__ubuf__ uint8_t>(), 1U, s,
-                            asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, s, math::align(s, 32U));
-                    asc_copy_ub2gm_align(destination_index + uint64_t(row) * 12U,
-                        reinterpret_cast<__ubuf__ uint8_t*>(ub->row_meta[base + slot][k]),
-                        1U, 12U, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 12U, 32U);
-                }
+                constexpr uint32_t h = L::kHiddenBytes, s = L::kScaleBytes;
+                asc_copy_ub2gm_align(expand_x + uint64_t(row) * h, token.template get_hidden_ptr<__ubuf__ uint8_t>(),
+                                     1U, h, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, h, math::align(h, 32U));
+                if constexpr (s)
+                    asc_copy_ub2gm_align(dynamic_scales + uint64_t(row) * s,
+                                         token.template get_sf_ptr<__ubuf__ uint8_t>(), 1U, s,
+                                         asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, s, math::align(s, 32U));
+                asc_copy_ub2gm_align(destination_index + uint64_t(row) * 12U,
+                                     reinterpret_cast<__ubuf__ uint8_t*>(ub->row_meta[base + slot][k]), 1U, 12U,
+                                     asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 12U, 32U);
             }
             asc_sync_notify(PIPE_MTE3, PIPE_S, event);
             active_banks |= 1U << bank;
