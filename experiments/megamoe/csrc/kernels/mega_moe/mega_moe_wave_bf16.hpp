@@ -120,6 +120,7 @@ private:
     template <uint32_t SaveMode, bool TransW>
     __aicore__ inline void ProcessWave(TPipe& firstPipe);
     __aicore__ inline void FinishForward(int64_t oriOverflowMode);
+    template <bool HasDropped = false>
     __aicore__ inline void PrepareDispatchInputs(TPipe& pipe);
     __aicore__ inline void FirstBuffInit(TPipe* tPipe);
     __aicore__ inline void ResetWorkSpaceFlagList();
@@ -128,8 +129,10 @@ private:
     __aicore__ inline void CrossRankSyncCntPerExpertCompact();
     __aicore__ inline void ExpertTokenNumCopyOut();
     __aicore__ inline void SaveForwardState();
+    template <bool HasDropped = false>
     __aicore__ inline void GatherRoutedTopkWeights();
     __aicore__ inline void ResetTokenPerExpert();
+    template <bool HasDropped = false>
     __aicore__ inline void Unpermute();
     __aicore__ inline void CrossRankSyncInWorldSize();
 
@@ -187,6 +190,7 @@ private:
     uint32_t subBlockIdx_ = GetSubBlockIdx();
 
     uint32_t dispatchCopyElementsPerPing_ = 0;
+    bool hasDropped_ = false;
     bool useSplitTrainingState_ = false;
     uint32_t waveGroups_ = 1;
     uint32_t waveCount_ = 0;
@@ -330,13 +334,14 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::InitForwardWorkspace(GM_
 }
 
 template <typename TopkWeightT>
+template <bool HasDropped>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::PrepareDispatchInputs(TPipe& pipe)
 {
     bool needsFallback = false;
     if constexpr (g_coreType == AscendC::AIV) {
         if (params_.tilingData->routeWeightBeforeGmm2) {
             MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_GATHER_TOPK_WEIGHTS);
-            needsFallback = !MegaMoeBF16Routing::TryGatherTopkWeights<TopkWeightT>(
+            needsFallback = !MegaMoeBF16Routing::TryGatherTopkWeights<TopkWeightT, HasDropped>(
                 pipe, params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx,
                 params_.peermemInfo.ptrRoutedTopkWeights, static_cast<uint64_t>(m_) * topK_, aivCoreIdx_, blockAivNum_,
                 true);
@@ -344,7 +349,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::PrepareDispatchInputs(TP
     }
     FirstBuffInit(&pipe);
     if (needsFallback) {
-        GatherRoutedTopkWeights();
+        GatherRoutedTopkWeights<HasDropped>();
     }
 }
 
@@ -647,6 +652,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CrossRankSyncCntPerExper
 }
 
 template <typename TopkWeightT>
+template <bool HasDropped>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights()
 {
     MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_GATHER_TOPK_WEIGHTS);
@@ -656,9 +662,13 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights(
     const int64_t totalRoutes = static_cast<int64_t>(m_) * topK_;
     const int64_t routesPerCore = Ops::Base::CeilDiv(totalRoutes, static_cast<int64_t>(blockAivNum_));
     const int64_t indexBase = static_cast<int64_t>(aivCoreIdx_) * routesPerCore;
-    const int64_t elements = indexBase >= totalRoutes                  ? 0
+    const int64_t assigned = indexBase >= totalRoutes                  ? 0
                              : indexBase + routesPerCore > totalRoutes ? totalRoutes - indexBase
                                                                        : routesPerCore;
+    const int64_t elements =
+        HasDropped ? static_cast<int64_t>(MegaMoeBF16Routing::ValidRouteCount(
+                         reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.expandedRowIdx), indexBase, assigned))
+                   : assigned;
     if (elements == 0) {
         return;
     }
@@ -682,20 +692,13 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights(
         const int64_t chunkOffset = processIndex * TOPK_WEIGHT_COPY_ELEMENTS;
         const int64_t chunkElements =
             chunkOffset + TOPK_WEIGHT_COPY_ELEMENTS > elements ? elements - chunkOffset : TOPK_WEIGHT_COPY_ELEMENTS;
-        int64_t validElements = 0;
-        for (; validElements < chunkElements; ++validElements) {
-            const int64_t sortedRow = indexBase + chunkOffset + validElements;
+        for (int64_t index = 0; index < chunkElements; ++index) {
+            const int64_t sortedRow = indexBase + chunkOffset + index;
             const int32_t originalRoute = expandedRowIdx.GetValue(sortedRow);
-            if (originalRoute < 0) {
-                break;
-            }
-            buffer.SetValue(validElements, topkWeights.GetValue(originalRoute));
-        }
-        if (validElements == 0) {
-            break;
+            buffer.SetValue(index, topkWeights.GetValue(originalRoute));
         }
         SyncFunc<AscendC::HardEvent::S_MTE3>();
-        DataCopyExtParams copyParams{1U, static_cast<uint32_t>(validElements * sizeof(TopkWeightBitsT)), 0U, 0U, 0U};
+        DataCopyExtParams copyParams{1U, static_cast<uint32_t>(chunkElements * sizeof(TopkWeightBitsT)), 0U, 0U, 0U};
         DataCopyPad(routedTopkWeights[indexBase + chunkOffset], buffer, copyParams);
         SyncFunc<AscendC::HardEvent::MTE3_S>();
     }
@@ -728,6 +731,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ResetTokenPerExpert()
 }
 
 template <typename TopkWeightT>
+template <bool HasDropped>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Unpermute()
 {
     MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_UNPERMUTE);
@@ -736,13 +740,13 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Unpermute()
     }
     int32_t coreLen, coreOffset;
     MegaMoeImpl::TilingByCore(m_, coreLen, coreOffset, 1);
-    if (MegaMoeBF16Routing::TryUnpermute<TopkWeightT>(params_.workspaceInfo.expandedRowIdxGather,
-                                                      params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_, coreOffset,
-                                                      coreLen, Catlass::Arch::Ascend950::UB_SIZE, params_.probsGmAddr,
-                                                      params_.tilingData->routeWeightBeforeGmm2 == 0U)) {
+    if (MegaMoeBF16Routing::TryUnpermute<TopkWeightT, HasDropped>(
+            params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_,
+            coreOffset, coreLen, Catlass::Arch::Ascend950::UB_SIZE, params_.probsGmAddr,
+            params_.tilingData->routeWeightBeforeGmm2 == 0U)) {
         return;
     }
-    MegaMoeBF16Routing::UnpermuteByHiddenChunk<TopkWeightT>(
+    MegaMoeBF16Routing::UnpermuteByHiddenChunk<TopkWeightT, HasDropped>(
         params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_, coreOffset,
         coreLen, params_.probsGmAddr, params_.tilingData->routeWeightBeforeGmm2 == 0U);
 }
@@ -806,12 +810,16 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
             InitBf16Routes(params_.expertIdxGmAddr, params_.aGmAddr, params_.peermemInfo.sourceTokens,
                            params_.peermemInfo.routeIndices, tokenPerExpertCurRankAddr_,
                            params_.workspaceInfo.expandedRowIdx, params_.workspaceInfo.expandedRowIdxGather, m_ * topK_,
-                           topK_, k_, worldSize_ * expertPerRank_, aivCoreIdx_, blockAivNum_);
+                           topK_, k_, worldSize_ * expertPerRank_, aivCoreIdx_, blockAivNum_, &hasDropped_);
         }
     }
 
     TPipe firstPipe;
-    PrepareDispatchInputs(firstPipe);
+    if (hasDropped_) {
+        PrepareDispatchInputs<true>(firstPipe);
+    } else {
+        PrepareDispatchInputs(firstPipe);
+    }
     SyncAll<true>();
 
     ResetWorkSpaceFlagList();
@@ -1642,7 +1650,11 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::FinishForward(int64_t or
         ResetTokenPerExpert();
         SyncAll<true>();
         CrossRankSyncInWorldSize();  // 全卡软同步，确认combine send完成
-        Unpermute();
+        if (hasDropped_) {
+            Unpermute<true>();
+        } else {
+            Unpermute();
+        }
         PipeBarrier<PIPE_ALL>();
         // Publish a safe-to-reuse boundary only after the last SHMEM payload
         // reader has drained. A faster rank may enqueue the next invocation as

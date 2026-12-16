@@ -99,11 +99,18 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void InvertDroppedRows(__gm__ in
     }
 }
 
+// The saved packed table belongs to this microbatch, including during backward.
+__aicore__ inline bool HasDroppedRoutes(GM_ADDR rows, uint64_t items)
+{
+    return items != 0 && ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(rows) + items - 1) < 0;
+}
+
 }  // namespace Bf16Route
 
 __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR sourceTokens, GM_ADDR routeIndices,
                                       GM_ADDR countsAddr, GM_ADDR rowsAddr, GM_ADDR inverseAddr, uint32_t items,
-                                      uint32_t topK, uint32_t hidden, uint32_t experts, uint32_t core, uint32_t cores)
+                                      uint32_t topK, uint32_t hidden, uint32_t experts, uint32_t core, uint32_t cores,
+                                      bool* dropped = nullptr)
 {
     using namespace AscendC;
     using namespace Bf16Route;
@@ -148,8 +155,13 @@ __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR source
     }
     const uint32_t begin = (static_cast<uint64_t>(items) * core) / cores;
     const uint32_t end = (static_cast<uint64_t>(items) * (core + 1)) / cores;
+    // Even cores with no inverse work may own a gather or unpermute range.
+    const bool hasDropped = HasDroppedRoutes(rowsAddr, items);
+    if (dropped != nullptr) {
+        *dropped = hasDropped;
+    }
     if (begin < end) {
-        if (ReadGmByPassDCache(rowPtr + items - 1) < 0) {
+        if (hasDropped) {
             Simt::VF_CALL<InvertDroppedRows>(Simt::Dim3{256, 1, 1}, rowPtr, inverse,
                                              reinterpret_cast<__gm__ int32_t*>(idsAddr), experts, begin, end);
         } else {
