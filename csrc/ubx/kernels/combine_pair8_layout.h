@@ -26,9 +26,9 @@ struct Schedule {
 __aicore__ inline constexpr Schedule MakeSchedule(uint32_t bs, uint32_t peer, uint32_t low, uint32_t high,
                                                   bool fullArena)
 {
-    // Every source has the same number of nonempty 64-token ranges.
-    // Only the number of valid records in the final range can differ.
-    const bool wave = fullArena && low > compactTokenLimit && WaveCount(low) == WaveCount(high);
+    // Keep near-balanced large-BS distributions (even across 64-token wave
+    // boundaries) on the wave mailbox whenever every rank exceeds half of high.
+    const bool wave = fullArena && high > compactTokenLimit && low * 2U > high;
     const bool prefetch = !wave && low != high && high > 256U;
     const bool skew = prefetch && low * 2U <= high;
     uint32_t relays = 16U;

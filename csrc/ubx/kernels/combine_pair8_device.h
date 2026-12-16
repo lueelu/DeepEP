@@ -58,9 +58,9 @@ __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinati
     bool needsRows = core < senders;
 #ifdef DEEPEP_PAIR8_WAVE_MAILBOX
     LocalTensor<uint64_t> epoch(TPosition::VECCALC, 352U, 4U);
-    // Every rank running the wave protocol has own > 416 and bs >= own.
-    // A small physical output can still receive rows from a long peer.
-    if (bs > Pair8Layout::compactTokenLimit) {
+    // Every rank running the wave protocol has own >= low > compactTokenLimit / 2
+    // and bs >= own. A small physical output can still receive rows from a long peer.
+    if (bs > Pair8Layout::compactTokenLimit / 2U) {
         Pair8Urma::Kernel::PrefetchEpoch(epoch, local, rank, core);
         needsRows = needsRows || (core >= 10U && core < 42U);
     }
@@ -96,7 +96,7 @@ __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinati
         const uint64_t previousEpoch = epoch.GetValue(0U);
         UbxTransport::Sync<HardEvent::S_MTE2>(7);
         Pair8Urma::Kernel wave(previousEpoch, rows);
-        wave.Run(comm, expert, destinations, plan, output, own, peer, rowLimit, pitch);
+        wave.Run(comm, expert, destinations, plan, output, own, peer, high, rowLimit, pitch);
     } else
 #endif
     {
