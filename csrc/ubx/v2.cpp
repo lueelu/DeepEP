@@ -1,7 +1,7 @@
 // Copyright (c) 2026, Lu Lu
 #include "v2.hpp"
 #include <algorithm>
-#include "kernels/combine_pair8_layout.h"
+#include "kernels/combine_ep16_layout.h"
 #include <cstring>
 #include <stdexcept>
 #include "kernels/combine_layout.h"
@@ -23,12 +23,12 @@ PutLaunchPlan v2_plan(int world, int tokens, int hidden, int topk, int experts, 
         throw std::invalid_argument("UBX and Dispatch must use the same participating ranks per host");
     PutLaunchPlan plan{};
     if (world == 16) {
-        using namespace UbxCombine::Pair8Layout;
+        using namespace UbxCombine::Ep16Layout;
         if (tokens < 1 || tokens > int(deep_ep::kEp16MaxTokens) ||
             hidden < 1 || hidden > 8192 || hidden % 32 || topk < 1 || topk > 8 ||
             experts < world || experts > 1024 || experts % world || expert_rows < 0 ||
-            cores != 56 || ub_bytes < ArenaBytes(TileWidth(hidden), (tokens + 31U) / 32U))
-            throw std::invalid_argument("Invalid EP16 pair8 Combine shape, core count or UB capacity");
+            cores != 56 || ub_bytes < CompactBytes(TileWidth(hidden), topk))
+            throw std::invalid_argument("Invalid EP16 Combine shape, core count or UB capacity");
         plan.capacityRows = std::min<int64_t>(expert_rows, world * tokens * std::min(topk, experts / world));
         return plan;
     }

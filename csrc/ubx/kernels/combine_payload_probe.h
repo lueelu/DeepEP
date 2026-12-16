@@ -2,7 +2,7 @@
 #pragma once
 
 #include <ubx/kernels/ll_transport.h>
-#include <ubx/kernels/combine_pair8_layout.h>
+#include <ubx/kernels/combine_ep16_layout.h>
 #include <deep_ep/common/compiled.hpp>
 #include <c_api/defs/defs.h>
 #include <c_api/reg_compute/compute/reg_arith.h>
@@ -18,11 +18,11 @@
 #include <c_api/reg_compute/store/storealign.h>
 
 namespace UbxCombine::PayloadProbe {
-constexpr uint32_t fragmentBytes = Pair8Layout::blockBytes;
-constexpr uint32_t tileWidth = Pair8Layout::TileWidth(DEEPEP_PAIR8_ROW_HIDDEN);
+constexpr uint32_t fragmentBytes = Ep16Layout::blockBytes;
+constexpr uint32_t tileWidth = Ep16Layout::TileWidth(DEEPEP_EP16_ROW_HIDDEN);
 constexpr uint32_t payloadBytes = 2U * tileWidth, fragments = payloadBytes / fragmentBytes;
-constexpr uint32_t witness = 480, blocksPerSlot = Pair8Layout::mailboxBlocks;
-constexpr uint32_t stride = Pair8Layout::mailboxBytes, footerBlock = blocksPerSlot - 1U;
+constexpr uint32_t witness = 480, blocksPerSlot = Ep16Layout::mailboxBlocks;
+constexpr uint32_t stride = Ep16Layout::mailboxBytes, footerBlock = blocksPerSlot - 1U;
 constexpr uint32_t escapeReady = 1U << fragments, footer = footerBlock * fragmentBytes + witness;
 static_assert(fragments > 0 && fragments <= footerBlock);
 
@@ -92,7 +92,7 @@ __aicore__ inline void Put(const __gm__ UbxDispatch::CommArgs* args, uint32_t pe
 
 __aicore__ inline void PadTile(AscendC::LocalTensor<uint8_t> packet, uint32_t elements)
 {
-    if constexpr (DEEPEP_PAIR8_ROW_HIDDEN % tileWidth != 0U) {
+    if constexpr (DEEPEP_EP16_ROW_HIDDEN % tileWidth != 0U) {
         if (elements < tileWidth) {
             AscendC::Duplicate(packet[elements * 2U].ReinterpretCast<float>(), 0.0f, (tileWidth - elements) / 2U);
             AscendC::PipeBarrier<PIPE_V>();
