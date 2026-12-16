@@ -3,7 +3,7 @@
 import json
 
 
-class Reader:
+class TraceJSONReader:
     def __init__(self, stream):
         self.stream = stream
         self.buffer = ""
@@ -12,7 +12,7 @@ class Reader:
         self.bytes_read = 0
         self.decoder = json.JSONDecoder()
 
-    def more(self):
+    def read_next_chunk(self):
         chunk = self.stream.read(65536)
         self.buffer = self.buffer[self.position :] + chunk
         self.position = 0
@@ -28,7 +28,7 @@ class Reader:
                 self.position += 1
             if self.position < len(self.buffer):
                 return self.buffer[self.position]
-            if not self.more():
+            if not self.read_next_chunk():
                 raise ValueError("Truncated trace")
 
     def take(self, token):
@@ -42,11 +42,11 @@ class Reader:
             try:
                 value, end = self.decoder.raw_decode(self.buffer, self.position)
             except json.JSONDecodeError:
-                if not self.more():
+                if not self.read_next_chunk():
                     raise ValueError("Truncated or invalid trace value") from None
                 continue
             if end == len(self.buffer) and not self.eof:
-                self.more()
+                self.read_next_chunk()
                 continue
             self.position = end
             return value
@@ -54,7 +54,7 @@ class Reader:
 
 def iter_trace(path):
     with open(path, encoding="utf-8-sig") as stream:
-        reader = Reader(stream)
+        reader = TraceJSONReader(stream)
         if reader.peek() == "{":
             reader.take("{")
             while True:

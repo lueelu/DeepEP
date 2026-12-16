@@ -4,23 +4,23 @@ import types
 import unittest
 from unittest.mock import patch
 
-from benchmarks.moe_overlap.config import Config, plan
+from benchmarks.moe_overlap.config import Config, build_test_plan
 from benchmarks.moe_overlap.scenarios import LAYER_MODES
-from benchmarks.moe_overlap.metrics import paired, regression, summarize
+from benchmarks.moe_overlap.metrics import paired_latency_comparison, compare_benchmark_regression, summarize
 
 
 if importlib.util.find_spec("torch"):
     import torch
-    from benchmarks.moe_overlap.adapters import LocalReference
-    from benchmarks.moe_overlap.layer import Layer, autograd_reference
+    from benchmarks.moe_overlap.adapters import LocalRoutingReference
+    from benchmarks.moe_overlap.layer import MoELayer, autograd_reference
     import benchmarks.moe_overlap.layer as mod
-    from benchmarks.moe_overlap.adapters import DeepEP
+    from benchmarks.moe_overlap.adapters import DeepEPAdapter
 
 
 class ConfigurationTests(unittest.TestCase):
     def test_default_is_gmm_and_separate_api_contracts(self):
-        self.assertEqual(plan(Config())["configuration"]["wgrad_backend"], "gmm_add")
-        self.assertEqual(len(plan(Config())["modes"]), 2)
+        self.assertEqual(build_test_plan(Config())["configuration"]["wgrad_backend"], "gmm_add")
+        self.assertEqual(len(build_test_plan(Config())["modes"]), 2)
         with self.assertRaises(ValueError):
             Config(api="v2_elastic").validate()
         Config(api="v2_elastic", num_sms=0).validate()
@@ -88,17 +88,19 @@ class PerformanceTests(unittest.TestCase):
     def test_regression_rejects_estimates_api_and_environment_changes(self):
         a = summarize(self.reports())
         b = copy.deepcopy(a)
-        self.assertEqual(regression({"scope": "CPU"}, b)["status"], "invalid")
+        self.assertEqual(compare_benchmark_regression({"scope": "CPU"}, b)["status"], "invalid")
         b["config"]["api"] = "v2_elastic"
-        self.assertEqual(regression(a, b)["status"], "invalid")
+        self.assertEqual(compare_benchmark_regression(a, b)["status"], "invalid")
         b = copy.deepcopy(a)
         b["environment"]["torch"] = "other"
-        self.assertEqual(regression(a, b)["status"], "invalid")
+        self.assertEqual(compare_benchmark_regression(a, b)["status"], "invalid")
         b = copy.deepcopy(a)
         for row in b["modes"].values():
             for item in row.values():
                 item["repeat_means"] = [v * 1.5 for v in item["repeat_means"]]
-        self.assertEqual(regression(a, b)["results"]["parallel"]["total_us"]["conclusion"], "regression")
+        self.assertEqual(
+            compare_benchmark_regression(a, b)["results"]["parallel"]["total_us"]["conclusion"], "regression"
+        )
 
     def test_compute_limit_readbacks_and_version_comparison(self):
         reports = self.reports()
@@ -113,16 +115,16 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(summary["compute_stream_limit"]["effective"]["vector_core_num"], 56)
         other = copy.deepcopy(summary)
         other["compute_stream_limit"]["effective"]["cube_core_num"] = 16
-        self.assertEqual(regression(summary, other)["status"], "invalid")
+        self.assertEqual(compare_benchmark_regression(summary, other)["status"], "invalid")
         reports[1]["compute_stream_limit"]["effective"]["vector_core_num"] = 64
         with self.assertRaisesRegex(ValueError, "stream limits"):
             summarize(reports)
 
     def test_noise_not_forced_to_positive_gain(self):
-        self.assertEqual(paired([100] * 3, [100, 101, 99])["conclusion"], "inconclusive")
-        self.assertEqual(paired([100] * 3, [100] * 3)["conclusion"], "unchanged")
+        self.assertEqual(paired_latency_comparison([100] * 3, [100, 101, 99])["conclusion"], "inconclusive")
+        self.assertEqual(paired_latency_comparison([100] * 3, [100] * 3)["conclusion"], "unchanged")
         with self.assertRaises(ValueError):
-            paired([1], [1])
+            paired_latency_comparison([1], [1])
 
     def test_window_rank_aggregation_and_precision_failure(self):
         reports = self.reports()
@@ -141,7 +143,7 @@ class PerformanceTests(unittest.TestCase):
             r["case"] = "recompute_dispatch"
         partial = summarize(reports)
         self.assertEqual(partial["scope"], "real_NPU_EP4_MoE_window_recompute_dispatch")
-        self.assertEqual(regression(partial, partial)["status"], "invalid")
+        self.assertEqual(compare_benchmark_regression(partial, partial)["status"], "invalid")
         reports[2]["precision_passed"] = False
         with self.assertRaises(ValueError):
             summarize(reports)
@@ -158,20 +160,20 @@ class RealDataflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.torch = torch
-        cls.LocalReference = LocalReference
-        cls.Layer = Layer
+        cls.LocalRoutingReference = LocalRoutingReference
+        cls.MoELayer = MoELayer
         cls.oracle = staticmethod(autograd_reference)
 
     def layer(self, clamp=0):
-        c = Config(tokens=5, hidden=4, experts=4, topk=2, width=3, shared_width=3, clamp=clamp)
-        return self.Layer(c, self.LocalReference(c.experts))
+        config = Config(tokens=5, hidden=4, experts=4, topk=2, width=3, shared_width=3, clamp=clamp)
+        return self.MoELayer(config, self.LocalRoutingReference(config.experts))
 
     def assert_reference(self, layer):
-        reference = self.oracle(layer.data, layer.c.clamp)
+        reference = self.oracle(layer.data, layer.config.clamp)
         with self.torch.no_grad():
             for mode, parallel in LAYER_MODES.items():
-                layer.reset()
-                out, _ = layer.step(parallel=parallel)
+                layer.reset_expert_gradients()
+                out, _ = layer.forward_backward(parallel=parallel)
                 for key in reference:
                     self.torch.testing.assert_close(
                         out[key], reference[key], rtol=1e-10, atol=1e-12, msg=lambda msg: f"{mode}/{key}: " + msg
@@ -187,27 +189,27 @@ class RealDataflowTests(unittest.TestCase):
         layer = self.layer()
         layer.data["routes"].zero_()
         self.assert_reference(layer)
-        layer.reset()
+        layer.reset_expert_gradients()
         with self.torch.no_grad():
-            out, _ = layer.step(parallel=True)
-            g1 = out["expert_dW1"].clone()
-            g2 = out["expert_dW2"].clone()
-            out, _ = layer.step(parallel=True)
-        self.torch.testing.assert_close(out["expert_dW1"], 2 * g1)
-        self.torch.testing.assert_close(out["expert_dW2"], 2 * g2)
-        self.assertEqual(self.torch.count_nonzero(g1[1:]).item(), 0)
+            out, _ = layer.forward_backward(parallel=True)
+            expert_dw1 = out["expert_dW1"].clone()
+            expert_dw2 = out["expert_dW2"].clone()
+            out, _ = layer.forward_backward(parallel=True)
+        self.torch.testing.assert_close(out["expert_dW1"], 2 * expert_dw1)
+        self.torch.testing.assert_close(out["expert_dW2"], 2 * expert_dw2)
+        self.assertEqual(self.torch.count_nonzero(expert_dw1[1:]).item(), 0)
 
     def test_expert_output_really_affects_combine_and_input_gradient(self):
         layer = self.layer()
         with self.torch.no_grad():
-            layer.reset()
-            a, _ = layer.step()
+            layer.reset_expert_gradients()
+            a, _ = layer.forward_backward()
             y = a["Y"].clone()
             dx = a["dX"].clone()
             layer.data["w2"].zero_()
             layer.data["w2t"].zero_()
-            layer.reset()
-            b, _ = layer.step()
+            layer.reset_expert_gradients()
+            b, _ = layer.forward_backward()
         # The absolute floor in allclose can hide the contribution of small expert weights.
         self.assertFalse(self.torch.allclose(y, b["Y"], atol=0))
         self.assertFalse(self.torch.allclose(dx, b["dX"], atol=0))
@@ -215,11 +217,11 @@ class RealDataflowTests(unittest.TestCase):
     def test_parallel_moves_dispatch_and_combine_waits(self):
         log = []
 
-        class Logging(self.LocalReference):
+        class Logging(self.LocalRoutingReference):
             def dispatch(self, *args):
                 log.append("dispatch")
-                rx, ctx, _ = super().dispatch(*args)
-                return rx, ctx, "event"
+                recv_tokens, dispatch_ctx, _ = super().dispatch(*args)
+                return recv_tokens, dispatch_ctx, "event"
 
             def combine(self, *args):
                 log.append("combine")
@@ -230,7 +232,7 @@ class RealDataflowTests(unittest.TestCase):
                 log.append("wait")
 
         layer = self.layer()
-        layer.adapter = Logging(layer.c.experts)
+        layer.adapter = Logging(layer.config.experts)
         original_s, original_w = mod.shared_forward, mod.expert_wgrad
 
         def shared(*args):
@@ -243,13 +245,13 @@ class RealDataflowTests(unittest.TestCase):
 
         for mode, parallel in LAYER_MODES.items():
             log.clear()
-            layer.reset()
+            layer.reset_expert_gradients()
             with (
                 self.torch.no_grad(),
                 patch.object(mod, "shared_forward", shared),
                 patch.object(mod, "expert_wgrad", wgrad),
             ):
-                layer.step(parallel=parallel)
+                layer.forward_backward(parallel=parallel)
             self.assertEqual(log[:3], ["dispatch", "shared", "wait"] if parallel else ["dispatch", "wait", "shared"])
             last = len(log) - 1 - log[::-1].index("combine")
             self.assertEqual(
@@ -308,15 +310,15 @@ class RealDataflowTests(unittest.TestCase):
                 calls.append("destroy")
 
         module = types.SimpleNamespace(Buffer=Buffer, ElasticBuffer=object)
-        adapter = DeepEP(Config(tokens=2, hidden=4, experts=8, topk=2), object(), module)
+        adapter = DeepEPAdapter(Config(tokens=2, hidden=4, experts=8, topk=2), object(), module)
         x = torch.arange(8, dtype=torch.float64).reshape(2, 4)
         ids = torch.tensor([[0, 1], [1, 0]])
         gates = torch.full((2, 2), 0.5)
-        rx, ctx, event = adapter.dispatch(x, ids, gates)
+        recv_tokens, dispatch_ctx, event = adapter.dispatch(x, ids, gates)
         adapter.wait(event)
-        packed, g, c = adapter.unpack(rx, ctx)
-        self.assertEqual(c.tolist(), [2, 2])
-        y, event = adapter.combine(adapter.prepare_combine(packed * g[:, None], ctx), ctx)
+        packed, g, expert_counts = adapter.unpack_expert_inputs(recv_tokens, dispatch_ctx)
+        self.assertEqual(expert_counts.tolist(), [2, 2])
+        y, event = adapter.combine(adapter.prepare_combine(packed * g[:, None], dispatch_ctx), dispatch_ctx)
         torch.testing.assert_close(y, x)
         adapter.destroy()
         self.assertEqual(calls[0]["machine_type"], "global_clos")
@@ -362,17 +364,17 @@ class RealDataflowTests(unittest.TestCase):
             def destroy(self):
                 pass
 
-        a = DeepEP(
+        a = DeepEPAdapter(
             Config(tokens=2, hidden=4, experts=8, topk=2, api="v2_elastic", num_sms=0),
             object(),
             types.SimpleNamespace(Buffer=object, ElasticBuffer=Elastic),
         )
         x = torch.arange(8, dtype=torch.float64).reshape(2, 4)
-        rx, ctx, event = a.dispatch(x, torch.tensor([[0, 1], [1, 0]]), torch.full((2, 2), 0.5))
-        packed, g, counts = a.unpack(rx, ctx)
-        y, _ = a.combine(a.prepare_combine(packed * g[:, None], ctx), ctx)
+        recv_tokens, dispatch_ctx, event = a.dispatch(x, torch.tensor([[0, 1], [1, 0]]), torch.full((2, 2), 0.5))
+        packed, g, counts = a.unpack_expert_inputs(recv_tokens, dispatch_ctx)
+        y, _ = a.combine(a.prepare_combine(packed * g[:, None], dispatch_ctx), dispatch_ctx)
         torch.testing.assert_close(y, x)
-        grad, _ = a.cached(x, ctx)
-        torch.testing.assert_close(a.pack_gradient(grad, ctx), x[ctx.handle.rows])
+        grad, _ = a.cached_dispatch(x, dispatch_ctx)
+        torch.testing.assert_close(a.pack_gradient(grad, dispatch_ctx), x[dispatch_ctx.handle.rows])
         self.assertFalse(a.buffer.test_cached["do_cpu_sync"])
         self.assertGreater(calls[0]["num_max_tokens_per_rank"], 256)

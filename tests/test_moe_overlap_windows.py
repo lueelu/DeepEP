@@ -8,13 +8,13 @@ from unittest.mock import patch
 import pytest
 
 from benchmarks.moe_overlap.config import Config
-from benchmarks.moe_overlap.metrics import summarize, regression
+from benchmarks.moe_overlap.metrics import summarize, compare_benchmark_regression
 from benchmarks.moe_overlap.scenarios import WINDOWS, CONTROLS, LAYER_MODES, LAYER_METRICS, layer_scope
 
 
 if importlib.util.find_spec("torch"):
-    from benchmarks.moe_overlap.adapters import LocalReference
-    from benchmarks.moe_overlap.layer import Layer
+    from benchmarks.moe_overlap.adapters import LocalRoutingReference
+    from benchmarks.moe_overlap.layer import MoELayer
     import torch
     from benchmarks.moe_overlap.layer import autograd_reference
     import benchmarks.moe_overlap.layer as module
@@ -24,26 +24,26 @@ if importlib.util.find_spec("torch"):
 def layer():
     pytest.importorskip("torch")
 
-    c = Config(tokens=3, hidden=4, experts=8, topk=2, width=3, shared_width=3, recompute_experts=True)
-    return Layer(c, LocalReference(c.experts))
+    config = Config(tokens=3, hidden=4, experts=8, topk=2, width=3, shared_width=3, recompute_experts=True)
+    return MoELayer(config, LocalRoutingReference(config.experts))
 
 
 def test_both_layer_modes_match_autograd(layer):
     oracle = autograd_reference(layer.data)
     assert len(LAYER_MODES) == 2
     for parallel in LAYER_MODES.values():
-        layer.reset()
+        layer.reset_expert_gradients()
         with torch.no_grad():
-            out, _ = layer.step(parallel=parallel)
+            out, _ = layer.forward_backward(parallel=parallel)
         torch.testing.assert_close(out, oracle, rtol=1e-10, atol=1e-12)
 
 
 def test_cached_dispatch_wait_moves_across_only_independent_work(layer):
     events = []
 
-    class Logging(LocalReference):
-        def cached(self, *args):
-            value, _ = super().cached(*args)
+    class Logging(LocalRoutingReference):
+        def cached_dispatch(self, *args):
+            value, _ = super().cached_dispatch(*args)
             events.append("cached")
             return value, "cached_event"
 
@@ -51,7 +51,7 @@ def test_cached_dispatch_wait_moves_across_only_independent_work(layer):
             if event == "cached_event":
                 events.append("wait")
 
-    layer.adapter = Logging(layer.c.experts)
+    layer.adapter = Logging(layer.config.experts)
     shared, expert = module.shared_backward, module.expert_forward
 
     def shared_call(*args):
@@ -62,19 +62,19 @@ def test_cached_dispatch_wait_moves_across_only_independent_work(layer):
         events.append("expert_forward")
         return expert(*args)
 
-    for cached in (False, True):
+    for parallel in (False, True):
         events.clear()
-        layer.reset()
+        layer.reset_expert_gradients()
         with (
             torch.no_grad(),
             patch.object(module, "shared_backward", shared_call),
             patch.object(module, "expert_forward", expert_call),
         ):
-            layer.step(parallel=cached)
+            layer.forward_backward(parallel=parallel)
         start = events.index("cached")
         assert events[start : start + 4] == (
             ["cached", "shared_backward", "expert_forward", "wait"]
-            if cached
+            if parallel
             else ["cached", "wait", "shared_backward", "expert_forward"]
         )
 
@@ -82,12 +82,12 @@ def test_cached_dispatch_wait_moves_across_only_independent_work(layer):
 @pytest.mark.parametrize("case", ["recompute_dispatch"])
 def test_replay_serial_parallel_and_isolated_outputs(layer, case):
     with torch.no_grad():
-        layer.step()
+        layer.forward_backward()
         layer.prepare_windows([case])
         results = {}
         for control in CONTROLS:
-            layer.reset()
-            result = layer.window(case, control, timed=False)
+            layer.reset_expert_gradients()
+            result = layer.run_diagnostic_window(case, control, timed=False)
             results[control] = copy.deepcopy(result)
         torch.testing.assert_close(results["serial"], results["overlap"], rtol=1e-10, atol=1e-12)
         assert results["comm_only"]["compute_output"] is None
@@ -98,7 +98,7 @@ def test_replay_serial_parallel_and_isolated_outputs(layer, case):
 
 def test_forward_combine_cannot_read_result_before_wait(layer):
     with torch.no_grad():
-        expected, _ = layer.step()
+        expected, _ = layer.forward_backward()
     state = {"ready": False}
 
     class Guard:
@@ -109,7 +109,7 @@ def test_forward_combine_cannot_read_result_before_wait(layer):
             assert state["ready"], "Read an unfinished combine result"
             return self.value + other
 
-    class Checked(LocalReference):
+    class Checked(LocalRoutingReference):
         def combine(self, *args):
             out, _ = super().combine(*args)
             state["ready"] = False
@@ -119,10 +119,10 @@ def test_forward_combine_cannot_read_result_before_wait(layer):
             if event == "combine":
                 state["ready"] = True
 
-    layer.adapter = Checked(layer.c.experts)
+    layer.adapter = Checked(layer.config.experts)
     for parallel in LAYER_MODES.values():
-        layer.reset()
-        out, _ = layer.step(parallel=parallel)
+        layer.reset_expert_gradients()
+        out, _ = layer.forward_backward(parallel=parallel)
         torch.testing.assert_close(out["Y"], expected["Y"])
 
 
@@ -133,12 +133,12 @@ def test_attention_proxy_matches_independent_sdpa(layer):
     q, k, v = [part.reshape(x.shape[0], heads, -1).transpose(0, 1) for part in (q, k, v)]
     expected = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
     expected = expected.transpose(0, 1).reshape(x.shape[0], -1) @ wo
-    out = layer.window("recompute_dispatch", "compute_only", timed=False)["compute_output"]
+    out = layer.run_diagnostic_window("recompute_dispatch", "compute_only", timed=False)["compute_output"]
     torch.testing.assert_close(out, expected, rtol=1e-6, atol=1e-9)
 
 
 def reports(ep=4):
-    c = Config(
+    config = Config(
         tokens=2,
         hidden=4,
         experts=32,
@@ -171,7 +171,7 @@ def reports(ep=4):
             dict(
                 rank=rank,
                 world_size=ep,
-                config=c,
+                config=config,
                 precision_passed=True,
                 destroyed=True,
                 trials=trials,
@@ -195,7 +195,7 @@ def test_layer_rank_aggregation_and_regression(ep):
     assert out["window_summary"]["recompute_dispatch"]["temporal_overlap"] == dict(
         status="requires_device_trace", derived_from_timings=False
     )
-    assert regression(out, out)["status"] == "compared"
+    assert compare_benchmark_regression(out, out)["status"] == "compared"
     with pytest.raises(ValueError):
         summarize(data[:-1])
 

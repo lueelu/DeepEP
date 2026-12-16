@@ -40,7 +40,7 @@ class Config:
     compute_vector_cores: int | None = None
 
     def validate(self):
-        for k in (
+        for field_name in (
             "tokens",
             "hidden",
             "experts",
@@ -54,8 +54,8 @@ class Config:
             "attention_heads",
             "attention_head_dim",
         ):
-            if type(getattr(self, k)) is not int or getattr(self, k) <= 0:
-                raise ValueError(k + " must be a positive integer")
+            if type(getattr(self, field_name)) is not int or getattr(self, field_name) <= 0:
+                raise ValueError(field_name + " must be a positive integer")
         if self.ep not in (4, 16) or self.experts % self.ep or self.topk > self.experts:
             raise ValueError("Require EP4/EP16, divisible expert count and valid topk")
         if type(self.recompute_experts) is not bool:
@@ -78,9 +78,9 @@ class Config:
             raise ValueError("weight_init_std must be finite and positive")
         if self.iterations < 2 or self.repeats < 2:
             raise ValueError("At least two iterations and two independent repeats required")
-        for k in ("warmup", "profile_iterations"):
-            if type(getattr(self, k)) is not int or getattr(self, k) < 0:
-                raise ValueError(k)
+        for field_name in ("warmup", "profile_iterations"):
+            if type(getattr(self, field_name)) is not int or getattr(self, field_name) < 0:
+                raise ValueError(field_name)
         if self.api not in ("v1_global_clos", "v2_elastic"):
             raise ValueError("Unsupported communication API")
         if self.wgrad_backend not in ("gmm_add", "pointer"):
@@ -95,31 +95,31 @@ class Config:
                 raise ValueError(key + " must be nonnegative and even")
             if self.api != "v2_elastic" and value:
                 raise ValueError("Independent communication core controls require V2")
-        for k in ("clamp", "precision_rtol", "precision_atol"):
-            v = getattr(self, k)
-            if not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
-                raise ValueError(k)
+        for field_name in ("clamp", "precision_rtol", "precision_atol"):
+            value = getattr(self, field_name)
+            if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(field_name)
         return self
 
     def dictionary(self):
         return asdict(self)
 
 
-def plan(c):
-    c.validate()
+def build_test_plan(config):
+    config.validate()
     return dict(
         scope="real single MoE layer, fixed routes/gates; not full training",
-        configuration=c.dictionary(),
+        configuration=config.dictionary(),
         reference_deepep_revision=REFERENCE_DEEPEP_REVISION,
         cases=[*DIAGNOSTICS, "layer", "all"],
         windows=WINDOWS,
         modes={
-            k: dict(
+            mode: dict(
                 overlap_forward_dispatch=parallel,
                 overlap_backward_cached_dispatch=parallel,
                 overlap_backward_combine=parallel,
             )
-            for k, parallel in LAYER_MODES.items()
+            for mode, parallel in LAYER_MODES.items()
         },
         metrics=list(LAYER_METRICS),
         correctness=["Y", "dX", "expert_dW1", "expert_dW2", "shared_dW1", "shared_dW2"],

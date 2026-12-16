@@ -9,13 +9,13 @@ import sys
 
 from importlib import import_module
 
-from .config import Config, plan
+from .config import Config, build_test_plan
 
 from .json_io import load_json
 from .scenarios import DIAGNOSTICS
 from .reference import load_reference
-from .metrics import regression
-from .environment import probe
+from .metrics import compare_benchmark_regression
+from .environment import check_software_environment
 
 CONFIG_DIR = Path(__file__).parent / "configs"
 DEFAULT_WORKSPACE = Path(__file__).resolve().parents[2] / "benchmark-runs" / "moe-overlap"
@@ -82,7 +82,7 @@ def main(argv=None):
         workspace = args.workspace.resolve()
         active = args.execute or args.cpu_check or args.compare or args.check_env
         if not active:
-            result = plan(config)
+            result = build_test_plan(config)
             result["selected_case"] = args.case
             result["isolated_windows_enabled"] = args.case != "layer"
             result["reported_overlap_reference"] = reference
@@ -97,7 +97,7 @@ def main(argv=None):
     if args.check_env:
         os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
 
-        result = probe(config)
+        result = check_software_environment(config)
         write_result(out, "environment.json", result)
         if not result["software_checks_passed"]:
             raise SystemExit(2)
@@ -107,11 +107,13 @@ def main(argv=None):
 
         write_result(out, "cpu_check.json", cpu_check(config))
     elif args.execute:
-        run = import_module(".runner", __package__).run
+        run_benchmark = import_module(".runner", __package__).run_benchmark
 
-        run(config, out, args.margin_percent, case=args.case, reference=reference)
+        run_benchmark(config, out, args.margin_percent, case=args.case, reference=reference)
     else:
-        result = regression(*(json.loads(path.read_text()) for path in args.compare), args.margin_percent)
+        result = compare_benchmark_regression(
+            *(json.loads(path.read_text()) for path in args.compare), args.margin_percent
+        )
         write_result(out, "regression.json", result)
         if result["status"] == "invalid":
             raise SystemExit(2)

@@ -12,8 +12,8 @@ from benchmarks.moe_overlap.config import Config
 
 if importlib.util.find_spec("torch"):
     from benchmarks.moe_overlap.model import weight_expert_rows
-    from benchmarks.moe_overlap.model import activation, activation_backward
-    from benchmarks.moe_overlap.model import initialize
+    from benchmarks.moe_overlap.model import swiglu_forward, swiglu_backward
+    from benchmarks.moe_overlap.model import initialize_moe_data
     from benchmarks.moe_overlap.oracle import sampled_reference, reference_errors
 
 
@@ -35,9 +35,9 @@ def test_bf16_activation_backward_matches_autograd():
     for clamp in (0, 1.0):
         x = (torch.randn((16, 128), generator=generator) * 2).bfloat16().requires_grad_()
         dy = torch.randn((16, 64), generator=generator).bfloat16()
-        y, ctx = activation(x, clamp)
+        y, ctx = swiglu_forward(x, clamp)
         expected = torch.autograd.grad((y * dy).sum(), x)[0]
-        actual = activation_backward(dy, ctx)
+        actual = swiglu_backward(dy, ctx)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
@@ -45,7 +45,7 @@ def test_bf16_activation_backward_matches_autograd():
 def test_sampled_oracle_reconstructs_weights_and_honors_dtype(weight_std):
     torch = pytest.importorskip("torch")
 
-    c = Config(
+    config = Config(
         tokens=3,
         hidden=64,
         experts=8,
@@ -55,13 +55,13 @@ def test_sampled_oracle_reconstructs_weights_and_honors_dtype(weight_std):
         source_reference_dtype="bf16",
         weight_init_std=weight_std,
     )
-    data = initialize(c, 0, "cpu", torch.bfloat16, all_experts=True)
+    data = initialize_moe_data(config, 0, "cpu", torch.bfloat16, all_experts=True)
     x, w1, w2, sw1, sw2 = [data[key].clone().requires_grad_() for key in ("x", "w1", "w2", "sw1", "sw2")]
     contributions = []
     # Independent full graph; cast routing reduction at the BF16 boundary.
-    for token in range(c.tokens):
+    for token in range(config.tokens):
         terms = []
-        for slot in range(c.topk):
+        for slot in range(config.topk):
             expert = int(data["routes"][token, slot])
             gate = data["gates"][token, slot]
             left, right = (x[token] @ w1[expert]).chunk(2)
@@ -71,14 +71,14 @@ def test_sampled_oracle_reconstructs_weights_and_honors_dtype(weight_std):
     left, right = (x @ sw1).chunk(2, dim=-1)
     y = torch.stack(contributions) + (torch.nn.functional.silu(left) * right) @ sw2
     dx = torch.autograd.grad((y * data["dy"]).sum(), x)[0]
-    reference = sampled_reference(SimpleNamespace(c=c, data=data), 0)
+    reference = sampled_reference(SimpleNamespace(config=config, data=data), 0)
     actual = dict(Y=y.detach(), dX=dx.detach())
     assert reference_errors(actual, reference)["passed"]
     for token, gold_y, _ in reference:
         torch.testing.assert_close(y[token].float(), gold_y, rtol=0, atol=0)
     changed = dict(actual, Y=actual["Y"] + 1)
     assert not reference_errors(changed, reference)["passed"]
-    fp32 = sampled_reference(SimpleNamespace(c=c, data=data), 0, "fp32")
+    fp32 = sampled_reference(SimpleNamespace(config=config, data=data), 0, "fp32")
     assert any(not torch.equal(a[1], b[1]) for a, b in zip(reference, fp32))
 
 

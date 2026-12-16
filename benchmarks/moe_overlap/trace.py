@@ -119,14 +119,22 @@ def aggregate(reports):
         if selectors is not None and current != selectors:
             raise ValueError("Window selectors must match for aggregation")
         selectors = current
-        busy, calc, overlap = (row[key] for key in ("communication_us", "computation_us", "overlap_us"))
+        communication_us, computation_us, overlap = (
+            row[key] for key in ("communication_us", "computation_us", "overlap_us")
+        )
         duration = row["window_us"][1] - row["window_us"][0]
-        if not all(type(x) in (int, float) and math.isfinite(x) for x in (busy, calc, overlap, duration)):
+        if not all(
+            type(x) in (int, float) and math.isfinite(x) for x in (communication_us, computation_us, overlap, duration)
+        ):
             raise ValueError("Invalid aggregate durations")
-        if min(busy, calc, duration) <= 0 or not 0 <= overlap <= min(busy, calc) or max(busy, calc) > duration:
+        if (
+            min(communication_us, computation_us, duration) <= 0
+            or not 0 <= overlap <= min(communication_us, computation_us)
+            or max(communication_us, computation_us) > duration
+        ):
             raise ValueError("Impossible temporal overlap durations")
-        communication += busy
-        computation += calc
+        communication += communication_us
+        computation += computation_us
         covered += overlap
         window += duration
     return dict(

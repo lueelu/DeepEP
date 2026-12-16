@@ -22,9 +22,9 @@ try:
 except ImportError:
     npu_grouped_matmul_add_ptr_ = None
 
-from .adapters import DeepEP
-from .layer import Layer, cpu_check
-from .metrics import summarize, regression
+from .adapters import DeepEPAdapter
+from .layer import MoELayer, cpu_check
+from .metrics import summarize, compare_benchmark_regression
 from .scenarios import DIAGNOSTICS, WINDOWS, CONTROLS, LAYER_MODES, layer_scope
 from .environment import compute_stream_limit
 from .oracle import sampled_reference, reference_errors
@@ -33,20 +33,23 @@ from .oracle import sampled_reference, reference_errors
 SOURCE_TOLERANCE = dict(rtol=0.06, atol=0.002)
 
 
-def check_sampled_wgrad(layer, wctx, counts):
-    x, dpre, act, dz = wctx
+def check_sampled_wgrad(layer, wgrad_ctx, expert_counts):
+    x, dpre_activation, activation_output, dz = wgrad_ctx
     offset = 0
-    for e, n in enumerate(counts.cpu().tolist()):
-        if e in {0, len(counts) // 2, len(counts) - 1}:
-            for lhs, rhs, target in [(x, dpre, layer.g1), (act, dz, layer.g2)]:
-                gold = lhs[offset : offset + n, :4].cpu().float().t() @ rhs[offset : offset + n, :4].cpu().float()
-                if layer.c.wgrad_backend == "gmm_add":
-                    gold = gold.bfloat16().float()
-                torch.testing.assert_close(target[e, :4, :4].cpu(), gold, rtol=0.04, atol=0.002)
-        offset += n
+    for expert_id, token_count in enumerate(expert_counts.cpu().tolist()):
+        if expert_id in {0, len(expert_counts) // 2, len(expert_counts) - 1}:
+            for lhs, rhs, target in [(x, dpre_activation, layer.expert_dw1), (activation_output, dz, layer.expert_dw2)]:
+                expected_gradient = (
+                    lhs[offset : offset + token_count, :4].cpu().float().t()
+                    @ rhs[offset : offset + token_count, :4].cpu().float()
+                )
+                if layer.config.wgrad_backend == "gmm_add":
+                    expected_gradient = expected_gradient.bfloat16().float()
+                torch.testing.assert_close(target[expert_id, :4, :4].cpu(), expected_gradient, rtol=0.04, atol=0.002)
+        offset += token_count
 
 
-def fingerprint():
+def collect_environment_fingerprint():
     root = Path(deep_ep.__file__).resolve().parent
     files = {root / "__init__.py", root / "buffer.py", *root.rglob("*.so")}
     distribution_version = None
@@ -60,25 +63,25 @@ def fingerprint():
     except md.PackageNotFoundError:
         pass
     hashes = {}
-    for p in sorted(files):
-        if not p.is_file():
+    for path in sorted(files):
+        if not path.is_file():
             continue
-        h = hashlib.sha256()
-        with p.open("rb") as f:
-            while chunk := f.read(1024 * 1024):
-                h.update(chunk)
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                digest.update(chunk)
         key = (
-            str(p.relative_to(root))
-            if p.is_relative_to(root)
-            else "distribution/" + str(p.relative_to(root.parent))
-            if p.is_relative_to(root.parent)
-            else str(p)
+            str(path.relative_to(root))
+            if path.is_relative_to(root)
+            else "distribution/" + str(path.relative_to(root.parent))
+            if path.is_relative_to(root.parent)
+            else str(path)
         )
-        hashes[key] = h.hexdigest()
+        hashes[key] = digest.hexdigest()
     revision = None
-    for p in root.parents:
-        if (p / ".git").exists():
-            result = subprocess.run(["git", "-C", str(p), "rev-parse", "HEAD"], capture_output=True, text=True)
+    for path in root.parents:
+        if (path / ".git").exists():
+            result = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True)
             revision = result.stdout.strip() if result.returncode == 0 else None
             break
 
@@ -90,8 +93,8 @@ def fingerprint():
 
     cann = read("/usr/local/Ascend/ascend-toolkit/latest/x86_64-linux/ascend_toolkit_install.info")
     code = hashlib.sha256()
-    for p in sorted(Path(__file__).parent.glob("*.py")):
-        code.update(p.name.encode() + p.read_bytes())
+    for path in sorted(Path(__file__).parent.glob("*.py")):
+        code.update(path.name.encode() + path.read_bytes())
     return dict(
         torch=torch.__version__,
         torch_npu=getattr(torch_npu, "__version__", "unknown"),
@@ -111,68 +114,76 @@ def fingerprint():
     )
 
 
-def run(c, out, margin=0, *, baseline=None, case="layer", reference=None):
-    c.validate()
+def run_benchmark(config, out, margin=0, *, baseline=None, case="layer", reference=None):
+    config.validate()
     window_cases = list(DIAGNOSTICS) if case == "all" else [case] if case in DIAGNOSTICS else []
     rank = int(os.environ.get("RANK", "-1"))
-    local = int(os.environ.get("LOCAL_RANK", "-1"))
-    local_world = int(os.environ.get("LOCAL_WORLD_SIZE", c.ep))
-    if int(os.environ.get("WORLD_SIZE", 0)) != c.ep or not 0 <= local < local_world or not 0 <= rank < c.ep:
+    local_rank = int(os.environ.get("LOCAL_RANK", "-1"))
+    local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", config.ep))
+    if (
+        int(os.environ.get("WORLD_SIZE", 0)) != config.ep
+        or not 0 <= local_rank < local_world_size
+        or not 0 <= rank < config.ep
+    ):
         raise ValueError("Use torchrun with WORLD_SIZE equal to configured EP and valid local rank")
     torch.set_num_threads(1)
-    torch.npu.set_device(local)
-    if torch.npu.device_count() != local_world or not torch.npu.is_available():
+    torch.npu.set_device(local_rank)
+    if torch.npu.device_count() != local_world_size or not torch.npu.is_available():
         raise RuntimeError("Visible NPUs must match LOCAL_WORLD_SIZE and be usable")
     dest = out / f"rank{rank}"
     dest.mkdir(parents=True, exist_ok=False)
     adapter = None
-    initialized = False
+    process_group_initialized = False
     resources = ExitStack()
     report = dict(
         rank=rank,
-        world_size=c.ep,
-        config=c.dictionary(),
+        world_size=config.ep,
+        config=config.dictionary(),
         precision_passed=False,
         destroyed=False,
         trials=[],
         windows={},
         case=case,
-        scope=f"real_NPU_EP{c.ep}_MoE_window_" + case if case in DIAGNOSTICS else layer_scope(c.ep),
+        scope=f"real_NPU_EP{config.ep}_MoE_window_" + case if case in DIAGNOSTICS else layer_scope(config.ep),
         window_cases=window_cases,
         reported_overlap_reference=reference,
         scenarios={key: WINDOWS[key] for key in window_cases},
     )
 
-    def save():
+    def save_rank_report():
         (dest / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
 
     try:
-        report["environment"] = fingerprint()
-        save()
+        report["environment"] = collect_environment_fingerprint()
+        save_rank_report()
         dist.init_process_group("gloo", timeout=datetime.timedelta(seconds=180))
-        initialized = True
-        stream_policy = resources.enter_context(compute_stream_limit(torch_npu, c.compute_vector_cores))
+        process_group_initialized = True
+        stream_policy = resources.enter_context(compute_stream_limit(torch_npu, config.compute_vector_cores))
         if stream_policy is not None:
             report["compute_stream_limit"] = stream_policy
-            save()
-        pointer = npu_grouped_matmul_add_ptr_ if c.wgrad_backend == "pointer" else None
-        if c.wgrad_backend == "pointer" and not callable(pointer):
+            save_rank_report()
+        pointer = npu_grouped_matmul_add_ptr_ if config.wgrad_backend == "pointer" else None
+        if config.wgrad_backend == "pointer" and not callable(pointer):
             raise RuntimeError("pointer_gmm explicitly requested but unavailable")
-        adapter = DeepEP(c, dist.group.WORLD, deep_ep)
+        adapter = DeepEPAdapter(config, dist.group.WORLD, deep_ep)
         report["resolved_buffer_class"] = type(adapter.buffer).__module__ + "." + type(adapter.buffer).__name__
-        layer = Layer(c, adapter, rank, ops=torch_npu, pointer=pointer)
-        report["cpu_oracle"] = cpu_check(c)
-        source = sampled_reference(layer, rank)
-        fp32_source = source if c.source_reference_dtype == "fp32" else sampled_reference(layer, rank, "fp32")
+        layer = MoELayer(config, adapter, rank, ops=torch_npu, pointer=pointer)
+        report["cpu_oracle"] = cpu_check(config)
+        sampled_reference_outputs = sampled_reference(layer, rank)
+        fp32_reference_outputs = (
+            sampled_reference_outputs
+            if config.source_reference_dtype == "fp32"
+            else sampled_reference(layer, rank, "fp32")
+        )
 
-        def prepare():
-            layer.reset()
+        def prepare_iteration():
+            layer.reset_expert_gradients()
             torch.npu.synchronize()
             dist.barrier()
 
         def prepare_case(window_case):
             # Fixture creation is excluded from every measured/profiler window.
-            prepare()
+            prepare_iteration()
             layer.prepare_windows([window_case])
             torch.npu.synchronize()
             dist.barrier()
@@ -180,25 +191,25 @@ def run(c, out, margin=0, *, baseline=None, case="layer", reference=None):
         precision_reference = None
         with torch.no_grad():
             for mode, parallel in LAYER_MODES.items():
-                prepare()
-                actual, _ = layer.step(
+                prepare_iteration()
+                actual, _ = layer.forward_backward(
                     parallel=parallel,
                     check_wgrad=partial(check_sampled_wgrad, layer) if precision_reference is None else None,
                 )
                 if precision_reference is None:
-                    precision_reference = {k: v.clone() for k, v in actual.items()}
+                    precision_reference = {output_name: tensor.clone() for output_name, tensor in actual.items()}
                     report["communication_core_counts"] = adapter.core_counts
-                    report["source_reference"] = dict(dtype=c.source_reference_dtype, **SOURCE_TOLERANCE)
-                    report["source_reference_diagnostic"] = reference_errors(actual, source)
-                    report["fp32_reference_diagnostic"] = reference_errors(actual, fp32_source)
-                    report["fp32_reference_diagnostic"]["gating"] = c.source_reference_dtype == "fp32"
-                    save()
-                    for token, y, dx in source:
+                    report["source_reference"] = dict(dtype=config.source_reference_dtype, **SOURCE_TOLERANCE)
+                    report["source_reference_diagnostic"] = reference_errors(actual, sampled_reference_outputs)
+                    report["fp32_reference_diagnostic"] = reference_errors(actual, fp32_reference_outputs)
+                    report["fp32_reference_diagnostic"]["gating"] = config.source_reference_dtype == "fp32"
+                    save_rank_report()
+                    for token, y, dx in sampled_reference_outputs:
                         torch.testing.assert_close(actual["Y"][token].cpu().float(), y, **SOURCE_TOLERANCE)
                         torch.testing.assert_close(actual["dX"][token].cpu().float(), dx, **SOURCE_TOLERANCE)
                 for key in precision_reference:
                     torch.testing.assert_close(
-                        actual[key], precision_reference[key], rtol=c.precision_rtol, atol=c.precision_atol
+                        actual[key], precision_reference[key], rtol=config.precision_rtol, atol=config.precision_atol
                     )
                     if not bool(torch.isfinite(actual[key]).all().item()):
                         raise RuntimeError("Nonfinite " + key)
@@ -206,9 +217,9 @@ def run(c, out, margin=0, *, baseline=None, case="layer", reference=None):
             layer.prepare_windows(window_cases)
             if "recompute_dispatch" in window_cases:
                 report["attention_proxy"] = dict(
-                    tokens=min(c.tokens, c.attention_tokens),
-                    heads=c.attention_heads,
-                    head_dim=c.attention_head_dim,
+                    tokens=min(config.tokens, config.attention_tokens),
+                    heads=config.attention_heads,
+                    head_dim=config.attention_head_dim,
                     implementation="eager_causal_QKV_softmax_output_projection",
                     matches_profile_MLA=False,
                 )
@@ -227,68 +238,70 @@ def run(c, out, margin=0, *, baseline=None, case="layer", reference=None):
                 prepare_case(window_case)
                 expected = None
                 for control in ("serial", "overlap"):
-                    prepare()
-                    checked = layer.window(window_case, control, timed=False)
+                    prepare_iteration()
+                    checked = layer.run_diagnostic_window(window_case, control, timed=False)
                     torch.npu.synchronize()
                     torch.testing.assert_close(
                         checked["communication_output"],
                         layer.data["x"],
-                        rtol=c.precision_rtol,
-                        atol=c.precision_atol,
+                        rtol=config.precision_rtol,
+                        atol=config.precision_atol,
                     )
                     if expected is None:
                         expected = snapshot(checked)
-                    torch.testing.assert_close(checked, expected, rtol=c.precision_rtol, atol=c.precision_atol)
+                    torch.testing.assert_close(
+                        checked, expected, rtol=config.precision_rtol, atol=config.precision_atol
+                    )
             report["window_precision_checked"] = window_cases
             report["precision_passed"] = True
             report["precision_scope"] = (
                 "independent tiny CPU autograd; sampled source Y/dX using "
-                + c.source_reference_dtype
+                + config.source_reference_dtype
                 + " operator arithmetic; sampled local dW; all six outputs cross-mode; frozen gates"
             )
-            save()
-            for rep in range(c.repeats if case in ("all", "layer") else 0):
+            save_rank_report()
+            for rep in range(config.repeats if case in ("all", "layer") else 0):
                 modes = list(LAYER_MODES)
                 if rep % 2:
                     modes.reverse()
                 for mode in modes:
                     parallel = LAYER_MODES[mode]
-                    for _ in range(c.warmup):
-                        prepare()
-                        layer.step(parallel=parallel, timed=True)
+                    for _ in range(config.warmup):
+                        prepare_iteration()
+                        layer.forward_backward(parallel=parallel, timed=True)
                     samples = []
-                    for _ in range(c.iterations):
-                        prepare()
-                        _, timing = layer.step(parallel=parallel, timed=True)
+                    for _ in range(config.iterations):
+                        prepare_iteration()
+                        _, timing = layer.forward_backward(parallel=parallel, timed=True)
                         samples.append(timing)
                     report["trials"].append(dict(mode=mode, repeat=rep, samples=samples))
-                    save()
+                    save_rank_report()
             for window_case in window_cases:
                 prepare_case(window_case)
                 report["windows"][window_case] = {control: [] for control in CONTROLS}
-                for rep in range(c.repeats):
+                for rep in range(config.repeats):
                     controls = list(CONTROLS)
                     controls = controls[rep % 4 :] + controls[: rep % 4]
                     if rep % 2:
                         controls.reverse()
                     for control in controls:
-                        for _ in range(c.warmup):
-                            prepare()
-                            layer.window(window_case, control)
+                        for _ in range(config.warmup):
+                            prepare_iteration()
+                            layer.run_diagnostic_window(window_case, control)
                         values = []
-                        for _ in range(c.iterations):
-                            prepare()
+                        for _ in range(config.iterations):
+                            prepare_iteration()
                             with torch.profiler.record_function(f"moe/window/{window_case}/{control}"):
-                                values.append(layer.window(window_case, control))
+                                values.append(layer.run_diagnostic_window(window_case, control))
                         report["windows"][window_case][control].append(values)
-                    save()
-            if c.profile_iterations:
+                    save_rank_report()
+            if config.profile_iterations:
                 profile_cases = ["layer", *window_cases] if case == "all" else [case]
                 for profile_case in profile_cases:
                     if profile_case in DIAGNOSTICS:
                         prepare_case(profile_case)
                     modes = ("serial", "overlap") if profile_case in DIAGNOSTICS else tuple(LAYER_MODES)
-                    if c.compute_vector_cores is not None and profile_case in DIAGNOSTICS:
+                    if config.compute_vector_cores is not None and profile_case in DIAGNOSTICS:
                         modes = ("compute_only", *modes)
                     for mode in modes:
                         with torch_npu.profiler.profile(
@@ -304,27 +317,27 @@ def run(c, out, margin=0, *, baseline=None, case="layer", reference=None):
                                 profiler_level=torch_npu.profiler.ProfilerLevel.Level1
                             ),
                         ) as prof:
-                            for _ in range(c.profile_iterations):
-                                prepare()
+                            for _ in range(config.profile_iterations):
+                                prepare_iteration()
                                 if profile_case in DIAGNOSTICS:
                                     with torch.profiler.record_function(f"moe/window/{profile_case}/{mode}"):
-                                        layer.window(profile_case, mode)
+                                        layer.run_diagnostic_window(profile_case, mode)
                                 else:
                                     parallel = LAYER_MODES[mode]
-                                    layer.step(parallel=parallel, timed=True)
+                                    layer.forward_backward(parallel=parallel, timed=True)
                                 prof.step()
         torch.npu.synchronize()
         dist.barrier()
         adapter.destroy()
         report["destroyed"] = True
-        save()
-        gathered = [None] * c.ep
-        dist.all_gather_object(gathered, report)
+        save_rank_report()
+        gathered_reports = [None] * config.ep
+        dist.all_gather_object(gathered_reports, report)
         if rank == 0:
-            result = summarize(gathered, margin)
+            result = summarize(gathered_reports, margin)
             (out / "summary.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
             if baseline:
-                comparison = regression(json.loads(baseline.read_text()), result, margin)
+                comparison = compare_benchmark_regression(json.loads(baseline.read_text()), result, margin)
                 (out / "regression.json").write_text(json.dumps(comparison, ensure_ascii=False, indent=2))
             print(
                 json.dumps(result.get("overlap_benefit", result.get("window_summary")), ensure_ascii=False, indent=2),
@@ -333,7 +346,7 @@ def run(c, out, margin=0, *, baseline=None, case="layer", reference=None):
         dist.barrier()
     except Exception as exc:
         report["error"] = dict(type=type(exc).__name__, message=str(exc))
-        save()
+        save_rank_report()
         raise
     finally:
         if adapter is not None and not report["destroyed"]:
@@ -345,5 +358,5 @@ def run(c, out, margin=0, *, baseline=None, case="layer", reference=None):
         try:
             resources.close()
         finally:
-            if initialized:
+            if process_group_initialized:
                 dist.destroy_process_group()

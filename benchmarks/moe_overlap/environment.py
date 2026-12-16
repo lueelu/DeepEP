@@ -11,14 +11,14 @@ from pathlib import Path
 from .config import REFERENCE_DEEPEP_REVISION
 
 
-def probe(c):
+def check_software_environment(config):
     result = dict(
         scope="software_import_and_API_only_not_NPU_validation",
         packages={},
         imports={},
         device_nodes=[str(p) for p in Path("/dev").glob("davinci[0-9]*")],
         NPU_operations_executed=False,
-        api=c.api,
+        api=config.api,
         reference_deepep_revision=REFERENCE_DEEPEP_REVISION,
         revision_verification="NOT_PROVEN_BY_IMPORT; retain wheel/source build evidence",
     )
@@ -62,9 +62,11 @@ def probe(c):
             pass
         try:
             module = importlib.import_module(
-                "deep_ep.backends.direct.buffer" if c.api == "v1_global_clos" else "deep_ep.backends.direct.elastic"
+                "deep_ep.backends.direct.buffer"
+                if config.api == "v1_global_clos"
+                else "deep_ep.backends.direct.elastic"
             )
-            cls = getattr(module, "Buffer" if c.api == "v1_global_clos" else "ElasticBuffer")
+            cls = getattr(module, "Buffer" if config.api == "v1_global_clos" else "ElasticBuffer")
             result["signatures"] = {
                 key: str(inspect.signature(getattr(cls, key)))
                 for key in ("__init__", "capture", "dispatch", "combine", "destroy")
@@ -73,27 +75,27 @@ def probe(c):
             combine = inspect.signature(cls.combine).parameters
             needed = (
                 {"previous_event", "async_finish"}
-                if c.api == "v1_global_clos"
+                if config.api == "v1_global_clos"
                 else {"previous_event", "async_with_compute_stream", "do_expand", "do_cpu_sync"}
             )
             checks["dispatch_contract"] = (needed | {"allocate_on_comm_stream"}) <= set(dispatch)
             checks["combine_contract"] = {
                 "previous_event",
                 "allocate_on_comm_stream",
-                "async_finish" if c.api == "v1_global_clos" else "async_with_compute_stream",
+                "async_finish" if config.api == "v1_global_clos" else "async_with_compute_stream",
             } <= set(combine)
-            if c.api == "v2_elastic":
+            if config.api == "v2_elastic":
                 checks["dispatch_core_control"] = "num_sms" in dispatch
-                if c.combine_num_sms or c.reduce_num_sms:
+                if config.combine_num_sms or config.reduce_num_sms:
                     checks["combine_reduce_core_controls"] = {"combine_num_sms", "reduce_num_sms"} <= set(combine)
         except Exception as exc:
             checks["api_contract"] = False
             result["api_error"] = str(exc)
     spec = importlib.util.find_spec("pointer_gmm")
     result["pointer_gmm"] = dict(
-        required=c.wgrad_backend == "pointer", available=spec is not None, path=spec.origin if spec else None
+        required=config.wgrad_backend == "pointer", available=spec is not None, path=spec.origin if spec else None
     )
-    if c.wgrad_backend == "pointer":
+    if config.wgrad_backend == "pointer":
         checks["pointer_available"] = spec is not None
     result["checks"] = checks
     result["software_checks_passed"] = (

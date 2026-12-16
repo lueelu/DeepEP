@@ -11,16 +11,16 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from benchmarks.moe_overlap.adapters import Context
+from benchmarks.moe_overlap.adapters import DispatchContext
 from benchmarks.moe_overlap.config import Config
 from benchmarks.moe_overlap.scenarios import LAYER_MODES
-from benchmarks.moe_overlap.layer import Layer, autograd_reference
-from benchmarks.moe_overlap.model import initialize
+from benchmarks.moe_overlap.layer import MoELayer, autograd_reference
+from benchmarks.moe_overlap.model import initialize_moe_data
 
 
-class GlooReference:
-    def __init__(self, c, rank):
-        self.c, self.rank = c, rank
+class GlooRoutingReference:
+    def __init__(self, config, rank):
+        self.config, self.rank = config, rank
 
     def gather(self, x):
         parts = [torch.empty_like(x) for _ in range(4)]
@@ -28,91 +28,104 @@ class GlooReference:
         return torch.cat(parts)
 
     def dispatch(self, x, routes, gates):
-        xx, rr, gg = self.gather(x), self.gather(routes), self.gather(gates)
-        local = self.c.experts // 4
-        lo = self.rank * local
-        rows, slots = torch.nonzero((rr >= lo) & (rr < lo + local), as_tuple=True)
-        ids = rr[rows, slots] - lo
-        order = torch.argsort(ids, stable=True)
-        rows, slots, ids = rows[order], slots[order], ids[order]
-        ctx = Context(None, torch.bincount(ids, minlength=local), rows, slots, gg[rows, slots], xx.shape[0])
-        return xx[rows], ctx, None
+        global_tokens, global_routes, global_gates = self.gather(x), self.gather(routes), self.gather(gates)
+        experts_per_rank = self.config.experts // 4
+        first_expert_id = self.rank * experts_per_rank
+        token_rows, topk_slots = torch.nonzero(
+            (global_routes >= first_expert_id) & (global_routes < first_expert_id + experts_per_rank), as_tuple=True
+        )
+        expert_ids = global_routes[token_rows, topk_slots] - first_expert_id
+        order = torch.argsort(expert_ids, stable=True)
+        token_rows, topk_slots, expert_ids = token_rows[order], topk_slots[order], expert_ids[order]
+        dispatch_ctx = DispatchContext(
+            None,
+            torch.bincount(expert_ids, minlength=experts_per_rank),
+            token_rows,
+            topk_slots,
+            global_gates[token_rows, topk_slots],
+            global_tokens.shape[0],
+        )
+        return global_tokens[token_rows], dispatch_ctx, None
 
     def wait(self, event):
         pass
 
-    def unpack(self, rx, ctx):
-        return rx, ctx.expert_gates, ctx.expert_counts
+    def unpack_expert_inputs(self, recv_tokens, dispatch_ctx):
+        return recv_tokens, dispatch_ctx.expert_gates, dispatch_ctx.expert_counts
 
-    def cached(self, dy, ctx):
-        return self.gather(dy)[ctx.token_rows], None
+    def cached_dispatch(self, dy, dispatch_ctx):
+        return self.gather(dy)[dispatch_ctx.token_rows], None
 
-    def pack_gradient(self, dy, ctx):
+    def pack_gradient(self, dy, dispatch_ctx):
         return dy
 
-    def prepare_combine(self, x, ctx):
+    def prepare_combine(self, x, dispatch_ctx):
         return x
 
-    def combine(self, x, ctx):
-        total = torch.zeros((ctx.received_rows, x.shape[1]), dtype=x.dtype)
-        total.index_add_(0, ctx.token_rows, x)
+    def combine(self, x, dispatch_ctx):
+        total = torch.zeros((dispatch_ctx.received_rows, x.shape[1]), dtype=x.dtype)
+        total.index_add_(0, dispatch_ctx.token_rows, x)
         dist.all_reduce(total)
-        return total[self.rank * self.c.tokens : (self.rank + 1) * self.c.tokens].clone(), None
+        return total[self.rank * self.config.tokens : (self.rank + 1) * self.config.tokens].clone(), None
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--out", required=True, type=Path)
-    p.add_argument("--recompute-experts", action="store_true")
-    a = p.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--recompute-experts", action="store_true")
+    args = parser.parse_args()
     torch.set_num_threads(1)
     dist.init_process_group("gloo", timeout=datetime.timedelta(seconds=60))
     rank = dist.get_rank()
     if dist.get_world_size() != 4:
         raise ValueError("Four CPU ranks required")
     try:
-        c = Config(
+        config = Config(
             tokens=3,
             hidden=4,
             experts=8,
             topk=2,
             width=3,
             shared_width=3,
-            recompute_experts=a.recompute_experts,
+            recompute_experts=args.recompute_experts,
         )
         data = []
-        for r in range(4):
-            d = initialize(c, r, "cpu", torch.float64, all_experts=True)
+        for source_rank in range(4):
+            rank_data = initialize_moe_data(config, source_rank, "cpu", torch.float64, all_experts=True)
             # Deliberate uneven routing and one globally empty expert.
-            d["routes"].remainder_(7)
-            if r == 0:
-                d["routes"].zero_()
-            data.append(d)
-        source = autograd_reference(data[rank])
+            rank_data["routes"].remainder_(7)
+            if source_rank == 0:
+                rank_data["routes"].zero_()
+            data.append(rank_data)
+        expected_outputs = autograd_reference(data[rank])
         global_data = dict(data[0])
         for key in ("x", "dy", "routes", "gates"):
-            global_data[key] = torch.cat([d[key] for d in data])
+            global_data[key] = torch.cat([rank_data[key] for rank_data in data])
         global_data["sw1"] = torch.zeros_like(global_data["sw1"])
         global_data["sw2"] = torch.zeros_like(global_data["sw2"])
-        global_gold = autograd_reference(global_data)
-        local = initialize(c, rank, "cpu", torch.float64, all_experts=False)
-        local["routes"] = data[rank]["routes"]
-        layer = Layer(c, GlooReference(c, rank))
-        layer.data = local
-        layer.g1 = torch.zeros_like(local["w1"])
-        layer.g2 = torch.zeros_like(local["w2"])
-        g = c.experts // 4
-        source["expert_dW1"] = global_gold["expert_dW1"][rank * g : (rank + 1) * g]
-        source["expert_dW2"] = global_gold["expert_dW2"][rank * g : (rank + 1) * g]
+        global_reference = autograd_reference(global_data)
+        local_data = initialize_moe_data(config, rank, "cpu", torch.float64, all_experts=False)
+        local_data["routes"] = data[rank]["routes"]
+        layer = MoELayer(config, GlooRoutingReference(config, rank))
+        layer.data = local_data
+        layer.expert_dw1 = torch.zeros_like(local_data["w1"])
+        layer.expert_dw2 = torch.zeros_like(local_data["w2"])
+        experts_per_rank = config.experts // 4
+        expected_outputs["expert_dW1"] = global_reference["expert_dW1"][
+            rank * experts_per_rank : (rank + 1) * experts_per_rank
+        ]
+        expected_outputs["expert_dW2"] = global_reference["expert_dW2"][
+            rank * experts_per_rank : (rank + 1) * experts_per_rank
+        ]
         checked = []
         with torch.no_grad():
             for mode, parallel in LAYER_MODES.items():
-                layer.reset()
-                actual, _ = layer.step(parallel=parallel)
-                for key in source:
-                    torch.testing.assert_close(actual[key], source[key], rtol=1e-10, atol=1e-12)
+                layer.reset_expert_gradients()
+                actual, _ = layer.forward_backward(parallel=parallel)
+                for key in expected_outputs:
+                    torch.testing.assert_close(actual[key], expected_outputs[key], rtol=1e-10, atol=1e-12)
                 checked.append(mode)
-        dest = a.out / f"rank{rank}"
+        dest = args.out / f"rank{rank}"
         dest.mkdir(parents=True, exist_ok=False)
         (dest / "result.json").write_text(
             json.dumps(

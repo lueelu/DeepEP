@@ -10,7 +10,7 @@ from benchmarks.moe_overlap.config import Config
 
 
 if importlib.util.find_spec("torch"):
-    from benchmarks.moe_overlap.adapters import DeepEP
+    from benchmarks.moe_overlap.adapters import DeepEPAdapter
 
 
 @pytest.mark.parametrize("cores", [8, 16, 32])
@@ -50,7 +50,7 @@ def test_v2_dispatch_combine_cores_and_fixed_reduce(cores, expanded):
         def destroy(self):
             pass
 
-    c = Config(
+    config = Config(
         api="v2_elastic",
         num_sms=0,
         dispatch_num_sms=cores,
@@ -58,11 +58,11 @@ def test_v2_dispatch_combine_cores_and_fixed_reduce(cores, expanded):
         reduce_num_sms=32,
         do_expand=expanded,
     )
-    adapter = DeepEP(c, object(), SimpleNamespace(Buffer=object, ElasticBuffer=Elastic))
+    adapter = DeepEPAdapter(config, object(), SimpleNamespace(Buffer=object, ElasticBuffer=Elastic))
     x = torch.zeros((2, 4))
-    _, ctx, _ = adapter.dispatch(x, torch.zeros((2, 2), dtype=torch.int64), torch.ones((2, 2)))
-    adapter.cached(x, ctx)
-    adapter.combine(x, ctx)
+    _, dispatch_ctx, _ = adapter.dispatch(x, torch.zeros((2, 2), dtype=torch.int64), torch.ones((2, 2)))
+    adapter.cached_dispatch(x, dispatch_ctx)
+    adapter.combine(x, dispatch_ctx)
     assert adapter.core_counts == dict(dispatch=cores, combine=cores, reduce=32)
     assert calls[0][2]["num_sms"] == cores
     assert calls[0][2]["do_expand"] is expanded

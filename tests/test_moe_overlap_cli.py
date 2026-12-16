@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from benchmarks.moe_overlap.cli import CONFIG_DIR, load_config, main, output_path
-from benchmarks.moe_overlap.config import plan
+from benchmarks.moe_overlap.config import build_test_plan
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -89,7 +89,7 @@ def test_layer_windows_are_not_standalone_cases(case):
 
 @pytest.mark.parametrize("preset", ["v1_ep4_smoke", "v2_ep4_smoke", "v2_ep16_compact_smoke", "v2_ep16_compact_perf"])
 def test_presets_enable_all_three_parallel_windows(preset):
-    result = plan(load_config(CONFIG_DIR / f"{preset}.json"))
+    result = build_test_plan(load_config(CONFIG_DIR / f"{preset}.json"))
     assert result["modes"] == {
         "serial": dict(
             overlap_forward_dispatch=False, overlap_backward_cached_dispatch=False, overlap_backward_combine=False

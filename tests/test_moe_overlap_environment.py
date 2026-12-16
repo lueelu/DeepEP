@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from benchmarks.moe_overlap.config import Config
 from benchmarks.moe_overlap import environment
-from benchmarks.moe_overlap.environment import probe
+from benchmarks.moe_overlap.environment import check_software_environment
 
 
 class SoftwareProbeTests(unittest.TestCase):
@@ -41,7 +41,7 @@ class SoftwareProbeTests(unittest.TestCase):
             "deep_ep.backends.direct.buffer": SimpleNamespace(Buffer=Buffer),
         }
 
-    def run_probe(self, c, fail=None):
+    def run_probe(self, config, fail=None):
         modules = self.modules()
 
         def load(name):
@@ -53,7 +53,7 @@ class SoftwareProbeTests(unittest.TestCase):
             patch.object(environment.importlib.util, "find_spec", return_value=None),
             patch.object(environment.importlib, "import_module", side_effect=load),
         ):
-            return probe(c)
+            return check_software_environment(config)
 
     def test_gmm_does_not_require_pointer_or_device_api(self):
         r = self.run_probe(Config())

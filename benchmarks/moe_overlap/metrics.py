@@ -15,7 +15,7 @@ def stats(values):
     )
 
 
-def critical(df):
+def t_critical_value(df):
     # Conservative two-sided 95% t values, using the smaller available df.
     table = {
         1: 12.706,
@@ -38,58 +38,63 @@ def critical(df):
     return next((table[k] for k in reversed(sorted(table)) if k <= df), 12.706)
 
 
-def verdict(mean, half, margin):
-    if mean - half > margin:
+def verdict(mean, ci_half_width, margin):
+    if mean - ci_half_width > margin:
         return "speedup"
-    if mean + half < -margin:
+    if mean + ci_half_width < -margin:
         return "regression"
-    if margin > 0 and abs(mean) + half <= margin:
+    if margin > 0 and abs(mean) + ci_half_width <= margin:
         return "equivalent"
-    if mean == half == 0:
+    if mean == ci_half_width == 0:
         return "unchanged"
     return "inconclusive"
 
 
-def paired(baseline, candidate, margin=0):
+def paired_latency_comparison(baseline, candidate, margin=0):
     if len(baseline) != len(candidate) or len(baseline) < 2:
         raise ValueError("Need paired independent repeats")
     stats(baseline)
     stats(candidate)
-    gains = [100 * (a - b) / a for a, b in zip(baseline, candidate)]
+    gains = [100 * (serial_us - candidate_us) / serial_us for serial_us, candidate_us in zip(baseline, candidate)]
     mean = st.mean(gains)
-    half = critical(len(gains) - 1) * st.stdev(gains) / math.sqrt(len(gains))
+    ci_half_width = t_critical_value(len(gains) - 1) * st.stdev(gains) / math.sqrt(len(gains))
     return dict(
         benefit_percent=mean,
-        ci95=[mean - half, mean + half],
+        ci95=[mean - ci_half_width, mean + ci_half_width],
         independent_repeats=len(gains),
         margin_percent=margin,
-        conclusion=verdict(mean, half, margin),
+        conclusion=verdict(mean, ci_half_width, margin),
     )
 
 
-def window_summary(reports, case, cfg, margin, reference):
+def window_summary(reports, case, config, margin, reference):
     controls = {}
     for control in CONTROLS:
-        repetitions = [r["windows"][case][control] for r in reports]
-        if any(len(reps) != cfg["repeats"] for reps in repetitions):
+        repetitions = [rank_report["windows"][case][control] for rank_report in reports]
+        if any(len(reps) != config["repeats"] for reps in repetitions):
             raise ValueError("Wrong window repetition count")
         means, values = [], []
-        for rep in range(cfg["repeats"]):
-            arrays = [reps[rep] for reps in repetitions]
-            if any(len(a) != cfg["iterations"] for a in arrays):
+        for repeat_index in range(config["repeats"]):
+            arrays = [reps[repeat_index] for reps in repetitions]
+            if any(len(rank_samples) != config["iterations"] for rank_samples in arrays):
                 raise ValueError("Wrong window sample count")
-            samples = [max(a[i] for a in arrays) for i in range(cfg["iterations"])]
+            samples = [
+                max(rank_samples[sample_index] for rank_samples in arrays)
+                for sample_index in range(config["iterations"])
+            ]
             stats(samples)
             values.extend(samples)
             means.append(st.mean(samples))
         controls[control] = dict(**stats(values), repeat_means=means)
     return dict(
         controls=controls,
-        overlap_benefit=paired(controls["serial"]["repeat_means"], controls["overlap"]["repeat_means"], margin),
+        overlap_benefit=paired_latency_comparison(
+            controls["serial"]["repeat_means"], controls["overlap"]["repeat_means"], margin
+        ),
         benefit_kind="measured_window_time_reduction_not_temporal_overlap",
         temporal_overlap=dict(status="requires_device_trace", derived_from_timings=False),
         scenario=WINDOWS[case],
-        reported_reference=comparison(reference, case, configuration=cfg),
+        reported_reference=comparison(reference, case, configuration=config),
     )
 
 
@@ -97,32 +102,32 @@ def summarize(reports, margin=0):
     if not reports:
         raise ValueError("Rank reports are required")
     first = reports[0]
-    cfg = first["config"]
-    ep = cfg["ep"]
-    if ep not in (4, 16) or len(reports) != ep or {r["rank"] for r in reports} != set(range(ep)):
+    config = first["config"]
+    ep = config["ep"]
+    if ep not in (4, 16) or len(reports) != ep or {rank_report["rank"] for rank_report in reports} != set(range(ep)):
         raise ValueError("Exactly the configured EP group's rank reports are required")
     reference = first.get("reported_overlap_reference")
-    for r in reports:
-        if r["config"] != cfg or not r["precision_passed"] or not r["destroyed"]:
+    for rank_report in reports:
+        if rank_report["config"] != config or not rank_report["precision_passed"] or not rank_report["destroyed"]:
             raise ValueError("Configuration/precision/lifecycle mismatch")
         for key in ("torch", "torch_npu", "benchmark_sha256", "deepep_artifact_sha256"):
-            if r["environment"].get(key) != first["environment"].get(key):
+            if rank_report["environment"].get(key) != first["environment"].get(key):
                 raise ValueError("Rank implementation mismatch: " + key)
-        if r.get("case", "all") != first.get("case", "all"):
+        if rank_report.get("case", "all") != first.get("case", "all"):
             raise ValueError("Rank case mismatch")
-        if r.get("reported_overlap_reference") != reference:
+        if rank_report.get("reported_overlap_reference") != reference:
             raise ValueError("Rank reference mismatch")
     common = dict(
-        config=cfg,
+        config=config,
         precision_passed=True,
         environment=first["environment"],
-        rank_environments=[r["environment"] for r in reports],
+        rank_environments=[rank_report["environment"] for rank_report in reports],
         units="us",
         method="per-sample slowest rank; CI uses independent repeat means",
         reported_overlap_reference=reference,
     )
-    if cfg.get("compute_vector_cores") is not None:
-        requested = cfg["compute_vector_cores"]
+    if config.get("compute_vector_cores") is not None:
+        requested = config["compute_vector_cores"]
         limits = first["compute_stream_limit"]["effective"]
         for rank_report in reports:
             policy = rank_report["compute_stream_limit"]
@@ -137,32 +142,40 @@ def summarize(reports, margin=0):
         return dict(
             scope=f"real_NPU_EP{ep}_MoE_window_" + case,
             **common,
-            window_summary={case: window_summary(reports, case, cfg, margin, reference)},
+            window_summary={case: window_summary(reports, case, config, margin, reference)},
         )
     modes = LAYER_MODES
-    expected = {(mode, rep) for mode in modes for rep in range(cfg["repeats"])}
-    maps = []
-    for r in reports:
-        indexed = {(t["mode"], t["repeat"]): t for t in r["trials"]}
-        if set(indexed) != expected or len(indexed) != len(r["trials"]):
+    expected = {(mode, repeat_index) for mode in modes for repeat_index in range(config["repeats"])}
+    rank_trial_maps = []
+    for rank_report in reports:
+        indexed = {(trial["mode"], trial["repeat"]): trial for trial in rank_report["trials"]}
+        if set(indexed) != expected or len(indexed) != len(rank_report["trials"]):
             raise ValueError("Missing/duplicate mode/repeat")
-        if any(len(t["samples"]) != cfg["iterations"] for t in indexed.values()):
+        if any(len(trial["samples"]) != config["iterations"] for trial in indexed.values()):
             raise ValueError("Wrong sample count")
-        maps.append(indexed)
+        rank_trial_maps.append(indexed)
     rows = {}
     for mode in modes:
         rows[mode] = {}
         for metric in LAYER_METRICS:
             means, values = [], []
-            for rep in range(cfg["repeats"]):
-                samples = [max(ix[(mode, rep)]["samples"][i][metric] for ix in maps) for i in range(cfg["iterations"])]
+            for repeat_index in range(config["repeats"]):
+                samples = [
+                    max(
+                        rank_trial_map[(mode, repeat_index)]["samples"][sample_index][metric]
+                        for rank_trial_map in rank_trial_maps
+                    )
+                    for sample_index in range(config["iterations"])
+                ]
                 stats(samples)
                 means.append(st.mean(samples))
                 values.extend(samples)
             rows[mode][metric] = dict(**stats(values), repeat_means=means)
     benefits = {
         mode: {
-            metric: paired(rows["serial"][metric]["repeat_means"], rows[mode][metric]["repeat_means"], margin)
+            metric: paired_latency_comparison(
+                rows["serial"][metric]["repeat_means"], rows[mode][metric]["repeat_means"], margin
+            )
             for metric in LAYER_METRICS
         }
         for mode in modes
@@ -171,8 +184,8 @@ def summarize(reports, margin=0):
     cases = set(first["windows"])
     if not cases <= set(DIAGNOSTICS):
         raise ValueError("Unknown window report")
-    for r in reports:
-        if set(r["windows"]) != cases or set(r.get("window_cases", cases)) != cases:
+    for rank_report in reports:
+        if set(rank_report["windows"]) != cases or set(rank_report.get("window_cases", cases)) != cases:
             raise ValueError("Incomplete window reports")
     return dict(
         scope=layer_scope(ep),
@@ -181,12 +194,12 @@ def summarize(reports, margin=0):
         overlap_benefit=benefits,
         benefit_kind="measured_layer_or_window_time_reduction_not_temporal_overlap",
         window_summary={
-            case: window_summary(reports, case, cfg, margin, reference) for case in DIAGNOSTICS if case in cases
+            case: window_summary(reports, case, config, margin, reference) for case in DIAGNOSTICS if case in cases
         },
     )
 
 
-def regression(baseline, candidate, margin=0):
+def compare_benchmark_regression(baseline, candidate, margin=0):
     if margin < 0 or not math.isfinite(margin):
         raise ValueError("Invalid regression margin")
     required_scope = layer_scope(baseline.get("config", {}).get("ep", 4))
@@ -222,22 +235,27 @@ def regression(baseline, candidate, margin=0):
     for mode in LAYER_MODES:
         result[mode] = {}
         for metric in LAYER_METRICS:
-            a = baseline["modes"][mode][metric]["repeat_means"]
-            b = candidate["modes"][mode][metric]["repeat_means"]
-            stats(a)
-            stats(b)
-            if min(len(a), len(b)) < 2:
+            baseline_means = baseline["modes"][mode][metric]["repeat_means"]
+            candidate_means = candidate["modes"][mode][metric]["repeat_means"]
+            stats(baseline_means)
+            stats(candidate_means)
+            if min(len(baseline_means), len(candidate_means)) < 2:
                 raise ValueError("Need independent repeat samples")
-            scale = st.mean(a)
-            mean = 100 * (scale - st.mean(b)) / scale
-            half = (
-                critical(min(len(a), len(b)) - 1)
-                * math.sqrt(st.variance(a) / len(a) + st.variance(b) / len(b))
+            scale = st.mean(baseline_means)
+            mean = 100 * (scale - st.mean(candidate_means)) / scale
+            ci_half_width = (
+                t_critical_value(min(len(baseline_means), len(candidate_means)) - 1)
+                * math.sqrt(
+                    st.variance(baseline_means) / len(baseline_means)
+                    + st.variance(candidate_means) / len(candidate_means)
+                )
                 * 100
                 / scale
             )
             result[mode][metric] = dict(
-                benefit_percent=mean, ci95=[mean - half, mean + half], conclusion=verdict(mean, half, margin)
+                benefit_percent=mean,
+                ci95=[mean - ci_half_width, mean + ci_half_width],
+                conclusion=verdict(mean, ci_half_width, margin),
             )
     return dict(
         status="compared",

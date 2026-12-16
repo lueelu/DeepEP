@@ -3,62 +3,70 @@
 import torch
 
 
-class Math:
+class MoEMath:
     def __init__(self, ops=None, pointer=None):
         self.ops = ops
         self.pointer = pointer
 
-    def grouped(self, x, w, counts):
+    def grouped_matmul(self, x, w, expert_counts):
         if self.ops is not None:
             return self.ops.npu_grouped_matmul(
-                [x], [w], group_list=counts, group_type=0, group_list_type=1, split_item=3
+                [x], [w], group_list=expert_counts, group_type=0, group_list_type=1, split_item=3
             )[0]
         out = []
         offset = 0
-        for e, n in enumerate(counts.tolist()):
-            out.append(x[offset : offset + n] @ w[e])
-            offset += n
+        for expert_id, token_count in enumerate(expert_counts.tolist()):
+            out.append(x[offset : offset + token_count] @ w[expert_id])
+            offset += token_count
         return torch.cat(out, dim=0)
 
-    def wgrad(self, x, output_grad, counts, target):
+    def wgrad(self, x, output_grad, expert_counts, target):
         if self.pointer is not None:
-            self.pointer(x.contiguous(), output_grad.contiguous(), counts, tuple(target.unbind()))
+            self.pointer(x.contiguous(), output_grad.contiguous(), expert_counts, tuple(target.unbind()))
         elif self.ops is not None:
             dw = self.ops.npu_grouped_matmul(
-                [x.t()], [output_grad], group_list=counts, group_type=2, group_list_type=1, split_item=3
+                [x.t()], [output_grad], group_list=expert_counts, group_type=2, group_list_type=1, split_item=3
             )[0]
             target.add_(dw.reshape_as(target))
         else:
             offset = 0
-            for e, n in enumerate(counts.tolist()):
-                target[e].add_(x[offset : offset + n].t() @ output_grad[offset : offset + n])
-                offset += n
+            for expert_id, token_count in enumerate(expert_counts.tolist()):
+                target[expert_id].add_(
+                    x[offset : offset + token_count].t() @ output_grad[offset : offset + token_count]
+                )
+                offset += token_count
 
 
-def activation(pre, limit=0):
-    left, right = pre.chunk(2, dim=-1)
-    a = left.clamp(-limit, limit) if limit else left
-    b = right.clamp(-limit, limit) if limit else right
-    return torch.nn.functional.silu(a) * b, (left, right, a, b, limit)
+def swiglu_forward(pre_activation, clamp_limit=0):
+    left, right = pre_activation.chunk(2, dim=-1)
+    clamped_left = left.clamp(-clamp_limit, clamp_limit) if clamp_limit else left
+    clamped_right = right.clamp(-clamp_limit, clamp_limit) if clamp_limit else right
+    return torch.nn.functional.silu(clamped_left) * clamped_right, (
+        left,
+        right,
+        clamped_left,
+        clamped_right,
+        clamp_limit,
+    )
 
 
-def activation_backward(dact, ctx):
-    left, right, a, b, limit = ctx
+def swiglu_backward(dactivation, activation_ctx):
+    left, right, clamped_left, clamped_right, clamp_limit = activation_ctx
     # Match the backward of the actual SiLU operation. Expanding the derivative
     # into BF16 sigmoid/multiply/add operations introduces extra rounding steps.
-    dl = torch.ops.aten.silu_backward(dact * b, a)
-    dr = dact * torch.nn.functional.silu(a)
-    if limit:
-        dl = dl * ((left >= -limit) & (left <= limit))
-        dr = dr * ((right >= -limit) & (right <= limit))
-    return torch.cat((dl, dr), dim=-1)
+    dleft = torch.ops.aten.silu_backward(dactivation * clamped_right, clamped_left)
+    dright = dactivation * torch.nn.functional.silu(clamped_left)
+    if clamp_limit:
+        dleft = dleft * ((left >= -clamp_limit) & (left <= clamp_limit))
+        dright = dright * ((right >= -clamp_limit) & (right <= clamp_limit))
+    return torch.cat((dleft, dright), dim=-1)
 
 
-def expert_forward(math, x, w1, w2, counts, limit=0):
-    pre = math.grouped(x, w1, counts)
-    act, ctx = activation(pre, limit)
-    z = math.grouped(act, w2, counts)
-    return z, (x, act, ctx)
+def expert_forward(math, x, w1, w2, expert_counts, clamp_limit=0):
+    pre_activation = math.grouped_matmul(x, w1, expert_counts)
+    activation_output, activation_ctx = swiglu_forward(pre_activation, clamp_limit)
+    expert_output = math.grouped_matmul(activation_output, w2, expert_counts)
+    return expert_output, (x, activation_output, activation_ctx)
 
 
 def weight_expert_rows(x, gates):
@@ -68,33 +76,33 @@ def weight_expert_rows(x, gates):
     return x * gates[:, None]
 
 
-def expert_dgrad(math, dy, gates, w1t, w2t, counts, ctx):
-    x, act, actctx = ctx
+def expert_dgrad(math, dy, gates, w1t, w2t, expert_counts, expert_ctx):
+    x, activation_output, activation_ctx = expert_ctx
     dz = weight_expert_rows(dy, gates)
-    dact = math.grouped(dz, w2t, counts)
-    dpre = activation_backward(dact, actctx)
-    dx = math.grouped(dpre, w1t, counts)
-    return dx, (x, dpre, act, dz)
+    dactivation = math.grouped_matmul(dz, w2t, expert_counts)
+    dpre_activation = swiglu_backward(dactivation, activation_ctx)
+    dx = math.grouped_matmul(dpre_activation, w1t, expert_counts)
+    return dx, (x, dpre_activation, activation_output, dz)
 
 
-def expert_wgrad(math, ctx, counts, g1, g2):
-    x, dpre, act, dz = ctx
-    math.wgrad(act, dz, counts, g2)
-    math.wgrad(x, dpre, counts, g1)
+def expert_wgrad(math, wgrad_ctx, expert_counts, dw1, dw2):
+    x, dpre_activation, activation_output, dz = wgrad_ctx
+    math.wgrad(activation_output, dz, expert_counts, dw2)
+    math.wgrad(x, dpre_activation, expert_counts, dw1)
 
 
-def shared_forward(x, w1, w2, limit=0):
-    act, ctx = activation(x @ w1, limit)
-    return act @ w2, (x, act, ctx)
+def shared_forward(x, w1, w2, clamp_limit=0):
+    activation_output, activation_ctx = swiglu_forward(x @ w1, clamp_limit)
+    return activation_output @ w2, (x, activation_output, activation_ctx)
 
 
-def shared_backward(dy, w1, w2, ctx):
-    x, act, actctx = ctx
-    dpre = activation_backward(dy @ w2.t(), actctx)
-    dx, g1, g2 = dpre @ w1.t(), x.t() @ dpre, act.t() @ dy
+def shared_backward(dy, w1, w2, shared_ctx):
+    x, activation_output, activation_ctx = shared_ctx
+    dpre_activation = swiglu_backward(dy @ w2.t(), activation_ctx)
+    dx, dw1, dw2 = dpre_activation @ w1.t(), x.t() @ dpre_activation, activation_output.t() @ dy
     if dy.dtype == torch.bfloat16:
-        g1, g2 = g1.float(), g2.float()
-    return dx, g1, g2
+        dw1, dw2 = dw1.float(), dw2.float()
+    return dx, dw1, dw2
 
 
 def attention_replay(x, qkv_weight, out_weight, heads):
@@ -110,29 +118,40 @@ def attention_replay(x, qkv_weight, out_weight, heads):
     return context @ out_weight
 
 
-def initialize(c, rank, device, dtype, all_experts=False):
+def initialize_moe_data(config, rank, device, dtype, all_experts=False):
     """Global expert seeds let the source oracle reconstruct remote weights."""
 
     def rand(shape, seed, scale=0.1):
-        g = torch.Generator().manual_seed(seed)
-        return (torch.randn(shape, generator=g) * scale).to(device=device, dtype=dtype)
+        generator = torch.Generator().manual_seed(seed)
+        return (torch.randn(shape, generator=generator) * scale).to(device=device, dtype=dtype)
 
-    n = c.experts if all_experts else c.experts // c.ep
-    first = 0 if all_experts else rank * n
+    num_experts = config.experts if all_experts else config.experts // config.ep
+    first_expert_id = 0 if all_experts else rank * num_experts
     w1 = torch.stack(
-        [rand((c.hidden, 2 * c.width), c.seed + 10000 + e, c.weight_init_std) for e in range(first, first + n)]
+        [
+            rand((config.hidden, 2 * config.width), config.seed + 10000 + expert_id, config.weight_init_std)
+            for expert_id in range(first_expert_id, first_expert_id + num_experts)
+        ]
     )
     w2 = torch.stack(
-        [rand((c.width, c.hidden), c.seed + 20000 + e, c.weight_init_std) for e in range(first, first + n)]
+        [
+            rand((config.width, config.hidden), config.seed + 20000 + expert_id, config.weight_init_std)
+            for expert_id in range(first_expert_id, first_expert_id + num_experts)
+        ]
     )
-    sw1 = rand((c.hidden, 2 * c.shared_width), c.seed + 30000 + rank, c.weight_init_std)
-    sw2 = rand((c.shared_width, c.hidden), c.seed + 40000 + rank, c.weight_init_std)
-    x = rand((c.tokens, c.hidden), c.seed + rank)
-    dy = rand((c.tokens, c.hidden), c.seed + 1000 + rank)
-    g = torch.Generator().manual_seed(c.seed + 2000 + rank)
-    routes = torch.stack([torch.randperm(c.experts, generator=g)[: c.topk] for _ in range(c.tokens)]).to(device)
+    sw1 = rand((config.hidden, 2 * config.shared_width), config.seed + 30000 + rank, config.weight_init_std)
+    sw2 = rand((config.shared_width, config.hidden), config.seed + 40000 + rank, config.weight_init_std)
+    x = rand((config.tokens, config.hidden), config.seed + rank)
+    dy = rand((config.tokens, config.hidden), config.seed + 1000 + rank)
+    generator = torch.Generator().manual_seed(config.seed + 2000 + rank)
+    routes = torch.stack(
+        [torch.randperm(config.experts, generator=generator)[: config.topk] for _ in range(config.tokens)]
+    ).to(device)
     gates = torch.full(
-        (c.tokens, c.topk), 1 / c.topk, device=device, dtype=torch.float32 if dtype == torch.bfloat16 else dtype
+        (config.tokens, config.topk),
+        1 / config.topk,
+        device=device,
+        dtype=torch.float32 if dtype == torch.bfloat16 else dtype,
     )
     return dict(
         x=x,
