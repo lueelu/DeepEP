@@ -8,6 +8,12 @@ constexpr int ACLSHMEM_STATUS_NOT_INITIALIZED = 0;
 constexpr int ACLSHMEM_DATA_OP_MTE = 1;
 constexpr int ACLSHMEM_DATA_OP_UDMA = 8;
 using data_op_engine_type_t = int;
+enum aclshmemx_net_layer_t : uint32_t {
+    ACLSHMEM_NET_LAYER_0 = 0U,
+    ACLSHMEM_NET_LAYER_1 = 1U,
+    ACLSHMEM_NET_LAYER_DEFAULT = 0xffffffffU,
+};
+extern "C" int aclshmemx_get_qp_net_layer(data_op_engine_type_t, int, uint32_t, aclshmemx_net_layer_t*);
 constexpr int ACLSHMEMX_INIT_WITH_DEFAULT = 1;
 constexpr int ACLSHMEMX_INIT_WITH_MPI = 2;
 constexpr int ACLSHMEMX_INIT_WITH_UNIQUEID = 4;

@@ -5,12 +5,15 @@ products do not silently select an algorithm. Physical IDs are never EP ranks.
 """
 
 import ctypes
+from collections import Counter
+from contextvars import ContextVar
 import hashlib
 import json
 import inspect
 import subprocess
 from pathlib import Path
 import sys
+import uuid
 
 if __package__:
     from ._backend_lock import LOCK
@@ -174,6 +177,14 @@ def detect(rootinfo_path=None):
     return detect_physical(physical_device(), rootinfo_path)
 
 
+def host_identity():
+    """Return the Linux boot ID. Containers on one host can have different hostnames or IPs."""
+    boot = uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+    if boot.int == 0:
+        raise ValueError("Linux boot ID is unset")
+    return str(boot)
+
+
 def detect_physical(physical, rootinfo_path=None):
     """Use the runtime classification rules without selecting/initializing an NPU.
 
@@ -231,8 +242,9 @@ def gather_records(group, record):
     return group.allgather(record)
 
 
-def select(machine_type="auto", group=None, rootinfo_path=None):
-    error, result = None, None
+def select(machine_type="auto", group=None, rootinfo_path=None, *, options=None):
+    """Select locally. If an EP group is provided, exchange selections and boot IDs in one collective."""
+    host, error, result = None, None, None
     try:
         machine_type = normalize_machine_type(machine_type)
         if machine_type not in KINDS:
@@ -240,19 +252,58 @@ def select(machine_type="auto", group=None, rootinfo_path=None):
         result = (
             detect(rootinfo_path) if machine_type == "auto" else {"machine_type": machine_type, "source": "explicit"}
         )
+        if group is not None:
+            if result["machine_type"] == "mesh_pcie" and options is not None:
+                from .backends.mesh_pcie import validate_options
+
+                validate_options(options)
+            try:
+                host = host_identity()
+            except (OSError, ValueError):
+                # Global Clos schedules by EP size and does not require host IDs.
+                if result["machine_type"] != "global_clos":
+                    raise
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
-    record = {"selection": result, "error": error}
-    if group is not None:
-        records = gather_records(group, record)
-        failed = [(i, r["error"]) for i, r in enumerate(records) if r["error"]]
-        if failed:
-            raise RuntimeError(f"machine selection failed collectively: {failed}")
-        if len({r["selection"]["machine_type"] for r in records}) != 1:
-            raise ValueError("EP ranks selected different machine backends")
-    if error:
-        raise RuntimeError(error)
+    if group is None:
+        if error:
+            raise RuntimeError(error)
+        return result
+
+    record = {"selection": result, "host": host, "error": error}
+    records = gather_records(group, record)
+    failed = [(i, r["error"]) for i, r in enumerate(records) if r["error"]]
+    if failed:
+        raise RuntimeError(f"machine selection failed collectively: {failed}")
+    if len({r["selection"]["machine_type"] for r in records}) != 1:
+        raise ValueError("EP ranks selected different machine backends")
+
+    kind = result["machine_type"]
+    hosts = tuple(r["host"] for r in records)
+    if kind == "global_clos" and None in hosts:
+        return result
+    counts = Counter(hosts)
+    if len(counts) == 1:
+        return result
+
+    if kind == "mesh_pcie":
+        raise ValueError(f"cross-host EP does not support mesh_pcie: ranks_per_host={list(counts.values())}")
+    result = {**result, "cross_host": True, "ranks_per_host": list(counts.values())}
+    if kind == "mesh_clos":
+        # Keep EP rank order so the runtime can look up each peer's host by rank.
+        ids = {host: i for i, host in enumerate(counts)}
+        result["rank_hosts"] = tuple(ids[host] for host in hosts)
     return result
+
+
+# Pass the host IDs collected during machine selection to the backend
+# without another collective or extra public Buffer arguments.
+_EP_PLACEMENT = ContextVar("ep_placement", default=(None, ()))
+
+
+def placement_hosts(group):
+    owner, hosts = _EP_PLACEMENT.get()
+    return hosts if group is owner else ()
 
 
 class MachineSelector(type):
@@ -273,26 +324,28 @@ class MachineSelector(type):
         # alone determines the engine. Do not forward it to the Mesh+Clos constructor
         # or include it in rank consensus, even if only one rank supplies it.
         options.pop("transport", None)
-        selection = select(machine_type, group, rootinfo)
+        selection = select(machine_type, group, rootinfo, options=options)
+        kind = selection["machine_type"]
+        if kind == "mesh_pcie" and group is None:
+            raise ValueError("mesh_pcie requires an EP ProcessGroup or MPI communicator")
         with LOCK:
-            if selection["machine_type"] in ("global_clos", "mesh_pcie"):
-                from .backends.global_clos import buffer_class
-
-                if selection["machine_type"] == "mesh_pcie":
-                    from .backends.mesh_pcie import buffer_class as card_class, prepare
-
-                    prepare(group, options)
-                    implementation = card_class(cls.__name__)
+            token = _EP_PLACEMENT.set((group, selection.get("rank_hosts", ())))
+            try:
+                if kind == "mesh_clos":
+                    # The constructor's compatibility wrapper handles both naming
+                    # styles; selection does not reinterpret values or defaults.
+                    result = super().__call__(*args, **options)
                 else:
-                    implementation = buffer_class(cls.__name__)
-                # Explicit internal values override legacy environment defaults.
-                options["transport"] = _TRANSPORT_BY_MACHINE[selection["machine_type"]]
-                result = implementation(*args, **options)
-            else:
-                # The constructor's compatibility wrapper handles both naming
-                # styles; selection does not reinterpret values or defaults.
-                result = super().__call__(*args, **options)
-        result.machine_type = selection["machine_type"]
+                    if kind == "mesh_pcie":
+                        from .backends.mesh_pcie import buffer_class
+                    else:
+                        from .backends.global_clos import buffer_class
+                    # Explicit internal values override legacy environment defaults.
+                    options["transport"] = _TRANSPORT_BY_MACHINE[kind]
+                    result = buffer_class(cls.__name__)(*args, **options)
+            finally:
+                _EP_PLACEMENT.reset(token)
+        result.machine_type = kind
         result.machine_selection = selection
         return result
 

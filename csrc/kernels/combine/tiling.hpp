@@ -101,7 +101,7 @@ enum Field : uint32_t {
     CrossGroupBarrierEnd = 54
 };
 // QP1 fields use the QP0 index plus kQpFieldStride.
-// Local links use MTE for EP >= 64: Quiet drains MTE and SoSubmit marks the flag store.
+// Same-host local links use MTE for EP >= 64: Quiet drains MTE and SoSubmit marks the flag store.
 // Smaller worlds use URMA QP0; cross links always use URMA.
 enum Link : uint32_t {
     CreditObserved = 10,
@@ -255,6 +255,7 @@ struct PutCombineTiling {
     uint32_t weight_topk, weight_rows, with_weights;
     uint64_t weight_recv_offset_bytes, weight_local_done_offset_bytes, weight_done_offset_bytes;
     uint32_t instance_id = 0;
+    uint32_t cross_host_lanes = 0;  // Bit (peer % 8) marks a cross-host peer in this rank's logical Mesh.
 };
 
 // For a fixed owner each peer emits one SO per lane at every logical window

@@ -22,13 +22,19 @@ def public_runtime(monkeypatch, api):
     group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
     trace_native = object()
 
-    def gather_selection(group, record):
+    def host_identity():
+        calls.append(("host",))
+        return "one-host"
+
+    def gather(ep_group, record):
+        assert ep_group is group
         assert isinstance(record, dict) and "selection" in record, "unexpected host placement collective"
+        calls.append(("selection",))
         return [record] * group.size()
 
-    monkeypatch.setattr(_machine, "gather_records", gather_selection)
-    monkeypatch.setattr(_card_adapter, "gather_records", lambda group, record: [record] * group.size())
-    monkeypatch.setattr(_card_adapter, "host_identity", lambda: "one-host")
+    monkeypatch.setattr(_machine, "host_identity", host_identity)
+    monkeypatch.setattr(_machine, "gather_records", gather)
+    monkeypatch.setattr(_card_adapter, "gather_records", lambda _, errors: [errors, errors])
     monkeypatch.setattr(elastic, "require_native", lambda _: None)
     monkeypatch.setattr(legacy, "require_native", lambda _: None)
 
@@ -111,7 +117,7 @@ def test_machine_fixes_engine_before_bootstrap(
         else:
             assert instance._udma_auto_policy is None
         assert calls == (
-            [("bootstrap", engine), ("native", engine)]
+            [("host",), ("selection",), ("bootstrap", engine), ("native", engine)]
             + ([("mapping",)] if machine == "mesh_pcie" else [])
             + ([("barrier",)] if api == "ElasticBuffer" else [])
             + ([("trace",)] if machine == "global_clos" else [])
@@ -165,4 +171,4 @@ def test_legacy_transport_does_not_reach_pod_constructor(public_runtime, monkeyp
     monkeypatch.setattr(cls.__bases__[0], "__init__", initialize)
     instance = cls(group, machine_type="auto" if automatic else "mesh_clos", transport=value, explicitly_destroy=True)
     assert instance.machine_type == "mesh_clos"
-    assert calls == [((group,), {"explicitly_destroy": True})]
+    assert calls == [("host",), ("selection",), ((group,), {"explicitly_destroy": True})]

@@ -80,23 +80,27 @@ PYBIND11_MODULE(_C, module)
     module.def(
         "create_combine_runtime",
         [](int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool mpi,
-           bool use_1g_huge_pages, const std::vector<uint8_t>& uid) {
+           bool use_1g_huge_pages, const std::vector<uint8_t>& uid, const std::vector<uint32_t>& host_ids) {
             return std::make_unique<deepep::Session>(rank, size, bytes, endpoint, timeout, true, false, mpi, true,
-                                                     use_1g_huge_pages, uid);
+                                                     use_1g_huge_pages, uid, false, host_ids);
         },
         py::arg("rank"), py::arg("size"), py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"), py::arg("mpi"),
         py::arg("use_1g_huge_pages") = false, py::arg("uid") = std::vector<uint8_t>{},
-        py::call_guard<py::gil_scoped_release>());
+        py::arg("host_ids") = std::vector<uint32_t>{}, py::call_guard<py::gil_scoped_release>());
     py::class_<deepep::Session>(module, "Runtime")
         .def(py::init([](int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma,
-                         bool use_1g_huge_pages, const std::vector<uint8_t>& uid) {
+                         bool use_1g_huge_pages, const std::vector<uint8_t>& uid,
+                         const std::vector<uint32_t>& host_ids) {
                  return std::make_unique<deepep::Session>(rank, size, bytes, endpoint, timeout, udma, false, false,
-                                                          false, use_1g_huge_pages, uid);
+                                                          false, use_1g_huge_pages, uid, false, host_ids);
              }),
              py::arg("rank"), py::arg("size"), py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"),
              py::arg("udma") = false, py::arg("use_1g_huge_pages") = false, py::arg("uid") = std::vector<uint8_t>{},
-             py::call_guard<py::gil_scoped_release>())
+             py::arg("host_ids") = std::vector<uint32_t>{}, py::call_guard<py::gil_scoped_release>())
         .def("barrier", &deepep::Session::barrier, py::call_guard<py::gil_scoped_release>())
+        .def("check_ht_routes", &deepep::Session::check_ht_routes, py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("ht_route_check_pending", &deepep::Session::ht_route_check_pending)
+        .def("abort_initialization", &deepep::Session::abort_initialization, py::call_guard<py::gil_scoped_release>())
         .def("close", &deepep::Session::close, py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("instance_id", &deepep::Session::instance_id)
         .def_property_readonly("closed", &deepep::Session::closed)

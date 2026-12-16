@@ -25,6 +25,9 @@
 namespace deepep {
 namespace {
 
+// HT groups consecutive EP ranks, regardless of host boundaries.
+constexpr int kRanksPerMesh = 8;
+
 void check(int status, const char* operation)
 {
     if (status != 0) {
@@ -61,6 +64,27 @@ std::string check_peer_access(int rank, int world, uint64_t required_transports)
     return {};
 }
 
+// HT Dispatch uses QP0 for both direct sends and forwarding within a logical Mesh.
+// Check that SHMEM assigned a Clos route to QP0 for each cross-host peer in that Mesh.
+std::string check_clos_qps(uint32_t rank, uint32_t lanes)
+{
+    if (!lanes) return {};
+    using GetLayer = decltype(&aclshmemx_get_qp_net_layer);
+    const auto get_layer = reinterpret_cast<GetLayer>(dlsym(RTLD_DEFAULT, "aclshmemx_get_qp_net_layer"));
+    if (!get_layer) return "Cannot verify cross-host Clos routes: SHMEM lacks aclshmemx_get_qp_net_layer";
+    for (uint32_t lane = 0; lane < kRanksPerMesh; ++lane) {
+        if (!(lanes & (1U << lane))) continue;
+        const uint32_t peer = rank / kRanksPerMesh * kRanksPerMesh + lane;
+        aclshmemx_net_layer_t layer = ACLSHMEM_NET_LAYER_DEFAULT;
+        const int status = get_layer(ACLSHMEM_DATA_OP_UDMA, peer, 0U, &layer);
+        if (status != 0 || layer != ACLSHMEM_NET_LAYER_1) {
+            return "Expected a Clos route from rank " + std::to_string(rank) + " to peer " + std::to_string(peer) +
+                   " on QP0 (status=" + std::to_string(status) + ", layer=" + std::to_string(layer) + ")";
+        }
+    }
+    return {};
+}
+
 SessionOptions make_legacy_options(bool udma, bool megamoe, bool mpi, bool combine_only, bool use_1g_huge_pages,
                                    bool megamoe_train)
 {
@@ -88,14 +112,16 @@ bool Session::busy()
 
 Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma,
                  bool megamoe, bool mpi, bool combine_only, bool use_1g_huge_pages,
-                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train)
+                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train, const std::vector<uint32_t>& host_ids)
     : Session(rank, size, bytes, endpoint, timeout,
-              make_legacy_options(udma, megamoe, mpi, combine_only, use_1g_huge_pages, megamoe_train), uid_bytes)
+              make_legacy_options(udma, megamoe, mpi, combine_only, use_1g_huge_pages, megamoe_train), uid_bytes,
+              host_ids)
 {
 }
 
 Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout,
-                 const SessionOptions& options, const std::vector<uint8_t>& uid_bytes)
+                 const SessionOptions& options, const std::vector<uint8_t>& uid_bytes,
+                 const std::vector<uint32_t>& host_ids)
 {
     const bool udma = options.udma;
     const bool megamoe = options.megamoe;
@@ -129,6 +155,26 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     if (peer_table_ && (size < 2 || size > 512 || (size & (size - 1)))) {
         throw std::invalid_argument("peer-table requires EP2/4/8/16/32/64/128/256/512");
     }
+    bool cross_host = false;
+    bool split_mesh = false;
+    if (!host_ids.empty()) {
+        if (!peer_table_ || host_ids.size() != static_cast<size_t>(size))
+            throw std::invalid_argument("host_ids requires one ID per Mesh+Clos UDMA rank");
+        const int local_mesh = rank / kRanksPerMesh;
+        for (int peer = 0; peer < size; ++peer) {
+            const int mesh = peer / kRanksPerMesh;
+            if (host_ids[peer] != host_ids[mesh * kRanksPerMesh]) split_mesh = true;
+            if (host_ids[peer] == host_ids[rank]) continue;
+            cross_host = true;
+            if (mesh == local_mesh) cross_host_lanes_ |= 1U << (peer % kRanksPerMesh);
+        }
+        // LL kernels use MTE. If LL is available, defer the QP0 check until the first HT Dispatch.
+        const bool can_use_ll = !combine_only && bytes == (8ULL << 30) && size >= 16 && size <= 256;
+        ht_route_check_pending_ = split_mesh && can_use_ll;
+    }
+    // In a split Mesh, different cores can post to QP0 for different Clos peers.
+    // Disable sharing on every rank to keep those writers on separate send queues.
+    shared_jetty_ = udma && !options.dedicated_peer_qp && !split_mesh;
     InstanceLock guard(instance_mutex());
     if ((megamoe || megamoe_train || mpi) && deepep_has_instances())
         throw std::runtime_error("MPI bootstrap and MegaMoE require exclusive runtime ownership");
@@ -160,14 +206,15 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     attr.option_attr.shm_create_timeout = timeout;
     attr.option_attr.control_operation_timeout = timeout;
     if (udma) {
-        attr.runtime_config.udma_shared_jetty =
-            options.dedicated_peer_qp ? ACLSHMEM_CONFIG_DISABLED : ACLSHMEM_CONFIG_ENABLED;
+        attr.runtime_config.udma_shared_jetty = shared_jetty_ ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DISABLED;
     }
     int32_t device = -1;
     check(aclrtGetDevice(&device), "aclrtGetDevice");
     std::ostringstream config;
     config << "mesh_clos:" << device << ':' << rank << ':' << size << ':' << udma << ':' << combine_only << ':' << dense
            << ':' << megamoe << ':' << mpi << ':' << megamoe_train << ':' << options.dedicated_peer_qp;
+    if (!shared_jetty_)
+        for (uint32_t host : host_ids) config << ':' << host;
     const bool first = !deepep_has_instances();
     instance_id_ = deepep_reserve_instance(config.str().c_str());
     attr.instance_id = instance_id_;
@@ -222,6 +269,15 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         check(aclrtMemset(workspace_, allocation_bytes, 0, allocation_bytes), "aclrtMemset");
         if (options.required_peer_transports) {
             peer_access_error_ = check_peer_access(rank, size, options.required_peer_transports);
+        }
+        if (cross_host && peer_access_error_.empty()) {
+            // Completion signals need MTE access to every peer, including peers in other logical Mesh groups.
+            if (aclshmemx_instance_ctx_set(instance_id_) != 0)
+                peer_access_error_ = "Cannot select SHMEM instance for peer access";
+            else
+                peer_access_error_ = check_peer_access(rank, size, ACLSHMEM_TRANSPORT_MTE);
+            if (!ht_route_check_pending_ && peer_access_error_.empty())
+                peer_access_error_ = check_clos_qps(rank, cross_host_lanes_);
         }
         bytes_ = bytes;
         allocation_bytes_ = allocation_bytes;
@@ -412,6 +468,15 @@ uintptr_t Session::workspace_address() const
     return reinterpret_cast<uintptr_t>(workspace_);
 }
 
+void Session::check_ht_routes() const
+{
+    InstanceLock guard(instance_mutex());
+    check_context();
+    select_instance(instance_id_);
+    const auto error = check_clos_qps(rank_, cross_host_lanes_);
+    if (!error.empty()) throw std::runtime_error(error);
+}
+
 void Session::barrier()
 {
     InstanceLock guard(instance_mutex());
@@ -422,13 +487,24 @@ void Session::barrier()
 
 void Session::close()
 {
+    release_resources(true);
+}
+
+void Session::abort_initialization()
+{
+    // Skip the device barrier on initialization failure. All ranks still finalize SHMEM.
+    release_resources(false);
+}
+
+void Session::release_resources(bool synchronize)
+{
     InstanceLock guard(instance_mutex());
     if (closed_) {
         return;
     }
     check_context();
     select_instance(instance_id_);
-    deepep_instance_barrier(instance_id_, shmemx_get_ffts_config());
+    if (synchronize) deepep_instance_barrier(instance_id_, shmemx_get_ffts_config());
     if (workspace_ != nullptr && !use_1g_huge_pages_) {
         aclshmem_free(workspace_);
         workspace_ = nullptr;

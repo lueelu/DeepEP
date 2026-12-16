@@ -20,6 +20,7 @@
 aclshmem_device_host_state_t g_state{};
 
 namespace {
+std::vector<std::pair<int, uint32_t>> route_queries;
 int initialized = 0, allocations = 0, frees = 0, finalized = 0, barriers = 0, memsets = 0;
 int init_status = 0, memset_status = 0, finalize_status = 0;
 bool allocation_failure = false;
@@ -166,13 +167,34 @@ int aclshmemx_init_attr(int, aclshmemx_init_attr_t* attr)
 {
     aclshmemx_instance_ctx_set(attr->instance_id);
     shared_jetty = attr->runtime_config.udma_shared_jetty;
-    if (!qp_count) assert(shared_jetty == ACLSHMEM_CONFIG_DEFAULT && mask_calls == 0);
+    if (!qp_count) {
+        assert(shared_jetty == ACLSHMEM_CONFIG_DEFAULT && mask_calls == 0);
+    } else {
+        g_state.mype = attr->my_pe;
+        g_state.npes = attr->n_pes;
+        for (int peer = 0; peer < attr->n_pes; ++peer)
+            g_state.topo_list[peer] = ACLSHMEM_TRANSPORT_MTE | ACLSHMEM_TRANSPORT_UDMA;
+        if (fault == "no-mapping") g_state.topo_list[1] = ACLSHMEM_TRANSPORT_UDMA;
+        if (fault == "no-remote-mapping") g_state.topo_list[8] = ACLSHMEM_TRANSPORT_UDMA;
+        if (fault == "no-udma") g_state.topo_list[1] = ACLSHMEM_TRANSPORT_MTE;
+    }
     assert(attr->n_pes == expected_world && attr->local_mem_size == expected_bytes);
     assert(attr->option_attr.data_op_engine_type == (ACLSHMEM_DATA_OP_MTE | (qp_count ? ACLSHMEM_DATA_OP_UDMA : 0)));
     if (init_status == 0) {
         initialized = 2;
     }
     return init_status;
+}
+extern "C" int aclshmemx_get_qp_net_layer(data_op_engine_type_t engine, int peer, uint32_t qp,
+                                          aclshmemx_net_layer_t* layer)
+{
+    assert(engine == ACLSHMEM_DATA_OP_UDMA && initialized == 2 && shared_jetty == ACLSHMEM_CONFIG_DISABLED);
+    assert(qp == 0 && (peer_masks.empty() || peer_masks.at(peer) == 1U));
+    route_queries.emplace_back(peer, qp);
+    if (fault == "query") return -3;
+    if (fault == "unset") return 0;
+    *layer = fault == "mesh" ? ACLSHMEM_NET_LAYER_0 : ACLSHMEM_NET_LAYER_1;
+    return 0;
 }
 int aclshmemx_set_qp_num(data_op_engine_type_t engine, uint32_t count)
 {
@@ -257,11 +279,179 @@ extern "C" void deepep_instance_sync_do(void*, uint32_t id, uint64_t, bool)
     ++barriers;
 }
 
+void check_admission_rollback(deepep::Session& session)
+{
+    const int barriers_before = barriers, frees_before = frees, finalized_before = finalized;
+    session.abort_initialization();
+    session.close();
+    assert(session.closed() && barriers == barriers_before);
+    assert(frees == frees_before + 1 && finalized == finalized_before + 1);
+}
+
+void test_split_mesh(bool missing_symbol)
+{
+    const char* addr = "tcp://127.0.0.1:19091";
+    auto open = [&](int rank, const std::vector<uint32_t>& hosts, bool combine_only = false) {
+        route_queries.clear();
+        return deepep::Session(rank, expected_world, expected_bytes, addr, 30, true, false, false, combine_only, false,
+                               {}, false, hosts);
+    };
+    if (missing_symbol) {
+        auto split = open(0, {0, 1});
+        assert(!split.shared_jetty() && shared_jetty == ACLSHMEM_CONFIG_DISABLED && !split.sparse_qp_enabled());
+        assert(split.peer_access_error().find("g_state") != std::string::npos);
+        check_admission_rollback(split);
+        auto local = open(0, {});
+        assert(local.shared_jetty() && shared_jetty == ACLSHMEM_CONFIG_ENABLED && local.peer_access_error().empty());
+        local.close();
+        return;
+    }
+    // A second dense instance must also query the QP0 route to peer 1.
+    auto dense = open(0, {0, 1});
+    auto second = open(0, {0, 1});
+    assert(!dense.sparse_qp_enabled() && dense.peer_access_error().empty());
+    assert(second.instance_id() != dense.instance_id() && current_id == second.instance_id());
+    assert(second.peer_access_error().empty() && route_queries.size() == 1 && route_queries[0].first == 1);
+    second.close();
+    dense.close();
+    unsetenv("DEEPEP_SHMEM_DENSE_QPS");
+    fails([&] { open(0, {0}); });
+    fails([&] {
+        deepep::Session s(0, 2, expected_bytes, addr, 30, false, false, false, false, false, {}, false, {0, 1});
+    });
+    assert(!deepep_has_instances() && allocations == frees);
+    // A split anywhere in the EP group requires private queues on all ranks.
+    for (const std::vector<uint32_t>& hosts :
+         std::vector<std::vector<uint32_t>>{{0, 1},
+                                            {0, 1, 2, 0},
+                                            {0, 0, 0, 0, 1, 1, 1, 1},
+                                            {0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1},
+                                            {0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 1, 2, 2, 2, 2}}) {
+        expected_world = static_cast<int>(hosts.size());
+        for (int rank = 0; rank < expected_world; ++rank) {
+            for (bool combine_only : {false, true}) {
+                auto s = open(rank, hosts, combine_only);
+                assert(!s.shared_jetty() && shared_jetty == ACLSHMEM_CONFIG_DISABLED && s.sparse_qp_enabled() &&
+                       qp_count == 32);
+                assert(s.peer_access_error().empty() && peer_masks.size() == hosts.size());
+                uint32_t lanes = 0;
+                std::vector<std::pair<int, uint32_t>> expected;
+                for (int peer = 0; peer < expected_world; ++peer) {
+                    const auto mask = combine_only ? first_hit_schedule::CombineQpMask(rank, peer, expected_world)
+                                                   : deepep::udma_admission::PeerMask(rank, peer, expected_world);
+                    if (rank / 8 == peer / 8 && hosts[rank] != hosts[peer]) {
+                        // The sparse mask reserves only QP0 for a cross-host peer in the same logical Mesh.
+                        assert(mask == 1U);
+                        lanes |= 1U << (peer % 8);
+                        expected.emplace_back(peer, 0);
+                    }
+                    assert(peer_masks[peer] == mask);
+                }
+                assert(!s.ht_route_check_pending() && s.cross_host_lanes() == lanes && route_queries == expected);
+                s.close();
+            }
+        }
+    }
+    const std::vector<uint32_t> hosts{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1};
+    auto aligned = open(0, hosts);
+    assert(aligned.shared_jetty() && shared_jetty == ACLSHMEM_CONFIG_ENABLED && route_queries.empty() &&
+           !aligned.cross_host_lanes());
+    assert(aligned.peer_access_error().empty());
+    const int before_close = barriers;
+    aligned.close();
+    assert(barriers == before_close + 1);
+    fault = "no-remote-mapping";
+    auto missing = open(0, hosts);
+    assert(missing.shared_jetty() && route_queries.empty());
+    assert(missing.peer_access_error().find("without MTE mappings: 8") != std::string::npos);
+    check_admission_rollback(missing);
+    fault.clear();
+    // Rank zero sees the same local peers, but the other logical group's placement changed.
+    auto first = open(0, {0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 2, 2, 2, 2, 2});
+    fails([&] { open(0, {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 2, 2, 2, 2}); });
+    first.close();
+    expected_world = 2;
+    fault = "no-mapping";
+    auto unmapped = open(0, {0, 1});
+    assert(unmapped.peer_access_error().find("without MTE mappings: 1") != std::string::npos);
+    assert(route_queries.empty());
+    check_admission_rollback(unmapped);
+    for (const auto* error : {"query", "unset", "mesh"}) {
+        fault = error;
+        auto s = open(0, {0, 1});
+        assert(s.peer_access_error().find("peer 1 on QP0") != std::string::npos);
+        check_admission_rollback(s);
+    }
+    assert(!deepep_has_instances());
+}
+
+void test_split_ll()
+{
+    const uint64_t capacity = 8ULL << 30;
+    expected_bytes = capacity + (2ULL << 20);
+    auto open = [&](const std::vector<uint32_t>& hosts, bool combine_only = false) {
+        route_queries.clear();
+        expected_world = static_cast<int>(hosts.size());
+        return deepep::Session(0, expected_world, capacity, "tcp://127.0.0.1:19091", 30, true, false, false,
+                               combine_only, false, {}, false, hosts);
+    };
+    std::vector<uint32_t> hosts{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1};
+    auto aligned = open(hosts);
+    assert(!aligned.ht_route_check_pending() && aligned.shared_jetty() && route_queries.empty());
+    assert(aligned.peer_access_error().empty());
+    // Simulate another rank reporting an error after local checks passed.
+    check_admission_rollback(aligned);
+    hosts.assign(16, 0);
+    hosts[15] = 1;
+    auto other = open(hosts);
+    assert(other.ht_route_check_pending() && !other.cross_host_lanes() && !other.shared_jetty());
+    other.check_ht_routes();
+    assert(route_queries.empty());
+    other.close();
+
+    hosts[1] = 1;
+    fault = "mesh";
+    auto both = open(hosts);
+    assert(both.ht_route_check_pending() && both.peer_access_error().empty() && route_queries.empty());
+    fails([&] { both.check_ht_routes(); });
+    assert(route_queries.size() == 1 && route_queries[0].first == 1);
+    fault.clear();
+    both.check_ht_routes();
+    both.close();
+    auto ht = open(hosts, true);
+    assert(!ht.ht_route_check_pending() && route_queries.size() == 1);
+    ht.close();
+
+    fault = "no-mapping";
+    auto unmapped = open(hosts);
+    assert(unmapped.peer_access_error().find("without MTE mappings: 1") != std::string::npos);
+    check_admission_rollback(unmapped);
+    fault.clear();
+    hosts.assign(256, 0);
+    hosts.back() = 1;
+    auto largest = open(hosts);
+    assert(largest.ht_route_check_pending() && !largest.shared_jetty());
+    largest.close();
+    hosts.assign(512, 0);
+    hosts.back() = 1;
+    auto ht_only = open(hosts);
+    assert(!ht_only.ht_route_check_pending() && !ht_only.shared_jetty());
+    ht_only.close();
+}
+
 int main(int argc, char** argv)
 {
     assert(argc == 2);
     setenv("DEEPEP_SHMEM_DENSE_QPS", "1", 1);
     const std::string mode = argv[1];
+    if (mode == "split-ll") {
+        test_split_ll();
+        return 0;
+    }
+    if (mode == "split-mesh" || mode == "split-no-query") {
+        test_split_mesh(mode == "split-no-query");
+        return 0;
+    }
     auto create = []() { return deepep::Session(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30); };
     if (mode.rfind("multi-", 0) == 0 || mode == "instance-limit") {
         auto a = create();
@@ -384,7 +574,7 @@ int main(int argc, char** argv)
         assert(frees == 1 && finalized == 1 && !deepep::Session::busy());
     } else if (mode == "udma") {
         deepep::Session session(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30, true);
-        assert(session.udma() && qp_count == 32);
+        assert(session.udma() && session.shared_jetty() && qp_count == 32);
         assert(shared_jetty == ACLSHMEM_CONFIG_ENABLED && mask_calls == 1 && peer_masks.empty());
         session.close();
         assert(!deepep::Session::busy());
@@ -434,9 +624,6 @@ int main(int argc, char** argv)
         unsetenv("DEEPEP_MEGAMOE_RESOURCE_MODE");
         if (!dedicated) setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "elastic", 1);
         expected_world = 16;
-        g_state.npes = expected_world;
-        for (int peer = 1; peer < expected_world; ++peer)
-            g_state.topo_list[peer] = ACLSHMEM_TRANSPORT_MTE | ACLSHMEM_TRANSPORT_UDMA;
         auto session = deepep::megamoe::create_runtime(0, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30,
                                                        false, "urma");
         assert(session->udma() && session->peer_access_error().empty());
@@ -444,7 +631,7 @@ int main(int argc, char** argv)
         assert(shared_jetty == (dedicated ? ACLSHMEM_CONFIG_DISABLED : ACLSHMEM_CONFIG_ENABLED));
         assert(session->sparse_qp_enabled() == !dedicated && peer_masks.empty() == dedicated);
         session->close();
-        g_state.topo_list[1] = ACLSHMEM_TRANSPORT_MTE;
+        fault = "no-udma";
         auto missing = deepep::megamoe::create_runtime(0, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30,
                                                        false, "urma");
         assert(missing->peer_access_error().find("without UDMA transport: 1") != std::string::npos);

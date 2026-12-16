@@ -4,6 +4,7 @@ import copy
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -87,9 +88,14 @@ def test_card_without_rootinfo_uses_board_rule(monkeypatch):
 @pytest.fixture
 def card(monkeypatch):
     pytest.importorskip("torch")
+    from deep_ep import buffer as legacy
     from deep_ep.backends import mesh_pcie as _card_adapter
+    from deep_ep.buffers import elastic
 
-    monkeypatch.setattr(_card_adapter, "host_identity", lambda: "one-host")
+    monkeypatch.setattr(legacy, "require_native", lambda _: None)
+    monkeypatch.setattr(elastic, "require_native", lambda _: None)
+    monkeypatch.setattr(_machine, "host_identity", lambda: "one-host")
+    monkeypatch.setattr(_machine, "gather_records", lambda _, record: [record, copy.deepcopy(record)])
     monkeypatch.setattr(_card_adapter, "gather_records", lambda _, record: [record, copy.deepcopy(record)])
     return _card_adapter
 
@@ -98,46 +104,48 @@ def card(monkeypatch):
     "value", ["9bb60993-7841-4082-a37b-f9ce989ddab9\n", "", "bad", "00000000-0000-0000-0000-000000000000"]
 )
 def test_host_identity_requires_valid_boot_id(monkeypatch, value):
-    pytest.importorskip("torch")
-    from deep_ep.backends import mesh_pcie as _card_adapter
-
     monkeypatch.setattr(Path, "read_text", lambda _: value)
     if value.startswith("9bb6"):
-        assert _card_adapter.host_identity() == value.strip()
+        assert _machine.host_identity() == value.strip()
     else:
         with pytest.raises(ValueError):
-            _card_adapter.host_identity()
+            _machine.host_identity()
 
 
-def test_card_preflight_does_not_change_constructor_options(card):
-    options = {"udma_schedule": "peer", "num_bytes": 123456}
-    card.prepare(object(), options)
-    assert options == {"udma_schedule": "peer", "num_bytes": 123456}
+def test_card_selection_preserves_constructor_options(card, monkeypatch):
+    import deep_ep
+
+    group = object()
+    constructor = Mock(return_value=SimpleNamespace())
+    monkeypatch.setattr(card, "buffer_class", lambda _: constructor)
+    deep_ep.ElasticBuffer(group, machine_type="mesh_pcie", udma_schedule="peer", num_bytes=123456)
+    constructor.assert_called_once_with(group, transport="mte", udma_schedule="peer", num_bytes=123456)
 
 
 def test_incompatible_schedule_rejected_collectively(card):
-    with pytest.raises(RuntimeError, match="preflight failed collectively"):
-        card.prepare(object(), {"udma_schedule": "token"})
+    import deep_ep
+
+    with pytest.raises(RuntimeError, match="selection failed collectively.*UDMA token schedule"):
+        deep_ep.ElasticBuffer(object(), machine_type="mesh_pcie", udma_schedule="token")
 
 
 def test_card_requires_same_host_and_group(card, monkeypatch):
+    import deep_ep
+
     with pytest.raises(ValueError, match="requires an EP"):
-        card.prepare(None, {})
-    monkeypatch.setattr(card, "gather_records", lambda _, record: [record, {"host": "another-host", "error": None}])
-    with pytest.raises(ValueError, match="same host"):
-        card.prepare(object(), {})
-    monkeypatch.setattr(card, "gather_records", lambda _, record: [record, {"host": None, "error": "boot ID missing"}])
+        deep_ep.Buffer(None, machine_type="mesh_pcie")
+    monkeypatch.setattr(_machine, "gather_records", lambda _, record: [record, {**record, "host": "another-host"}])
+    with pytest.raises(ValueError, match="cross-host EP.*mesh_pcie"):
+        deep_ep.Buffer(object(), machine_type="mesh_pcie")
+    monkeypatch.setattr(_machine, "gather_records", lambda _, record: [record, {**record, "error": "boot ID missing"}])
     with pytest.raises(RuntimeError, match="boot ID missing"):
-        card.prepare(object(), {})
+        deep_ep.Buffer(object(), machine_type="mesh_pcie")
 
 
 @pytest.mark.parametrize("kind", ["Buffer", "ElasticBuffer"])
 @pytest.mark.parametrize("fault", [None, "local", "remote", "query", "old_library"])
 def test_public_card_construction_checks_before_device_barrier(kind, fault, card, monkeypatch):
-    pytest.importorskip("torch")
     import deep_ep
-    from deep_ep import buffer as legacy
-    from deep_ep.buffers import elastic as public_elastic
     from deep_ep.backends.direct import buffer as source_v1, elastic as source_v2
 
     calls = []
@@ -164,9 +172,6 @@ def test_public_card_construction_checks_before_device_barrier(kind, fault, card
         def num_device_aiv(self):
             return 64
 
-    monkeypatch.setattr(_machine, "select", lambda *args, **kw: {"machine_type": "mesh_pcie", "source": "test"})
-    monkeypatch.setattr(legacy, "require_native", lambda _: None)
-    monkeypatch.setattr(public_elastic, "require_native", lambda _: None)
     monkeypatch.setattr(source_v1, "_is_capturing", lambda: False)
     for module in (source_v1, source_v2):
         monkeypatch.setattr(module, "get_native_class", lambda _: Native)
@@ -175,11 +180,7 @@ def test_public_card_construction_checks_before_device_barrier(kind, fault, card
     monkeypatch.setattr(source_v2, "_validate_group_consensus", lambda *args: None)
     monkeypatch.setattr(source_v2.ElasticBuffer, "barrier", lambda *args, **kw: calls.append("device_barrier"))
     if fault == "remote":
-        monkeypatch.setattr(
-            card,
-            "gather_records",
-            lambda _, record: [record, ["peer 0 workspace unmapped"]] if isinstance(record, list) else [record, record],
-        )
+        monkeypatch.setattr(card, "gather_records", lambda _, errors: [errors, ["peer 0 workspace unmapped"]])
     public = getattr(deep_ep, kind)
     kwargs = {"machine_type": "mesh_pcie", "num_bytes": 128 * 1024 * 1024}
     if fault:

@@ -199,13 +199,15 @@ void bind_combine(py::module_& module)
                              int local_rows, int chunk, uintptr_t stream_address) {
         const int hidden = tensors["input"].attr("size")(1).cast<int>();
         auto t = layout(session.rank(), session.world(), tokens, topk, rows, gathered, chunk, hidden);
-        t.instance_id = session.instance_id();
         const uint32_t reuse = tensors.contains("reuse_tokens") ? tensors["reuse_tokens"].cast<uint32_t>() : 0U;
         if (reuse) {
             if (reuse > uint32_t(tokens)) throw std::invalid_argument("Invalid Combine reuse window");
             t = layout(session.rank(), session.world(), tokens, topk, reuse, reuse * topk, chunk, hidden);
             t.expert_row_capacity = rows;
         }
+        t.instance_id = session.instance_id();
+        t.shared_jetty = session.shared_jetty();
+        t.cross_host_lanes = session.cross_host_lanes();
         const uint64_t half = session.capacity() / 2U;
         auto* workspace = static_cast<uint8_t*>(session.workspace()) + half;
         if (!session.udma() || ascend_deepep::CombineWorkspaceBytes(t) > half || !stream_address || local_rows < 0 ||

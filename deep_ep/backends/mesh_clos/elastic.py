@@ -73,6 +73,22 @@ def _collective_check(runtime, error, signature, operation, phase=0, *, force=Fa
         raise ValueError(f"{operation} ranks disagree on call parameters or configured capacity")
 
 
+def _check_ht_routes(runtime):
+    """Check deferred QP0 routes under notify_lock before HT Dispatch. Cache only group-wide success."""
+    if not getattr(runtime, "ht_route_check_pending", False):
+        return
+    # A failed launch may have left peers unable to join another preflight.
+    if runtime.notify_failed:
+        raise RuntimeError("A previous communication launch failed; restart the distributed job")
+    error = None
+    try:
+        runtime.native.check_ht_routes()
+    except Exception as exc:
+        error = exc
+    _collective_check(runtime, error, [], "Dispatch", phase=3, force=True)
+    runtime.ht_route_check_pending = False
+
+
 def _payload_empty(shape, *, dtype, device):
     import torch
 
@@ -468,15 +484,30 @@ class ElasticBuffer:
         with runtime.notify_lock:
             if runtime.notify_failed:
                 raise RuntimeError("A previous communication launch failed; restart the distributed job")
-            if runtime.low_latency_comm_args is None and not getattr(native, "shmem_dynamic_meta", False):
-                error = None
+            if runtime.low_latency_comm_args is None:
+                preload = not getattr(native, "shmem_dynamic_meta", False)
+                error, pending = None, None
                 try:
-                    from ..._jit import preload_mesh
+                    if preload:
+                        from ..._jit import preload_mesh
 
-                    preload_mesh(native, low_latency=True)
+                        preload_mesh(native, low_latency=True)
+                    if runtime.cross_host:
+                        device = runtime.stream.device
+                        for value in (hidden, topk_idx, topk_weights, scales):
+                            if value is not None and value.device != device:
+                                raise ValueError(f"LL Dispatch inputs must be on the buffer NPU ({device})")
+                        # Each rank builds its own MTE address table and queues the upload.
+                        # Cache it only after all ranks report success. The addresses stay local.
+                        with npu.stream(runtime.stream):
+                            table = native.low_latency_comm_args(runtime.native)
+                            pending = self._upload_low_latency(table, device)
                 except Exception as exc:
                     error = exc
-                _collective_check(runtime, error, [], "Dispatch", phase=2, force=True)
+                if preload or runtime.cross_host:
+                    _collective_check(runtime, error, [], "Dispatch", phase=2, force=True)
+                if pending is not None:
+                    runtime.low_latency_comm_args = pending
             producer = EventHandle()
             with npu.stream(runtime.stream):
                 producer.current_stream_wait()
@@ -783,6 +814,7 @@ class ElasticBuffer:
                         x, topk_idx, topk_weights, num_experts, capacity, do_handle_copy, do_cpu_sync, plan
                     )
         with runtime.notify_lock:
+            _check_ht_routes(runtime)
             try:
                 # First use is per Runtime, independent of a rank's local compiler cache.
                 prepared = runtime.ht_dispatch_program

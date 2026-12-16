@@ -12,6 +12,7 @@ from functools import partial
 from pathlib import Path
 from uuid import UUID
 
+from ._machine import gather_records, placement_hosts
 from ._native import npu_api, require_native
 from ._store import StoreGroup
 
@@ -301,24 +302,43 @@ class Runtime:
             self.notify_failed = False
             self.notify_inflight = None
             self.stream = npu.current_stream(self.device) if self._megamoe_train else npu.Stream(device=self.device)
+            hosts = placement_hosts(group) if udma and group is not None else ()
+            self.cross_host = bool(hosts)
+            placement = (hosts,) if hosts else ()
             self.native = (
                 native.create_combine_runtime(
-                    rank, size, capacity, address, timeout, bootstrap == "mpi", use_1g_huge_pages, uid
+                    rank, size, capacity, address, timeout, bootstrap == "mpi", use_1g_huge_pages, uid, *placement
                 )
                 if combine_only
                 else native.create_mpi_runtime(rank, size, capacity, timeout, use_1g_huge_pages)
                 if bootstrap == "mpi"
                 else (
-                    native.Runtime(rank, size, capacity, address, timeout, udma, use_1g_huge_pages, uid)
+                    native.Runtime(rank, size, capacity, address, timeout, udma, use_1g_huge_pages, uid, *placement)
                     if not megamoe
                     else factory(rank, size, capacity, address, timeout)
                 )
             )
+            try:
+                peer_error = getattr(self.native, "peer_access_error", "")
+                self.ht_route_check_pending = self.cross_host and self.native.ht_route_check_pending
+                if self.cross_host:
+                    # Report any rank's peer access failure to the whole group before the first device barrier.
+                    errors = gather_records(group, peer_error)
+                    peer_error = next((f"EP rank {i}: {err}" for i, err in enumerate(errors) if err), "")
+                if peer_error:
+                    raise RuntimeError(peer_error)
+            except Exception as error:
+                if not self.cross_host:
+                    self.close()
+                    raise
+                try:
+                    self.native.abort_initialization()
+                except Exception as cleanup_error:
+                    error.add_note(f"native initialization cleanup: {cleanup_error}")
+                finally:
+                    self.closed = True
+                raise
             _OWNERS.add(self)
-            peer_error = getattr(self.native, "peer_access_error", "")
-            if peer_error:
-                self.close()
-                raise RuntimeError(peer_error)
             if capacity == 8 << 30 and ll_world:
                 # LL peers must finish initialization before any payload writes.
                 self.native.barrier()
