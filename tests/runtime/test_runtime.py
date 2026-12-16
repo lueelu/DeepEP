@@ -509,13 +509,24 @@ def test_debug_collectives_requires_bool_and_group(monkeypatch, debug):
 
 @pytest.mark.parametrize("kind", ["ordinary", "combine", "mpi", "combine-mpi"])
 @pytest.mark.parametrize("huge", [False, True])
-def test_huge_page_option_reaches_native_factory(monkeypatch, kind, huge):
-    calls = []
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("world,capacity", [(2, 8 << 30), (32, 2 << 20), (32, 8 << 30)])
+def test_huge_page_option_reaches_native_factory(monkeypatch, kind, huge, dynamic, world, capacity):
+    calls, preloads = [], []
 
     def factory(*args):
+        expected = []
+        if dynamic and "combine" not in kind:
+            expected.append("ht")
+            if world == 32:
+                expected.append("ll")
+        assert preloads == expected
         calls.append(args)
-        return SimpleNamespace(close=lambda: None)
+        return SimpleNamespace(close=lambda: None, barrier=lambda: None)
 
+    from deep_ep import _jit
+
+    monkeypatch.setattr(_jit, "initialize", lambda *args: None)
     monkeypatch.setattr(_runtime, "_OWNERS", set())
     monkeypatch.setattr(_runtime, "endpoint", lambda: "tcp://127.0.0.1:19091")
     monkeypatch.setattr(
@@ -528,6 +539,9 @@ def test_huge_page_option_reaches_native_factory(monkeypatch, kind, huge):
             next_instance_id=lambda: 0,
             instance_unique_id=lambda: [0] * 128,
             runtime_busy=lambda: False,
+            shmem_dynamic_meta=dynamic,
+            preload_mesh_dispatch_jit=lambda: preloads.append("ht"),
+            prepare_mesh_ll_dispatch_jit=lambda: preloads.append("ll"),
         ),
     )
     monkeypatch.setattr(
@@ -538,13 +552,13 @@ def test_huge_page_option_reaches_native_factory(monkeypatch, kind, huge):
         ),
     )
     monkeypatch.setenv("PMI_RANK", "0")
-    monkeypatch.setenv("PMI_SIZE", "32")
+    monkeypatch.setenv("PMI_SIZE", str(world))
     runtime = _runtime.Runtime(
         None,
-        2 << 20,
+        capacity,
         udma=True,
         rank=0,
-        world_size=32,
+        world_size=world,
         bootstrap="mpi" if "mpi" in kind else "default",
         combine_only="combine" in kind,
         use_1g_huge_pages=huge,
@@ -554,6 +568,32 @@ def test_huge_page_option_reaches_native_factory(monkeypatch, kind, huge):
     if kind != "mpi":
         assert calls[0][-1] == []
     runtime.close()
+
+
+def test_dynamic_preload_import_error_reaches_group(monkeypatch):
+    pytest.importorskip("torch")
+    import torch.distributed as dist
+
+    native = SimpleNamespace(
+        shmem_dynamic_meta=True, runtime_busy=lambda: False, next_instance_id=lambda: 0, Runtime=None
+    )
+    monkeypatch.setattr(_runtime, "_OWNERS", set())
+    monkeypatch.setattr(_runtime, "require_native", lambda _: native)
+    monkeypatch.setattr(_runtime, "rank_and_world", lambda *args: (0, 2))
+    monkeypatch.setattr(_runtime, "npu_api", lambda: SimpleNamespace(current_device=lambda: 0))
+    monkeypatch.setattr(_runtime, "endpoint", lambda: "tcp://127.0.0.1:19091")
+    monkeypatch.setitem(sys.modules, "deep_ep._jit", None)
+    monkeypatch.setattr(dist, "get_backend", lambda _: "gloo")
+
+    def gather(peers, local, group):
+        peers[0].copy_(local)
+        peers[1].copy_(local)
+        peers[1][3] = 0
+
+    monkeypatch.setattr(dist, "all_gather", gather)
+    with pytest.raises(RuntimeError, match=r"preload failed on ranks \[0\] before SHMEM") as failed:
+        _runtime.Runtime(object(), 2 << 20, udma=True)
+    assert isinstance(failed.value.__cause__, ImportError)
 
 
 def test_import_does_not_load_framework_or_extension():
@@ -581,9 +621,25 @@ assert callable(deep_ep.permute) and callable(deep_ep.unpermute)
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("mismatch", [None, "capacity", "timeout", "endpoint", "busy", "engine", "debug"])
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        None,
+        "capacity",
+        "timeout",
+        "endpoint",
+        "busy",
+        "engine",
+        "debug",
+        "preload_peer",
+        "metadata_mode",
+        "instance",
+        "megamoe_backend",
+    ],
+)
 @pytest.mark.parametrize("debug", [False, True])
-def test_bootstrap_without_host_device_checks(monkeypatch, mismatch, debug):
+@pytest.mark.parametrize("instance_id,dynamic", [(0, False), (0, True), (1, False), (1, True)])
+def test_bootstrap_without_host_device_checks(monkeypatch, mismatch, debug, instance_id, dynamic):
     torch = pytest.importorskip("torch")
     import torch.distributed as dist
 
@@ -593,7 +649,8 @@ def test_bootstrap_without_host_device_checks(monkeypatch, mismatch, debug):
     monkeypatch.setattr(dist, "get_backend", lambda group: "gloo")
     created = []
     native = SimpleNamespace(
-        next_instance_id=lambda: 0,
+        next_instance_id=lambda: instance_id,
+        shmem_dynamic_meta=dynamic,
         instance_unique_id=lambda: [0] * 128,
         runtime_busy=lambda: False,
         Runtime=lambda *args: created.append(args) or SimpleNamespace(close=lambda: None),
@@ -611,14 +668,31 @@ def test_bootstrap_without_host_device_checks(monkeypatch, mismatch, debug):
         # Only collective resource settings remain; no host name or device index.
         assert local.numel() == 5
         assert local.tolist()[:2] == [2 << 20, 120]
-        assert local.tolist()[3:] == [0, 16 * int(debug)]
+        assert local.tolist()[3:] == [0, 256 * instance_id + 128 * int(dynamic) + 16 * int(debug)]
         assert not torch.is_inference(local)
         with torch.inference_mode(False):
             peers[0].copy_(local)
             peers[1].copy_(local)
             if mismatch:
-                index = {"capacity": 0, "timeout": 1, "endpoint": 2, "busy": 3, "engine": 4, "debug": 4}[mismatch]
-                peers[1][index] += 16 if mismatch == "debug" else 1
+                index = {
+                    "capacity": 0,
+                    "timeout": 1,
+                    "endpoint": 2,
+                    "busy": 3,
+                    "engine": 4,
+                    "debug": 4,
+                    "preload_peer": 3,
+                    "metadata_mode": 4,
+                    "instance": 4,
+                    "megamoe_backend": 4,
+                }[mismatch]
+                peers[1][index] ^= {
+                    "debug": 16,
+                    "preload_peer": 2,
+                    "metadata_mode": 128,
+                    "instance": 256,
+                    "megamoe_backend": 64,
+                }.get(mismatch, 1)
 
     monkeypatch.setattr(dist, "all_gather", gather)
     monkeypatch.setattr(
@@ -632,6 +706,10 @@ def test_bootstrap_without_host_device_checks(monkeypatch, mismatch, debug):
             "busy": "already owns",
             "engine": "runtime engines",
             "debug": "debug_collectives",
+            "preload_peer": r"preload failed on ranks \[1\] before SHMEM",
+            "metadata_mode": "SHMEM metadata mode",
+            "instance": "runtime engines",
+            "megamoe_backend": "runtime engines",
         }[mismatch]
         with torch.inference_mode(), pytest.raises((ValueError, RuntimeError), match=message):
             _runtime.Runtime(object(), 2 << 20, debug_collectives=debug)

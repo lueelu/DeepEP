@@ -45,3 +45,41 @@ constexpr int ACL_SUCCESS = 0;
 int aclrtCreateStream(aclrtStream*);
 int aclrtSynchronizeStream(aclrtStream);
 int aclrtDestroyStream(aclrtStream);
+
+// DeepJIT's Host loader needs these declarations even for a compile-only
+// check. The test neither defines nor invokes these runtime entry points.
+using aclError = int;
+using aclrtBinHandle = void*;
+using aclrtFuncHandle = void*;
+enum aclDeviceInfo {
+    ACL_DEV_ATTR_AICPU_CORE_NUM,
+    ACL_DEV_ATTR_AICORE_CORE_NUM,
+    ACL_DEV_ATTR_CUBE_CORE_NUM,
+    ACL_DEV_ATTR_VECTOR_CORE_NUM,
+    ACL_DEV_ATTR_WARP_SIZE,
+    ACL_DEV_ATTR_MAX_THREAD_PER_VECTOR_CORE,
+    ACL_DEV_ATTR_UBUF_PER_VECTOR_CORE,
+    ACL_DEV_ATTR_TOTAL_GLOBAL_MEM_SIZE,
+    ACL_DEV_ATTR_L2_CACHE_SIZE,
+    ACL_DEV_ATTR_NPU_ARCH,
+};
+enum aclrtLaunchKernelAttrId { ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE, ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT };
+struct aclrtLaunchKernelAttr {
+    aclrtLaunchKernelAttrId id;
+    union {
+        uint32_t dynUBufSize;
+        uint16_t timeout;
+    } value;
+};
+struct aclrtLaunchKernelCfg {
+    aclrtLaunchKernelAttr* attrs;
+    size_t numAttrs;
+};
+const char* aclGetRecentErrMsg();
+int aclrtBinaryLoadFromFile(const char*, const void*, aclrtBinHandle*);
+int aclrtBinaryUnLoad(aclrtBinHandle);
+int aclrtBinaryGetFunction(aclrtBinHandle, const char*, aclrtFuncHandle*);
+int aclrtGetDeviceInfo(int, aclDeviceInfo, int64_t*);
+int aclrtSynchronizeDevice();
+int aclrtLaunchKernelWithHostArgs(aclrtFuncHandle, uint32_t, aclrtStream, const aclrtLaunchKernelCfg*, void*, size_t,
+                                  void*, size_t);

@@ -12,6 +12,7 @@
 #include "ops/dispatch.hpp"
 #include "ops/combine.hpp"
 #include "ops/low_latency.hpp"
+#include "kernels/dispatch/jit_launcher.hpp"
 
 namespace py = pybind11;
 #ifdef DEEPEP_BUILD_MEGAMOE
@@ -29,6 +30,37 @@ PYBIND11_MODULE(_C, module)
         const auto* bytes = reinterpret_cast<const uint8_t*>(&uid);
         return std::vector<uint8_t>(bytes, bytes + sizeof(uid));
     });
+    module.attr("dispatch_jit_abi") = 4;
+    py::class_<deepep::dispatch_jit::Prepared>(module, "_PreparedDispatch");
+#ifdef DEEPEP_JIT_DYNAMIC_SHMEM
+    module.attr("shmem_dynamic_meta") = true;
+    module.def("preload_mesh_dispatch_jit", &deepep::dispatch_jit::preload, py::call_guard<py::gil_scoped_release>());
+#endif
+    module.def("init_dispatch_jit", &deepep::jit::initialize);
+    module.def("prepare_dispatch_jit", &deepep::dispatch_jit::prepare, py::arg("world"),
+               py::call_guard<py::gil_scoped_release>());
+    module.def(
+        "dispatch_jit_metrics",
+        [](uint32_t world) {
+            deepep::dispatch_jit::Metrics metrics;
+            {
+                py::gil_scoped_release release;
+                metrics = deepep::dispatch_jit::diagnostics(world);
+            }
+            py::dict result;
+#ifdef DEEPEP_JIT_DYNAMIC_SHMEM
+            result["cache_mode"] = "preloaded_generic";
+#else
+            result["cache_mode"] = "on_demand_generic";
+#endif
+            result["num_blocks"] = metrics.num_blocks;
+            result["context_kernel_count"] = metrics.context_kernel_count;
+            result["artifact"] = metrics.artifact;
+            result["initial_compile_ms"] = metrics.compile_ms;
+            result["key"] = metrics.key;
+            return result;
+        },
+        py::arg("world"));
     module.def("shmem_library_path", []() {
         Dl_info info{};
         if (dladdr(reinterpret_cast<void*>(&aclshmemx_init_attr), &info) == 0 || info.dli_fname == nullptr) {

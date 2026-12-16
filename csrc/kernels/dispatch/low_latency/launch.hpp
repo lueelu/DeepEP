@@ -27,6 +27,7 @@ struct EpServerDedupKernelArgs {
     uint32_t instance_id = 0;
 };
 static_assert(std::is_standard_layout<EpServerDedupKernelArgs>::value, "launch arguments must be standard layout");
+static_assert(std::is_trivially_copyable<EpServerDedupKernelArgs>::value, "ACL receives a byte copy of arguments");
 static_assert(sizeof(EpServerDedupKernelArgs) == 136, "launch ABI has fifteen addresses and a reserved slot");
 static_assert(offsetof(EpServerDedupKernelArgs, dynamicScalesOut) == 40, "quant scale address");
 static_assert(offsetof(EpServerDedupKernelArgs, tokenTypeOut) == 64, "token type address");
@@ -39,6 +40,5 @@ static_assert(offsetof(EpServerDedupKernelArgs, reservedMagic) == 112, "reserved
 
 static_assert(offsetof(EpServerDedupKernelArgs, inputScales) == 120, "input packed scale address");
 
+static_assert(offsetof(EpServerDedupKernelArgs, instance_id) == 128, "SHMEM instance id");
 }  // namespace deepep
-
-extern "C" void dispatch_server_dedup_kernel_do(void* stream, const deepep::EpServerDedupKernelArgs* args);

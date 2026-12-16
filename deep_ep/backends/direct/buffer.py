@@ -225,7 +225,6 @@ class Buffer(BufferLifecycle):
         from ...utils.kernel_trace import _recorder_enabled, attach_trace_session
 
         trace_enabled = resolved_transport == "udma" and _recorder_enabled()
-        native_type = get_native_class("BufferRuntime")
         with _BOOTSTRAP_LOCK:
             unique_id, bootstrap_key = _prepare_shmem_bootstrap(
                 resolved_group,
@@ -248,6 +247,7 @@ class Buffer(BufferLifecycle):
                     else {}
                 ),
             )
+            native_type = get_native_class("BufferRuntime")
             self._native = native_type(
                 rank,
                 resolved_num_ranks,
@@ -1418,7 +1418,14 @@ def _prepare_shmem_bootstrap(
     shmem_init_timeout_secs=600,
     trace_enabled=False,
 ):
-    native = load_native_module()
+    def gather(value):
+        return _bootstrap_all_gather(group, comm, size, value)
+
+    def check_errors(stage, errors):
+        failures = [f"rank {i}: {error}" for i, error in enumerate(errors) if error is not None]
+        if failures:
+            raise RuntimeError(f"Direct {stage} failed collectively before SHMEM initialization: {'; '.join(failures)}")
+
     options = (
         trace_enabled,
         num_bytes,
@@ -1438,8 +1445,15 @@ def _prepare_shmem_bootstrap(
     # This key is compared only within this process. Buffer retains group, so
     # its identity cannot be recycled while the associated runtime is alive.
     key = repr((id(group) if comm is None else id(comm), transport, udma_schedule, udma_peer_options))
-    state, uid = native.get_shmem_bootstrap(key)
-    peers = _bootstrap_all_gather(group, comm, size, (options, state, uid))
+    # Both queries are local. Include failures in the existing option exchange.
+    state = uid = error = None
+    try:
+        native = load_native_module()
+        state, uid = native.get_shmem_bootstrap(key)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    peers = gather((options, state, uid, error))
+    check_errors("native bootstrap", (peer[3] for peer in peers))
     if any(peer[0][0] != trace_enabled for peer in peers):
         raise ValueError(
             "all EP ranks must agree on trace enablement (DEEPEP_TRACE_RECORDER_ENABLE and DEEPEP_TRACE_DIR)"
@@ -1450,6 +1464,16 @@ def _prepare_shmem_bootstrap(
         raise RuntimeError("CANN SHMEM already has an active Buffer for a different group or configuration")
     if any(peer[1] != state or peer[2] != uid for peer in peers):
         raise RuntimeError("EP ranks disagree on the next Buffer instance ID")
+
+    # The options above already include transport and schedule. Even on a
+    # cache hit, wait for every peer before opening a UID listener or SHMEM.
+    try:
+        from ._jit import prepare
+
+        prepare(native, transport)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    check_errors("JIT preparation", gather(error))
     if ip_port is not None:
         return [], key
 
@@ -1461,7 +1485,7 @@ def _prepare_shmem_bootstrap(
             result = (native.get_shmem_unique_id(), None)
         except Exception as exc:
             result = (None, str(exc))
-    result = _bootstrap_all_gather(group, comm, size, result)[0]
+    result = gather(result)[0]
     if result[1] is not None:
         raise RuntimeError(f"EP rank 0 failed to create a SHMEM unique ID: {result[1]}")
     return result[0], key

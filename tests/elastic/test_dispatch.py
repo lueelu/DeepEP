@@ -596,6 +596,7 @@ def _host_elastic_buffer(monkeypatch):
     from threading import RLock
     from types import SimpleNamespace
     import pytest
+    from deep_ep import ElasticBuffer, _jit
     from deep_ep.backends.mesh_clos import elastic
     from deep_ep.utils import event
 
@@ -662,15 +663,24 @@ def _host_elastic_buffer(monkeypatch):
         calls[kind + "_layout"] += 1
         return getattr(elastic, kind + "_layout")(*args[1:])
 
+    prepared = object()
+
+    def prepare(module, world):
+        assert module is native and world == buffer._runtime.world_size
+        calls["jit_prepare"] += 1
+        return prepared
+
+    def dispatch(session, tensors, *args):
+        assert tensors["jit_prepared"] is prepared
+        calls.update(["dispatch", "rank_dispatch" if tensors["dedup_group_size"] == 1 else "server_dispatch"])
+
     native = SimpleNamespace(
-        notify_check_mapping=lambda _: None,
+        notify_check_mapping=lambda _: calls.update(["mapping"]),
         notify_layout=notify_layout,
         notify=notify,
         dispatch_layout=lambda *args: layout("dispatch", args),
         combine_layout=lambda *args: layout("combine", args),
-        dispatch=lambda session, tensors, *args: calls.update(
-            ["dispatch", "rank_dispatch" if tensors["dedup_group_size"] == 1 else "server_dispatch"]
-        ),
+        dispatch=dispatch,
         combine=lambda session, tensors, *args: calls.update(
             ["combine", "combine_ep8_pipeline" if tensors.get("ep8_rank_pipeline", False) else "combine_default"]
         ),
@@ -679,7 +689,9 @@ def _host_elastic_buffer(monkeypatch):
     monkeypatch.setattr(elastic, "require_native", lambda _: native)
     for module in (elastic, event):
         monkeypatch.setattr(module, "npu_api", lambda: npu)
-    buffer = elastic.ElasticBuffer.__new__(elastic.ElasticBuffer)
+    monkeypatch.setattr(_jit, "prepare", prepare)
+    # Public entry after selecting the Mesh+Clos backend.
+    buffer = ElasticBuffer.__new__(ElasticBuffer)
     buffer.hidden = 0
     buffer.num_max_tokens_per_rank, buffer.num_topk = 16, 1
     buffer._handle_token = object()
@@ -687,6 +699,7 @@ def _host_elastic_buffer(monkeypatch):
         ensure_alive=lambda: None,
         notify_failed=False,
         notify_lock=RLock(),
+        ht_dispatch_program=None,
         group=None,
         debug_collectives=False,
         device=0,
@@ -706,11 +719,7 @@ def test_inference_dispatch_combine_and_cached_host_work(monkeypatch):
     from deep_ep.backends.mesh_clos.elastic import _PERSISTENT
 
     torch = pytest.importorskip("torch")
-    import torch.distributed as dist
-
-    monkeypatch.setattr(dist, "all_gather", lambda *a, **kw: pytest.fail("Unexpected HT preflight collective"))
     buffer, tensor, calls = _host_elastic_buffer(monkeypatch)
-    buffer._runtime.group = object()
     with torch.inference_mode():
         x, indices = tensor((2, 7168), torch.bfloat16), tensor((2, 1), torch.int64)
         recv, _, _, handle, _ = buffer.dispatch(x, topk_idx=indices, num_experts=2)
@@ -722,6 +731,7 @@ def test_inference_dispatch_combine_and_cached_host_work(monkeypatch):
             assert handle._routing_versions[name] == (value.data_ptr(), value._version)
         assert calls["cpu"] == 1
         assert calls["sync"] == 0
+        assert calls["jit_prepare"] == calls["mapping"] == 1
         assert handle.address_stride == 2 and handle._gather_stride == 1
         calls.clear()
         for cpu_sync in (None, False, True):
@@ -729,6 +739,7 @@ def test_inference_dispatch_combine_and_cached_host_work(monkeypatch):
             buffer.dispatch(x, handle=handle, do_cpu_sync=cpu_sync, async_with_compute_stream=True)
         assert calls["combine"] == calls["dispatch"] == 3
         assert calls["cpu"] == calls["sync"] == calls["notify"] == 0
+        assert calls["jit_prepare"] == 0 and calls["mapping"] == 3
         assert calls["combine_layout"] == 1 and calls["dispatch_layout"] == 0
         assert calls["event_wait"] and calls["record_stream"]
         handle.forward_counts.add_(1)
@@ -895,8 +906,11 @@ def test_cached_layout_variants_and_capacity_checks(monkeypatch):
     buffer.dispatch(x, handle=handle, topk_weights=weights)
     buffer.dispatch(x, handle=handle, topk_weights=weights)
     fp8 = (tensor((2, 7168), torch.float8_e4m3fn), tensor((2, 56), torch.float32))
-    buffer.dispatch(fp8, handle=handle, topk_weights=weights)
-    buffer.dispatch(x, handle=handle)
+    buffer.dispatch(fp8, handle=handle, topk_weights=weights, num_compute_units=64)
+    assert handle.num_compute_units == 64
+    buffer.dispatch(x, handle=handle, num_compute_units=32)
+    assert handle.num_compute_units == 32
+    assert calls["jit_prepare"] == 1 and calls["dispatch"] == 5
     assert calls["dispatch_layout"] == 3
     buffer.combine(recv, handle)
     buffer._runtime.capacity = 0
@@ -1058,9 +1072,7 @@ def _gloo_preflight_worker(rank, store_path):
     import torch.distributed as dist
     from deep_ep.backends.mesh_clos.elastic import _collective_check
 
-    dist.init_process_group(
-        "gloo", init_method=Path(store_path).as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=30)
-    )
+    dist.init_process_group("gloo", init_method=store_path, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
         with pytest.MonkeyPatch.context() as patch, torch.inference_mode():
             buffer, tensor, calls = _host_elastic_buffer(patch)
@@ -1075,20 +1087,50 @@ def _gloo_preflight_worker(rank, store_path):
             patch.setattr(dist, "all_gather", counted_gather)
             for debug in (False, True):
                 runtime.debug_collectives = debug
+                runtime.ht_dispatch_program = None
                 calls.clear()
                 x, indices = tensor((2, 128), torch.bfloat16), tensor((2, 1), torch.int64)
                 weights = tensor((2, 1), torch.float32)
                 recv, _, recv_weights, handle, _ = buffer.dispatch(
                     x, topk_idx=indices, topk_weights=weights, num_experts=2
                 )
-                assert calls["all_gather"] == (4 if debug else 0)
+                assert calls["all_gather"] == 2
                 assert calls["sync"] == (2 if debug else 0) and calls["cpu"] == 1
                 calls.clear()
                 buffer.combine(recv, handle, async_with_compute_stream=True)
                 buffer.dispatch(x, handle=handle, do_cpu_sync=False, async_with_compute_stream=True)
                 buffer.combine(recv, handle, topk_weights=recv_weights, async_with_compute_stream=True)
-                assert calls["all_gather"] == (4 if debug else 0)
+                assert calls["all_gather"] == (3 if debug else 0)
+                assert calls["jit_prepare"] == 0
                 assert calls["sync"] == calls["cpu"] == calls["notify"] == 0
+
+                # Each shape is valid locally. Both ranks must stop before a fresh Notify.
+                other = tensor((2, 256), torch.bfloat16) if rank else x
+                with pytest.raises(ValueError, match="ranks disagree"):
+                    buffer.dispatch(other, topk_idx=indices, num_experts=2)
+                assert calls["notify"] == calls["jit_prepare"] == 0
+
+                if debug:
+                    # Both paths must meet at phase 0 before either communication kernel.
+                    with pytest.raises(ValueError, match="ranks disagree"):
+                        if rank:
+                            buffer.dispatch(x, topk_idx=indices, num_experts=2)
+                        else:
+                            buffer.dispatch(x, handle=handle)
+                    with pytest.raises(ValueError, match=r"Dispatch preflight failed on ranks \[1\]"):
+                        buffer.dispatch(x, topk_idx=indices, num_experts=2, do_handle_copy=not rank)
+                    for key in ("profile", "benchmark_entry_barrier", "benchmark_barriers"):
+                        # Compare entry+exit against entry-only to isolate the exit bit.
+                        baseline = {"benchmark_entry_barrier": True} if key == "benchmark_barriers" else None
+                        buffer._dispatch_diagnostics = {key: True} if rank else baseline
+                        with pytest.raises(ValueError, match="ranks disagree"):
+                            buffer.dispatch(x, handle=handle)
+                    buffer._dispatch_diagnostics = None
+                    handle._rank_return_plan = bool(rank)
+                    with pytest.raises(ValueError, match="ranks disagree"):
+                        buffer.dispatch(x, handle=handle)
+                    handle._rank_return_plan = False
+                    assert calls["notify"] == 0 and calls["dispatch"] == 1
 
                 bad_x = tensor((2, 128), torch.float32) if rank == 1 else recv
                 if debug or rank == 1:
@@ -1106,38 +1148,59 @@ def _gloo_preflight_worker(rank, store_path):
 
             with pytest.raises(ValueError, match=r"Dispatch preflight failed on ranks \[1\]"):
                 buffer.dispatch(x, handle=handle, do_cpu_sync="invalid" if rank else False)
-            original_notify = buffer._notify
-            patch.setattr(buffer, "_notify", lambda *a, **kw: pytest.fail("Launched Notify after preflight failure"))
             with pytest.raises(ValueError, match=r"Dispatch preflight failed on ranks \[1\]"):
                 buffer.dispatch(x, topk_idx=indices, num_experts=2, do_cpu_sync=False if rank else None)
-            patch.setattr(buffer, "_notify", original_notify)
+            assert calls["notify"] == 0
+            from deep_ep import _jit
+
+            runtime.debug_collectives = False
+            # Simulate first use on a new Runtime with an existing process cache.
+            runtime.ht_dispatch_program = None
+            with pytest.raises(ValueError, match="ranks disagree"):
+                if rank:
+                    buffer.dispatch(x, topk_idx=indices, num_experts=2)
+                else:
+                    buffer.dispatch(x, handle=handle)
+            assert runtime.ht_dispatch_program is None and calls["notify"] == 0
+            original_prepare = _jit.prepare
+            for failure in ("simulated peer compiler failure", "requires at least 64 AIVs"):
+
+                def prepare_on_rank(module, world):
+                    if rank == 1:
+                        raise RuntimeError(failure)
+                    return original_prepare(module, world)
+
+                patch.setattr(_jit, "prepare", prepare_on_rank)
+                dispatches = calls["dispatch"]
+                with pytest.raises(ValueError, match=r"Dispatch preflight failed on ranks \[1\]"):
+                    buffer.dispatch(x, handle=handle, do_cpu_sync=False)
+                with pytest.raises(ValueError, match=r"Dispatch preflight failed on ranks \[1\]"):
+                    buffer.dispatch(x, topk_idx=indices, num_experts=2)
+                assert calls["dispatch"] == dispatches and calls["notify"] == 0
+                assert runtime.ht_dispatch_program is None
+
+            from unittest.mock import Mock
+
+            patch.setattr(_jit, "prepare", original_prepare)
+            calls.clear()
+            buffer.dispatch(x, handle=handle, do_cpu_sync=False)
+            buffer.dispatch(x, handle=handle, do_cpu_sync=False)
+            assert calls["all_gather"] == calls["jit_prepare"] == 1
+            assert calls["dispatch"] == 2
+            # A warm program does not make fresh routing infallible.
+            if rank:
+                patch.setattr(torch, "cat", Mock(side_effect=RuntimeError("summary failed")))
+            calls.clear()
+            with pytest.raises(ValueError, match=r"Dispatch preflight failed on ranks \[1\]"):
+                buffer.dispatch(x, topk_idx=indices, num_experts=2)
+            assert calls["all_gather"] == 2 and calls["notify"] == 1 and calls["dispatch"] == 0
+            assert runtime.notify_failed == bool(rank)
     finally:
         dist.destroy_process_group()
 
 
-def test_ht_preflight_with_real_process_group(tmp_path):
-    import pytest
-
-    torch = pytest.importorskip("torch")
-    if not torch.distributed.is_available() or not torch.distributed.is_gloo_available():
-        pytest.skip("Requires the CPU Gloo backend")
-    import multiprocessing
-
-    context = multiprocessing.get_context("spawn")
-    workers = [context.Process(target=_gloo_preflight_worker, args=(rank, str(tmp_path / "gloo"))) for rank in range(2)]
-    try:
-        for worker in workers:
-            worker.start()
-        deadline = time.monotonic() + 90
-        for worker in workers:
-            worker.join(max(0, deadline - time.monotonic()))
-        assert [worker.exitcode for worker in workers] == [0, 0]
-    finally:
-        for worker in workers:
-            if worker.is_alive():
-                worker.terminate()
-            if worker.pid is not None:
-                worker.join(5)
+def test_ht_preflight_with_real_process_group(run_gloo_pair):
+    run_gloo_pair(_gloo_preflight_worker)
 
 
 def test_dispatch_control_reuse_host_waits(tmp_path):
@@ -1170,6 +1233,7 @@ def test_dispatch_control_reuse_host_waits(tmp_path):
 #include "kernels/dispatch/tiling.hpp"
 using ascend_deepep::DispatchTiling;
 std::string calls;
+std::vector<unsigned> barrier_cores, kernel_cores;
 bool fail_clear = false;
 constexpr uint32_t kTestInstanceId = 7;
 struct Session {
@@ -1207,11 +1271,16 @@ int aclrtMemsetAsync(void*, size_t bytes, int value, size_t count, void*)
 void notify_dispatch_barrier_kernel_do(void*, unsigned cores, uint32_t instance_id)
 {
     assert(cores == 64 && instance_id == kTestInstanceId);
+    barrier_cores.push_back(cores);
     calls += 'B';
 }
-void dispatch_kernel_do(void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*)
+namespace dispatch_jit {
+struct Prepared { unsigned num_blocks = 64; };
+void launch(const Prepared& prepared, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, const DispatchTiling&)
 {
+    kernel_cores.push_back(prepared.num_blocks);
     calls += 'K';
+}
 }
 struct DevicePhaseTiming {
     explicit DevicePhaseTiming(bool enabled)
@@ -1236,6 +1305,7 @@ std::vector<float> run(Session& session, const DispatchTiling& t, bool with_weig
     uint8_t *destinations = nullptr, *forward = nullptr, *counts = nullptr, *scales = nullptr;
     uint8_t* weights = with_weights ? workspace : nullptr;
     auto config = t;
+    const dispatch_jit::Prepared prepared{};
 """
         + body
         + r"""
@@ -1246,10 +1316,15 @@ int main()
     Session session;
     auto check = [&](const DispatchTiling& t, bool weights, bool cold, bool benchmark = false, bool entry = false) {
         calls.clear();
+        barrier_cores.clear();
+        kernel_cores.clear();
         run(session, t, weights, benchmark, entry);
         const auto clears = 3U + t.world * (t.fp8 + unsigned(weights));
         const std::string launch = benchmark ? "BKBF" : (entry ? "BKF" : "KF");
         assert(calls == (cold ? "SH" + std::string(clears, 'Z') + "SH" + launch : launch));
+        const auto barriers = benchmark ? 2U : (entry ? 1U : 0U);
+        assert(barrier_cores == std::vector<unsigned>(barriers, 64));
+        assert(kernel_cores == std::vector<unsigned>(1, 64));
     };
     for (bool fp8 : {false, true})
         for (bool weights : {false, true}) {
@@ -1273,6 +1348,19 @@ int main()
                 assert(!session.dispatch_controls_valid_);
                 fail_clear = false;
                 check(t, weights, true);
+            }
+        }
+    // EP2 keeps the original fixed-64 payload and optional benchmark barriers,
+    // on both cold and reused controls.
+    for (bool fp8 : {false, true})
+        for (bool weights : {false, true}) {
+            auto t = ascend_deepep::MakeDispatchTiling(0, 2, 16, 6, 16, 32, fp8, weights, 128);
+            for (unsigned mode : {0U, 1U, 2U}) {
+                const bool benchmark = mode == 2U;
+                const bool entry = mode == 1U;
+                session.invalidate_dispatch_controls();
+                check(t, weights, true, benchmark, entry);
+                check(t, weights, false, benchmark, entry);
             }
         }
 }
@@ -1423,7 +1511,7 @@ def expected_payload(routes, experts, rank, generation, fp8, *, entries=None, wi
     return hidden, scales, weights
 
 
-_PROFILE_KERNELS = {"notify": "notify_full_kernel", "dispatch": "dispatch_kernel", "combine": "combine_kernel"}
+_PROFILE_KERNELS = {"notify": "notify_full_kernel", "dispatch": "dispatch_jit_kernel", "combine": "combine_kernel"}
 
 
 add_profile_args = _profile["add_profile_args"]

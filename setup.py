@@ -17,6 +17,7 @@ from build_support import (  # noqa: E402
     CheckedInstallLib,
     CMakeBuild,
     ConfiguredBuild,
+    SourceDistribution,
     VariantBuild,
     enabled,
 )
@@ -26,7 +27,7 @@ megamoe_enabled = os.environ.get("DEEPEP_BUILD_MEGAMOE", "OFF") == "ON"
 ep_gmm_fused = enabled("DEEPEP_BUILD_EP_GMM_FUSED")
 packages = find_packages(include=["deep_ep", "deep_ep.*", "ascend_deepep"])
 package_dir = {}
-cmdclass = {"build_ext": CMakeBuild, "install_lib": CheckedInstallLib}
+cmdclass = {"build_ext": CMakeBuild, "install_lib": CheckedInstallLib, "sdist": SourceDistribution}
 if ep_gmm_fused:
     packages += ["deep_ep_experimental", "deep_ep_experimental.ep_gmm_fused"]
     package_dir["deep_ep_experimental"] = "experiments/ep_gmm_fused/python/deep_ep_experimental"
@@ -47,6 +48,8 @@ setup(
         "LICENSE",
         "third-party/deepseek-deepep.LICENSE",
         "third-party/cann.LICENSE",
+        "third-party/deepseek-deepjit.LICENSE",
+        "third-party/fmt/LICENSE",
     ],
     python_requires=">=3.11",
     packages=packages,

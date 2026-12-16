@@ -15,7 +15,6 @@
 #include "kernels/dispatch/udma_dispatch_metadata.h"
 
 using namespace AscendC;
-using ascend_deepep::trace::PublishTraceTick;
 
 namespace {
 
@@ -38,20 +37,6 @@ __aicore__ inline uint32_t DispatchAlignUp32(uint32_t value)
 }
 
 } // namespace
-
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void kernel_trace_clock(GM_ADDR output)
-{
-    const auto tick = GetSystemCycle();
-    TPipe pipe;
-    TBuf<TPosition::VECOUT> scratch;
-    pipe.InitBuffer(scratch, 32);
-    PublishTraceTick(reinterpret_cast<uint64_t>(output), scratch.Get<uint64_t>(), tick);
-}
-
-extern "C" ASCEND_DEEPEP_EXPORT void kernel_trace_clock_do(void* stream, uint8_t* output)
-{
-    kernel_trace_clock<<<1, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(32), stream>>>(output);
-}
 
 template <class Trace>
 __aicore__ inline void DispatchUdmaKernelImpl(
@@ -428,27 +413,23 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     ascend_deepep::DispatchTilingData tiling, uint64_t ffts_addr)
 {
     aclshmemx_instance_ctx_set(tiling.instance_id);
-    DispatchUdmaKernelImpl<ascend_deepep::udma::DisabledDispatchDeviceTrace>(
-        x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank, num_tokens_per_expert,
-        symmetric_buffer, recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights, rank_prefix_matrix,
-        channel_prefix_matrix, recv_channel_prefix_matrix, recv_src_idx, send_head, dispatch_plan, tiling, ffts_addr);
+    // DeepJIT loads one device symbol; tracing keeps the upstream instrumented implementation.
+    if (tiling.dispatch_device_trace) {
+        DispatchUdmaKernelImpl<ascend_deepep::udma::DispatchDeviceTrace>(
+            x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank, num_tokens_per_expert,
+            symmetric_buffer, recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights, rank_prefix_matrix,
+            channel_prefix_matrix, recv_channel_prefix_matrix, recv_src_idx, send_head, dispatch_plan, tiling, ffts_addr);
+    } else {
+        DispatchUdmaKernelImpl<ascend_deepep::udma::DisabledDispatchDeviceTrace>(
+            x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank, num_tokens_per_expert,
+            symmetric_buffer, recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights, rank_prefix_matrix,
+            channel_prefix_matrix, recv_channel_prefix_matrix, recv_src_idx, send_head, dispatch_plan, tiling, ffts_addr);
+    }
 }
 
-extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void direct_dispatch_udma_trace_kernel(
-    GM_ADDR x, GM_ADDR x_scales, GM_ADDR topk_idx, GM_ADDR topk_weights, GM_ADDR num_tokens_per_rank,
-    GM_ADDR is_token_in_rank, GM_ADDR num_tokens_per_expert, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
-    GM_ADDR recv_x_scales, GM_ADDR recv_topk_idx, GM_ADDR recv_topk_weights, GM_ADDR rank_prefix_matrix,
-    GM_ADDR channel_prefix_matrix, GM_ADDR recv_channel_prefix_matrix, GM_ADDR recv_src_idx, GM_ADDR send_head, GM_ADDR dispatch_plan,
-    ascend_deepep::DispatchTilingData tiling, uint64_t ffts_addr)
-{
-    aclshmemx_instance_ctx_set(tiling.instance_id);
-    DispatchUdmaKernelImpl<ascend_deepep::udma::DispatchDeviceTrace>(
-        x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank, num_tokens_per_expert,
-        symmetric_buffer, recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights, rank_prefix_matrix,
-        channel_prefix_matrix, recv_channel_prefix_matrix, recv_src_idx, send_head, dispatch_plan, tiling, ffts_addr);
-}
-
-extern "C" ASCEND_DEEPEP_EXPORT void direct_dispatch_udma_plan_kernel_do(
+#ifdef DEEPEP_JIT_SHARED_MODULE
+#include "kernels/dispatch/jit_thunk.h"
+static void LaunchSharedPayload(
     uint32_t block_dim, void* stream, uint8_t* x, uint8_t* x_scales, uint8_t* topk_idx, uint8_t* topk_weights,
     uint8_t* num_tokens_per_rank, uint8_t* is_token_in_rank, uint8_t* num_tokens_per_expert, uint8_t* symmetric_buffer,
     uint8_t* recv_x, uint8_t* recv_x_scales, uint8_t* recv_topk_idx, uint8_t* recv_topk_weights,
@@ -456,20 +437,10 @@ extern "C" ASCEND_DEEPEP_EXPORT void direct_dispatch_udma_plan_kernel_do(
     uint8_t* recv_src_idx, uint8_t* send_head, uint8_t* dispatch_plan, uint8_t* tiling_host, uint64_t ffts_addr)
 {
     auto* td = reinterpret_cast<ascend_deepep::DispatchTilingData*>(tiling_host);
-    if (td->dispatch_device_trace) {
-        direct_dispatch_udma_trace_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kDispatchUbBytes), stream>>>(
-            x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank, num_tokens_per_expert,
-            symmetric_buffer, recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights, rank_prefix_matrix,
-            channel_prefix_matrix, recv_channel_prefix_matrix, recv_src_idx, send_head, dispatch_plan, *td, ffts_addr);
-    } else {
-        direct_dispatch_udma_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kDispatchUbBytes), stream>>>(
-            x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank, num_tokens_per_expert,
-            symmetric_buffer, recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights, rank_prefix_matrix,
-            channel_prefix_matrix, recv_channel_prefix_matrix, recv_src_idx, send_head, dispatch_plan, *td, ffts_addr);
-    }
+    direct_dispatch_udma_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kDispatchUbBytes), stream>>>(
+        x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank, num_tokens_per_expert,
+        symmetric_buffer, recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights, rank_prefix_matrix,
+        channel_prefix_matrix, recv_channel_prefix_matrix, recv_src_idx, send_head, dispatch_plan, *td, ffts_addr);
 }
-
-extern "C" ASCEND_DEEPEP_EXPORT uint64_t direct_multi_instance_abi_5() {
-    return (uint64_t(sizeof(ascend_deepep::DispatchTilingData)) << 32) |
-           uint64_t(sizeof(ascend_deepep::CombineTilingData));
-}
+DEEPEP_DIRECT_EXPORT_JIT_THUNK(direct_dispatch_udma_kernel, LaunchSharedPayload)
+#endif

@@ -108,7 +108,10 @@ def test_native_loader_identity(monkeypatch, tmp_path, fault, dynamic):
         lambda name: None if fault == "missing" else spec,
     )
 
+    imports = []
+
     def import_native(name):
+        imports.append(name)
         assert len(loaded) == (2 if dynamic else 0)
         return module
 
@@ -121,6 +124,7 @@ def test_native_loader_identity(monkeypatch, tmp_path, fault, dynamic):
                 _native._load_native()
         else:
             assert _native._load_native() is module
+            assert imports == ["torch", "torch_npu", "deep_ep._C"]
     finally:
         _native._load_native.cache_clear()
 

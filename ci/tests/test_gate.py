@@ -38,6 +38,61 @@ class GateTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "gitlink"):
                     check(source, sdk)
 
+    def test_jit_dependencies_use_trusted_urls_and_pr_gitlinks(self):
+        prepare = runner["prepare_jit_dependencies"]
+        source, output = Path("/ci/source"), Path("/ci/output")
+        names = ("third-party/deep_jit", "third-party/fmt")
+        calls = []
+
+        def git(args, *, env, text):
+            self.assertNotIn("LD_LIBRARY_PATH", env)
+            self.assertNotIn("LD_PRELOAD", env)
+            calls.append(args)
+            if args[3] == "remote":
+                name = Path(args[2]).relative_to(source).as_posix()
+                if len(args) == 4:
+                    return "origin\nalternate\n"
+                self.assertEqual(args[4], "set-url")
+                self.assertIn(args[5], {"origin", "alternate"})
+                self.assertEqual(args[6], f"https://trusted.example/{Path(name).name}.git")
+                return ""
+            self.assertEqual(args[3:6], ["config", "--blob=HEAD:.gitmodules", "--get"])
+            key = args[-1]
+            name = key.removeprefix("submodule.").rsplit(".", 1)[0]
+            if key.endswith(".path"):
+                self.assertEqual(args[2], str(source))
+                return name
+            self.assertEqual(args[2], str(ROOT))
+            return f"https://trusted.example/{Path(name).name}.git"
+
+        for reused in (False, True):
+            calls.clear()
+            with self.subTest(reused=reused), mock.patch.object(Path, "exists", return_value=reused):
+                with mock.patch.object(prepare.__globals__["subprocess"], "check_output", side_effect=git):
+                    with mock.patch.dict(prepare.__globals__, run=mock.Mock()) as scope:
+                        prepare(
+                            source, output, {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/sdk", "LD_PRELOAD": "/driver"}
+                        )
+                        command = scope["run"].call_args.args[0]
+                        self.assertEqual(command[-7:], ["submodule", "update", "--init", "--checkout", "--", *names])
+                        for name in names:
+                            self.assertIn(
+                                f"submodule.{name}.url=https://trusted.example/{Path(name).name}.git", command
+                            )
+                        self.assertNotIn("--remote", command)
+                        self.assertNotIn("--recursive", command)
+                        self.assertEqual(scope["run"].call_args.kwargs["env"], {"PATH": "/usr/bin"})
+                        self.assertEqual(scope["run"].call_args.kwargs["log"], output / "jit-dependencies.log")
+            self.assertEqual(len(calls), 10 if reused else 4)
+
+    def test_jit_dependency_path_changes_fail_before_fetch(self):
+        prepare = runner["prepare_jit_dependencies"]
+        with mock.patch.object(prepare.__globals__["subprocess"], "check_output", return_value="other/path"):
+            with mock.patch.dict(prepare.__globals__, run=mock.Mock()) as scope:
+                with self.assertRaisesRegex(ValueError, "Unexpected JIT dependency path"):
+                    prepare(Path("/ci/source"), Path("/ci/output"), {})
+                scope["run"].assert_not_called()
+
     def test_device_and_port_configuration(self):
         good = dict(
             DEEPEP_CI_DEVICES="0,1", DEEPEP_CI_MASTER_PORT="19090", DEEPEP_CI_SHMEM_PORT="19091", CI_MODE="quick"

@@ -65,15 +65,22 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void dispatch_ser
 #undef DISPATCH_SERVER_DEDUP_RUN
 }
 
-// Same in-library launch mechanism as all other ascendEP kernels.
+// The mixed SHMEM module uses Bisheng's host stub to register and launch the kernel.
+#ifdef DEEPEP_JIT_SHARED_MODULE
 #include "low_latency/launch.hpp"
-extern "C" DEEPEP_EXPORT void dispatch_server_dedup_kernel_do(void* stream, const deepep::EpServerDedupKernelArgs* args)
+extern "C" DEEPEP_EXPORT const char* deepep_jit_entry_name()
 {
-    const auto& a = *args;
-    dispatch_server_dedup_kernel<<<64, DEEPEP_KERNEL_LAUNCH_UB(0), stream>>>(
+    return "dispatch_server_dedup_kernel";
+}
+extern "C" DEEPEP_EXPORT void deepep_jit_launch_dispatch_server_dedup_kernel(uint32_t blocks, void* stream,
+                                                                             void* const* args)
+{
+    const auto& a = *static_cast<const deepep::EpServerDedupKernelArgs*>(args[0]);
+    dispatch_server_dedup_kernel<<<blocks, DEEPEP_KERNEL_LAUNCH_UB(0), stream>>>(
         a.commArgs, a.x, a.expertIds, a.expertScales, a.expandXOut, a.dynamicScalesOut, a.expertTokenNumsOut,
         a.sendCountsOut, a.tokenTypeOut, a.destinationIndexOut, a.relayReadIndexOut, a.sourceMaskOut, a.expertScalesOut,
         a.tilingData, a.reservedMagic, a.inputScales, a.instance_id);
 }
+#endif
 
 #endif

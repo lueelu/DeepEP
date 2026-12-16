@@ -15,7 +15,7 @@
 #include "../kernels/dispatch/low_latency/common/ep_memory_server_dedup_tiling.h"
 #include "../kernels/combine/low_latency/combine_layout.h"
 #include "../kernels/combine/low_latency/ep_memory_server_dedup_combine_tiling.h"
-#include "../kernels/dispatch/low_latency/launch.hpp"
+#include "ops/low_latency_jit.hpp"
 #include "../kernels/combine/low_latency/launch.hpp"
 
 namespace py = pybind11;
@@ -77,6 +77,7 @@ uint8_t dtype_code(const std::string& dtype)
 
 void bind_low_latency(py::module_& module)
 {
+    module.def("prepare_mesh_ll_dispatch_jit", &ll_dispatch_jit::prepare, py::call_guard<py::gil_scoped_release>());
     module.def("low_latency_layout", [](int p, int b, int h, int k, int e, const std::string& dtype) {
         // A rejected shape is a Host-only capability result, not a launch failure.
         dtype_code(dtype);
@@ -184,7 +185,7 @@ void bind_low_latency(py::module_& module)
         session.workspace();  // Validate the owning context before launch.
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
-        dispatch_server_dedup_kernel_do(reinterpret_cast<void*>(stream_address), &args);
+        ll_dispatch_jit::launch(reinterpret_cast<aclrtStream>(stream_address), args);
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e,
                                          const std::string& dtype, uintptr_t stream_address) {

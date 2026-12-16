@@ -18,6 +18,7 @@ from .buffer import (
     _compact_extra_tensors,
     get_global_comm_stream,
     _get_allocation_stream_id,
+    _is_capturing,
     _normalize_transport,
     _prepare_shmem_bootstrap,
     _record_recv_outputs_on_current_stream,
@@ -169,6 +170,9 @@ class ElasticBuffer(BufferLifecycle):
         if type(fused_layout_notify) is not bool:
             raise TypeError("fused_layout_notify must be a bool")
         self._fused_layout_notify = fused_layout_notify
+        # Construction prepares the Dispatch module and synchronizes ranks before returning.
+        if _is_capturing():
+            raise RuntimeError("construct ElasticBuffer outside NPU graph capture")
         rank, num_ranks, resolved_group = _resolve_group_or_comm(group, None)
         transport = _normalize_transport(transport or os.environ.get("ASCEND_DEEPEP_TRANSPORT", "auto"))
         self._udma_auto_policy = resolve_udma_policy(
@@ -321,7 +325,6 @@ class ElasticBuffer(BufferLifecycle):
         from ...utils.kernel_trace import _recorder_enabled, attach_trace_session
 
         trace_enabled = transport == "udma" and _recorder_enabled()
-        native_type = get_native_class("BufferRuntime")
         with _BOOTSTRAP_LOCK:
             unique_id, bootstrap_key = _prepare_shmem_bootstrap(
                 resolved_group,
@@ -345,6 +348,7 @@ class ElasticBuffer(BufferLifecycle):
                     else {}
                 ),
             )
+            native_type = get_native_class("BufferRuntime")
             self._native = native_type(
                 rank,
                 num_ranks,

@@ -129,6 +129,35 @@ def inspect_wheel(path):
                 raise RuntimeError("Kernel capabilities require their packaged Device library")
         if "deep_ep/libdeepep_notify.so" in names:
             raise RuntimeError("Wheel contains a stale libdeepep_notify.so; rebuild the package")
+        backends = info.get("machine_backends", {})
+        jit = info.get("jit_sources") is not None or any("device_jit" in entry for entry in backends.values())
+        if jit:
+            mesh = {"schema": 1, "scope": "dispatch", "source_root": "jit/kernels/dispatch"}
+            direct = {"schema": 2, "scope": "dispatch", "source_root": "jit/direct"}
+            if backends.get("mesh_clos", {}).get("device_jit") != mesh:
+                raise RuntimeError("Invalid Mesh Device JIT metadata")
+            direct_backends = [backends.get(name, {}) for name in ("mesh_pcie", "global_clos")]
+            if any(entry.get("device_jit") != direct for entry in direct_backends):
+                raise RuntimeError("Invalid Direct Device JIT metadata")
+            if "deep_ep/libdeepep_clos_kernels.so" not in names or any(
+                entry.get("device_library") != "libdeepep_clos_kernels.so" for entry in direct_backends
+            ):
+                raise RuntimeError("Direct AOT operators require their packaged Device library")
+            if len([n for n in names if n.startswith("deep_ep/_clos_C.") and n.endswith(".so")]) != 1:
+                raise RuntimeError("Direct Device JIT requires exactly one Host extension")
+            manifest = Path(__file__).resolve().parents[1] / "cmake/DispatchJitSources.txt"
+            expected = set(manifest.read_text(encoding="utf-8").splitlines()) | {"DeepJIT.LICENSE"}
+            sources = info.get("jit_sources")
+            if not isinstance(sources, dict) or set(sources) != expected:
+                raise RuntimeError("Device JIT sources differ from the build manifest")
+            check_payload(archive, "deep_ep/jit/", sources)
+            sdk = info.get("shmem", {})
+            headers = {
+                key: digest for key, digest in sdk.get("sha256", {}).items() if key.startswith(("include/", "src/"))
+            }
+            if not {"include/shmem.h", "src/device/gm2gm/shmemi_device_cc.h"} <= headers.keys():
+                raise RuntimeError("Missing SHMEM JIT headers")
+            check_payload(archive, "deep_ep/_kernel_src/shmem/", headers)
         operations = info.get("communication_operations")
         known = {
             "Buffer.get_dispatch_layout",
@@ -154,13 +183,24 @@ def inspect_wheel(path):
             raise RuntimeError("Wheel must contain the complete SHMEM runtime manifest")
         if not any(n.endswith("cann.LICENSE") for n in names):
             raise RuntimeError("Missing CANN license for bundled SHMEM")
-        for name, digest in runtime.items():
-            member = "deep_ep/.libs/" + name
-            if member not in names or hashlib.sha256(archive.read(member)).hexdigest() != digest:
-                raise RuntimeError(f"Missing or corrupt bundled SHMEM library: {name}")
-        if {n.removeprefix("deep_ep/.libs/") for n in names if n.startswith("deep_ep/.libs/")} != required_runtime:
-            raise RuntimeError("Unexpected files in the bundled SHMEM runtime")
+        if jit:
+            if sdk["sha256"].get("lib/libshmem.so") != runtime["libshmem.so"]:
+                raise RuntimeError("JIT SHMEM SDK differs from the bundled runtime")
+            if sdk.get("metadata_mode") == "dynamic":
+                runtime = {**runtime, "libshmem_device.a": sdk["sha256"].get("lib/libshmem_device.a")}
+        check_payload(archive, "deep_ep/.libs/", runtime)
         return info
+
+
+def check_payload(archive, prefix, hashes):
+    files = {
+        name.removeprefix(prefix) for name in archive.namelist() if name.startswith(prefix) and not name.endswith("/")
+    }
+    if files != hashes.keys():
+        raise RuntimeError(f"Unexpected or missing JIT/SHMEM files under {prefix}")
+    for name, digest in hashes.items():
+        if hashlib.sha256(archive.read(prefix + name)).hexdigest() != digest:
+            raise RuntimeError(f"Corrupt JIT/SHMEM file: {prefix}{name}")
 
 
 def resolve_component_paths(env, source):
@@ -232,7 +272,13 @@ def main():
         ):
             parser.error("Runtime tests require an explicit, distinct device per rank and DEEPEP_SHMEM_ENDPOINT")
     # Include the locked JIT headers in the sdist as well as the checkout build.
-    if env.get("DEEPEP_BUILD_MEGAMOE") == "ON" and (source / ".git").exists():
+    if (source / ".git").exists() and not all(
+        (source / path).is_file()
+        for path in (
+            "third-party/deep_jit/include/deep_jit/backend/ascend/backend.hpp",
+            "third-party/fmt/include/fmt/format.h",
+        )
+    ):
         git_env = {key: value for key, value in env.items() if key not in {"LD_LIBRARY_PATH", "LD_PRELOAD"}}
         run(
             ["git", "submodule", "update", "--init", "--checkout", "--", "third-party/deep_jit", "third-party/fmt"],
@@ -343,12 +389,15 @@ def main():
         output,
         env,
     )
+    env.pop("SHMEM_ROOT", None)
     probe = (
         "import pathlib,sys,json; import deep_ep; from deep_ep._native import require_native; "
         "root=pathlib.Path(sys.prefix).resolve(); p=pathlib.Path(deep_ep.__file__).resolve(); "
         "assert p.is_relative_to(root), 'Package shadowed by another installation'; "
-        "m=require_native('installation check'); assert pathlib.Path(m.__file__).resolve().is_relative_to(root); "
-        "import torch,torch_npu; assert not torch.npu.is_initialized(); print('Installed native package verified')"
+        "m=require_native('installation check'); import torch,torch_npu; "
+        "assert pathlib.Path(m.__file__).resolve().is_relative_to(root); "
+        "from deep_ep import _jit; _jit.initialize(m,p.parent); "
+        "assert not torch.npu.is_initialized(); print('Installed native package verified')"
     )
     if info.get("ep_gmm_fused", {}).get("enabled", False):
         # Both extensions must coexist and load exactly the same external SDK.

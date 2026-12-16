@@ -84,7 +84,7 @@ See the [architecture guide](docs/architecture.md) for module responsibilities.
 | --- | --- |
 | Platform | Linux, Ascend950, CANN 9.2.0(Public availability is currently planned for around October 15 2026) |
 | Python | ≥ 3.11 |
-| Build tools | C++17, CMake ≥ 3.20, Make or Ninja, Ascend C/Bisheng |
+| Build tools | C++20, CMake ≥ 3.20, Make or Ninja, Ascend C/Bisheng |
 | Framework | PyTorch and `torch_npu` |
 | HDK and Firmware | Huawei's Q3 commercial HDK with a planned release date of October 15 2026 |
 | Communication | SHMEM pinned in [dependencies.lock.json](dependencies.lock.json); URMA runtime |
@@ -99,9 +99,9 @@ source /path/to/ascend-toolkit/set_env.sh
 export SHMEM_ROOT=/path/to/shmem-sdk
 ```
 
-The wheel bundles the build SDK's SHMEM runtime libraries. After installation,
-load the matching CANN environment; `SHMEM_ROOT` and an external SHMEM library
-path are not required at run time. `SHMEM_ROOT` selects the SDK only when building.
+The wheel bundles the SHMEM runtime libraries, headers and any device archive required for Dispatch.
+Load the matching CANN toolkit with Bisheng and ld.lld. DeepJIT compiles the selected entry or loads
+its cached artifact on first use. Deployment requires no external SHMEM SDK or library path.
 
 ### Development
 
@@ -117,6 +117,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and the [test
 ```bash
 git clone https://github.com/lueelu/DeepEP.git
 cd DeepEP
+git submodule update --init third-party/deep_jit third-party/fmt
 export DEEPEP_NPU_ARCH=Ascend950
 python -m pip install -r requirements-build.txt
 python -m pip install -v --no-build-isolation --no-deps .
@@ -326,7 +327,8 @@ See the [MegaMoE BF16 guide](experiments/megamoe/README.md#bf16前向与训练) 
 | Variable | Purpose |
 | --- | --- |
 | `DEEPEP_NPU_ARCH` | Build target: `Ascend950` |
-| `SHMEM_ROOT` | SHMEM SDK directory |
+| `SHMEM_ROOT` | SHMEM SDK directory used at build time |
+| `DJ_JIT_CACHE_DIR` | Dispatch cache directory, default `$HOME/.dj`. Mesh and Direct accept overrides via `EP_JIT_CACHE_DIR` and `EP_DIRECT_JIT_CACHE_DIR`, respectively. |
 | `DEEPEP_SHMEM_ENDPOINT` | Shared initialization endpoint for the EP job |
 | `ASCEND_RT_VISIBLE_DEVICES` | NPU devices assigned to the job |
 

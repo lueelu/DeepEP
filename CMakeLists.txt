@@ -29,6 +29,7 @@ install(TARGETS deepep_instances LIBRARY DESTINATION .)
 pybind11_add_module(_C csrc/bindings/module.cpp csrc/runtime/session.cpp csrc/ops/notify.cpp csrc/ops/dispatch.cpp csrc/ops/combine.cpp csrc/ops/low_latency.cpp)
 target_include_directories(_C PRIVATE csrc "${ASCEND_HOME_PATH}/include" "${SHMEM_ROOT}/include")
 target_link_libraries(_C PRIVATE ascendcl shmem deepep_device deepep_instances ${CMAKE_DL_LIBS})
+include(cmake/DispatchJit.cmake)
 target_compile_options(_C PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O2>" -Wall -Wextra -Werror -fstack-protector-strong)
 target_compile_options(_C PRIVATE "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=."
     "-ffile-prefix-map=${SHMEM_ROOT}=SHMEM_SDK" "-ffile-prefix-map=${ASCEND_HOME_PATH}=CANN_SDK")
@@ -59,13 +60,18 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/capabilities.json" CONTENT [=[
   "capabilities": ["runtime-mte", "runtime-urma", "runtime-mpi-bootstrap", "runtime-shmem-huge1g-v1", "event", "elastic-notify-metadata-v7", "elastic-notify-profile-v1", "elastic-dispatch-expanded-v1", "elastic-combine-expanded-v3", "elastic-combine-rank-return-v1", "elastic-combine-return-slots-v2", "elastic-combine-chunk-tuning-v1", "elastic-combine-profile-v4", "elastic-combine-peers-v1", "elastic-combine-chunks-v2", "runtime-combine-sparse-qp-v1"],
   "communication_operations": ["ElasticBuffer.dispatch", "ElasticBuffer.combine"],
   "machine_backends": {
-    "mesh_clos": {"module": "deep_ep._C", "device_library": "libdeepep_kernels.so"},
+    "mesh_clos": {
+      "module": "deep_ep._C", "device_library": "libdeepep_kernels.so",
+      "device_jit": {"schema": 1, "scope": "dispatch", "source_root": "jit/kernels/dispatch"}
+    },
     "mesh_pcie": {
       "module": "deep_ep._clos_C", "device_library": "libdeepep_clos_kernels.so",
+      "device_jit": {"schema": 2, "scope": "dispatch", "source_root": "jit/direct"},
       "interfaces": ["Buffer", "ElasticBuffer"], "transport": "mte", "topk_index_bits": 64
     },
     "global_clos": {
       "module": "deep_ep._clos_C", "device_library": "libdeepep_clos_kernels.so",
+      "device_jit": {"schema": 2, "scope": "dispatch", "source_root": "jit/direct"},
       "interfaces": ["Buffer", "ElasticBuffer"],
       "transport": "udma", "topk_index_bits": 64
     }

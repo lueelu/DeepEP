@@ -74,7 +74,7 @@ DeepEP/
 | --- | --- |
 | 平台 | Linux、Ascend950、CANN 9.2.0（此版本包含达成极致性能所需的配置，该版本计划于10.15发布） |
 | Python | ≥ 3.11 |
-| 构建工具 | C++17、CMake ≥ 3.20、Make 或 Ninja、Ascend C/Bisheng |
+| 构建工具 | C++20、CMake ≥ 3.20、Make 或 Ninja、Ascend C/Bisheng |
 | 驱动和固件 | 请配套使用华为发布的Q3 HDK版本，此版本包含达成极致性能所需的配置，该版本计划于10.15发布 |
 | 框架 | PyTorch 与 `torch_npu` |
 | 通信 | [dependencies.lock.json](dependencies.lock.json) 固定版本的 SHMEM；URMA 运行时 |
@@ -89,8 +89,8 @@ source /path/to/ascend-toolkit/set_env.sh
 export SHMEM_ROOT=/path/to/shmem-sdk
 ```
 
-wheel 包含构建所用的 SHMEM 运行库。安装后只需加载匹配的 CANN 环境，
-无需设置 `SHMEM_ROOT` 或手动添加 SHMEM 的 `LD_LIBRARY_PATH`；`SHMEM_ROOT` 仅用于选择构建 SDK。
+wheel 包含 SHMEM 运行库及 Dispatch JIT 所需的头文件，动态模式还包含设备归档。安装后加载匹配的 CANN 工具链（含 Bisheng 和 ld.lld），
+无需设置 `SHMEM_ROOT` 或手动添加 SHMEM 的 `LD_LIBRARY_PATH`。首次使用所选入口时，DeepJIT 编译或加载已有缓存。
 
 ### 开发
 
@@ -106,6 +106,7 @@ python -m pytest tests/elastic/test_dispatch.py tests/elastic/test_combine.py -q
 ```bash
 git clone https://github.com/lueelu/DeepEP.git
 cd DeepEP
+git submodule update --init third-party/deep_jit third-party/fmt
 export DEEPEP_NPU_ARCH=Ascend950
 python -m pip install -r requirements-build.txt
 python -m pip install -v --no-build-isolation --no-deps .
@@ -315,7 +316,8 @@ buffer.destroy()
 | 变量 | 用途 |
 | --- | --- |
 | `DEEPEP_NPU_ARCH` | 构建目标：`Ascend950` |
-| `SHMEM_ROOT` | SHMEM SDK 目录 |
+| `SHMEM_ROOT` | 构建时选择的 SHMEM SDK 目录 |
+| `DJ_JIT_CACHE_DIR` | Dispatch 编译缓存目录，默认 `$HOME/.dj`。Mesh 和 Direct 可分别用 `EP_JIT_CACHE_DIR` 和 `EP_DIRECT_JIT_CACHE_DIR` 覆盖 |
 | `DEEPEP_SHMEM_ENDPOINT` | EP 作业共享初始化 endpoint |
 | `ASCEND_RT_VISIBLE_DEVICES` | 分配给作业的 NPU 设备 |
 
