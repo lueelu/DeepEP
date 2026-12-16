@@ -568,6 +568,9 @@ class ElasticBuffer:
                     runtime.notify_inflight = retained
                     for value in retained:
                         value.record_stream(runtime.stream)
+                    if ep16 and getattr(runtime, "ep16_packed_tile4", False):
+                        # Scalar launch option, not a tensor requiring stream ownership.
+                        tensors["ep16_packed_tile4"] = True
                     native.dispatch_low_latency(
                         runtime.native,
                         tensors,

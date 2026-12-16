@@ -111,6 +111,13 @@ class Runtime:
             profile = _MEGAMOE_PROFILES[self._megamoe_backend]
         native = require_native("Runtime.__init__")
         self.ll_backend = os.environ.get("DEEPEP_LL_BACKEND", "mte")
+        # Preserve stock's configuration word. All ranks, including those
+        # missing the matching extension, must reach the same preflight.
+        packed_mode = os.environ.get("DEEPEP_EP16_PACKED_TILE4", "0")
+        self.ep16_packed_tile4 = packed_mode == "1"
+        packed_compat = {"0": 0, "1": 1}.get(packed_mode, 3)
+        if self.ep16_packed_tile4 and getattr(native, "ep16_packed_tile4_protocol", 0) != 1:
+            packed_compat = 2
         if self.ll_backend not in ("mte", "rdma"):
             raise ValueError("DEEPEP_LL_BACKEND must be mte or rdma")
         integer("capacity", capacity, 2 << 20, profile.maximum_capacity if profile else (1 << 63) - 1)
@@ -232,6 +239,7 @@ class Runtime:
                     + 512 * int(self.ll_backend == "rdma" and size == 16 and
                                 getattr(native, "low_latency_pair8_fixed_pitch", False))
                     + ((int(getattr(native, "megamoe_combine_qps", 0)) << 8) if self.use_roce else 0)
+                    + (packed_compat << 32)
                 )
                 if store_group:
                     values = group.all_gather(local_values, "runtime configuration")
@@ -254,7 +262,7 @@ class Runtime:
                 if any(value[-1] != values[0][-1] for value in values):
                     raise ValueError(
                         "Ranks disagree on MTE/URMA/RDMA runtime engines, QP configuration, page size, "
-                        "debug_collectives, RoCE PUT protocol or MegaMoE backend profile"
+                        "debug_collectives, RoCE PUT protocol, MegaMoE profile or EP16 packed protocol"
                     )
                 if self._megamoe:
                     if any(value[7] != values[0][7] for value in values):
@@ -306,6 +314,12 @@ class Runtime:
                     else:
                         dist.all_gather_object(topology, (_host_boot_id(), mapping, self.device), group=group)
                     validate_ndr_topology(topology)
+            if packed_compat >= 2:
+                raise ValueError("Invalid DEEPEP_EP16_PACKED_TILE4 setting or incompatible native extension")
+            if self.ep16_packed_tile4 and (
+                self.ll_backend != "rdma" or size != 16 or self._megamoe or combine_only or group is None
+            ):
+                raise ValueError("Packed tile4 requires single-host EP16 Group4 Dispatch")
             self.rank, self.world_size = rank, size
             self.capacity = capacity
             self.notify_lock = threading.RLock()
@@ -481,6 +495,10 @@ class Runtime:
                 raise RuntimeError("EP16 Dispatch initialization requires host coordination")
 
             def prepare():
+                if getattr(self, "ep16_packed_tile4", False) and (
+                    (h, e, k) != (3584, 384, 8) or dtype != "float8_e4m3fn" or smooth_int8
+                ):
+                    raise ValueError("Packed tile4 requires prequantized FP8/H3584/E384/K8")
                 native = require_native("EP16 Dispatch bank initialization")
                 if not callable(getattr(native, "initialize_low_latency_dispatch", None)):
                     raise RuntimeError("Reinstall the matching wheel with EP16 Dispatch bank initialization")

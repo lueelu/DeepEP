@@ -25,6 +25,9 @@
 #include <deep_ep/common/compiled.hpp>
 #include <deep_ep/common/math.hpp>
 #include <deep_ep/layout/ep/dispatch_ep16.hpp>
+#ifdef DEEPEP_EP16_PACKED_TILE4
+#include <deep_ep/impls/ep/packed_tile4.hpp>
+#endif
 
 namespace deep_ep {
 
@@ -511,7 +514,11 @@ __aicore__ inline void ep16_publish_counts(__gm__ uint8_t* expert_ids, __gm__ ui
     asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID0);
     asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID0);
     ep16_prepare_count_frame_vf<L>(counts->routes, bs, target, &counts->frame);
+#ifdef DEEPEP_EP16_PACKED_TILE4
+    constexpr bool cross = false;  // Publish directly to the final count slot.
+#else
     const bool cross = Wire::is_two_hop(rank, target);
+#endif
     asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
     auto* output = cross ? mem.get_count_relay_ptr(reinterpret_cast<__gm__ uint8_t*>(peer_bases[paired]),
@@ -662,11 +669,19 @@ __aicore__ inline void ep16_send_packets(__gm__ uint8_t* x, __gm__ uint8_t* expe
     if constexpr (L::kInputMode == layout::InputMode::SharedSmoothInt8)
         ep16_prefetch_bf16<L>(x, ub, first_token);
     uint32_t next_slot = 0U;
+#ifdef DEEPEP_EP16_PACKED_TILE4
+    static_assert(L::kNumExperts == 384 && L::kTopK == 8 && L::kHiddenElems == 3584 &&
+                  L::kInputMode == layout::InputMode::Fp8 && L::kScaleBytes == 112);
+    static_assert(L::Wire::kExpertIdPhysical == packed_tile4::kShortBytes);
+    uint32_t masks[packed_tile4::kTile]{}, full_rows = 0;
+#endif
     for (uint32_t token = first_token; token < first_token + num_tokens; ++token) {
         if constexpr (L::kInputMode == layout::InputMode::SharedSmoothInt8)
             if (token + 1U < first_token + num_tokens) ep16_prefetch_bf16<L>(x, ub, token + 1U);
         cleanup.step();
+#ifndef DEEPEP_EP16_PACKED_TILE4
         uint32_t direct_targets[L::kTopK], direct_count = 0U;
+#endif
         uint32_t trailer_experts[8], expert_ordinals[8], duplicate_cards = 0U, relay_targets = 0U;
         for (uint32_t k = 0U; k < 8U; ++k) {
             trailer_experts[k] = Wire::kInvalidExpertId;
@@ -686,10 +701,15 @@ __aicore__ inline void ep16_send_packets(__gm__ uint8_t* x, __gm__ uint8_t* expe
                 const uint32_t dest = expert / L::kExpertsPerRank, bit = 1U << dest;
                 if (destinations & bit) { duplicate_cards |= bit; continue; }
                 destinations |= bit;
+#ifndef DEEPEP_EP16_PACKED_TILE4
                 if (Wire::is_two_hop(rank, dest)) relay_targets |= bit;
                 if (!Wire::is_two_hop(rank, dest))
                     direct_targets[direct_count++] = dest;
+#endif
             }
+#ifdef DEEPEP_EP16_PACKED_TILE4
+            masks[next_slot % packed_tile4::kTile] = destinations;
+#endif
         }
         const uint32_t slot = next_slot++ % kLocalBatchTokens;
         const auto packet = tokens.get_token_buffer(slot);
@@ -747,11 +767,23 @@ __aicore__ inline void ep16_send_packets(__gm__ uint8_t* x, __gm__ uint8_t* expe
         }
         asc_sync_notify(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(slot));
         asc_sync_wait(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(slot));
+#ifdef DEEPEP_EP16_PACKED_TILE4
+        // The scale load zero-pads those last 16 bytes. Retire MTE2 before the
+        // scalar encoder reuses them; the S -> MTE3 event below publishes them.
+        asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
+        asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
+        const bool full = packed_tile4::encode(reinterpret_cast<__ubuf__ uint16_t*>(
+            packet.template get_base_ptr<__ubuf__ uint8_t>() + packed_tile4::kCodeOffset),
+            trailer_experts, expert_ordinals);
+        const uint32_t bit = 1U << (slot % packed_tile4::kTile);
+        full_rows = (full_rows & ~bit) | (full ? bit : 0U);
+#endif
         {
             // Scalar publishes routing identity for every emitted token.
             asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID0);
             asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
         }
+#ifndef DEEPEP_EP16_PACKED_TILE4
         for (uint32_t k = 0U; k < direct_count; ++k) {
             const uint32_t target = direct_targets[k];
             const auto output = mem.get_recv_buffer(reinterpret_cast<__gm__ uint8_t*>(peer_bases[target]))
@@ -760,15 +792,38 @@ __aicore__ inline void ep16_send_packets(__gm__ uint8_t* x, __gm__ uint8_t* expe
                                  packet.template get_base_ptr<__ubuf__ uint8_t>(), 1U, L::kTokenWireBytes,
                                  asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, L::kTokenWireBytes, L::kTokenWireBytes);
         }
+#endif
         constexpr uint32_t kRows = kLocalBatchTokens / 2U;
         if ((slot + 1U) % kRows == 0U || token + 1U == first_token + num_tokens) {
             const uint32_t base = slot / kRows * kRows;
             const uint32_t rows = slot + 1U - base;
+#ifdef DEEPEP_EP16_PACKED_TILE4
+            static_assert(kRows == packed_tile4::kTile);
+            uint32_t targets = 0U;
+            for (uint32_t r = 0; r < rows; ++r) targets |= masks[r];
+            while (targets) {
+                const uint32_t dst = uint32_t(__builtin_ctz(targets)), bit = 1U << dst;
+                targets &= targets - 1U;
+                auto output = mem.get_recv_buffer(reinterpret_cast<__gm__ uint8_t*>(peer_bases[dst]));
+                for (uint32_t r = 0; r < rows;) {
+                    if (!(masks[r] & bit)) { ++r; continue; }
+                    const uint32_t first = r++;
+                    while (r < rows && (masks[r] & bit)) ++r;
+                    const uint32_t n = r - first, run_mask = ((1U << n) - 1U) << first;
+                    const uint32_t bytes = (run_mask & full_rows) ? L::kTokenWireBytes : packed_tile4::kShortBytes;
+                    const auto head = output.get_token_buffer(rank, token + 1U - rows + first);
+                    asc_copy_ub2gm_align(head.template get_base_ptr<__gm__ uint8_t>(), ub->tokens[base + first],
+                                         n, bytes, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                         L::kTokenGmStride, L::kTokenUbStride);
+                }
+            }
+#else
             const auto output = mem.get_mirror_buffer(reinterpret_cast<__gm__ uint8_t*>(peer_bases[paired]))
                                     .get_token_buffer(token + 1U - rows);
             asc_copy_ub2gm_align(output.template get_base_ptr<__gm__ uint8_t>(), ub->tokens[base],
                                  rows, L::kTokenWireBytes, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
                                  L::kTokenGmStride, L::kTokenUbStride);
+#endif
             for (uint32_t row = base; row <= slot; ++row) {
                 asc_sync_notify(PIPE_MTE3, PIPE_S, static_cast<event_t>(row));
                 pending_slots |= 1U << row;
@@ -1134,6 +1189,15 @@ __aicore__ inline void ep16_receive_full_packets(__gm__ uint8_t* expand_x, __gm_
                 ub->ready[count++][1U] = i;
                 const layout::TokenLayout<> token(L::kHiddenElems, L::kInputMode,
                     math::advance_ptr<uint8_t>(ub->staging.tokens[base + i], 0U));
+#ifdef DEEPEP_EP16_PACKED_TILE4
+                // Decode only the acquired UB snapshot. The GM pitch, all
+                // original data-as-flag probes and output handle remain stock.
+                packed_tile4::decode(reinterpret_cast<__ubuf__ uint16_t*>(
+                    token.template get_base_ptr<__ubuf__ uint8_t>() + packed_tile4::kCodeOffset),
+                    token.template get_expert_ids_ptr<__ubuf__ uint16_t>(),
+                    token.template get_expert_ordinals_ptr<__ubuf__ uint16_t>(),
+                    token.template get_global_id_ptr<__ubuf__ uint32_t>(), entries[i]);
+#endif
                 duplicate |= token.template get_global_id_ptr<__ubuf__ uint32_t>()[1U];
             }
             if (!count) continue;
@@ -1304,10 +1368,14 @@ __aicore__ inline void run_ep16_dispatch(__gm__ uint8_t* x, __gm__ uint8_t* expe
                                    peer_bases, rank, core_idx, mem, num_tokens,
                                    &ub->workspace.receiver, cleanup);
         } else if (core_idx < kCountRelayEnd) {
+#ifndef DEEPEP_EP16_PACKED_TILE4
             ep16_forward_counts<L>(peer_bases, local, rank, core_idx, mem, &ub->workspace.receiver, cleanup);
+#endif
         }
         if (core_idx < kReceiverBegin) {
+#ifndef DEEPEP_EP16_PACKED_TILE4
             ep16_relay_packets<L>(peer_bases, rank, core_idx, mem, &ub->workspace.sender, cleanup);
+#endif
         } else {
             ep16_receive_packets<L>(expand_x_out, dynamic_scales_out, expert_token_nums_out, send_counts_out,
                                     num_tokens_per_rank_out,
