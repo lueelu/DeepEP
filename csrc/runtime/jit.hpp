@@ -1,6 +1,7 @@
 // Copyright (c) 2026, Lu Lu
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -24,6 +25,7 @@ struct ContextState {
     std::shared_ptr<Runtime> runtime;
     std::shared_ptr<Runtime::Kernel> low_latency_dispatch;
     MeshProgram mesh_module;
+    std::size_t mesh_load_count = 0;
 
     explicit ContextState(aclrtContext current, const deep_jit::Config& config)
         : context(current), runtime(make_runtime(config, {"-DCATLASS_ARCH=3510"}))

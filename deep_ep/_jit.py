@@ -182,7 +182,8 @@ def _configuration(module, library_root, *, include_directory="jit"):
     if asc_include is None:
         raise RuntimeError(f"Ascend adv_api include directory is missing under {cann}")
     includes.append(asc_include)
-    roots = [cann / "include", arch_include, tikcpp, asc_include]
+    # An SDK may expose only its top-level include tree or only its architecture-specific tree.
+    roots = [root for root in (cann / "include", arch_include, tikcpp, asc_include) if root in includes]
     if compatibility is not None and not any(compatibility.is_relative_to(root) for root in roots):
         roots.append(compatibility)
     # CANN's include may point to the architecture include directory. Hash it once, keeping the compiler search order.

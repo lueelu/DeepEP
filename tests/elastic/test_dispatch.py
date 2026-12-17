@@ -750,6 +750,33 @@ def test_inference_dispatch_combine_and_cached_host_work(monkeypatch):
         assert calls["combine"] == calls["dispatch"] == 3
 
 
+def test_warm_fresh_errors_stay_local_without_debug(monkeypatch):
+    import pytest
+    from unittest.mock import Mock
+
+    torch = pytest.importorskip("torch")
+    dist = pytest.importorskip("torch.distributed")
+    buffer, tensor, calls = _host_elastic_buffer(monkeypatch)
+    x, indices = tensor((2, 128), torch.bfloat16), tensor((2, 1), torch.int64)
+    buffer.dispatch(x, topk_idx=indices, num_experts=2)
+    buffer._runtime.group = object()
+    monkeypatch.setattr(dist, "get_backend", lambda _: "gloo")
+    monkeypatch.setattr(dist, "all_gather", lambda *a, **kw: pytest.fail("Unexpected warm HT preflight"))
+    calls.clear()
+    with pytest.raises(NotImplementedError, match="do_cpu_sync"):
+        buffer.dispatch(x, topk_idx=indices, num_experts=2, do_cpu_sync=False)
+    buffer._notify_rank_dedup = "invalid"
+    with pytest.raises(TypeError, match="rank_dedup"):
+        buffer.dispatch(x, topk_idx=indices, num_experts=2)
+    buffer._notify_rank_dedup = False
+    assert calls["notify"] == 0
+    monkeypatch.setattr(torch, "cat", Mock(side_effect=RuntimeError("summary failed")))
+    with pytest.raises(RuntimeError, match="summary failed"):
+        buffer.dispatch(x, topk_idx=indices, num_experts=2)
+    assert calls["notify"] == 1 and calls["dispatch"] == 0
+    assert buffer._runtime.notify_failed
+
+
 def test_dispatch_benchmark_flags_and_restore(monkeypatch):
     import pytest
     from deep_ep.backends.mesh_clos import elastic
@@ -1097,6 +1124,11 @@ def _gloo_preflight_worker(rank, store_path):
                 assert calls["all_gather"] == 2
                 assert calls["sync"] == (2 if debug else 0) and calls["cpu"] == 1
                 calls.clear()
+                buffer.dispatch(x, topk_idx=indices, num_experts=2)
+                assert calls["all_gather"] == (2 if debug else 0)
+                assert calls["notify"] == calls["cpu"] == calls["dispatch"] == 1
+                assert calls["jit_prepare"] == 0
+                calls.clear()
                 buffer.combine(recv, handle, async_with_compute_stream=True)
                 buffer.dispatch(x, handle=handle, do_cpu_sync=False, async_with_compute_stream=True)
                 buffer.combine(recv, handle, topk_weights=recv_weights, async_with_compute_stream=True)
@@ -1104,13 +1136,13 @@ def _gloo_preflight_worker(rank, store_path):
                 assert calls["jit_prepare"] == 0
                 assert calls["sync"] == calls["cpu"] == calls["notify"] == 0
 
-                # Each shape is valid locally. Both ranks must stop before a fresh Notify.
-                other = tensor((2, 256), torch.bfloat16) if rank else x
-                with pytest.raises(ValueError, match="ranks disagree"):
-                    buffer.dispatch(other, topk_idx=indices, num_experts=2)
-                assert calls["notify"] == calls["jit_prepare"] == 0
-
                 if debug:
+                    # Each shape is valid locally. Debug checks must stop both ranks before Notify.
+                    other = tensor((2, 256), torch.bfloat16) if rank else x
+                    with pytest.raises(ValueError, match="ranks disagree"):
+                        buffer.dispatch(other, topk_idx=indices, num_experts=2)
+                    assert calls["notify"] == calls["jit_prepare"] == 0
+
                     # Both paths must meet at phase 0 before either communication kernel.
                     with pytest.raises(ValueError, match="ranks disagree"):
                         if rank:
@@ -1187,13 +1219,15 @@ def _gloo_preflight_worker(rank, store_path):
             buffer.dispatch(x, handle=handle, do_cpu_sync=False)
             assert calls["all_gather"] == calls["jit_prepare"] == 1
             assert calls["dispatch"] == 2
-            # A warm program does not make fresh routing infallible.
+            # Do not publish the first HT program if a peer fails after Notify.
+            runtime.ht_dispatch_program = None
             if rank:
                 patch.setattr(torch, "cat", Mock(side_effect=RuntimeError("summary failed")))
             calls.clear()
             with pytest.raises(ValueError, match=r"Dispatch preflight failed on ranks \[1\]"):
                 buffer.dispatch(x, topk_idx=indices, num_experts=2)
             assert calls["all_gather"] == 2 and calls["notify"] == 1 and calls["dispatch"] == 0
+            assert runtime.ht_dispatch_program is None
             assert runtime.notify_failed == bool(rank)
     finally:
         dist.destroy_process_group()

@@ -228,8 +228,8 @@ class ElasticBuffer:
         Dispatch and LL require combine_only=False. SDKs with peer-mask support
         use sparse channels; DEEPEP_SHMEM_DENSE_QPS=1 forces dense admission.
         All ranks must agree on configuration and collective call order.
-        An EP group checks the first HT preparation and both stages of fresh routing.
-        debug_collectives=True also checks subsequent cached HT, Notify and Combine.
+        With an EP group, the first HT dispatch checks preparation across ranks.
+        debug_collectives=True also checks later HT calls, Notify and Combine.
         Without a group, checks are local; the caller handles job-wide failure.
         num_bytes is the entire symmetric workspace, cleared at construction.
         The workspace uses 1 GiB pages by default; allocation failure does not fall back to smaller pages.
@@ -484,30 +484,34 @@ class ElasticBuffer:
         with runtime.notify_lock:
             if runtime.notify_failed:
                 raise RuntimeError("A previous communication launch failed; restart the distributed job")
-            if runtime.low_latency_comm_args is None:
-                preload = not getattr(native, "shmem_dynamic_meta", False)
-                error, pending = None, None
-                try:
-                    if preload:
-                        from ..._jit import preload_mesh
+            first = runtime.low_latency_comm_args is None
+            preload = first and not getattr(native, "shmem_dynamic_meta", False)
+            prepare_table = first and runtime.cross_host
+            error, pending = None, None
+            try:
+                # The address table is cached, but each call can supply new tensors.
+                device = runtime.stream.device
+                for value in (hidden, topk_idx, topk_weights, scales):
+                    if value is not None and value.device != device:
+                        raise ValueError(f"LL Dispatch inputs must be on the buffer NPU ({device}), got {value.device}")
+                if preload:
+                    from ..._jit import preload_mesh
 
-                        preload_mesh(native, low_latency=True)
-                    if runtime.cross_host:
-                        device = runtime.stream.device
-                        for value in (hidden, topk_idx, topk_weights, scales):
-                            if value is not None and value.device != device:
-                                raise ValueError(f"LL Dispatch inputs must be on the buffer NPU ({device})")
-                        # Each rank builds its own MTE address table and queues the upload.
-                        # Cache it only after all ranks report success. The addresses stay local.
-                        with npu.stream(runtime.stream):
-                            table = native.low_latency_comm_args(runtime.native)
-                            pending = self._upload_low_latency(table, device)
-                except Exception as exc:
-                    error = exc
-                if preload or runtime.cross_host:
-                    _collective_check(runtime, error, [], "Dispatch", phase=2, force=True)
-                if pending is not None:
-                    runtime.low_latency_comm_args = pending
+                    preload_mesh(native, low_latency=True)
+                if prepare_table:
+                    # Each rank builds its own MTE address table and queues the upload.
+                    # Cache it only after all ranks report success. The addresses stay local.
+                    with npu.stream(runtime.stream):
+                        table = native.low_latency_comm_args(runtime.native)
+                        pending = self._upload_low_latency(table, device)
+            except Exception as exc:
+                error = exc
+            if preload or prepare_table:
+                _collective_check(runtime, error, [], "Dispatch", phase=2, force=True)
+            elif error is not None:
+                raise error
+            if pending is not None:
+                runtime.low_latency_comm_args = pending
             producer = EventHandle()
             with npu.stream(runtime.stream):
                 producer.current_stream_wait()
@@ -754,9 +758,9 @@ class ElasticBuffer:
         initialization before its first use.
         Fresh HT dispatch requires do_cpu_sync=None/True to read receive counts.
         Cached HT dispatch also accepts False and reuses the handle's counts.
-        With an EP group, fresh HT checks readiness before Notify and payload.
-        After the first successful HT preparation, cached HT skips both checks
-        unless debugging. Control-layout changes may still require host synchronization.
+        With an EP group, first use checks readiness before Notify (fresh only)
+        and before payload launch. Later HT calls skip both checks unless debugging.
+        Control-layout changes may still require host synchronization.
         LL returns no expanded weights: its combine applies the saved weights
         internally, so expert output must not be preweighted. On a fixed-address
         SDK, the first LL call prepares the device entry and an existing EP group
@@ -924,7 +928,8 @@ class ElasticBuffer:
                 if not fresh:  # Fresh routes check the mapping in _notify.
                     native.notify_check_mapping(runtime.native)
                 signature = []
-                if runtime.group is not None and (first_ht or fresh or runtime.debug_collectives):
+                check_dispatch = runtime.group is not None and (first_ht or runtime.debug_collectives)
+                if check_dispatch:
                     signature = [
                         tokens,
                         topk,
@@ -943,10 +948,10 @@ class ElasticBuffer:
                     with npu.stream(runtime.stream):
                         prepared = prepare(native, runtime.world_size)
             except Exception as exc:
-                _collective_check(runtime, exc, [], "Dispatch", force=first_ht or fresh)
+                _collective_check(runtime, exc, [], "Dispatch", force=first_ht)
                 raise
 
-            # A fresh route can fail both before Notify and while reading its counts.
+            # Only a collective Dispatch preflight needs Notify to report errors to peers.
             if fresh:
                 _, _, _, handle, _ = self._notify(
                     hidden,
@@ -968,7 +973,7 @@ class ElasticBuffer:
                     True,
                     False,
                     False,
-                    dispatch_signature=signature,
+                    dispatch_signature=signature if check_dispatch else None,
                 )
             error, tensors = None, {}
             try:
@@ -1071,7 +1076,7 @@ class ElasticBuffer:
                         runtime.stream.synchronize()
             except Exception as exc:
                 error = exc
-            _collective_check(runtime, error, signature, "Dispatch", phase=int(fresh), force=first_ht or fresh)
+            _collective_check(runtime, error, signature, "Dispatch", phase=int(fresh), force=first_ht)
             if first_ht:
                 # Publish only after all ranks have passed preparation, so a retry stays collective.
                 runtime.ht_dispatch_program = prepared

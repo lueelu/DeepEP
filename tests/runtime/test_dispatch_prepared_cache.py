@@ -121,7 +121,7 @@ int main() {
     assert(handle.context == active_context && rt.compiles == 1);
     auto first = diagnostics(2);
     assert(first.compile_ms == 12.5);
-    assert(first.context_kernel_count == 1 && first.num_blocks == 64 && !first.artifact.empty());
+    assert(first.context_load_count == 1 && first.num_blocks == 64 && !first.artifact.empty());
     assert(rt.compiles == 1 && Runtime::loads == 1);
     ascend_deepep::DispatchTiling t{};
     t.world = 2; t.topk = 2; t.hidden = 128;
@@ -148,7 +148,7 @@ int main() {
         invoke(data, data);
     }
     assert(rt.compiles == 1 && Runtime::loads == 1 && rt.launches == 11);
-    assert(diagnostics(2).context_kernel_count == 1);
+    assert(diagnostics(2).context_load_count == 1);
     t.world = 3;
     assert(rejected([&] { invoke(data, data); }) && rt.launches == 11);
     t.world = 2;
@@ -168,10 +168,17 @@ int main() {
     Runtime::wrong_entry = true;
     assert(rejected(build) && rejected([] { diagnostics(2); }));
     Runtime::wrong_entry = false;
+    assert(jit::second.mesh_load_count == 0);
     build();
     assert(prepare(2).kernel != handle.kernel && other.compiles == 3);
+    assert(diagnostics(2).context_load_count == 1);
+    // Simulate losing the handle. Loading the same key again must be observable.
+    jit::second.mesh_module = {};
+    build();
+    assert(diagnostics(2).context_load_count == 2);
     active_context = jit::first.context;
     assert(prepare(2).kernel == handle.kernel);
+    assert(diagnostics(2).context_load_count == 1);
 }
 """,
         encoding="utf-8",

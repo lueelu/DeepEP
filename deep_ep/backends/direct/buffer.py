@@ -1400,6 +1400,41 @@ def _validate_shmem_init_timeout(seconds: int) -> None:
         raise ValueError("shmem_init_timeout_secs must be in [1, 4294967] seconds")
 
 
+def create_buffer_runtime(rank, num_ranks, num_bytes, transport, *args, group=None, **kwargs):
+    """Construct the legacy Torch runtime with the caller's existing SHMEM endpoint or UID.
+
+    Pass the same EP group or MPI communicator on all ranks to agree on JIT preparation.
+    The original group-less signature prepares locally and never assumes the world group.
+    """
+    with _BOOTSTRAP_LOCK:
+        error = None
+        try:
+            from ._jit import prepare
+
+            if _is_capturing():
+                raise RuntimeError("construct BufferRuntime outside NPU graph capture")
+            prepare(load_native_module(), transport)
+            native_type = get_native_class("BufferRuntime")
+        except Exception as exc:
+            if group is None:
+                raise
+            error = f"{type(exc).__name__}: {exc}"
+
+        if group is not None:
+            from ..._machine import gather_records
+
+            peers = gather_records(group, (rank, num_ranks, transport, error))
+            for i, (peer_rank, size, engine, failure) in enumerate(peers):
+                if failure:
+                    raise RuntimeError(
+                        f"Direct JIT preparation failed collectively before SHMEM initialization: rank {i}: {failure}"
+                    )
+                if peer_rank != i or size != len(peers) or engine != peers[0][2]:
+                    raise ValueError("BufferRuntime ranks must match the EP group and use the same transport")
+
+        return native_type(rank, num_ranks, num_bytes, transport, *args, **kwargs)
+
+
 def _prepare_shmem_bootstrap(
     group,
     comm,

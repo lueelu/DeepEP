@@ -4,8 +4,10 @@
 """CPU checks for LL Host contracts; these do not qualify device kernels."""
 
 from contextlib import nullcontext
+import sys
 from threading import Lock
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from deep_ep.backends.mesh_clos import elastic
@@ -43,7 +45,7 @@ def test_no_group_does_not_read_inputs():
         (True, False, False, "local", ["prepare", "agree"]),
         (True, False, False, "peer", ["prepare", "map", "upload", "agree"]),
         (True, False, False, "mapping", ["prepare", "map", "agree"]),
-        (True, False, False, "cpu", ["prepare", "agree"]),
+        (True, False, False, "cpu", ["agree"]),
         (True, False, True, None, ["stream"]),
         (True, True, False, None, ["map", "upload", "agree", "stream"]),
         (True, True, False, "mapping", ["map", "agree"]),
@@ -59,7 +61,8 @@ def test_ll_agrees_on_peer_mappings_before_work(monkeypatch, cross_host, dynamic
     from deep_ep import _jit
     from deep_ep.utils import event
 
-    pytest.importorskip("torch")
+    # Stop at the producer event before any Torch operation.
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace())
     buf = make_buffer(group=object())
     calls = []
     rt = buf._runtime
@@ -125,6 +128,51 @@ def test_ll_agrees_on_peer_mappings_before_work(monkeypatch, cross_host, dynamic
     # On first use, only cross-host LL caches the table before the producer event.
     assert (rt.low_latency_comm_args is not None) == (warm or (cross_host and not failure))
     assert rt.ht_route_check_pending == cross_host
+
+
+@pytest.mark.parametrize("cross_host", [False, True])
+def test_ll_checks_new_inputs_after_caching_address_table(monkeypatch, cross_host):
+    from deep_ep.utils import event
+
+    buf = make_buffer(group=object())
+    buf._handle_token = object()
+    rt = buf._runtime
+    rt.world_size, rt.cross_host = 16, cross_host
+    rt.notify_lock, rt.notify_failed = Lock(), False
+    rt.stream = SimpleNamespace(device="npu:0", npu_stream=1)
+    rt.native, rt.low_latency_comm_args = object(), None
+    native = Mock(shmem_dynamic_meta=True)
+    agree = Mock()
+    monkeypatch.setitem(sys.modules, "torch", Mock())
+    monkeypatch.setattr(elastic, "require_native", lambda _: native)
+    monkeypatch.setattr(elastic, "npu_api", lambda: SimpleNamespace(stream=nullcontext))
+    monkeypatch.setattr(elastic, "_collective_check", agree)
+    monkeypatch.setattr(event, "EventHandle", Mock())
+    monkeypatch.setattr(event, "EventOverlap", Mock())
+    monkeypatch.setattr(buf, "_upload_low_latency", Mock())
+
+    hidden = Mock(shape=(32, 7168), dtype="float8_e4m3fn", device="npu:0")
+    indices = Mock(shape=(32, 6), device="npu:0")
+    weights, scales = Mock(device="npu:0"), Mock(device="npu:0")
+
+    def dispatch():
+        buf._dispatch_low_latency((hidden, scales), indices, weights, 256, 32, True, False, {"capacity_rows": 3072})
+
+    dispatch()
+    table = rt.low_latency_comm_args
+    assert table is not None
+    for value in (hidden, indices, weights, scales):
+        value.device = "npu:1"
+        with pytest.raises(ValueError, match="buffer NPU"):
+            dispatch()
+        value.device = "npu:0"
+    indices.clone.assert_called_once()
+    native.dispatch_low_latency.assert_called_once()
+    dispatch()
+    assert native.dispatch_low_latency.call_count == 2
+    assert rt.low_latency_comm_args is table
+    native.low_latency_comm_args.assert_called_once()
+    assert agree.call_count == int(cross_host)
 
 
 def test_first_ht_dispatch_checks_routes_collectively_and_only_caches_success(monkeypatch):

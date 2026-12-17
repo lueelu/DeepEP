@@ -132,6 +132,23 @@ def test_configuration_keeps_special_paths(jit_package, directory):
     assert includes[0] == str(moved.resolve() / directory)
 
 
+@pytest.mark.parametrize("directory", ["jit", "jit/direct"])
+@pytest.mark.parametrize("available", ["include", "x86_64-linux/include"])
+def test_configuration_with_one_cann_include_tree(jit_package, directory, available):
+    package, _, cann, native, _ = jit_package
+    (cann / "asc/include/adv_api").mkdir(parents=True)
+    include = cann / available
+    missing = cann / ("x86_64-linux/include" if available == "include" else "include")
+    missing.rmdir()
+    header = include / "rt.h"
+    header.write_bytes(b"v1")
+    includes, signature = jit._configuration(native, package, include_directory=directory)
+    assert includes[1] == str(include.resolve())
+    assert str(missing.resolve()) not in includes
+    header.write_bytes(b"v2")
+    assert jit._configuration(native, package, include_directory=directory)[1] != signature
+
+
 def test_configuration_hashes_cann_alias_only_once(jit_package, monkeypatch):
     package, _, cann, native, _ = jit_package
     (cann / "asc/include/adv_api").mkdir(parents=True)
@@ -151,8 +168,8 @@ def test_configuration_hashes_cann_alias_only_once(jit_package, monkeypatch):
 
     monkeypatch.setattr(jit, "content_signature", capture)
     includes, _ = jit._configuration(native, package)
-    assert includes[1:3] == [str(cann / "include"), str(arch)]
-    assert seen == [arch, cann / "compiler/tikcpp", cann / "asc/include/adv_api"]
+    assert includes[1:3] == [str(cann.resolve() / "include"), str(arch.resolve())]
+    assert seen == [arch.resolve(), cann.resolve() / "compiler/tikcpp", cann.resolve() / "asc/include/adv_api"]
 
 
 def test_fixed_sdk_header_identity(jit_package, monkeypatch):

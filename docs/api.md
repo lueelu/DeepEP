@@ -112,7 +112,7 @@ combine 先完整生成连续 unpermute 输出，再使用普通 combine 发送�
 | Mesh+Clos 使用位置 | 进程组的作用 |
 | --- | --- |
 | Buffer 初始化 | `all_gather` 检查工作区容量、超时、endpoint 和资源状态，使用动态元数据 SHMEM 时也汇总 JIT 预加载结果 |
-| HT fresh dispatch（新建路由） | 两次 `all_gather`。Notify 前确认各 rank 可以启动，发送数据前确认接收计数和输出缓冲区已准备好 |
+| HT fresh dispatch（新建路由） | 该 Runtime 首次使用 HT 时执行两次 `all_gather`，分别在 Notify 和发送数据前确认各 rank 已准备好。后续默认仅做本地检查 |
 | HT cached dispatch（复用 handle） | 跳过 Notify。该 Runtime 首次使用 HT 时执行一次 `all_gather`，后续默认不再交换准备结果 |
 | HT combine | 默认仅在本地检查参数，`debug_collectives=True` 时通过 `all_gather` 检查参数和错误状态 |
 | LL dispatch，`do_cpu_sync=None/True` | `all_reduce` 汇总路由计数，返回精确的 `[R,H]` |
@@ -121,10 +121,11 @@ combine 先完整生成连续 unpermute 输出，再使用普通 combine 发送�
 两种身份配置方式下，token payload 均由 SHMEM 和对应 kernel 传输。Gloo/HCCL 在此承担协调和计数，不替代 dispatch/combine 的数据通信后端。LL 系统测试默认使用 HCCL 进程组，测试控制组与 Buffer 是否接收该组的区别见[测试说明](../tests/README.md#ll-正确性与性能)。
 
 每个 Runtime 首次使用 HT 时，JIT 准备结果随表中的第一次检查交换。即使本机命中缓存，也要等其他 rank 通过检查后再保存程序句柄。
+若同一逻辑 Mesh 跨主机且会话支持 LL，首次 HT Dispatch 在表中检查之前还会用一次 `all_gather` 汇总 [QP0 路由检查](machine_backends.md)结果。
 固定地址 SHMEM 首次准备 LL 入口时也会用 `all_gather` 汇总 JIT 准备结果，与 `do_cpu_sync` 无关。
 
 `ElasticBuffer(debug_collectives=True)` 需要传入进程组，且各 rank 设置一致。调试模式逐次核对 HT dispatch 参数，检查 HT combine、单独调用的 Notify，并在新建路由时同步通信流。
-默认模式下，各 rank 必须按相同的顺序调用，并一致选择新建或复用路由。复用路由时若本地检查失败，调用方需要终止整个作业。
+默认模式下，各 rank 必须按相同的顺序调用，并一致选择新建或复用路由。首次 HT 准备成功后，新建和复用路由均只做本地检查。若某个 rank 检查失败，调用方需要终止整个作业。
 
 库不创建或销毁调用方的进程组，不初始化、重置或释放调用方的 NPU 设备。使用和销毁 Buffer 时保持创建时的设备与 ACL context。
 

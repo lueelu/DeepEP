@@ -53,9 +53,9 @@ def validate_cache_record(record, previous=None):
     mode = record["cache_mode"]
     if mode not in ("on_demand_generic", "preloaded_generic"):
         raise AssertionError(f"Unexpected Mesh HT cache mode {mode!r}")
-    count = record["context_kernel_count"]
+    count = record["context_load_count"]
     if type(count) is not int or count != 1:
-        raise AssertionError("Expected one Mesh HT program per context")
+        raise AssertionError(f"Expected one Mesh HT program load per context, observed {count}")
     if previous is not None and (mode != previous["cache_mode"] or record["key"] != previous["key"]):
         raise AssertionError("Mesh HT selected a different artifact in the same context")
 
@@ -249,7 +249,6 @@ def _run_case(torch, dist, deep_ep, native, dispatch_layout, rank, world, case, 
 
         # Observe the program prepared by the real Dispatch, before releasing its Buffer.
         def inspect_cache():
-            cache.update(native.dispatch_jit_metrics(world))
             if timing:
                 from deep_ep._jit import prepare
 
@@ -258,6 +257,7 @@ def _run_case(torch, dist, deep_ep, native, dispatch_layout, rank, world, case, 
                     prepare(native, world)
                 cache["warm_prepare_us"] = (perf_counter() - start) * 1e6 / 100
                 cache.update(buffer_ms=buffer_ms, dispatch_ms=samples)
+            cache.update(native.dispatch_jit_metrics(world))
 
         check_all_ranks(dist, world, inspect_cache)
     finally:

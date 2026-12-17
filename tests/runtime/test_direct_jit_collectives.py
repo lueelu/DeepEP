@@ -58,6 +58,22 @@ def _worker(rank, store):
                         construct(buffer_type, schedule)
                     assert calls == {"uid": 0, "constructor": 0, "class_lookup": 0}
 
+            # The low-level compatibility entry owns its endpoint and only needs JIT agreement.
+            from ascend_deepep import BufferRuntime
+
+            def legacy(transport):
+                args = (rank, 2, 1 << 21, transport, False, "tcp://127.0.0.1:19091", False, [], "key", True)
+                return BufferRuntime(*args, group=dist.group.WORLD)
+
+            with patch.context() as compat:
+                compat.setattr(buffer, "get_native_class", lambda name: Runtime)
+                with pytest.raises(RuntimeError, match="failed collectively.*rank 1.*simulated Bisheng"):
+                    legacy("udma")
+                compat.setattr(_jit, "prepare", lambda *args: None)
+                with pytest.raises(ValueError, match="same transport"):
+                    legacy("udma" if rank else "mte")
+                assert not any(calls.values())
+
             def load_failure():
                 if rank == 1:
                     raise ImportError("old Direct JIT ABI")
@@ -92,6 +108,8 @@ def _worker(rank, store):
             instance = construct()
             assert calls == {"uid": int(rank == 0), "constructor": 1, "class_lookup": 1}
             assert instance.transport == "udma"
+            assert isinstance(legacy("udma"), Runtime)
+            assert calls == {"uid": int(rank == 0), "constructor": 2, "class_lookup": 2}
     finally:
         dist.destroy_process_group()
 

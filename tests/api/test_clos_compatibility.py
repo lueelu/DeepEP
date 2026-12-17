@@ -185,6 +185,38 @@ def test_legacy_first_import_is_lazy_and_uses_public_entries(first):
     )
 
 
+def test_legacy_runtime_prepares_dispatch_before_first_native_construction():
+    run_host("""
+        import ascend_deepep as old
+        from deep_ep.backends import direct
+        from deep_ep.backends.direct import _jit, _native
+
+        events = []
+        class Runtime:
+            def __init__(self, *args, **kwargs):
+                events.append(('construct', args, kwargs))
+        torch.classes = SimpleNamespace(AscendDeepEP=SimpleNamespace(BufferRuntime=Runtime, ShmemInstance=object))
+        sys.modules['torch_npu'] = ModuleType('torch_npu')
+        native = SimpleNamespace(topk_idx_t=direct.topk_idx_t,
+                                 prepare_direct_jit=lambda name: events.append(('prepare', name)))
+        sys.modules['deep_ep._clos_C'] = native
+        _native._load_package_shmem_libs = lambda: None
+        _jit.initialize = lambda module, root: events.append(('initialize', module))
+        assert old.BufferRuntime is direct.BufferRuntime
+        assert _native._NATIVE_MODULE is None
+        args = (0, 2, 64 << 20, 'udma', False, 'tcp://127.0.0.1:19091', False, [], 'session', True)
+        assert type(old.BufferRuntime(*args)) is Runtime
+        assert events == [('initialize', native), ('prepare', 'udma'), ('construct', args, {})]
+        events.clear()
+        options = dict(low_latency_mode=False, ip_port='', use_1g_huge_pages=False,
+                       unique_id=[1, 2, 3], bootstrap_key='uid', shared_jetty=False)
+        assert type(direct.BufferRuntime(rank=0, num_ranks=2, num_bytes=0, transport='auto', **options)) is Runtime
+        assert events == [('initialize', native), ('prepare', 'mte'), ('construct', (0, 2, 0, 'auto'), options)]
+        assert old.ShmemInstance is object
+        assert _native.get_native_class('BufferRuntime') is Runtime
+    """)
+
+
 def test_legacy_extra_exports_reuse_backend_objects():
     run_host("""
         import ascend_deepep as old, deep_ep as new

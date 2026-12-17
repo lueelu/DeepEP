@@ -698,7 +698,10 @@ def test_actual_host_bridge_with_fake_compiler_and_acl(host_bridge, case):
 def test_generated_device_checks_cover_dispatch_tiling_and_reject_abi_mismatch(host_bridge):
     binary, flags, directory = host_bridge
     generated = subprocess.check_output([str(binary), "abi"], text=True)
-    types = (DIRECT / "common/types.h").read_text()
+    # Inspect the declarations after expanding the shared field list.
+    types = subprocess.check_output(
+        [*flags, "-I" + str(DIRECT), "-E", "-P", "-x", "c++", "-"], input="#include <common/types.h>\n", text=True
+    )
     expected = set()
     for name, body in re.findall(r"struct alignas\(8\) (\w+) \{(.*?)\n\};", types, re.S):
         if name != "DispatchTilingData":
@@ -709,7 +712,7 @@ def test_generated_device_checks_cover_dispatch_tiling_and_reject_abi_mismatch(h
         assert f"alignof(ascend_deepep::{name})" in generated
         expected.update((name, field) for field in re.findall(r"uint(?:32|64)_t\s+(\w+)", body))
     actual = set(re.findall(r"__builtin_offsetof\(ascend_deepep::(\w+), (\w+)\)", generated))
-    assert actual == expected
+    assert expected and actual == expected
     source = directory / "device-abi.cpp"
     source.write_text(generated + "\nint main() {}\n")
     command = [*flags, "-I" + str(DIRECT), "-c", str(source), "-o", str(directory / "device-abi.o")]

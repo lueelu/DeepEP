@@ -54,7 +54,7 @@ PYBIND11_MODULE(_C, module)
             result["cache_mode"] = "on_demand_generic";
 #endif
             result["num_blocks"] = metrics.num_blocks;
-            result["context_kernel_count"] = metrics.context_kernel_count;
+            result["context_load_count"] = metrics.context_load_count;
             result["artifact"] = metrics.artifact;
             result["initial_compile_ms"] = metrics.compile_ms;
             result["key"] = metrics.key;

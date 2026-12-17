@@ -74,13 +74,13 @@ def test_mesh_shared_module_thunk_matches_native_launch_arguments():
 def test_validator_requires_one_mesh_program_per_context(mode):
     from scripts.jit.validate_dispatch import validate_cache_record
 
-    record = dict(cache_mode=mode, key="mesh", context_kernel_count=1)
+    record = dict(cache_mode=mode, key="mesh", context_load_count=1)
     validate_cache_record(record)
     validate_cache_record(record, record.copy())
     with pytest.raises(AssertionError, match="different artifact"):
         validate_cache_record({**record, "key": "late"}, record)
     with pytest.raises(AssertionError, match="one Mesh HT program"):
-        validate_cache_record({**record, "context_kernel_count": 2})
+        validate_cache_record({**record, "context_load_count": 2})
     with pytest.raises(AssertionError, match="cache mode"):
         validate_cache_record({**record, "cache_mode": "unknown"})
 

@@ -28,8 +28,9 @@ struct Prepared {
 };
 
 // Check the symbol before publishing a handle in the current ACL context.
-inline jit::MeshProgram load_program(Runtime& runtime)
+inline void load_program(jit::ContextState& state)
 {
+    auto& runtime = *state.runtime;
     const auto code = generic_source();
     const auto& options = runtime.default_compiler_options;
     auto key = runtime.cache_key(code, options);
@@ -37,7 +38,8 @@ inline jit::MeshProgram load_program(Runtime& runtime)
     const auto path = runtime.compile(kMeshKernelTag, code, key, options, &compile_ms);
     auto kernel = Runtime::Kernel::load(path, runtime.env);
     kernel->check_entry("dispatch_jit_kernel");
-    return {std::move(kernel), std::move(key), path.string(), compile_ms};
+    state.mesh_module = {std::move(kernel), std::move(key), path.string(), compile_ms};
+    ++state.mesh_load_count;
 }
 
 #ifdef DEEPEP_JIT_DYNAMIC_SHMEM
@@ -47,7 +49,7 @@ inline void preload()
     auto& state = jit::current_state();
     if (state.mesh_module.kernel) return;
     deepep::PreloadLock before_shmem;
-    state.mesh_module = load_program(*state.runtime);
+    load_program(state);
 }
 #endif
 
@@ -60,7 +62,7 @@ inline Prepared prepare(uint32_t world)
 #ifdef DEEPEP_JIT_DYNAMIC_SHMEM
     if (!state.mesh_module.kernel) throw std::runtime_error("Mesh Dispatch module was not preloaded before SHMEM init");
 #else
-    if (!state.mesh_module.kernel) state.mesh_module = load_program(*state.runtime);
+    if (!state.mesh_module.kernel) load_program(state);
 #endif
     return {state.runtime, state.mesh_module.kernel, state.context, blocks};
 }
@@ -83,7 +85,7 @@ inline void launch(const Prepared& prepared, aclrtStream stream, uint8_t* worksp
 
 struct Metrics {
     uint32_t num_blocks;
-    std::size_t context_kernel_count;
+    std::size_t context_load_count;
     std::string key, artifact;
     double compile_ms;
 };
@@ -94,8 +96,9 @@ inline Metrics diagnostics(uint32_t world)
     validate_world(world);
     const auto blocks = select_block_count(QueryAvailableVectorCores());
     std::lock_guard lock(jit::mutex);
-    const auto& program = jit::current_state().mesh_module;
+    const auto& state = jit::current_state();
+    const auto& program = state.mesh_module;
     if (!program.kernel) throw std::runtime_error("Mesh Dispatch program has not been prepared");
-    return {blocks, 1, program.key, program.artifact, program.compile_ms};
+    return {blocks, state.mesh_load_count, program.key, program.artifact, program.compile_ms};
 }
 }  // namespace deepep::dispatch_jit
