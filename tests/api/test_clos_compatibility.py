@@ -28,6 +28,24 @@ def run_host(code, *, dtypes=True):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_qp_mode_participates_in_bootstrap_without_changing_the_launch_budget():
+    run_host("""
+        import os
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        os.environ.pop("DEEPEP_CLOS_QP_MODE", None)
+        plan = resolve_udma_policy(True, 128, 'udma', None, None, None, None, None)
+        default = plan.signature()
+        assert default[-1] == "on_demand"
+        assert plan.reservation_spec() == "rank:8:1:1;rank:16:1:1"
+        for mode in ("legacy", "xor", "on_demand"):
+            os.environ["DEEPEP_CLOS_QP_MODE"] = mode
+            sig = plan.signature()
+            assert sig[:-1] == default[:-1] and sig[-1] == mode
+            assert plan.for_launch(8, 5632, "dispatch").send_workers == 8
+            assert plan.for_launch(32, 5632, "combine").send_workers == 16
+    """)
+
+
 def test_multi_buffer_bootstrap_uses_fresh_uid_and_capacity_independent_identity():
     run_host("""
         from deep_ep.backends.direct import buffer

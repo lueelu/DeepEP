@@ -772,13 +772,13 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     tiling.has_x_scales = x_scales.has_value() ? 1U : 0U;
     tiling.cached_mode = cached_mode ? 1U : 0U;
     tiling.num_channels = static_cast<uint32_t>(num_channels);
-    tiling.udma_peer_order = udma_launch.order;
+    tiling.udma_peer_order = shmem.DevicePeerOrder();
     tiling.udma_ranks_per_group = udma_launch.group;
     tiling.udma_workers_per_peer = udma_launch.workers;
     tiling.udma_qps_per_worker = udma_launch.qps;
     tiling.udma_peers_per_worker = static_cast<uint32_t>(udma_peers_per_worker);
     tiling.udma_wqes_per_visit = static_cast<uint32_t>(udma_wqes_per_visit);
-    LastDispatchLaunch() = {tiling.udma_peer_order,     tiling.udma_peers_per_worker, tiling.udma_workers_per_peer,
+    LastDispatchLaunch() = {udma_launch.order,         tiling.udma_peers_per_worker, tiling.udma_workers_per_peer,
                             tiling.udma_qps_per_worker, tiling.udma_wqes_per_visit,   tiling.block_dim,
                             tiling.cached_channel};
     tiling.udma_token_schedule = use_udma && shmem.TokenSchedule();

@@ -200,7 +200,9 @@ ShmemInstance::ShmemInstance(int64_t rank, int64_t world_size, std::string ip_po
     if (!qp_plan_spec_.empty()) {
         if (!(data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) || !shared_jetty_ || token_schedule_)
             throw std::invalid_argument("QP reservations require shared-Jetty UDMA peer scheduling");
-        qp_reservation_ = ascend_deepep::udma::QpReservation(qp_plan_spec_, rank_, world_size_, ranks_per_group_);
+        using Reservation = ascend_deepep::udma::QpReservation;
+        const auto mode = Reservation::AutomaticMode(std::getenv("DEEPEP_CLOS_QP_MODE"));
+        qp_reservation_ = Reservation(qp_plan_spec_, rank_, world_size_, ranks_per_group_, mode);
     }
 }
 
@@ -442,7 +444,8 @@ void ShmemInstance::InitRuntime()
            << shared_jetty_ << ':' << token_schedule_ << ':' << dispatch_peer_order_ << ':' << combine_peer_order_
            << ':' << ranks_per_group_ << ':' << peers_per_group_per_worker_ << ':' << workers_per_peer_ << ':'
            << qps_per_worker_ << ':' << tuning_session_ << ':' << auto_resources_ << ':' << bootstrap_key_
-           << ":qp_plans=" << qp_plan_spec_;
+           << ":qp_plans=" << qp_plan_spec_ << ":order=" << qp_reservation_.DeviceOrder()
+           << ":explicit_qps=" << qp_reservation_.ExplicitQps();
     const bool first = !deepep_has_instances();
     TORCH_CHECK(!LocalAbortStarted(), "locally aborted instance cannot be reinitialized");
     instance_id_ = deepep_reserve_instance(config.str().c_str());
@@ -475,8 +478,12 @@ void ShmemInstance::InitRuntime()
             const auto qp_count = shared_jetty_ ? ascend_deepep::udma::kQpCount : kUdmaQpCount;
             ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, qp_count));
             const auto masks = shared_jetty_ ? PeerQpMasks() : std::vector<uint64_t>{};
-            ASCEND_DEEPEP_CHECK_SHMEM(
-                aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
+            if (qp_reservation_.ExplicitQps()) {
+                ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_udma_explicit_qp_masks(masks.data(), masks.size()));
+            } else {
+                ASCEND_DEEPEP_CHECK_SHMEM(
+                    aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
+            }
         }
         if (udma) {
             attributes.runtime_config.udma_shared_jetty =

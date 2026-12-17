@@ -584,7 +584,88 @@ static_assert(DispatchLiveSendUbBytes(16,1)==23200);
 static_assert(DispatchLiveSendUbBytes(16,2)==26784);
 static_assert(pair_coverage(256,16,0,32,1,127,255));
 static_assert(pair_coverage(64,16,0,8,1,0,0));
+static_assert(WorkerPeer(0,128,0,16,0,kXorRankOrder)==16);
+static_assert(WorkerPeer(16,128,0,8,0,kXorRankOrder)==0);
+static_assert(WorkerPeer(0,128,8,8,0,kXorRankOrder)==24);
+static_assert(WorkerPeer(0,128,15,8,6,kXorRankOrder)==15);
+static_assert(WorkerPeer(0,16,1,2,0,kXorRankOrder,16,1)==3);
+static_assert(WorkerPeer(0,16,1,2,0,kXorRankOrder,16,2)==5);
+static_assert(WorkerPeer(0,120,0,8,0,kXorRankOrder)==1);
+static_assert(QpReservation::Mask(0,16,128,16,kXorRankOrder,16,1,false)==1);
+static_assert(QpReservation::Mask(0,32,128,16,kXorRankOrder,8,1,false)==2);
+static_assert(QpReservation::Mask(0,32,128,16,kXorRankOrder,8,1,true)==3);
+
+using Mode = QpReservation::Mode;
+struct Schedule { uint32_t p, w; };
+void check_auto(uint32_t world, std::initializer_list<Schedule> plans, uint32_t legacy,
+                uint32_t with_zero, uint32_t on_demand) {
+  const uint32_t group = world % 16 == 0 ? 16 : 8;
+  std::string spec;
+  for (auto [p,w] : plans) {
+    if (!spec.empty()) spec += ";";
+    spec += "rank:"+std::to_string(p)+":"+std::to_string(w)+":1";
+  }
+  for (Mode mode : {Mode::Legacy,Mode::Xor,Mode::OnDemand}) {
+    std::vector<QpReservation> all;
+    for (uint32_t rank=0;rank<world;++rank) all.emplace_back(spec,rank,world,group,mode);
+    for (uint32_t rank=0;rank<world;++rank) {
+      const auto& res = all[rank];
+      const auto order = res.DeviceOrder();
+      assert(res.ExplicitQps()==(mode==Mode::OnDemand));
+      std::vector<uint64_t> expected(world,mode==Mode::OnDemand ? 0 : 1);
+      expected[rank]=0;
+      for (auto [p,w] : plans) {
+        assert(res.Allows(kRankOrder,p,w,1));
+        std::vector<bool> seen(world);
+        for (uint32_t g=0;g<Workers(world,p);++g) {
+          for (uint32_t i=0;i<WorkerCount(rank,world,g,p);++i) {
+            const auto peer=WorkerPeer(rank,world,g,p,i,order,group,w);
+            assert(peer<world && peer!=rank && !seen[peer]);
+            seen[peer]=true;
+            if (mode!=Mode::Legacy && world!=120) {
+              assert(WorkerPeer(peer,world,g,p,i,order,group,w)==rank);
+            } else {
+              assert(peer==(rank+1+g*p+i)%world);
+            }
+            for (uint32_t lane=0;lane<w;++lane)
+              expected[peer]|=uint64_t{1}<<(g*w+lane);
+          }
+        }
+        for (uint32_t peer=0;peer<world;++peer) {
+          if (peer==rank) continue;
+          assert(seen[peer]);
+          // Include the opposite direction for cyclic/fallback schedules.
+          if (mode==Mode::Legacy || world==120) {
+            const auto g=((rank+world-peer-1)%world)/p;
+            expected[peer]|=((uint64_t{1}<<w)-1)<<(g*w);
+          }
+        }
+      }
+      assert(res.Masks()==expected);
+      uint32_t entries=0;
+      for (uint32_t peer=0;peer<world;++peer) {
+        assert(expected[peer]==all[peer].Masks()[rank]);
+        for (auto m=expected[peer];m;m&=m-1) ++entries;
+      }
+      assert(entries==(mode==Mode::Legacy ? legacy : mode==Mode::Xor ? with_zero : on_demand));
+    }
+  }
+}
 int main() {
+  assert(QpReservation::AutomaticMode(nullptr)==Mode::OnDemand);
+  assert(QpReservation::AutomaticMode("on_demand")==Mode::OnDemand);
+  assert(QpReservation::AutomaticMode("xor")==Mode::Xor);
+  assert(QpReservation::AutomaticMode("legacy")==Mode::Legacy);
+  bool invalid=false;
+  try { QpReservation::AutomaticMode("other"); } catch (const std::invalid_argument&) { invalid=true; }
+  assert(invalid);
+  check_auto(16,{{2,1},{2,2},{4,2}},107,55,44);
+  check_auto(32,{{4,1}},84,58,31);
+  check_auto(64,{{4,1},{8,1}},283,149,94);
+  check_auto(120,{{4,1},{8,1},{16,1}},754,754,667);
+  check_auto(128,{{8,1},{16,1}},571,301,190);
+  const QpReservation partial("rank:16:1:1",0,128,16,Mode::OnDemand);
+  assert(partial.Allows(0,16,1,1) && !partial.Allows(0,8,1,1));
   for (uint32_t world : {4U,8U,16U,32U,64U,128U,256U}) {
     const uint32_t group = world < 16 ? world : 16;
     for (uint32_t order=0; order==0; ++order)

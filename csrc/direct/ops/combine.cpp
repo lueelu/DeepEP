@@ -355,7 +355,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     tiling.num_topk = static_cast<uint32_t>(num_topk);
     tiling.block_dim = static_cast<uint32_t>(resolved_num_aiv);
     tiling.num_channels = static_cast<uint32_t>(num_channels);
-    tiling.udma_peer_order = udma_launch.order;
+    tiling.udma_peer_order = shmem.DevicePeerOrder();
     tiling.udma_ranks_per_group = udma_launch.group;
     tiling.udma_workers_per_peer = udma_launch.workers;
     tiling.udma_qps_per_worker = udma_launch.qps;
@@ -501,7 +501,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     const auto ffts_addr = shmem.FftsAddr();
     LastCombinePayloadMaxRows() = tiling.combine_payload_max_rows;
     LastCombineWqeFast() = tiling.combine_wqe_fast;
-    LastCombineLaunch() = {tiling.udma_peer_order,
+    LastCombineLaunch() = {udma_launch.order,
                            tiling.udma_peers_per_worker,
                            tiling.udma_workers_per_peer,
                            tiling.udma_qps_per_worker,

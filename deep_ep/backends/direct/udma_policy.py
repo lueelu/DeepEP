@@ -1,6 +1,7 @@
 """Full-CLOS host scheduling. Core counts remain operation inputs."""
 
 import logging
+import os
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
@@ -105,6 +106,7 @@ class UdmaPolicy:
             self.wqes_per_visit,
             self.ranks_per_group,
             self.reservation_spec(),
+            os.environ.get("DEEPEP_CLOS_QP_MODE", "on_demand"),
         )
 
     @lru_cache(maxsize=128)

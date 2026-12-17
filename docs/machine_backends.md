@@ -7,6 +7,8 @@ MTE/UDMA、fresh/cached、FP8/BF16、permute/unpermute 以及资源接口。
 各实现继续使用自己的 kernel、工作区、QP 调度和 handle，功能范围不互相推导。
 Mesh+PCIe（`mesh_pcie`，当前适配 board `0x6c`）使用 Direct 的 MTE kernel，
 Global Clos（`global_clos`）使用 Direct 的 UDMA kernel，不复制公共实现或 SHMEM。
+Global Clos 自动 rank 调度默认按需建立 QP0。支持的 EP 规模、`DEEPEP_CLOS_QP_MODE`
+对照模式和日志核对方法见[通道复用设计](global_clos_qp_reuse.md)。
 
 V1 的统一入口为 `deep_ep/buffer.py`，V2 的统一入口为
 `deep_ep/buffers/elastic.py`。拓扑入口和公共实现目录如下：
