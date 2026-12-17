@@ -65,6 +65,8 @@ def lifecycle_binary(tmp_path_factory):
         "udma",
         "qp-masks",
         "qp-mask-fault",
+        "clos-qp-masks",
+        "qp-mask-isolation",
         "megamoe",
         "megamoe-train",
         "megamoe-urma",

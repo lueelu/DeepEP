@@ -12,6 +12,7 @@
 #include "kernels/udma_layout.hpp"
 #include "kernels/common.hpp"
 #include "runtime/udma_peer_masks.hpp"
+#include "runtime/udma_qp_config.hpp"
 #include <mutex>
 #include <stdexcept>
 #include "host/init/shmem_host_init.h"
@@ -175,18 +176,19 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     try {
         sparse_qp_enabled_ = udma && !options.dedicated_peer_qp && dense != "1";
         if (udma && first) {
-            // MegaMoE dedicated mode uses one independent QP per remote peer.
-            const uint32_t qp_count = options.dedicated_peer_qp ? 1U : ascend_deepep::udma_layout::kQpCount;
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, qp_count), "aclshmemx_set_qp_num");
-            std::vector<uint64_t> masks;
-            if (sparse_qp_enabled_) {
-                masks.resize(size);
+            constexpr auto qp_count = ascend_deepep::udma_layout::kQpCount;
+            if (options.dedicated_peer_qp) {
+                // Only dedicated MegaMoE uses one independent QP per remote peer.
+                udma_admission::ConfigureDenseQps(1U);
+            } else if (sparse_qp_enabled_) {
+                std::vector<uint64_t> masks(size);
                 for (int peer = 0; peer < size; ++peer)
                     masks[peer] = combine_only ? first_hit_schedule::CombineQpMask(rank, peer, size)
                                                : udma_admission::PeerMask(rank, peer, size);
+                udma_admission::ConfigureSparseQps(qp_count, size, masks);
+            } else {
+                udma_admission::ConfigureDenseQps(qp_count);
             }
-            check(aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()),
-                  "aclshmemx_set_udma_peer_qp_masks");
         }
         auto mode = mpi ? ACLSHMEMX_INIT_WITH_MPI : ACLSHMEMX_INIT_WITH_DEFAULT;
         if (!uid_bytes.empty()) {

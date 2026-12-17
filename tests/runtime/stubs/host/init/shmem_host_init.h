@@ -16,6 +16,8 @@ enum aclshmem_config_state_t : uint32_t {
     ACLSHMEM_CONFIG_DISABLED,
     ACLSHMEM_CONFIG_ENABLED,
 };
+// The pinned dev SDK exports this alias and the peer-mask setter together.
+#define shmem_config_state_t aclshmem_config_state_t
 struct aclshmemx_uniqueid_t {
     char bytes[128]{};
 };

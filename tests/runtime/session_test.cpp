@@ -5,6 +5,7 @@
 #include "runtime/instances.hpp"
 #include "runtime/megamoe_session.hpp"
 #include "runtime/udma_peer_masks.hpp"
+#include "runtime/udma_qp_config.hpp"
 #include <array>
 #include <memory>
 #include "host/init/shmem_host_init.h"
@@ -176,13 +177,16 @@ int aclshmemx_init_attr(int, aclshmemx_init_attr_t* attr)
 }
 int aclshmemx_set_qp_num(data_op_engine_type_t engine, uint32_t count)
 {
-    assert(engine == ACLSHMEM_DATA_OP_UDMA && (count == 1 || count == 32) && initialized == 0);
+    assert(engine == ACLSHMEM_DATA_OP_UDMA && (count == 1 || count == 2 || count == 32) && initialized == 0);
+    // The pinned SDK rejects a smaller bank while higher QP bits are still selected.
+    for (auto mask : peer_masks)
+        if (mask >> count) return -1;
     qp_count = count;
     return 0;
 }
 int aclshmemx_set_udma_peer_qp_masks(const uint64_t* masks, uint32_t count)
 {
-    assert(initialized == 0 && qp_count > 0);
+    assert(initialized == 0 && (count == 0 || qp_count > 0));
     assert((masks == nullptr) == (count == 0));
     ++mask_calls;
     peer_masks.clear();
@@ -428,6 +432,42 @@ int main(int argc, char** argv)
         assert(session.sparse_qp_enabled() && mask_calls == 2);
         session.close();
         assert(!deepep::Session::busy());
+    } else if (mode == "clos-qp-masks") {
+        using namespace deepep::udma_admission;
+        const std::vector<uint64_t> masks{0, 5, 3, 5};
+        ConfigureSparseQps(32, 4, masks);
+        assert(qp_count == 32 && mask_calls == 1 && peer_masks == masks);
+        fails([]() { ConfigureSparseQps(32, 4, {}); });
+        fails([&]() { ConfigureSparseQps(32, 3, masks); });
+        assert(mask_calls == 1 && peer_masks == masks);
+        ConfigureDenseQps(2);
+        assert(qp_count == 2 && mask_calls == 2 && peer_masks.empty());
+    } else if (mode == "qp-mask-isolation") {
+        unsetenv("DEEPEP_SHMEM_DENSE_QPS");
+        setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "dedicated", 1);
+        expected_world = g_state.npes = 16;
+        for (int peer = 1; peer < expected_world; ++peer)
+            g_state.topo_list[peer] = ACLSHMEM_TRANSPORT_MTE | ACLSHMEM_TRANSPORT_UDMA;
+        auto elastic = []() { return deepep::Session(0, 16, expected_bytes, "tcp://127.0.0.1:19091", 30, true); };
+        auto dedicated = []() {
+            return deepep::megamoe::create_runtime(0, 16, expected_bytes, "tcp://127.0.0.1:19091", 30, false, "urma");
+        };
+
+        // An unsuccessful first init has no last-instance finalize to reset the SDK masks.
+        init_status = -1;
+        fails(elastic);
+        assert(!deepep_has_instances() && qp_count == 32 && peer_masks.size() == 16 && peer_masks[8] > 1);
+        const auto expected = peer_masks;
+        init_status = 0;
+        auto moe = dedicated();
+        assert(qp_count == 1 && peer_masks.empty() && shared_jetty == ACLSHMEM_CONFIG_DISABLED);
+        moe->close();
+
+        auto a = elastic();
+        assert(qp_count == 32 && peer_masks == expected && shared_jetty == ACLSHMEM_CONFIG_ENABLED);
+        fails(dedicated);
+        assert(mask_calls == 3 && peer_masks == expected && qp_count == 32);
+        a.close();
     } else if (mode == "megamoe-urma" || mode == "megamoe-urma-elastic") {
         const bool dedicated = mode == "megamoe-urma";
         unsetenv("DEEPEP_SHMEM_DENSE_QPS");
