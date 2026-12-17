@@ -120,6 +120,31 @@ def test_non_finite_route_weights_and_bad_capacity_fail_before_launch(backend):
     assert not any(isinstance(event, tuple) and event[0] == "launch" for event in backend.events)
 
 
+@pytest.mark.parametrize("override", ["auto", "mte"])
+def test_mte_workspace_policy_is_fixed_at_construction(backend, monkeypatch, override):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", override)
+    max_workspace = Mock(return_value=4096)
+    monkeypatch.setattr(backend.ext, "max_workspace_bytes", max_workspace, raising=False)
+    b = api.SymmBuffer(backend.buffer.group, 4, 17, 2, 1024, 256)
+    try:
+        forced = override == "mte"
+        assert b._session_backend == "mte"
+        assert max_workspace.call_count == (0 if forced else 1)
+        assert (b._shared_workspace is None) == forced
+        b.prepare(17)
+        workspace = b._plan.workspace_tensor
+        b.prepare(1)
+        assert b._plan.workspace_tensor is workspace
+        b._prepare(1, capturing=True)
+        captured = b._plan
+        b.prepare(17)
+        assert (b._plan.workspace_tensor is workspace) == (not forced)
+        b.prepare(1)
+        assert b._plan is captured
+    finally:
+        b.destroy()
+
+
 def test_plan_allocation_failure_is_collective_and_retryable(backend):
     plan_type = backend.ext.Plan
 
