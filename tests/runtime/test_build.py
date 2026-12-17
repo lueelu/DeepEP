@@ -206,7 +206,7 @@ def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, vers
     monkeypatch.setattr(build, "find_host_compiler", lambda env: (sys.executable, b"test"))
     monkeypatch.setattr(build.shutil, "which", lambda *args, **kwargs: sys.executable)
     monkeypatch.setattr(build.subprocess, "check_output", lambda *args, **kwargs: "cmake version test")
-    monkeypatch.setitem(sys.modules, "pybind11", SimpleNamespace(__version__=lock["python_build"]["pybind11"]))
+    monkeypatch.setitem(sys.modules, "pybind11", SimpleNamespace(__version__="3.0.1"))
     identity = {
         "revision": lock["shmem"]["revision"],
         "sha256": {
@@ -242,6 +242,7 @@ def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, vers
             build.build_configuration(env)
         return
     result = build.build_configuration(env)
+    assert result["pybind11"] == "3.0.1"
     assert result["cann"]["version"] == version
     assert result["clos_debug"] is False
     debug = build.build_configuration({**env, "DEEPEP_CLOS_DEBUG": "ON"})

@@ -327,8 +327,6 @@ def build_configuration(environment=None):
         },
     }
     result["pybind11"] = __import__("pybind11").__version__
-    if result["pybind11"] != lock["python_build"]["pybind11"]:
-        raise RuntimeError("pybind11 version differs from dependencies.lock.json")
     version_file = Path(result["ASCEND_HOME_PATH"]) / "compiler/version.info"
     versions = dict(line.split("=", 1) for line in version_file.read_text().splitlines() if "=" in line)
     actual = versions.get("Version", "")

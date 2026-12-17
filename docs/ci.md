@@ -31,7 +31,7 @@ CPU 版 PyTorch 用于运行 CPU tensor 和 runtime mock 测试。NPU package �
 
 - Python 3.11、配套 Torch/torch_npu、CANN 9.2.0 和驱动、URMA 及 SHMEM 所需运行时；
 - g++（C++17）、CMake、Make/Ninja、Bisheng、Git、flock；
-- `requirements-build.txt` 和 `requirements-dev.txt` 中固定版本依赖；
+- 满足 `requirements-build.txt` 和 `requirements-dev.txt` 版本要求的依赖；
 - 可访问 `.gitmodules` 中的 SHMEM、CATLASS 源码仓和 SHMEM 构建所需的依赖源；CANN 安装需包含 MegaMoE 用到的 Tensor API 头文件。
 
 作业使用预装的 CANN 和 Python 环境。取得机器锁后，从可信 CI 检出的源码初始化 SHMEM 子模块，
