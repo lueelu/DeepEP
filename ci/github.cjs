@@ -222,6 +222,17 @@ async function prepare({ github, context, core, env }) {
   core.setOutput('base_ref', pr.base.ref);
 }
 
+async function prepareDaily({ github, context, env }) {
+  if (!['quick', 'full'].includes(env.CI_MODE)) throw new Error('DeepEP Nightly CI supports only quick and full');
+  const actor = env.CI_TRIGGERING_ACTOR || context.actor;
+  await requireTriggerAccess(github, context.repo, actor, 'write');
+  const { data: repo } = await github.rest.repos.get(context.repo);
+  if (context.ref !== `refs/heads/${repo.default_branch}`) throw new Error('Run DeepEP Nightly CI on the default branch');
+  if (!/^[0-9a-f]{40}$/.test(context.sha) || context.sha !== env.CI_TRUSTED_SHA) {
+    throw new Error('Default branch source must match the workflow revision');
+  }
+}
+
 function stageResults(mode, report, verified, invalid) {
   const stages = report ? expectedStages(report.world, report.mode) : [];
   const completed = new Map(report?.stages.map(stage => [stage.name, stage.status]));
@@ -238,25 +249,20 @@ function stageResults(mode, report, verified, invalid) {
   });
 }
 
-async function finalize({ github, context, core, env }) {
+async function summarizeRun({ core, env, title, checkRequest, checkRevision }) {
   let state = 'failure';
   let description;
   let report;
   const verified = new Set();
   const invalid = new Map();
   try {
-    const { pull_number } = request(env);
+    const prNumber = checkRequest?.();
     if (env.CI_DOWNLOAD_RESULT !== 'success') throw new Error('NPU artifact download did not succeed');
     const directory = `${env.GITHUB_WORKSPACE}/reports`;
     const candidate = readReport(`${directory}/result.json`);
     validateProgress(candidate, env);
     report = candidate;
-    const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number });
-    if (pr.state !== 'open' || pr.draft || pr.head.sha !== env.CI_HEAD_SHA || pr.base.ref !== env.CI_BASE_REF) {
-      throw new Error('PR changed during CI; run again after updating the PR');
-    }
-    const { data: base } = await github.rest.repos.getBranch({ ...context.repo, branch: env.CI_BASE_REF });
-    if (base.commit.sha !== env.CI_BASE_SHA) throw new Error('Base changed during CI; update the PR and run again');
+    if (checkRevision) await checkRevision(prNumber);
     const completed = new Map(report.stages.map(stage => [stage.name, stage.status]));
     if (completed.get('environment') === 'success') verified.add('environment');
     if (completed.get('package') === 'success') {
@@ -293,11 +299,27 @@ async function finalize({ github, context, core, env }) {
     core.setFailed(description);
   }
   const stages = stageResults(env.CI_MODE, report, verified, invalid);
-  const { gate } = checksFor(env.CI_MODE);
-  await core.summary.addHeading('DeepEP single-host NPU CI').addRaw(`${state}: ${description}`, true).addTable([
+  await core.summary.addHeading(title).addRaw(`${state}: ${description}`, true).addTable([
     ['Check', 'Result', 'Details'],
     ...stages.map(result => [result.context, result.state, result.description]),
   ]).write();
+  return { state, description, stages };
+}
+
+async function finalize({ github, context, core, env }) {
+  const { state, description, stages } = await summarizeRun({
+    core, env, title: 'DeepEP single-host NPU CI',
+    checkRequest: () => request(env).pull_number,
+    checkRevision: async pull_number => {
+      const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number });
+      if (pr.state !== 'open' || pr.draft || pr.head.sha !== env.CI_HEAD_SHA || pr.base.ref !== env.CI_BASE_REF) {
+        throw new Error('PR changed during CI; run again after updating the PR');
+      }
+      const { data: base } = await github.rest.repos.getBranch({ ...context.repo, branch: env.CI_BASE_REF });
+      if (base.commit.sha !== env.CI_BASE_SHA) throw new Error('Base changed during CI; update the PR and run again');
+    },
+  });
+  const { gate } = checksFor(env.CI_MODE);
   // Publish the aggregate after all diagnostics are recorded.
   for (const status of [...stages, { context: gate, state, description: description.slice(0, 140) }]) {
     await github.rest.repos.createCommitStatus({
@@ -306,6 +328,11 @@ async function finalize({ github, context, core, env }) {
   }
 }
 
+async function finalizeDaily({ core, env }) {
+  await summarizeRun({ core, env, title: 'DeepEP Nightly CI' });
+}
+
 module.exports = {
-  markPending, dispatchFromComment, prepare, finalize, request, validateReport, validateArtifacts, expectedStages,
+  markPending, dispatchFromComment, prepare, finalize, prepareDaily, finalizeDaily,
+  request, validateReport, validateArtifacts, expectedStages,
 };

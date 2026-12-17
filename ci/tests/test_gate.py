@@ -10,6 +10,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 runner = runpy.run_path(str(ROOT / "ci/run_a5.py"))
+NPU_RUNNER_LABELS = ["self-hosted", "linux", "ascend950", "deepep-ci"]
 
 
 class GateTests(unittest.TestCase):
@@ -303,19 +304,18 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             return yaml.load((workflows / name).read_text(), Loader=yaml.BaseLoader)
 
         workflow = read("npu-ci.yml")
+        self.assertEqual(workflow["name"], "DeepEP Single-host NPU CI")
         self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
-        self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["ci_mode"]["options"], ["quick", "full", "auto"])
+        inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["ci_mode"]["options"], ["quick", "full", "auto"])
+        self.assertEqual(inputs["pr_number"]["required"], "true")
         self.assertIn("inputs.ci_mode == 'auto'", workflow["concurrency"]["group"])
         jobs = workflow["jobs"]
+        default_labels = json.dumps(NPU_RUNNER_LABELS, separators=(",", ":"))
+        auto_labels = json.dumps([*NPU_RUNNER_LABELS, "deepep-auto-ht"], separators=(",", ":"))
         self.assertEqual(
             jobs["a5"]["runs-on"],
-            [
-                "self-hosted",
-                "linux",
-                "ascend950",
-                "deepep-ci",
-                "${{ inputs.ci_mode == 'auto' && 'deepep-auto-ht' || 'deepep-mesh-pcie' }}",
-            ],
+            f"${{{{ fromJSON(inputs.ci_mode == 'auto' && '{auto_labels}' || '{default_labels}') }}}}",
         )
         self.assertEqual(jobs["a5"]["permissions"], {"contents": "read"})
         self.assertIn("always()", jobs["finalize"]["if"])
@@ -341,6 +341,28 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             self.assertFalse(
                 any("paths" in trigger for trigger in automatic["on"].values() if isinstance(trigger, dict))
             )
+
+    def test_daily_workflow_targets_only_the_default_branch_mesh_pcie_run(self):
+        workflow = ROOT / ".github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml"
+        daily = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(daily["name"], "DeepEP Nightly CI")
+        self.assertEqual(set(daily["on"]), {"workflow_dispatch"})
+        inputs = daily["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"ci_mode"})
+        self.assertEqual(inputs["ci_mode"]["options"], ["quick", "full"])
+        self.assertEqual(daily["env"]["CI_PR"], "")
+        self.assertEqual(daily["env"]["CI_HEAD_SHA"], "${{ github.sha }}")
+        self.assertEqual(daily["env"]["CI_BASE_SHA"], daily["env"]["CI_HEAD_SHA"])
+        self.assertEqual(daily["env"]["CI_TRUSTED_SHA"], "${{ github.workflow_sha }}")
+        self.assertEqual(daily["permissions"], {"contents": "read"})
+        jobs = daily["jobs"]
+        self.assertEqual(jobs["mesh-pcie"]["needs"], "prepare")
+        self.assertEqual(jobs["mesh-pcie"]["runs-on"], NPU_RUNNER_LABELS)
+        self.assertEqual(jobs["summarize"]["permissions"], {"contents": "read", "actions": "read"})
+        for job in jobs.values():
+            for step in job["steps"]:
+                if step.get("uses", "").startswith("actions/checkout"):
+                    self.assertEqual(step["with"]["persist-credentials"], "false")
 
 
 if __name__ == "__main__":
