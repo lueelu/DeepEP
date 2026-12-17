@@ -4,6 +4,7 @@
 #ifdef DEEPEP_LL_RDMA
 #include "runtime/ll_core_config.hpp"
 #include <deep_ep/common/compiled.hpp>
+#include <deep_ep/layout/ep/ep16_rdma_state.hpp>
 #include "runtime/ll_rdma_qp_config.hpp"
 #endif
 #include <cstring>
@@ -173,11 +174,40 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     uint64_t staging_bytes = 0;
 #ifdef DEEPEP_LL_RDMA
     const bool cross_host_roce = ll_rdma_ && size > int(deep_ep::kNumRanksPerHost);
+    const bool ep16_ll = ll_rdma_ && size == int(deep_ep::kNumRanksPerHost);
+    bool ep16_roce = false;
+    deep_ep::ep16_rdma::ControlHeader ep16_rdma_control{};
     if (ll_rdma_) {
         if (bytes != (8ULL << 30)) throw std::invalid_argument("RDMA LL requires the 8 GiB workspace");
         low_latency_cores_ = query_ll_core_config().active;
     }
-    if (cross_host_roce) {
+    if (ep16_ll) {
+        uint32_t percent = deep_ep::ep16_rdma::kDefaultOffloadPercent;
+        if (const char* env_pct = std::getenv("DEEPEP_EP16_RDMA_OFFLOAD")) {
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(env_pct, &end, 10);
+            if (!*env_pct || *end || parsed > 100UL)
+                throw std::invalid_argument("DEEPEP_EP16_RDMA_OFFLOAD must be an integer in [0, 100]");
+            percent = uint32_t(parsed);
+        }
+        ep16_rdma_control.offload_percent = percent;
+        if (percent > 0U) {
+            const char* gid = std::getenv("DEEPEP_UBX_RDMA_GID_INDEX");
+            char* end = nullptr;
+            const unsigned long value = gid ? std::strtoul(gid, &end, 10) : 128UL;
+            if (!gid || !*gid || *end || value > 127UL)
+                throw std::invalid_argument(
+                    "EP16 RDMA offload requires DEEPEP_UBX_RDMA_GID_INDEX in [0,127] "
+                    "(or set DEEPEP_EP16_RDMA_OFFLOAD=0 for URMA+MEM only)");
+            ep16_rdma_control.gid_index = uint32_t(value);
+            ep16_rdma_control.max_send_sge = 4U;
+            ep16_rdma_control.enabled = 1U;
+            ep16_roce = true;
+            ll_rdma_qps_ = deep_ep::ep16_rdma::kRoceQpsPerPeer;
+            validate_ll_rdma_qps(ll_rdma_qps_, true);
+            staging_bytes = (deep_ep::ep16_rdma::kTotalBytes + alignment - 1U) / alignment * alignment;
+        }
+    } else if (cross_host_roce) {
         ll_rdma_qps_ = low_latency_cores_;
         validate_ll_rdma_qps(ll_rdma_qps_, true);
         const uint64_t used_staging = uint64_t(ll_rdma_qps_) * deep_ep::rdma::kCoreBytes;
@@ -197,8 +227,13 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         (udma || ep16_pair8_urma) ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA)
                                   : ACLSHMEM_DATA_OP_MTE;
 #ifdef DEEPEP_LL_RDMA
-    if (cross_host_roce)
-        attr.option_attr.data_op_engine_type = static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
+    if (ep16_roce) {
+        attr.option_attr.data_op_engine_type = static_cast<data_op_engine_type_t>(
+            ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA | ACLSHMEM_DATA_OP_ROCE);
+    } else if (cross_host_roce) {
+        attr.option_attr.data_op_engine_type =
+            static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
+    }
 #endif
     if (megamoe_roce_) attr.option_attr.data_op_engine_type =
         static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
@@ -219,18 +254,22 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     bool runtime_started = false;
     try {
 #ifdef DEEPEP_LL_RDMA
-        if (cross_host_roce) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, ll_rdma_qps_), "ROCE QP configuration");
+        if (cross_host_roce || ep16_roce)
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, ll_rdma_qps_), "ROCE QP configuration");
 #endif
         if (ep16_pair8_urma) {
-            // Compact11 sparse UDMA QPs (11 allocated / 8 active Jettys < 32/UDIE)
-            // coexist with MTE peerMems for EP16 BS<=256 MEM + BS>256 Pure-URMA Combine.
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 8U), "aclshmemx_set_qp_num(EP16 Pair8 URMA)");
+            // EP16 TileXR URMA+RDMA+MEM Dispatch + Pair8 Combine UDMA budget:
+            // 3 same-4P Mesh peers x 4 QPs (0..3) = 12 Mesh Jetties, plus
+            // 16 shared CLOS Jetties (qp 0..15 across cross-4P peers) = 28 Jetties < 32/UDIE.
+            // Dispatch uses 4 groups x 4 CLOS Jetties (with dedicated slot-7 rank^8 Jetty 4*g+3);
+            // Pair8 Combine reuses qp 0 (same-4P) and qp 0..5 (cross-4P) serially on the same stream.
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 16U), "aclshmemx_set_qp_num(EP16 URMA)");
             if (set_masks) {
                 std::vector<uint64_t> masks(size, 0ULL);
                 for (int peer = 0; peer < size; ++peer) {
-                    masks[peer] = (peer == rank) ? 0ULL : (((rank >> 2) == (peer >> 2)) ? 1ULL : 0xffULL);
+                    masks[peer] = (peer == rank) ? 0ULL : (((rank >> 2) == (peer >> 2)) ? 0xFULL : 0xFFFFULL);
                 }
-                check(set_masks(masks.data(), masks.size()), "aclshmemx_set_udma_peer_qp_masks(EP16 Pair8 URMA)");
+                check(set_masks(masks.data(), masks.size()), "aclshmemx_set_udma_peer_qp_masks(EP16 URMA)");
                 sparse_qp_enabled_ = true;
             }
         }
@@ -297,7 +336,17 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         init_trace(rank, "workspace memset enter");
         check(aclrtMemset(workspace_, allocation_bytes, 0, allocation_bytes), "aclrtMemset");
         init_trace(rank, "workspace memset return");
-        if (staging_bytes) ll_rdma_stage_ = static_cast<uint8_t*>(workspace_) + workspace_bytes;
+        if (staging_bytes) {
+            ll_rdma_stage_ = static_cast<uint8_t*>(workspace_) + workspace_bytes;
+#ifdef DEEPEP_LL_RDMA
+            if (ep16_roce) {
+                auto* control = static_cast<uint8_t*>(ll_rdma_stage_) + deep_ep::ep16_rdma::kControlOffset;
+                check(aclrtMemcpy(control, sizeof(ep16_rdma_control), &ep16_rdma_control,
+                                  sizeof(ep16_rdma_control), ACL_MEMCPY_HOST_TO_DEVICE),
+                      "initialize EP16 RDMA control header");
+            }
+#endif
+        }
         if (options.required_peer_transports) {
             peer_access_error_ = check_peer_access(rank, size, options.required_peer_transports);
         }

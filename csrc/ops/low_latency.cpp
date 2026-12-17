@@ -391,7 +391,8 @@ void bind_low_latency(py::module_& module)
                        throw std::invalid_argument("Invalid EP16 Dispatch initialization configuration");
                    const auto cores = pin_session_cores(session);
                    validate_ep16_dispatch(session, h, k, e, capacity, dtype == "float8_e4m3fn", smooth_int8, cores);
-                   auto* local = peer_buffer_base(session, session.rank());
+                   // EP16 URMA+RDMA+MEM Dispatch uses unbiased symmetric offsets across all three transports.
+                   auto* local = static_cast<uint8_t*>(session.workspace());
                    auto stream = reinterpret_cast<aclrtStream>(stream_address);
                    py::gil_scoped_release release;
                    // Reinitialize all three banks when the token layout changes.
@@ -407,31 +408,43 @@ void bind_low_latency(py::module_& module)
                                      {int64_t(deep_ep::kEp16PhaseStride / sizeof(uint32_t)), 1})
                        .zero_();
                    const auto mode = smooth_int8 ? deep_ep::layout::InputMode::SharedSmoothInt8
-                                                : deep_ep::layout::InputMode::Fp8;
+                                                 : deep_ep::layout::InputMode::Fp8;
                    const deep_ep::layout::TokenLayout<> token_layout(h, mode);
                    const int64_t slot_words = token_layout.get_gm_stride() / sizeof(uint32_t);
-                    auto seed = [&](uint64_t offset, int64_t slots) {
-                        auto storage = at_npu::native::from_blob(
-                            local + offset, {slots * slot_words}, [](void*) {},
-                            at::TensorOptions().dtype(at::kInt), npu_stream.device());
-                        storage.as_strided({slots, int64_t(token_layout.payload_probes), 8},
-                                           {slot_words, 512 / sizeof(uint32_t), 1})
-                            .fill_(int64_t(deep_ep::kEp16TokenSentinel));
-                    };
+                   const int64_t first_probe_word = token_layout.get_probe_offset(0U) / sizeof(uint32_t);
+                   const int64_t rdma_flag_word = token_layout.rdma_flag_offset / sizeof(uint32_t);
+                   auto seed = [&](uint64_t offset, int64_t slots, bool seed_rdma_flag) {
+                       auto storage = at_npu::native::from_blob(
+                           local + offset, {slots * slot_words}, [](void*) {},
+                           at::TensorOptions().dtype(at::kInt), npu_stream.device());
+                       storage.as_strided({slots, int64_t(token_layout.payload_probes), 8},
+                                          {slot_words, 512 / sizeof(uint32_t), 1}, first_probe_word)
+                           .fill_(int64_t(deep_ep::kEp16TokenSentinel));
+                       if (seed_rdma_flag) {
+                           storage.as_strided({slots, 8}, {slot_words, 1}, rdma_flag_word)
+                               .fill_(int64_t(deep_ep::kEp16TokenSentinel));
+                       }
+                   };
                    for (uint32_t bank = 0U; bank < deep_ep::kEp16DispatchBanks; ++bank) {
                        const deep_ep::layout::DispatchGMLayout layout(bank);
                        // Session owns separate fixed recv and mirror reservations.
-                       seed(layout.recv, int64_t(session.world()) * capacity);
-                       seed(layout.mirror, capacity);
-                       const int64_t frames = 22 + deep_ep::kPlanAreaBytes / 512U;
+                       seed(layout.recv, int64_t(session.world()) * capacity, true);
+                       seed(layout.mirror, capacity, false);
+                       // Zero epoch-gated bitmap_recv and stage_done controls so epoch=1 never sees stale flags.
+                       auto epoch_ctrls = at_npu::native::from_blob(
+                           local + layout.bitmap_recv,
+                           {int64_t((layout.count_recv - layout.bitmap_recv) / sizeof(uint32_t))}, [](void*) {},
+                           at::TensorOptions().dtype(at::kInt), npu_stream.device());
+                       epoch_ctrls.zero_();
+                       const int64_t count_frames = deep_ep::kEp16CountFramesTotal;
+                       const int64_t frames = count_frames + int64_t(deep_ep::kPlanAreaBytes / 512U);
                        auto controls = at_npu::native::from_blob(
                            local + layout.count_recv, {frames * 128}, [](void*) {},
                            at::TensorOptions().dtype(at::kInt), npu_stream.device());
+                       // Clear CountFrame bodies (card_bitmap, card_tokens, num_tokens) before seeding probes.
+                       controls.narrow(0, 0, count_frames * 128).zero_();
                        controls.as_strided({frames, 8}, {128, 1})
                            .fill_(int64_t(deep_ep::kEp16TokenSentinel));
-                       controls.as_strided({22, 1}, {128, 1},
-                                           offsetof(deep_ep::layout::CountFrame, num_tokens) / sizeof(uint32_t))
-                           .zero_();
                    }
                    // External streams do not support NPUStream::synchronize.
                    // Drain Torch's task queues and device work before acknowledging

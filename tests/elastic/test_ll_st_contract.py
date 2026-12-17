@@ -88,9 +88,12 @@ void check_capacity() {
         assert(mem.Fits(bank));
         assert(mem.recv == uint64_t(bank) * deep_ep::kEp16DispatchBankBytes + (2U << 20U));
         assert(mem.recv < mem.mirror);
-        assert(mem.mirror < mem.count_recv && mem.count_recv < mem.count_relay);
-        assert(mem.count_relay + 6U * 512U == deep_ep::layout::Ep16PlanInbox(bank, 0U));
-        assert(mem.end == mem.count_relay + 6U * 512U + deep_ep::kPlanAreaBytes);
+        assert(mem.mirror < mem.staged_payload && mem.staged_payload < mem.urma_controls);
+        assert(mem.urma_controls < mem.rdma_controls && mem.rdma_controls < mem.bitmap_recv);
+        assert(mem.bitmap_recv < mem.bitmap_src && mem.bitmap_src < mem.stage_done);
+        assert(mem.stage_done < mem.count_recv && mem.count_recv < mem.count_relay);
+        assert(mem.count_relay + deep_ep::kCountRelayFrames * 512U == deep_ep::layout::Ep16PlanInbox(bank, 0U));
+        assert(mem.end == mem.count_relay + deep_ep::kCountRelayFrames * 512U + deep_ep::kPlanAreaBytes);
     }
 }
 
@@ -101,17 +104,15 @@ void check() {
     using Sender = typename L::SenderUB;
     using Receiver = typename L::ReceiverUBLayout;
     using Counts = decltype(std::declval<Receiver>().staging.counts);
-    using TokenPoll = decltype(std::declval<Sender>().state.poll);
     static_assert(std::is_standard_layout_v<UB>);
     static_assert(sizeof(UB) == deep_ep::layout::WorkspaceBytes(H, M, E, K, Mode));
     static_assert(sizeof(UB) <= 192U * 1024U);
     static_assert(offsetof(UB, bitmap) >= sizeof(Sender));
     static_assert(offsetof(UB, bitmap) >= sizeof(Receiver));
-    static_assert(offsetof(Sender, tokens) % 256U == 0U);
+    static_assert(offsetof(Sender, work) % 256U == 0U);
     static_assert(offsetof(Receiver, prefix) % 256U == 0U);
     static_assert(offsetof(Receiver, probe_results) % 256U == 0U);
     static_assert(offsetof(Receiver, row_meta) % 32U == 0U);
-    static_assert(sizeof(TokenPoll) == 256U);
     static_assert(L::kBanks[0].mirror - L::kBanks[0].recv ==
                   uint64_t(16U) * deep_ep::kEp16MaxTokens * deep_ep::layout::kEp16MaxSlotBytes);
     static_assert(uint64_t(16U) * M * L::kTokenGmStride <= L::kBanks[0].mirror - L::kBanks[0].recv);
@@ -130,89 +131,44 @@ void check() {
     static_assert(L::kMaxTasks == (M * L::kNumRanks + deep_ep::kReceiverCount - 1U) /
                                      deep_ep::kReceiverCount);
     static_assert(sizeof(Receiver::pending) / sizeof(uint32_t) >= L::kMaxTasks);
-    static_assert(sizeof(L::SenderUBLayout::seen) / sizeof(uint32_t) >= E);
+    static_assert(sizeof(L::SenderStateUB::seen) / sizeof(uint32_t) >= E);
     static_assert(offsetof(Counts, frame) == L::kRouteWords * sizeof(uint32_t));
-    static_assert(offsetof(Counts, plans) == offsetof(Counts, frame) + sizeof(deep_ep::layout::CountFrame));
-    static_assert(sizeof(Counts::plans[0]) == 512U);
-    static_assert(sizeof(Counts::plans) == L::kPlanPublishFrames * 512U);
     constexpr uint64_t scale_bytes = Mode == deep_ep::layout::InputMode::Fp8 ? ((H + 127U) / 128U) * 4U : 4U;
     constexpr uint64_t aligned_scales = deep_ep::math::align<uint64_t>(scale_bytes, 32U);
-    constexpr uint64_t valid = H + aligned_scales + 64U;
-    constexpr uint64_t tail = valid % 512U;
-    constexpr uint64_t wire = valid - tail + (tail == 0U ? 0U : (tail <= 128U ? 128U : 512U));
-    static_assert(L::kTokenValidBytes == valid && L::kTokenWireBytes == wire);
-    static_assert(L::kTokenGmStride == deep_ep::math::align<uint64_t>(L::kTokenWireBytes, 512U));
-    static_assert(L::kTokenUbStride == L::kTokenWireBytes);
+    constexpr uint64_t payload = H + aligned_scales;
+    constexpr uint64_t packet = payload + deep_ep::layout::kControlBytes;
+    constexpr uint64_t slot = deep_ep::math::align<uint64_t>(packet + 32U, 512U);
+    static_assert(L::kPayloadBytes == payload && L::kTokenWireBytes == packet && L::kSlotBytes == slot);
+    static_assert(L::kTokenGmStride == slot && L::kTokenUbStride == slot);
+    static_assert(L::kUrmaOffset == slot - packet && L::kUrmaOffset >= 32U && L::kUrmaOffset <= 512U);
+    static_assert(L::kRdmaOffset == 0U && L::kRdmaFlagOffset == packet - 32U);
+    static_assert(L::kRdmaFlagOffset + 32U <= L::kSlotBytes - 32U);
     static_assert(sizeof(Receiver::row_meta[0][0]) == 32U);
-    static_assert(sizeof(Counts) == deep_ep::math::align<uint64_t>(
-                      L::kRouteWords * 4U + 512U + sizeof(Counts::plans), 256U));
-    static_assert(L::kTokenSampleBytes == ((valid + 511U) / 512U) * 32U + aligned_scales + 64U);
-    static_assert(L::Wire::kExpertIdPhysical == H + aligned_scales);
-    static_assert(L::Wire::kExpertOrdinalPhysical == H + aligned_scales + 16U);
-    static_assert(L::Wire::kGlobalIdPhysical == H + aligned_scales + 32U);
-    static_assert(L::kTokenProbeCount == (valid + 511U) / 512U);
+    static_assert(L::get_token_probe_offset(0U) >= L::kUrmaOffset);
+    static_assert(L::get_token_probe_offset(L::kTokenProbeCount - 1U) == L::kSlotBytes - 32U);
 
     UB storage;
-    Receiver receiver_storage;
-    auto* count_frame = reinterpret_cast<uint8_t*>(&receiver_storage.staging.counts.frame);
-    auto* plan_frames = receiver_storage.staging.counts.plans[0];
-    assert(plan_frames == count_frame + sizeof(deep_ep::layout::CountFrame));
-    assert(uintptr_t(plan_frames) % 32U == 0U);
-    assert(plan_frames + sizeof(Counts::plans) <=
-           reinterpret_cast<uint8_t*>(&receiver_storage.staging) + sizeof(receiver_storage.staging));
-    alignas(256) uint8_t sampled_storage[8][L::kSampleStride];
-    deep_ep::layout::UbTokenBuffer<L> tokens(storage.workspace.sender.tokens[0], 1U, 8U);
-    for (unsigned slot = 0; slot < 8; ++slot) {
-        const auto token = tokens.get_token_buffer(slot);
-        auto* base = storage.workspace.sender.tokens[slot];
-        assert(token.get_num_bytes() == L::kTokenWireBytes);
+    deep_ep::layout::UbTokenBuffer<L> tokens(storage.workspace.sender.work.phase.active.tokens[0], 1U, deep_ep::kRelaySlots);
+    for (unsigned slot_idx = 0; slot_idx < deep_ep::kRelaySlots; ++slot_idx) {
+        const auto token = tokens.get_token_buffer(slot_idx);
+        auto* base = storage.workspace.sender.work.phase.active.tokens[slot_idx];
+        assert(token.get_num_bytes() == L::kSlotBytes);
         assert(token.get_base_ptr() == base);
-        assert(token.get_hidden_ptr() == base);
+        assert(token.get_urma_ptr() == base + L::kUrmaOffset);
+        assert(token.get_rdma_ptr() == base);
+        assert(token.get_hidden_ptr(false) == base + L::kUrmaOffset);
+        assert(token.get_hidden_ptr(true) == base);
+        assert(token.get_sf_ptr(false) == base + L::kUrmaOffset + H);
+        assert(token.get_sf_ptr(true) == base + H);
+        assert(reinterpret_cast<uint8_t*>(token.get_control_ptr(false)) == base + L::kUrmaOffset + payload);
+        assert(reinterpret_cast<uint8_t*>(token.get_control_ptr(true)) == base + payload);
         assert(uintptr_t(base) % 32U == 0U);
-        assert(token.get_metadata_ptr() == base + H);
-        assert(token.get_expert_ids_ptr() == base + L::Wire::kExpertIdPhysical);
-        assert(token.get_expert_ordinals_ptr() == base + L::Wire::kExpertOrdinalPhysical);
-        assert(token.get_sf_ptr() == base + H);
-        assert(token.get_global_id_ptr() == base + L::Wire::kGlobalIdPhysical);
-        deep_ep::layout::TokenLayout<true> sample(H, Mode, sampled_storage[slot]);
-        auto* sampledBase = sampled_storage[slot];
-        assert(sample.get_num_bytes() == L::kTokenSampleBytes);
-        assert(sample.get_metadata_ptr() == sampledBase + L::kSampledMetadataOffset);
-        assert(sample.get_expert_ordinals_ptr() == sampledBase + L::kSampledMetadataOffset + aligned_scales + 16U);
-        auto* ordinals = token.template get_expert_ordinals_ptr<uint16_t>();
-        auto* ids = token.template get_expert_ids_ptr<uint16_t>();
-        const unsigned token_id = slot % M;
-        *token.template get_global_id_ptr<uint32_t>() = 15U * M + token_id;
-        for (unsigned k = 0U; k < 8U; ++k) {
-            ordinals[k] = k < K ? uint16_t(M * K - 1U) : L::Wire::kInvalidExpertOrdinal;
-            ids[k] = k < K ? 0U : 0xFFFFU;  // Repeated experts retain distinct ordinals.
-        }
-        std::memcpy(sample.get_metadata_ptr(), token.get_metadata_ptr(), L::kSampledMetadataBytes);
-        auto* sampled_ordinals = sample.template get_expert_ordinals_ptr<uint16_t>();
-        const auto global_id = *sample.template get_global_id_ptr<uint32_t>();
-        assert(global_id / M == 15U && global_id % M == token_id);
-        for (unsigned k = 0U; k < 8U; ++k) {
-            assert(sampled_ordinals[k] == (k < K ? M * K - 1U : 0xFFFFU));
-            assert(sample.template get_expert_ids_ptr<uint16_t>()[k] == (k < K ? 0U : 0xFFFFU));
-        }
-        assert(sample.get_sf_ptr() == sample.get_metadata_ptr());
-        assert(sample.get_global_id_ptr() + 32U == sampledBase + L::kTokenSampleBytes);
         for (unsigned probe = 0; probe < L::kTokenProbeCount; ++probe) {
             const auto offset = L::get_token_probe_offset(probe);
-            assert(offset % 512U == 0U);
-            assert(offset + 32U <= L::kTokenValidBytes);
-            if (probe) assert(offset > L::get_token_probe_offset(probe - 1U));
+            assert(offset % 512U == 480U);
+            assert(offset >= L::kUrmaOffset && offset + 32U <= L::kSlotBytes);
+            if (probe) assert(offset == L::get_token_probe_offset(probe - 1U) + 512U);
             assert(token.get_probe_ptr(probe) == base + offset);
-            const auto sampled = probe * 32U;
-            assert(sample.get_probe_ptr(probe) == sampledBase + sampled);
-            assert(sampled == probe * 32U);
-            assert(sampled + 32U <= L::kTokenSampleBytes);
-        }
-        for (unsigned offset = 0U; offset < L::kTokenWireBytes; offset += 512U) {
-            bool covered = false;
-            for (unsigned probe = 0U; probe < L::kTokenProbeCount; ++probe)
-                covered |= L::get_token_probe_offset(probe) == offset;
-            assert(covered);  // Metadata checks also include its physical 512 B probes.
         }
     }
     auto* peer = reinterpret_cast<uint8_t*>(uintptr_t(8ULL << 30U));
@@ -223,7 +179,7 @@ void check() {
         assert(uintptr_t(recv.get_buffer_end_ptr()) <= uintptr_t(peer) + mem.mirror);
         assert(uintptr_t(recv.get_buffer_end_ptr()) ==
                uintptr_t(peer) + mem.recv + uint64_t(16U) * M * L::kTokenGmStride);
-        assert(uintptr_t(mirror.get_buffer_end_ptr()) <= uintptr_t(peer) + mem.count_recv);
+        assert(uintptr_t(mirror.get_buffer_end_ptr()) <= uintptr_t(peer) + mem.staged_payload);
         for (unsigned q = 0U; q < M; ++q) {
             for (unsigned row : {0U, 15U}) {
                 assert(uintptr_t(recv.get_token_buffer(row, q).get_base_ptr()) ==
@@ -233,8 +189,8 @@ void check() {
         }
         assert(uintptr_t(mem.get_count_recv_ptr(peer, 15U)) ==
                uintptr_t(peer) + mem.count_recv + 15U * 512U);
-        assert(uintptr_t(mem.get_count_relay_ptr(peer, 5U)) ==
-               uintptr_t(peer) + mem.count_relay + 5U * 512U);
+        assert(uintptr_t(mem.get_count_relay_ptr(peer, 7U)) ==
+               uintptr_t(peer) + mem.count_relay + 7U * 512U);
         assert(uintptr_t(mem.get_plan_ptr(peer, 73U)) ==
                uintptr_t(peer) + deep_ep::layout::Ep16PlanInbox(bank, 73U));
     }
@@ -288,7 +244,6 @@ int main() {
     assert result.returncode == 0, result.stdout + result.stderr
     subprocess.run([str(binary)], check=True)
 
-
 @pytest.mark.parametrize("hidden", [256, 3840, 4096])
 def test_ep16_gm_partition_and_urma_addresses(tmp_path, hidden):
     compiler = shutil.which("c++")
@@ -341,8 +296,8 @@ int main() {
                         const layout::DispatchGMLayout bank(b);
                         assert(bank.Fits(b) && !bank.Fits(3U));
                         assert(bank.recv + uint64_t(16U) * m * token.get_gm_stride() <= bank.mirror);
-                        assert(bank.mirror + uint64_t(m) * token.get_gm_stride() <= bank.count_recv);
-                        assert(layout::Ep16PlanInbox(b, 0U) == bank.count_relay + 6U * 512U);
+                        assert(bank.mirror + uint64_t(m) * token.get_gm_stride() <= bank.staged_payload);
+                        assert(layout::Ep16PlanInbox(b, 0U) == bank.count_relay + kCountRelayFrames * 512U);
                         assert(layout::Ep16PlanInbox(b, 73U) + 512U == bank.end);
                         assert(bank.end + kEp16MaxPeerBiasBytes <= (b + 1ULL) * kEp16DispatchBankBytes);
                     }
@@ -420,7 +375,6 @@ int main() {
     ], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
     subprocess.run([str(binary)], check=True)
-
 
 def test_unique_routes_and_expanded_counts():
     routes = st.make_routes(16, 8, 8, 128, 42)
@@ -1082,3 +1036,204 @@ def test_profiler_replays_inside_the_active_step(tmp_path, monkeypatch):
         FakeProfile().step()
         FakeGraph().replay()
     assert "replay:none" in events
+
+
+def test_ep16_urma_rdma_topology_and_wire(tmp_path):
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++ compiler unavailable")
+    source = tmp_path / "ep16_urma_rdma_wire.cpp"
+    source.write_text(r"""
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <set>
+#include <vector>
+#include <deep_ep/comm/rdma_wire.hpp>
+#include <deep_ep/comm/udma_sgl.hpp>
+#include <deep_ep/layout/ep/dispatch_ep16.hpp>
+#include <deep_ep/layout/ep/ep16_rdma_state.hpp>
+
+using namespace deep_ep;
+
+struct FakeRdmaIo {
+    std::vector<uint8_t> sq;
+    std::vector<uint8_t> cq;
+    std::vector<uint8_t> scratch;
+    std::vector<rdma::Pending> pending;
+    uint32_t published_head = 0, published_sq_tail = 0, published_cq_tail = 0;
+    uint32_t doorbells = 0;
+    uint64_t sq_base = 0x100000ULL, cq_base = 0x200000ULL, pending_base = 0x300000ULL;
+
+    FakeRdmaIo(uint32_t sq_depth, uint32_t cq_depth, uint32_t pend_cap)
+        : sq(sq_depth * 64U, 0), cq(cq_depth * 64U, 0xffU), scratch(8192U, 0), pending(pend_cap) {}
+
+    void write_word(uint32_t offset, uint32_t value) {
+        std::memcpy(scratch.data() + offset, &value, 4U);
+    }
+    void invalidate_next(uint64_t address, uint8_t owner) {
+        sq[address - sq_base] = owner;
+    }
+    void copy_sq(uint64_t address, uint32_t offset, uint32_t bytes) {
+        std::memcpy(sq.data() + (address - sq_base), scratch.data() + offset, bytes);
+    }
+    void store_pending(uint64_t address, rdma::Pending p) {
+        pending[(address - pending_base) / sizeof(rdma::Pending)] = p;
+    }
+    rdma::Pending load_pending(uint64_t address) {
+        return pending[(address - pending_base) / sizeof(rdma::Pending)];
+    }
+    void publish_sq(const rdma::Queue&, uint32_t head) {
+        published_head = head;
+        ++doorbells;
+    }
+    uint32_t cqe_cache[16]{};
+    void read_cqe(uint64_t address) {
+        std::memcpy(cqe_cache, cq.data() + (address - cq_base), 64U);
+    }
+    uint32_t cqe_word(uint32_t index) const { return cqe_cache[index]; }
+    void publish_completion(const rdma::Queue&, uint32_t sq_tail, uint32_t cq_tail) {
+        published_sq_tail = sq_tail;
+        published_cq_tail = cq_tail;
+    }
+    void inject_cqe(const rdma::Queue& q, uint32_t cq_idx, uint32_t wr_end, uint32_t opcode = 0U) {
+        const uint32_t slot = cq_idx & (q.cq_depth - 1U);
+        uint32_t words[16]{};
+        const uint32_t owner = (cq_idx & q.cq_depth) ? 1U : 0U;
+        words[0] = (owner << 31U) | (q.qpn & 0xfffffU);
+        words[1] = opcode << 27U;
+        words[7] = ((wr_end - 1U) & 0xffffU) << 16U;
+        std::memcpy(cq.data() + slot * 64U, words, 64U);
+    }
+};
+
+int main() {
+    // 1. Verify 2x8P URMA peer coverage and 28-Jetty disjoint ownership across all 16 ranks.
+    for (uint32_t rank = 0U; rank < 16U; ++rank) {
+        std::set<uint32_t> urma_peers;
+        for (uint32_t slot = 0U; slot < 8U; ++slot) {
+            const uint32_t p = ep16_rdma::UrmaPeer(rank, slot);
+            assert(p < 16U && p != rank);
+            urma_peers.insert(p);
+            if (slot < 3U) {
+                assert((rank >> 2U) == (p >> 2U));  // same 4P Mesh
+            } else if (slot < 7U) {
+                assert(ep16_rdma::SameZone(rank, p) && (rank >> 2U) != (p >> 2U));  // other 4P same-zone CLOS
+            } else {
+                assert(p == ep16_rdma::PairedRank(rank));  // paired cross-zone CLOS
+            }
+        }
+        assert(urma_peers.size() == 8U);
+
+        // Track physical SHMEM Jetties owned by each URMA AIV core:
+        // Same-4P Mesh -> distinct (peer, qp); Cross-4P CLOS -> shared (0xFFFF, qp).
+        std::map<std::pair<uint32_t, uint32_t>, uint32_t> jetty_owner;
+        for (uint32_t g = 0U; g < 4U; ++g) {
+            for (uint32_t lane = 0U; lane < 4U; ++lane) {
+                const uint32_t core = g * 8U + lane;
+                assert(is_urma_sender(core) && !is_rdma_sender(core));
+                for (uint32_t s = 0U; s < 2U; ++s) {
+                    const uint32_t slot = lane * 2U + s;
+                    const uint32_t peer = ep16_rdma::UrmaPeer(rank, slot);
+                    const uint32_t qp = ep16_rdma::UrmaQpIndex(g, slot);
+                    const bool is_mesh = (rank >> 2U) == (peer >> 2U);
+                    assert(is_mesh ? qp < 4U : qp < 16U);
+                    const auto key = std::make_pair(is_mesh ? peer : 0xFFFFU, qp);
+                    auto it = jetty_owner.find(key);
+                    if (it != jetty_owner.end()) {
+                        // Only the exact same AIV core may share a CLOS Jetty sequentially (lane 2 slots 4&5).
+                        assert(it->second == core);
+                    } else {
+                        jetty_owner[key] = core;
+                    }
+                }
+            }
+        }
+        assert(jetty_owner.size() == 28U);  // 12 Mesh + 16 CLOS < 32/UDIE
+    }
+
+    // 2. Verify 32-QP RDMA cross-zone coverage, disjoint ownership, and QP0 exclusion.
+    for (uint32_t rank = 0U; rank < 16U; ++rank) {
+        std::set<std::pair<uint32_t, uint32_t>> rdma_queues;
+        for (uint32_t g = 0U; g < 4U; ++g) {
+            const uint32_t qp = ep16_rdma::RdmaQpIndex(g);
+            assert(qp >= 1U && qp < ep16_rdma::kRoceQpsPerPeer);  // QP0 reserved by SHMEM
+            for (uint32_t r = 0U; r < 4U; ++r) {
+                const uint32_t core = g * 8U + 4U + r;
+                assert(is_rdma_sender(core) && !is_urma_sender(core));
+                for (uint32_t i = 0U; i < 2U; ++i) {
+                    const uint32_t peer = ep16_rdma::RdmaPeer(rank, r * 2U + i);
+                    assert(!ep16_rdma::SameZone(rank, peer));
+                    assert(rdma_queues.insert({peer, qp}).second);
+                }
+            }
+        }
+        assert(rdma_queues.size() == 32U);
+    }
+
+    // 3. Verify TileXR deterministic 13% candidate selection formula.
+    uint32_t selected = 0U;
+    for (uint32_t n = 0U; n < 512U; ++n) {
+        const bool s = ep16_rdma::SelectCandidate(n, 13U);
+        const bool expected = ((n + 1U) * 13U) / 100U != (n * 13U) / 100U;
+        assert(s == expected);
+        selected += uint32_t(s);
+    }
+    assert(selected == (512U * 13U) / 100U);  // 66 out of 512
+    for (uint32_t n = 0U; n < 512U; ++n) assert(!ep16_rdma::SelectCandidate(n, 0U));
+    for (uint32_t n = 0U; n < 512U; ++n) assert(ep16_rdma::SelectCandidate(n, 100U));
+
+    // 4. Verify 2-SGE and 1-SGE UDMA WQE wire encoding.
+    udma_sgl::MemView mv{1U, 3U, 0x1234U, 0x5678U, 0x9abcU, 0x11223344ULL, 0x55667788ULL, 0x40000000ULL, 0x80000000ULL};
+    uint64_t wqe2[16]{};
+    udma_sgl::encode_write_2sge(wqe2, mv, 0x1000ULL, 0x2000ULL, 3712U, 0x3000ULL, 96U, udma_sgl::kOdrRo, true);
+    assert(((wqe2[0] >> 16U) & 0x3fU) == (udma_sgl::kOdrRo | udma_sgl::kFlagCqeBit));
+    assert(((wqe2[0] >> 40U) & 0xffU) == 3U);  // UDMA_OP_WRITE == 3
+    assert(udma_sgl::kOdrRo == 5U && udma_sgl::kOdrSo == 6U);
+    assert(((wqe2[1] >> 24U) & 0xffU) == 2U);  // sge_num == 2
+    assert(wqe2[5] == mv.remote_mr_base + 0x1000ULL);
+    assert(wqe2[6] == 3712ULL && wqe2[7] == mv.local_heap_base + 0x2000ULL);
+    assert(wqe2[8] == 96ULL && wqe2[9] == mv.local_heap_base + 0x3000ULL);
+    for (uint32_t i = 10U; i < 16U; ++i) assert(wqe2[i] == 0ULL);
+
+    uint64_t wqe1[8]{};
+    udma_sgl::encode_write_1sge(wqe1, mv, 0x5000ULL, 0x6000ULL, 64U, udma_sgl::kOdrRo, false);
+    assert(((wqe1[0] >> 16U) & 0x3fU) == udma_sgl::kOdrRo);
+    assert(((wqe1[1] >> 24U) & 0xffU) == 1U);  // sge_num == 1
+    assert(wqe1[6] == 64ULL && wqe1[7] == mv.local_heap_base + 0x6000ULL);
+
+    // 5. Verify HNS-1825 2-SGE batch submit, SQ ring wrap, and tail-only CQE completion.
+    FakeRdmaIo io(16U, 16U, 16U);
+    rdma::Queue q{io.sq_base, io.cq_base, 1U, 2U, 3U, 4U, 5U, 6U, io.pending_base,
+                  0x80000000ULL, 1ULL << 30U, 0x90000000ULL, 1ULL << 30U,
+                  16U, 16U, 64U, 16U, 0x42U, 0x11111100U, 0x22222200U, 4U, 4U, 7U, 1U, 3U};
+    assert(rdma::validate_queue(q) == rdma::Status::success);
+    rdma::QueueState st{};
+    for (uint32_t round = 0U; round < 6U; ++round) {
+        const uint32_t batch = 5U;  // 5 * 2 = 10 BBs -> wraps 16-BB SQ ring across rounds!
+        uint32_t sq = st.sq_head, wr = st.wr_head;
+        for (uint32_t i = 0U; i < batch; ++i) {
+            const rdma::Sge sges[2] = {{0x1000ULL + i * 3712ULL, 3712U, 0U}, {0x90000ULL + i * 96ULL, 96U, 0U}};
+            rdma::encode_write(q, io, i * 128U, sq, wr, i * 4096ULL, sges, 2U, 3808U, (i + 1U) == batch);
+            sq += 2U;
+            ++wr;
+        }
+        assert(rdma::post_send_batch(q, st, io, 0U, batch, batch * 2U) == rdma::Status::success);
+        assert(io.doorbells == round + 1U);
+        assert(rdma::poll_completion(q, st, io) == rdma::Status::pending);
+        io.inject_cqe(q, round, st.wr_head);
+        assert(rdma::quiet(q, st, io, 8U) == rdma::Status::success);
+        assert(st.sq_completed == st.sq_head && st.wr_completed == st.wr_head && st.cq_completed == st.cq_head);
+    }
+    return 0;
+}
+""")
+    binary = tmp_path / "ep16_urma_rdma_wire"
+    result = subprocess.run([
+        compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+        "-I" + str(Path(st.__file__).resolve().parents[2] / "deep_ep/include"),
+        str(source), "-o", str(binary),
+    ], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    subprocess.run([str(binary)], check=True)
