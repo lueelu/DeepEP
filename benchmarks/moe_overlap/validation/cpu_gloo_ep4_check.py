@@ -1,7 +1,7 @@
 """Four CPU/Gloo ranks check EP partitioning only; never DeepEP or NPU performance.
 
 Run with python -m torch.distributed.run --nproc-per-node=4
---module benchmarks.moe_overlap.cpu_reference --out <new output directory>.
+--module benchmarks.moe_overlap.validation.cpu_gloo_ep4_check --out <new output directory>.
 """
 
 import argparse
@@ -11,14 +11,16 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from benchmarks.moe_overlap.adapters import DispatchContext
-from benchmarks.moe_overlap.config import Config
-from benchmarks.moe_overlap.scenarios import LAYER_MODES
-from benchmarks.moe_overlap.layer import MoELayer, autograd_reference
-from benchmarks.moe_overlap.model import initialize_moe_data
+
+from ..adapters import Context
+from ..config import Config
+from ..layer import MoELayer
+from ..model import initialize_moe_data
+from ..scenarios import LAYER_MODES
+from .moe_layer_autograd import compute_moe_layer_autograd_reference
 
 
-class GlooRoutingReference:
+class GlooRoutingAdapter:
     def __init__(self, config, rank):
         self.config, self.rank = config, rank
 
@@ -37,7 +39,7 @@ class GlooRoutingReference:
         expert_ids = global_routes[token_rows, topk_slots] - first_expert_id
         order = torch.argsort(expert_ids, stable=True)
         token_rows, topk_slots, expert_ids = token_rows[order], topk_slots[order], expert_ids[order]
-        dispatch_ctx = DispatchContext(
+        dispatch_ctx = Context(
             None,
             torch.bincount(expert_ids, minlength=experts_per_rank),
             token_rows,
@@ -97,16 +99,16 @@ def main():
             if source_rank == 0:
                 rank_data["routes"].zero_()
             data.append(rank_data)
-        expected_outputs = autograd_reference(data[rank])
+        expected_outputs = compute_moe_layer_autograd_reference(data[rank])
         global_data = dict(data[0])
         for key in ("x", "dy", "routes", "gates"):
             global_data[key] = torch.cat([rank_data[key] for rank_data in data])
         global_data["sw1"] = torch.zeros_like(global_data["sw1"])
         global_data["sw2"] = torch.zeros_like(global_data["sw2"])
-        global_reference = autograd_reference(global_data)
+        global_reference = compute_moe_layer_autograd_reference(global_data)
         local_data = initialize_moe_data(config, rank, "cpu", torch.float64, all_experts=False)
         local_data["routes"] = data[rank]["routes"]
-        layer = MoELayer(config, GlooRoutingReference(config, rank))
+        layer = MoELayer(config, GlooRoutingAdapter(config, rank))
         layer.data = local_data
         layer.expert_dw1 = torch.zeros_like(local_data["w1"])
         layer.expert_dw2 = torch.zeros_like(local_data["w2"])

@@ -8,7 +8,7 @@ from benchmarks.moe_overlap.config import Config
 
 
 if importlib.util.find_spec("torch"):
-    from benchmarks.moe_overlap.adapters import DispatchContext, DeepEPAdapter
+    from benchmarks.moe_overlap.adapters import Context, DeepEPAdapter
 
 
 def test_compact_expert_grouping_aggregation_and_input_gradient():
@@ -21,7 +21,7 @@ def test_compact_expert_grouping_aggregation_and_input_gradient():
     # Includes two distinct local experts, duplicate expert slots, and no local route.
     routes = torch.tensor([[1, 0], [0, -1], [1, 1], [-1, -1]])
     gates = torch.tensor([[0.2, 0.8], [0.3, 0.0], [0.4, 0.6], [0.0, 0.0]])
-    dispatch_ctx = DispatchContext(None, recv_topk_idx=routes, recv_topk_weights=gates)
+    dispatch_ctx = Context(None, recv_topk_idx=routes, recv_topk_weights=gates)
     expert_inputs, weights, counts = adapter.unpack_expert_inputs(x, dispatch_ctx)
     assert counts.tolist() == [2, 3]
     torch.testing.assert_close(expert_inputs, x[[0, 1, 0, 2, 2]])
@@ -51,7 +51,7 @@ def test_empty_compact_receive_keeps_valid_expert_counts():
     adapter = object.__new__(DeepEPAdapter)
     adapter.v1 = False
     adapter.config = Config(api="v2_elastic", num_sms=0, experts=8, do_expand=False)
-    dispatch_ctx = DispatchContext(
+    dispatch_ctx = Context(
         None, recv_topk_idx=torch.empty((0, 2), dtype=torch.int64), recv_topk_weights=torch.empty((0, 2))
     )
     expert_inputs, weights, counts = adapter.unpack_expert_inputs(torch.empty((0, 3)), dispatch_ctx)
@@ -66,7 +66,7 @@ def test_compact_bf16_contributions_accumulate_in_fp32():
     adapter = object.__new__(DeepEPAdapter)
     adapter.v1 = False
     adapter.config = Config(api="v2_elastic", do_expand=False)
-    dispatch_ctx = DispatchContext(None, token_rows=torch.tensor([0, 1, 0, 0]), received_rows=3)
+    dispatch_ctx = Context(None, token_rows=torch.tensor([0, 1, 0, 0]), received_rows=3)
     values = torch.tensor([[256], [-2], [1], [-256]], dtype=torch.bfloat16)
     expected = torch.tensor([[1], [-2], [0]], dtype=torch.bfloat16)
     torch.testing.assert_close(adapter.prepare_combine(values, dispatch_ctx), expected, rtol=0, atol=0)

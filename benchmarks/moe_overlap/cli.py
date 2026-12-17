@@ -7,18 +7,15 @@ import os
 from pathlib import Path
 import sys
 
-from importlib import import_module
-
+from .analysis.metrics import compare_benchmark_regression
+from .analysis.overlap_observations import load_reference
 from .config import Config, build_test_plan
-
+from .environment import check_software_environment
 from .json_io import load_json
 from .scenarios import DIAGNOSTICS
-from .reference import load_reference
-from .metrics import compare_benchmark_regression
-from .environment import check_software_environment
+from .workspace import DEFAULT_WORKSPACE, output_path
 
 CONFIG_DIR = Path(__file__).parent / "configs"
-DEFAULT_WORKSPACE = Path(__file__).resolve().parents[2] / "benchmark-runs" / "moe-overlap"
 
 
 def load_config(path):
@@ -27,17 +24,6 @@ def load_config(path):
     if unknown:
         raise ValueError("Unknown configuration fields: " + ", ".join(sorted(unknown)))
     return Config(**raw).validate()
-
-
-def output_path(workspace, requested, execute=False):
-    """Allow each rank its own new directory under an explicitly chosen workspace."""
-    out = (workspace / requested).resolve()
-    if not out.is_relative_to(workspace):
-        raise ValueError("Output must stay inside --workspace")
-    target = out / f"rank{os.environ.get('RANK', '-1')}" if execute else out
-    if target.exists() or (out / "summary.json").exists():
-        raise ValueError("Output already exists; choose a new --out directory")
-    return out
 
 
 def runtime_environment(workspace):
@@ -62,7 +48,7 @@ def main(argv=None):
     parser.add_argument("--config", type=Path, default=CONFIG_DIR / "v1_ep4_smoke.json")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true", help="Execute on an explicitly allocated EP4/EP16 NPU group")
-    mode.add_argument("--cpu-check", action="store_true", help="Check small float64 math against autograd")
+    mode.add_argument("--check-local-math", action="store_true", help="Check small float64 math against autograd")
     mode.add_argument("--check-env", action="store_true", help="Check software imports and signatures only")
     mode.add_argument("--compare", nargs=2, type=Path, metavar=("BASELINE", "CANDIDATE"))
     parser.add_argument("--workspace", type=Path, default=DEFAULT_WORKSPACE)
@@ -80,7 +66,7 @@ def main(argv=None):
 
         reference = load_reference(args.reference_overlap) if args.reference_overlap else None
         workspace = args.workspace.resolve()
-        active = args.execute or args.cpu_check or args.compare or args.check_env
+        active = args.execute or args.check_local_math or args.compare or args.check_env
         if not active:
             result = build_test_plan(config)
             result["selected_case"] = args.case
@@ -101,13 +87,13 @@ def main(argv=None):
         write_result(out, "environment.json", result)
         if not result["software_checks_passed"]:
             raise SystemExit(2)
-    elif args.cpu_check:
+    elif args.check_local_math:
         os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-        cpu_check = import_module(".layer", __package__).cpu_check
+        from .validation.local_cpu_check import run_local_cpu_check
 
-        write_result(out, "cpu_check.json", cpu_check(config))
+        write_result(out, "cpu_check.json", run_local_cpu_check(config))
     elif args.execute:
-        run_benchmark = import_module(".runner", __package__).run_benchmark
+        from .runner import run_benchmark
 
         run_benchmark(config, out, args.margin_percent, case=args.case, reference=reference)
     else:

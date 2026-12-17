@@ -3,8 +3,8 @@
 import math
 from pathlib import Path
 
-from .json_io import load_json
-from .scenarios import WINDOWS
+from ..json_io import load_json
+from ..scenarios import WINDOWS
 
 DEFINITIONS = {"unspecified", "communication_time", "computation_time", "window_time"}
 

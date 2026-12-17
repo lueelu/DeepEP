@@ -8,16 +8,16 @@ from unittest.mock import patch
 import pytest
 
 from benchmarks.moe_overlap.config import Config
-from benchmarks.moe_overlap.metrics import summarize, compare_benchmark_regression
+from benchmarks.moe_overlap.analysis.metrics import summarize, compare_benchmark_regression
 from benchmarks.moe_overlap.scenarios import WINDOWS, CONTROLS, LAYER_MODES, LAYER_METRICS, layer_scope
 
 
 if importlib.util.find_spec("torch"):
-    from benchmarks.moe_overlap.adapters import LocalRoutingReference
-    from benchmarks.moe_overlap.layer import MoELayer
     import torch
-    from benchmarks.moe_overlap.layer import autograd_reference
     import benchmarks.moe_overlap.layer as module
+    from benchmarks.moe_overlap.layer import MoELayer
+    from benchmarks.moe_overlap.validation.local_cpu_check import LocalRoutingSimulator
+    from benchmarks.moe_overlap.validation.moe_layer_autograd import compute_moe_layer_autograd_reference
 
 
 @pytest.fixture
@@ -25,11 +25,11 @@ def layer():
     pytest.importorskip("torch")
 
     config = Config(tokens=3, hidden=4, experts=8, topk=2, width=3, shared_width=3, recompute_experts=True)
-    return MoELayer(config, LocalRoutingReference(config.experts))
+    return MoELayer(config, LocalRoutingSimulator(config.experts))
 
 
 def test_both_layer_modes_match_autograd(layer):
-    oracle = autograd_reference(layer.data)
+    oracle = compute_moe_layer_autograd_reference(layer.data)
     assert len(LAYER_MODES) == 2
     for parallel in LAYER_MODES.values():
         layer.reset_expert_gradients()
@@ -41,7 +41,7 @@ def test_both_layer_modes_match_autograd(layer):
 def test_cached_dispatch_wait_moves_across_only_independent_work(layer):
     events = []
 
-    class Logging(LocalRoutingReference):
+    class Logging(LocalRoutingSimulator):
         def cached_dispatch(self, *args):
             value, _ = super().cached_dispatch(*args)
             events.append("cached")
@@ -109,7 +109,7 @@ def test_forward_combine_cannot_read_result_before_wait(layer):
             assert state["ready"], "Read an unfinished combine result"
             return self.value + other
 
-    class Checked(LocalRoutingReference):
+    class Checked(LocalRoutingSimulator):
         def combine(self, *args):
             out, _ = super().combine(*args)
             state["ready"] = False

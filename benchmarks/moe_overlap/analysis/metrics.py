@@ -3,8 +3,8 @@
 import math
 import statistics as st
 
-from .scenarios import DIAGNOSTICS, WINDOWS, CONTROLS, LAYER_MODES, LAYER_METRICS, layer_scope
-from .reference import comparison
+from ..scenarios import DIAGNOSTICS, WINDOWS, CONTROLS, LAYER_MODES, LAYER_METRICS, layer_scope
+from .overlap_observations import comparison
 
 
 def stats(values):

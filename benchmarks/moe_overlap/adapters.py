@@ -6,7 +6,7 @@ import torch
 
 
 @dataclass
-class DispatchContext:
+class Context:
     handle: object
     expert_counts: object = None
     token_rows: object = None
@@ -15,51 +15,6 @@ class DispatchContext:
     received_rows: int = 0
     recv_topk_idx: object = None
     recv_topk_weights: object = None
-
-
-class LocalRoutingReference:
-    """CPU-only routing transport, for math checks; never an NPU performance result."""
-
-    def __init__(self, experts):
-        self.experts = experts
-
-    def dispatch(self, x, routes, gates):
-        token_rows, topk_slots = torch.nonzero(routes >= 0, as_tuple=True)
-        expert_ids = routes[token_rows, topk_slots]
-        order = torch.argsort(expert_ids, stable=True)
-        token_rows, topk_slots, expert_ids = token_rows[order], topk_slots[order], expert_ids[order]
-        dispatch_ctx = DispatchContext(
-            None,
-            torch.bincount(expert_ids, minlength=self.experts),
-            token_rows,
-            topk_slots,
-            gates[token_rows, topk_slots],
-            x.shape[0],
-        )
-        return x[token_rows], dispatch_ctx, None
-
-    def wait(self, event):
-        pass
-
-    def unpack_expert_inputs(self, recv_tokens, dispatch_ctx):
-        return recv_tokens, dispatch_ctx.expert_gates, dispatch_ctx.expert_counts
-
-    def cached_dispatch(self, dy, dispatch_ctx):
-        return dy[dispatch_ctx.token_rows], None
-
-    def pack_gradient(self, dy, dispatch_ctx):
-        return dy
-
-    def prepare_combine(self, x, dispatch_ctx):
-        return x
-
-    def combine(self, x, dispatch_ctx):
-        out = torch.zeros((dispatch_ctx.received_rows, x.shape[-1]), device=x.device, dtype=x.dtype)
-        out.index_add_(0, dispatch_ctx.token_rows, x)
-        return out, None
-
-    def destroy(self):
-        pass
 
 
 class DeepEPAdapter:
@@ -135,7 +90,7 @@ class DeepEPAdapter:
             )
             return (
                 recv_tokens,
-                DispatchContext(handle, recv_topk_idx=recv_topk_idx, recv_topk_weights=recv_topk_weights),
+                Context(handle, recv_topk_idx=recv_topk_idx, recv_topk_weights=recv_topk_weights),
                 completion_event,
             )
         recv_tokens, recv_topk_idx, recv_topk_weights, handle, completion_event = self.buffer.dispatch(
@@ -158,7 +113,7 @@ class DeepEPAdapter:
         )
         return (
             recv_tokens,
-            DispatchContext(handle, recv_topk_idx=recv_topk_idx, recv_topk_weights=recv_topk_weights),
+            Context(handle, recv_topk_idx=recv_topk_idx, recv_topk_weights=recv_topk_weights),
             completion_event,
         )
 

@@ -1,7 +1,5 @@
 """Full-layer scheduling and isolated recompute dispatch diagnostic."""
 
-from dataclasses import replace
-
 import torch
 from .model import (
     MoEMath,
@@ -14,8 +12,7 @@ from .model import (
     shared_backward,
     attention_replay,
 )
-from .adapters import LocalRoutingReference
-from .scenarios import DIAGNOSTICS, CONTROLS, LAYER_MODES
+from .scenarios import DIAGNOSTICS, CONTROLS
 
 
 class NPUEventTimer:
@@ -194,59 +191,3 @@ class MoELayer:
             )
             adapter.wait(event)
         return dict(communication_output=communication_output, compute_output=compute_output)
-
-
-def autograd_reference(data, clamp_limit=0):
-    """Independent route-by-expert graph: no adapter, no manual dgrad/wgrad code."""
-    x, w1, w2, sw1, sw2 = [data[k].detach().clone().requires_grad_() for k in ("x", "w1", "w2", "sw1", "sw2")]
-    routes, gates = data["routes"], data["gates"]
-    y = torch.zeros_like(x)
-    for expert_id in range(w1.shape[0]):
-        rows, slots = torch.nonzero(routes == expert_id, as_tuple=True)
-        pre_activation = x[rows] @ w1[expert_id]
-        left, right = pre_activation.chunk(2, dim=-1)
-        if clamp_limit:
-            left, right = left.clamp(-clamp_limit, clamp_limit), right.clamp(-clamp_limit, clamp_limit)
-        expert_output = (torch.nn.functional.silu(left) * right) @ w2[expert_id]
-        y = y.index_add(0, rows, expert_output * gates[rows, slots, None])
-    left, right = (x @ sw1).chunk(2, dim=-1)
-    if clamp_limit:
-        left, right = left.clamp(-clamp_limit, clamp_limit), right.clamp(-clamp_limit, clamp_limit)
-    y = y + (torch.nn.functional.silu(left) * right) @ sw2
-    dx, expert_dw1, expert_dw2, shared_dw1, shared_dw2 = torch.autograd.grad(
-        (y * data["dy"]).sum(), (x, w1, w2, sw1, sw2)
-    )
-    return dict(Y=y, dX=dx, expert_dW1=expert_dw1, expert_dW2=expert_dw2, shared_dW1=shared_dw1, shared_dW2=shared_dw2)
-
-
-def cpu_check(config):
-    # Small, independent float64 mathematical check, explicitly not an NPU result.
-    small = replace(
-        config,
-        tokens=min(config.tokens, 5),
-        hidden=min(config.hidden, 8),
-        experts=4,
-        ep=4,
-        topk=min(config.topk, 2),
-        width=min(config.width, 4),
-        shared_width=min(config.shared_width, 4),
-        wgrad_backend="gmm_add",
-    )
-    layer = MoELayer(small, LocalRoutingReference(small.experts))
-    reference = autograd_reference(layer.data, small.clamp)
-    checked = []
-    with torch.no_grad():
-        for name, parallel in LAYER_MODES.items():
-            layer.reset_expert_gradients()
-            actual, _ = layer.forward_backward(parallel=parallel)
-            for key in reference:
-                torch.testing.assert_close(actual[key], reference[key], rtol=1e-10, atol=1e-12)
-            checked.append(name)
-    return dict(
-        scope="CPU_float64_local_routing_math_check_not_EP4_hardware",
-        passed=True,
-        shape=small.dictionary(),
-        checked_modes=checked,
-        checked_outputs=list(reference),
-        performance_available=False,
-    )

@@ -4,13 +4,9 @@ import json
 
 import pytest
 
-from benchmarks.moe_overlap.reference import load_reference, comparison
-from benchmarks.moe_overlap.trace import analyze
-from benchmarks.moe_overlap.trace_io import iter_trace
-
-
-from benchmarks.moe_overlap.trace import aggregate
-from benchmarks.moe_overlap.trace import main
+from benchmarks.moe_overlap.analysis.overlap_observations import comparison, load_reference
+from benchmarks.moe_overlap.analysis.trace import aggregate, analyze, main
+from benchmarks.moe_overlap.analysis.trace_io import iter_trace
 
 
 def event(name, start, duration, **kwargs):

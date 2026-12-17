@@ -21,8 +21,22 @@ Run commands from the repository root. The first command prints a plan using onl
 
 ```bash
 python -m benchmarks.moe_overlap --config benchmarks/moe_overlap/configs/v2_ep16_compact_perf.json
-python -m benchmarks.moe_overlap --cpu-check --out cpu-check
+python -m benchmarks.moe_overlap --check-local-math --out refactor-cpu-check
 ```
+
+The local check uses `LocalRoutingSimulator` in [validation/local_cpu_check.py](validation/local_cpu_check.py) to route tensors in one process. It compares both schedules with the [full-layer autograd reference](validation/moe_layer_autograd.py) in float64 and writes `cpu_check.json`. The six checks cover `Y`, `dX`, and the two weight gradients for each of the routed and shared experts.
+
+To check routing across four CPU processes, run the [Gloo EP4 check](validation/cpu_gloo_ep4_check.py) with a fresh output directory. Add `--recompute-experts` to exercise expert recomputation.
+
+```bash
+python -m torch.distributed.run --nproc-per-node=4 \
+  --module benchmarks.moe_overlap.validation.cpu_gloo_ep4_check \
+  --out benchmark-runs/moe-overlap/gloo-ep4
+```
+
+`GlooRoutingAdapter` uses all-gather and all-reduce to check uneven routing and an empty expert. Each rank writes `rank<N>/result.json` after comparing the same six results for both schedules. Neither CPU check exercises DeepEP on NPUs or measures device performance. Run the offline test suite with `python -m pytest -q tests/moe_overlap/`.
+
+## NPU execution
 
 For an NPU run, load a compatible CANN environment, install matching DeepEP and torch_npu builds, and make the configured number of NPUs visible. The examples below each run one process per device on a single node. Choose a new `--out` name for each launch.
 
@@ -56,6 +70,8 @@ Use `--case recompute_dispatch` to measure dispatch paired with causal attention
 
 The default output directory is `benchmark-runs/moe-overlap/<out>/`. Each rank writes `rank<N>/report.json` with its configuration, correctness checks, environment and timings. Rank zero writes `summary.json` after all rank reports pass correctness and resource-release checks.
 
+Each rank records its local math check in `cpu_oracle`. The [sampled reference](validation/sampled_moe_reference.py) reconstructs expert weights for selected input tokens and checks `Y` and `dX` without repeating communication. See `source_reference_diagnostic` and `fp32_reference_diagnostic` for the error statistics.
+
 - For layer latency, use `modes.serial.total_us.mean` and the corresponding `modes.parallel.total_us.mean`. Both EP sizes also report `forward_dispatch_window_us`, `backward_cached_dispatch_window_us` and `backward_combine_window_us` for each schedule. Times are in microseconds. Each sample uses the slowest rank.
 - For the effect of changing the schedule, read `overlap_benefit.parallel.total_us`. A positive `benefit_percent` means a shorter runtime. The 95% interval uses paired round means. Isolated window results are under `window_summary`. Measuring overlap as a fraction of device execution time requires a device trace.
 - For a DeepEP revision comparison, run the same workload and schedule with both builds. Keep the benchmark source and runtime environment fixed. The comparator reads two layer summaries and writes a same-mode comparison to `regression.json`.
@@ -68,3 +84,9 @@ python -m benchmarks.moe_overlap --compare \
 ```
 
 Use `--margin-percent` to supply a regression margin calibrated for the workload and hardware. Use unprofiled runs for latency comparisons and separate profiled runs to inspect kernel overlap.
+
+## Trace analysis
+
+Run `python -m benchmarks.moe_overlap.analysis.trace --help` for the single-window and aggregation options. For each rank, select a device process, kernel category, time window and separate communication and compute patterns. Use `--aggregate` on the resulting `temporal_overlap.json` files to weight coverage by communication duration.
+
+The benchmark and trace commands accept `--reference-overlap` for [external observations](analysis/overlap_observations.py). The benchmark records them in `reported_overlap_reference`. Compare percentages only when the workloads and ratio definitions match.

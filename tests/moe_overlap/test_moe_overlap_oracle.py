@@ -14,7 +14,10 @@ if importlib.util.find_spec("torch"):
     from benchmarks.moe_overlap.model import weight_expert_rows
     from benchmarks.moe_overlap.model import swiglu_forward, swiglu_backward
     from benchmarks.moe_overlap.model import initialize_moe_data
-    from benchmarks.moe_overlap.oracle import sampled_reference, reference_errors
+    from benchmarks.moe_overlap.validation.sampled_moe_reference import (
+        compare_sampled_moe_results,
+        compute_sampled_moe_reference,
+    )
 
 
 def test_expert_gates_keep_fp32_precision_until_the_output_cast():
@@ -71,14 +74,14 @@ def test_sampled_oracle_reconstructs_weights_and_honors_dtype(weight_std):
     left, right = (x @ sw1).chunk(2, dim=-1)
     y = torch.stack(contributions) + (torch.nn.functional.silu(left) * right) @ sw2
     dx = torch.autograd.grad((y * data["dy"]).sum(), x)[0]
-    reference = sampled_reference(SimpleNamespace(config=config, data=data), 0)
+    reference = compute_sampled_moe_reference(SimpleNamespace(config=config, data=data), 0)
     actual = dict(Y=y.detach(), dX=dx.detach())
-    assert reference_errors(actual, reference)["passed"]
+    assert compare_sampled_moe_results(actual, reference)["passed"]
     for token, gold_y, _ in reference:
         torch.testing.assert_close(y[token].float(), gold_y, rtol=0, atol=0)
     changed = dict(actual, Y=actual["Y"] + 1)
-    assert not reference_errors(changed, reference)["passed"]
-    fp32 = sampled_reference(SimpleNamespace(config=config, data=data), 0, "fp32")
+    assert not compare_sampled_moe_results(changed, reference)["passed"]
+    fp32 = compute_sampled_moe_reference(SimpleNamespace(config=config, data=data), 0, "fp32")
     assert any(not torch.equal(a[1], b[1]) for a, b in zip(reference, fp32))
 
 

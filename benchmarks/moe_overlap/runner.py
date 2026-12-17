@@ -23,11 +23,12 @@ except ImportError:
     npu_grouped_matmul_add_ptr_ = None
 
 from .adapters import DeepEPAdapter
-from .layer import MoELayer, cpu_check
-from .metrics import summarize, compare_benchmark_regression
-from .scenarios import DIAGNOSTICS, WINDOWS, CONTROLS, LAYER_MODES, layer_scope
+from .analysis.metrics import summarize, compare_benchmark_regression
 from .environment import compute_stream_limit
-from .oracle import sampled_reference, reference_errors
+from .layer import MoELayer
+from .scenarios import DIAGNOSTICS, WINDOWS, CONTROLS, LAYER_MODES, layer_scope
+from .validation.local_cpu_check import run_local_cpu_check
+from .validation.sampled_moe_reference import compare_sampled_moe_results, compute_sampled_moe_reference
 
 
 SOURCE_TOLERANCE = dict(rtol=0.06, atol=0.002)
@@ -93,8 +94,14 @@ def collect_environment_fingerprint():
 
     cann = read("/usr/local/Ascend/ascend-toolkit/latest/x86_64-linux/ascend_toolkit_install.info")
     code = hashlib.sha256()
-    for path in sorted(Path(__file__).parent.glob("*.py")):
-        code.update(path.name.encode() + path.read_bytes())
+    benchmark = Path(__file__).parent
+    sources = (
+        path.relative_to(benchmark).as_posix()
+        for directory in (benchmark, benchmark / "validation", benchmark / "analysis")
+        for path in directory.glob("*.py")
+    )
+    for name in sorted(sources):
+        code.update(name.encode() + (benchmark / name).read_bytes())
     return dict(
         torch=torch.__version__,
         torch_npu=getattr(torch_npu, "__version__", "unknown"),
@@ -168,12 +175,12 @@ def run_benchmark(config, out, margin=0, *, baseline=None, case="layer", referen
         adapter = DeepEPAdapter(config, dist.group.WORLD, deep_ep)
         report["resolved_buffer_class"] = type(adapter.buffer).__module__ + "." + type(adapter.buffer).__name__
         layer = MoELayer(config, adapter, rank, ops=torch_npu, pointer=pointer)
-        report["cpu_oracle"] = cpu_check(config)
-        sampled_reference_outputs = sampled_reference(layer, rank)
+        report["cpu_oracle"] = run_local_cpu_check(config)
+        sampled_reference_outputs = compute_sampled_moe_reference(layer, rank)
         fp32_reference_outputs = (
             sampled_reference_outputs
             if config.source_reference_dtype == "fp32"
-            else sampled_reference(layer, rank, "fp32")
+            else compute_sampled_moe_reference(layer, rank, "fp32")
         )
 
         def prepare_iteration():
@@ -200,8 +207,10 @@ def run_benchmark(config, out, margin=0, *, baseline=None, case="layer", referen
                     precision_reference = {output_name: tensor.clone() for output_name, tensor in actual.items()}
                     report["communication_core_counts"] = adapter.core_counts
                     report["source_reference"] = dict(dtype=config.source_reference_dtype, **SOURCE_TOLERANCE)
-                    report["source_reference_diagnostic"] = reference_errors(actual, sampled_reference_outputs)
-                    report["fp32_reference_diagnostic"] = reference_errors(actual, fp32_reference_outputs)
+                    report["source_reference_diagnostic"] = compare_sampled_moe_results(
+                        actual, sampled_reference_outputs
+                    )
+                    report["fp32_reference_diagnostic"] = compare_sampled_moe_results(actual, fp32_reference_outputs)
                     report["fp32_reference_diagnostic"]["gating"] = config.source_reference_dtype == "fp32"
                     save_rank_report()
                     for token, y, dx in sampled_reference_outputs:
