@@ -122,7 +122,8 @@ ASCEND_DEEPEP_SCHEDULE_FN bool UseXorOrder(uint32_t world, uint32_t peers, uint3
 {
     return order == kXorRankOrder &&
            ((world == 16 && (peers == 2 || peers == 4)) || (world == 32 && peers == 4) ||
-            (world == 64 && (peers == 4 || peers == 8)) || (world == 128 && (peers == 8 || peers == 16)));
+            (world == 64 && (peers == 4 || peers == 8)) || (world == 128 && (peers == 8 || peers == 16)) ||
+            (world == 256 && (peers == 16 || peers == 32)));
 }
 
 // Number of old owner groups retained when a group splits in two. At EP16
@@ -130,7 +131,7 @@ ASCEND_DEEPEP_SCHEDULE_FN bool UseXorOrder(uint32_t world, uint32_t peers, uint3
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t SplitGroups(uint32_t world, uint32_t peers, uint32_t lanes)
 {
     if (world == 16 && peers == 2 && lanes == 2) return 4;
-    if ((world == 64 && peers == 4) || (world == 128 && peers == 8)) return 8;
+    if ((world == 64 && peers == 4) || (world == 128 && peers == 8) || (world == 256 && peers == 16)) return 8;
     return 0;
 }
 

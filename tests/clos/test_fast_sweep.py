@@ -588,6 +588,11 @@ static_assert(WorkerPeer(0,128,0,16,0,kXorRankOrder)==16);
 static_assert(WorkerPeer(16,128,0,8,0,kXorRankOrder)==0);
 static_assert(WorkerPeer(0,128,8,8,0,kXorRankOrder)==24);
 static_assert(WorkerPeer(0,128,15,8,6,kXorRankOrder)==15);
+static_assert(WorkerPeer(0,256,0,32,0,kXorRankOrder)==16);
+static_assert(WorkerPeer(0,256,8,16,0,kXorRankOrder)==32);
+static_assert(WorkerPeer(0,256,7,16,15,kXorRankOrder)==255);
+static_assert(WorkerPeer(0,256,15,16,14,kXorRankOrder)==15);
+static_assert(!UseXorOrder(256,8,kXorRankOrder));
 static_assert(WorkerPeer(0,16,1,2,0,kXorRankOrder,16,1)==3);
 static_assert(WorkerPeer(0,16,1,2,0,kXorRankOrder,16,2)==5);
 static_assert(WorkerPeer(0,120,0,8,0,kXorRankOrder)==1);
@@ -624,6 +629,11 @@ void check_auto(uint32_t world, std::initializer_list<Schedule> plans, uint32_t 
             seen[peer]=true;
             if (mode!=Mode::Legacy && world!=120) {
               assert(WorkerPeer(peer,world,g,p,i,order,group,w)==rank);
+              if (world==256 && p==32) {
+                // P16 keeps the first half on the original QP and moves the rest to QP g+8.
+                const auto split_owner = i<16 ? g : g+8;
+                assert(WorkerPeer(rank,world,split_owner,16,i%16,order,group,w)==peer);
+              }
             } else {
               assert(peer==(rank+1+g*p+i)%world);
             }
@@ -645,6 +655,10 @@ void check_auto(uint32_t world, std::initializer_list<Schedule> plans, uint32_t 
       uint32_t entries=0;
       for (uint32_t peer=0;peer<world;++peer) {
         assert(expected[peer]==all[peer].Masks()[rank]);
+        if (world==256 && mode==Mode::OnDemand) {
+          const auto delta = rank^peer;
+          assert(bool(expected[peer]&1U)==(delta>=16 && delta<48));
+        }
         for (auto m=expected[peer];m;m&=m-1) ++entries;
       }
       assert(entries==(mode==Mode::Legacy ? legacy : mode==Mode::Xor ? with_zero : on_demand));
@@ -664,6 +678,7 @@ int main() {
   check_auto(64,{{4,1},{8,1}},283,149,94);
   check_auto(120,{{4,1},{8,1},{16,1}},754,754,667);
   check_auto(128,{{8,1},{16,1}},571,301,190);
+  check_auto(256,{{16,1},{32,1}},1147,605,382);
   const QpReservation partial("rank:16:1:1",0,128,16,Mode::OnDemand);
   assert(partial.Allows(0,16,1,1) && !partial.Allows(0,8,1,1));
   for (uint32_t world : {4U,8U,16U,32U,64U,128U,256U}) {
