@@ -469,7 +469,11 @@ void ShmemInstance::InitRuntime()
 #ifndef shmem_config_state_t
                 ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_shared_jetty(ACLSHMEM_DATA_OP_UDMA, shared_jetty_));
 #endif
-                if (shared_jetty_) {
+                // Both pinned SDKs have runtime_config, but only the dev SDK exports the mask setter.
+                using SetPeerQpMasks = int (*)(const uint64_t*, uint32_t);
+                const auto set_masks =
+                    reinterpret_cast<SetPeerQpMasks>(dlsym(RTLD_DEFAULT, "aclshmemx_set_udma_peer_qp_masks"));
+                if (set_masks && shared_jetty_) {
                     std::vector<uint64_t> masks(world_size_);
                     for (int peer = 0; peer < world_size_; ++peer)
                         masks[peer] =
@@ -481,15 +485,10 @@ void ShmemInstance::InitRuntime()
                                                     rank_, peer, world_size_, dispatch_peer_order_, combine_peer_order_,
                                                     ranks_per_group_, peers_per_group_per_worker_,
                                                     workers_per_peer_ * qps_per_worker_);
-#ifndef shmem_config_state_t
-                    ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_udma_peer_qp_masks(masks.data(), masks.size()));
-                } else {
-                    ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_udma_peer_qp_masks(nullptr, 0));
+                    ASCEND_DEEPEP_CHECK_SHMEM(set_masks(masks.data(), masks.size()));
+                } else if (set_masks) {
+                    ASCEND_DEEPEP_CHECK_SHMEM(set_masks(nullptr, 0));
                 }
-#else
-                    (void)masks;
-                }
-#endif
             }
         }
         aclshmemx_init_attr_t attributes{};
