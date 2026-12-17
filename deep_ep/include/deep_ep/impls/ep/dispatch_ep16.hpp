@@ -61,14 +61,14 @@ class WorkspaceCleanup {
 public:
     __aicore__ inline void reset_mirror_slot(layout::TokenLayout<> token, __ubuf__ uint8_t* reset) {
         asc_copy_ub2gm_align(token.template get_probe_ptr<__gm__ uint8_t>(0U), reset, L::kPayloadProbeCount, 32U,
-                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 512U, 32U);
+                             asc_store_l2_cache_mode::NOTALLOC_CLEAN, 512U, 32U);
     }
 
     __aicore__ inline void reset_recv_slot(layout::TokenLayout<> token, __ubuf__ uint8_t* reset) {
         reset_mirror_slot(token, reset);
         asc_copy_ub2gm_align(math::advance_ptr<__gm__ uint8_t>(token.template get_base_ptr<__gm__ uint8_t>(),
                                                                L::kRdmaFlagOffset),
-                             reset, 1U, 32U, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 32U, 32U);
+                             reset, 1U, 32U, asc_store_l2_cache_mode::NOTALLOC_CLEAN, 32U, 32U);
     }
 
     __aicore__ inline WorkspaceCleanup(__gm__ uint8_t* local, const layout::EPWorkspaceLayout<L>& mem, uint32_t rank,
@@ -983,29 +983,51 @@ __aicore__ inline void ep16_urma_send_and_relay(__gm__ uint8_t* expert_scales, _
                 asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID7);
                 asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID7);
                 asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID7);
+                // Phase 1: poll only the 512B-strided 32B arrival probes (bypassing L2).
                 for (uint32_t i = 0U; i < sampled; ++i) {
-                    asc_copy_gm2ub_align(ub->work.phase.active.tokens[base + i] + L::kUrmaOffset,
-                                         mirror.get_token_buffer(tokens[i]).template get_urma_ptr<__gm__ uint8_t>(), 1U,
-                                         L::kTokenWireBytes, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
-                                         L::kTokenWireBytes, L::kTokenWireBytes);
+                    asc_copy_gm2ub_align(ub->work.phase.active.tokens[base + i],
+                                         mirror.get_token_buffer(tokens[i]).template get_probe_ptr<__gm__ uint8_t>(0U),
+                                         L::kTokenProbeCount, 32U, 0U, 0U, false,
+                                         asc_load_l2_cache_mode::NOTALLOC_CLEAN, 512U, 32U);
                 }
                 asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID7);
                 asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID7);
                 ep16_count_unready_probes_vf<false, true>(
                     ub->work.phase.active.probe_results[0],
-                    reinterpret_cast<__ubuf__ uint32_t*>(ub->work.phase.active.tokens[base] +
-                                                         L::get_token_probe_offset(0U)),
-                    sampled, L::kTokenProbeCount, L::kTokenUbStride / 4U, L::kProbeWordShift);
+                    reinterpret_cast<__ubuf__ uint32_t*>(ub->work.phase.active.tokens[base]), sampled,
+                    L::kTokenProbeCount, L::kTokenUbStride / 4U, 3U);
                 asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
                 asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
-                bool issued_any = false;
+                uint32_t ready_tokens[kTile];
+                uint32_t ready_count = 0U;
                 for (uint32_t i = 0U; i < sampled; ++i) {
                     if (ub->work.phase.active.probe_results[i][0] != 0U) {
                         ub->work.phase.active.relay_tasks[deferred++] = tokens[i];
-                        continue;
+                    } else {
+                        ready_tokens[ready_count++] = tokens[i];
                     }
+                }
+                if (!ready_count) continue;
+                // Phase 2: load full wire payload ONLY after all probes are verified ready in HBM.
+                asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID7);
+                asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID7);
+                asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID7);
+                asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID7);
+                for (uint32_t r = 0U; r < ready_count; ++r) {
+                    asc_copy_gm2ub_align(
+                        ub->work.phase.active.tokens[base + r] + L::kUrmaOffset,
+                        mirror.get_token_buffer(ready_tokens[r]).template get_urma_ptr<__gm__ uint8_t>(), 1U,
+                        L::kTokenWireBytes, 0U, 0U, false, asc_load_l2_cache_mode::NOTALLOC_CLEAN,
+                        L::kTokenWireBytes, L::kTokenWireBytes);
+                }
+                asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID7);
+                asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID7);
+                asc_sync_notify(PIPE_MTE2, PIPE_MTE3, EVENT_ID7);
+                asc_sync_wait(PIPE_MTE2, PIPE_MTE3, EVENT_ID7);
+                bool issued_any = false;
+                for (uint32_t r = 0U; r < ready_count; ++r) {
                     auto* ctrl = reinterpret_cast<__ubuf__ layout::RoutingControl*>(
-                        ub->work.phase.active.tokens[base + i] + L::kUrmaOffset + L::kPayloadBytes);
+                        ub->work.phase.active.tokens[base + r] + L::kUrmaOffset + L::kPayloadBytes);
                     uint32_t targets = ctrl->relay_targets;
                     if (!targets) continue;
                     issued_any = true;
@@ -1013,10 +1035,10 @@ __aicore__ inline void ep16_urma_send_and_relay(__gm__ uint8_t* expert_scales, _
                         const uint32_t target = uint32_t(__builtin_ctz(targets));
                         targets &= targets - 1U;
                         auto* dst_gm = mem.get_recv_buffer(reinterpret_cast<__gm__ uint8_t*>(peer_unbiased[target]))
-                                           .get_token_buffer(paired_src, tokens[i])
+                                           .get_token_buffer(paired_src, ready_tokens[r])
                                            .template get_urma_ptr<__gm__ uint8_t>();
-                        asc_copy_ub2gm_align(dst_gm, ub->work.phase.active.tokens[base + i] + L::kUrmaOffset, 1U,
-                                             L::kTokenWireBytes, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                        asc_copy_ub2gm_align(dst_gm, ub->work.phase.active.tokens[base + r] + L::kUrmaOffset, 1U,
+                                             L::kTokenWireBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN,
                                              L::kTokenWireBytes, L::kTokenWireBytes);
                     }
                 }
@@ -1289,41 +1311,39 @@ __aicore__ inline void ep16_receive_full_packets(__gm__ uint8_t* expand_x, __gm_
                 local_staged_ready = true;
             }
 
-            asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID7);
-            asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID7);
-            asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID7);
-            asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID7);
-            for (uint32_t i = 0U; i < sampled; ++i) {
-                const uint32_t src = entries[i] / L::kCapacity;
-                const uint32_t tok = entries[i] - src * L::kCapacity;
-                if (src == rank) {
-                    asc_copy_gm2ub_align(ub->staging.tokens[base + i], mem.get_staged_payload_ptr(local_unbiased, tok),
-                                         1U, L::kPayloadBytes, 0U, 0U, false,
-                                         asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, L::kPayloadBytes,
-                                         L::kPayloadBytes);
-                    asc_copy_gm2ub_align(ub->staging.tokens[base + i] + L::kPayloadBytes,
-                                         reinterpret_cast<__gm__ uint8_t*>(mem.get_urma_control_ptr(local_unbiased, tok)),
-                                         1U, layout::kControlBytes, 0U, 0U, false,
-                                         asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, layout::kControlBytes,
-                                         layout::kControlBytes);
-                } else {
-                    asc_copy_gm2ub_align(ub->staging.tokens[base + i],
-                                         recv.get_token_buffer(entries[i]).template get_base_ptr<__gm__ uint8_t>(), 1U,
-                                         L::kSlotBytes, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
-                                         L::kSlotBytes, L::kTokenUbStride);
-                }
-            }
-            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID7);
-            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID7);
+            // Phase 1: poll only the 32B arrival probes / RDMA flags for remote slots (bypassing L2).
             if (remote_mask) {
+                asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID7);
+                asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID7);
+                asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID7);
+                asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID7);
+                for (uint32_t i = 0U; i < sampled; ++i) {
+                    const uint32_t src = entries[i] / L::kCapacity;
+                    if (src == rank) continue;
+                    auto slot_buf = recv.get_token_buffer(entries[i]);
+                    asc_copy_gm2ub_align(ub->staging.tokens[base + i],
+                                         slot_buf.template get_probe_ptr<__gm__ uint8_t>(0U), L::kTokenProbeCount, 32U,
+                                         0U, 0U, false, asc_load_l2_cache_mode::NOTALLOC_CLEAN, 512U, 32U);
+                    if (!ep16_rdma::SameZone(rank, src)) {
+                        asc_copy_gm2ub_align(
+                            ub->staging.tokens[base + i] + L::kTokenProbeCount * 32U,
+                            math::advance_ptr<__gm__ uint8_t>(slot_buf.template get_base_ptr<__gm__ uint8_t>(),
+                                                              L::kRdmaFlagOffset),
+                            1U, 32U, 0U, 0U, false, asc_load_l2_cache_mode::NOTALLOC_CLEAN, 32U, 32U);
+                    }
+                }
+                asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID7);
+                asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID7);
+                asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID7);
+                asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID7);
                 ep16_count_unready_probes_vf<false, true>(
-                    ub->probe_results[0],
-                    reinterpret_cast<__ubuf__ uint32_t*>(ub->staging.tokens[base] + L::get_token_probe_offset(0U)),
-                    sampled, L::kTokenProbeCount, L::kTokenUbStride / 4U, L::kProbeWordShift, remote_mask);
+                    ub->probe_results[0], reinterpret_cast<__ubuf__ uint32_t*>(ub->staging.tokens[base]), sampled,
+                    L::kTokenProbeCount, L::kTokenUbStride / 4U, 3U, remote_mask);
+                asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+                asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
             }
-            asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
-            asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
 
+            uint32_t ready_entries[kReceiverSlots];
             uint32_t count = 0U;
             for (uint32_t i = 0U; i < sampled; ++i) {
                 const uint32_t src = entries[i] / L::kCapacity;
@@ -1333,8 +1353,9 @@ __aicore__ inline void ep16_receive_full_packets(__gm__ uint8_t* expand_x, __gm_
                 } else if (ub->probe_results[i][0] == 0U) {
                     mode_flag = 0U;
                 } else if (!ep16_rdma::SameZone(rank, src)) {
-                    // Check RDMA WireEpoch at +kRdmaFlagOffset (all 8 words must equal wire_epoch).
-                    auto* flag = reinterpret_cast<__ubuf__ uint32_t*>(ub->staging.tokens[base + i] + L::kRdmaFlagOffset);
+                    // Check RDMA WireEpoch loaded at +kTokenProbeCount*32 (all 8 words must equal wire_epoch).
+                    auto* flag = reinterpret_cast<__ubuf__ uint32_t*>(ub->staging.tokens[base + i] +
+                                                                      L::kTokenProbeCount * 32U);
                     bool rdma_ready = true;
                     for (uint32_t w = 0U; w < 8U; ++w) {
                         if (flag[w] != wire_epoch) {
@@ -1351,11 +1372,48 @@ __aicore__ inline void ep16_receive_full_packets(__gm__ uint8_t* expand_x, __gm_
                     ub->pending[deferred++] = entries[i];
                     continue;
                 }
+                ready_entries[count] = entries[i];
                 ub->ready[count][0U] = mode_flag;
-                ub->ready[count][1U] = i;
+                ub->ready[count][1U] = count;
                 ++count;
             }
             if (!count) continue;
+            // Phase 2: load full wire payloads ONLY for slots whose probes/flags are already verified in HBM.
+            asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID7);
+            asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID7);
+            asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID7);
+            asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID7);
+            for (uint32_t slot = 0U; slot < count; ++slot) {
+                const uint32_t src = ready_entries[slot] / L::kCapacity;
+                const uint32_t tok = ready_entries[slot] - src * L::kCapacity;
+                const bool zero_offset = ub->ready[slot][0U] != 0U;
+                if (src == rank) {
+                    asc_copy_gm2ub_align(ub->staging.tokens[base + slot], mem.get_staged_payload_ptr(local_unbiased, tok),
+                                         1U, L::kPayloadBytes, 0U, 0U, false,
+                                         asc_load_l2_cache_mode::NOTALLOC_CLEAN, L::kPayloadBytes, L::kPayloadBytes);
+                    asc_copy_gm2ub_align(ub->staging.tokens[base + slot] + L::kPayloadBytes,
+                                         reinterpret_cast<__gm__ uint8_t*>(mem.get_urma_control_ptr(local_unbiased, tok)),
+                                         1U, layout::kControlBytes, 0U, 0U, false,
+                                         asc_load_l2_cache_mode::NOTALLOC_CLEAN, layout::kControlBytes,
+                                         layout::kControlBytes);
+                } else if (zero_offset) {
+                    asc_copy_gm2ub_align(
+                        ub->staging.tokens[base + slot],
+                        recv.get_token_buffer(ready_entries[slot]).template get_rdma_ptr<__gm__ uint8_t>(), 1U,
+                        L::kTokenWireBytes, 0U, 0U, false, asc_load_l2_cache_mode::NOTALLOC_CLEAN,
+                        L::kTokenWireBytes, L::kTokenWireBytes);
+                } else {
+                    asc_copy_gm2ub_align(
+                        ub->staging.tokens[base + slot] + L::kUrmaOffset,
+                        recv.get_token_buffer(ready_entries[slot]).template get_urma_ptr<__gm__ uint8_t>(), 1U,
+                        L::kTokenWireBytes, 0U, 0U, false, asc_load_l2_cache_mode::NOTALLOC_CLEAN,
+                        L::kTokenWireBytes, L::kTokenWireBytes);
+                }
+            }
+            asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID7);
+            asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID7);
+            asc_sync_notify(PIPE_MTE2, PIPE_MTE3, EVENT_ID7);
+            asc_sync_wait(PIPE_MTE2, PIPE_MTE3, EVENT_ID7);
             ++next_bank;
 
             // Compute output row indices and destination_index tuples for each ready slot.
