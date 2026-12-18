@@ -172,6 +172,17 @@ def test_udma_trace_selects_the_upstream_implementation_with_identical_arguments
     )
     assert shared_launch in compact
 
+    aot = " ".join(preprocess(compiler, preprocess_root, generated, "-DDEEPEP_DISPATCH_AOT=1").split())
+    assert "LaunchSharedPayload" not in aot
+    assert "direct_dispatch_udma_trace_kernel" not in compact
+    wrapper = "direct_dispatch_udma_plan_kernel_do"
+    header = " ".join((DIRECT / "common/launch.h").read_text().split())
+    parameters = re.search(rf"void {wrapper}\(([^)]*)\);", header).group(1)
+    assert f'extern "C" ASCEND_DEEPEP_EXPORT void {wrapper}({parameters})' in aot
+    assert f"static void LaunchSharedPayload({parameters})" in compact
+    trace_launch = shared_launch.replace("direct_dispatch_udma_kernel", "direct_dispatch_udma_trace_kernel")
+    assert f"if (td->dispatch_device_trace) {{ {trace_launch} }} else {{ {shared_launch} }}" in aot
+
 
 @pytest.mark.parametrize("transport", ["mte", "udma"])
 def test_udma_senders_are_runtime_branches_in_the_same_kernel(transport, registry, compiler, tmp_path):

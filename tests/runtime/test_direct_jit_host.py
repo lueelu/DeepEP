@@ -561,13 +561,15 @@ def _wrapper_cases():
     invalid = []
     assert len(declarations) == 2
     for index, (name, parameters) in enumerate(declarations):
+        source = device_sources[name].read_text()
         body = re.search(
             r"static void LaunchSharedPayload\(.*?\)\s*\{(.*?)\n\}",
-            device_sources[name].read_text(),
+            source,
             re.S,
         ).group(1)
-        device_call = re.search(r"(\w+)<<<.*?>>>\((.*?)\);", body, re.S)
-        symbol, original_args = device_call.groups()
+        # The AOT-only trace launch can precede the kernel exported by the JIT thunk.
+        (symbol,) = re.findall(r"DEEPEP_DIRECT_EXPORT_JIT_THUNK\((\w+),\s*LaunchSharedPayload\)", source)
+        (original_args,) = re.findall(rf"\b{symbol}<<<.*?>>>\((.*?)\);", body, re.S)
         params = [re.search(r"(\w+)$", p.strip()).group(1) for p in parameters.split(",")]
         tiling = re.search(r"reinterpret_cast<ascend_deepep::(\w+)\*>\(tiling_host\)", body)
         lines.append("{\n")
