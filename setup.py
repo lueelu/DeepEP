@@ -47,6 +47,7 @@ setup(
         "LICENSE",
         "third-party/deepseek-deepep.LICENSE",
         "third-party/cann.LICENSE",
+        "third-party/SOURCE_NOTICES.md",
     ],
     python_requires=">=3.11",
     packages=packages,

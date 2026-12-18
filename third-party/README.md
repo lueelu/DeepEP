@@ -14,9 +14,8 @@ SHMEM 固定到 `cann/shmem` 的 dev 提交；升级后需重编 SDK 和 wheel�
 两个子仓库的许可证均为 CANN Open Software License Agreement Version 2.0，原文保留在各自的 `LICENSE` 中。
 全 Clos 后端导入的 Ascend DeepEP 实现采用 CANN Open Software License Agreement Version 2.0。
 该许可与 MegaMoE 使用的 CANN 许可文本相同，统一归档于 [cann.LICENSE](cann.LICENSE)，随 wheel 分发。
-MegaMoE 源文件中的 CANN 版权和许可声明保留。
-`csrc/direct/` 和 `deep_ep/utils/` 中部分源文件的 CANN 许可头沿用了原仓库的 `LICENSE` 路径。
-在本仓库中，这些文件对应的许可全文见 [cann.LICENSE](cann.LICENSE)。
+`csrc/direct/` 和 `deep_ep/utils/` 中从 Ascend DeepEP 引入的代码适用上述 CANN 许可。
+CatCCOS overlay 的许可全文见 [组件 LICENSE](../experiments/ep_gmm_fused/csrc/catccos_overlay/LICENSE)。
 第三方许可适用于对应来源内容，不替代项目自身的发行许可；引入依赖时遵循[贡献指南](../CONTRIBUTING.md#许可证)。
 
 基础包按[构建说明](../docs/build.md)准备 SDK 并构建；MegaMoE 的便利入口见[实验使用说明](../experiments/megamoe/README.md)。
@@ -67,3 +66,14 @@ SDK 提供方声明源码版本，`scripts/record_shmem_sdk.py` 校验固定头�
 - [tests/legacy/test_intranode.py](https://github.com/deepseek-ai/DeepEP/blob/a56d6156febcd9976e55adc85b5155bfac9f28f8/tests/legacy/test_intranode.py)：V1 layout、dispatch/combine 和 handle 复用。
 
 独立参考与测试辅助位于 `tests/utils/` 等目录，包含人工算例、故障注入和边界场景。这些测试不复制上游设备 collective、内部 metadata 或计时实现；参考矩阵也不是当前设备支持表。
+
+## 第三方源码署名
+
+[逐文件原始声明](SOURCE_NOTICES.md) 按源文件路径列出原版权、许可和修改记录。
+项目文件头中的署名仅适用于项目改动，第三方代码仍适用各自的许可。
+源码包和 wheel 都包含 `SOURCE_NOTICES.md`。
+
+MegaMoE 的量化实现参考了 DeepGEMM-Ascend 的 `simd/mega_moe.hpp`（MIT）。
+
+- [deepinfer_swiglu_quant.hpp](../experiments/megamoe/csrc/kernels/mega_moe/quantized/epilogue/quant/deepinfer_swiglu_quant.hpp) 参考了量化比例的舍入逻辑。
+- [mega_moe_unpermute_fused.hpp](../experiments/megamoe/csrc/kernels/mega_moe/quantized/stage/mega_moe_unpermute_fused.hpp) 参考了 BF16 寄存器解包与打包逻辑，文件内保留 DeepSeek 的 MIT 声明。

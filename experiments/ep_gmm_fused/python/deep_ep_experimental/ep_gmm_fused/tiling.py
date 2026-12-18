@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# Copyright (c) 2026, Lu Lu
+# Modified by SimpleBrightMan 2026
 # Modified by zhu-mingzhe71 2026
 """Explicit reuse of a tiling measured on the deployment cluster."""
 

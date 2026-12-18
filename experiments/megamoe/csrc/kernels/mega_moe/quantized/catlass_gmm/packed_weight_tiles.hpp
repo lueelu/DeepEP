@@ -1,5 +1,5 @@
-// Copyright (c) 2026 Huawei Technologies Co., Ltd.
-// Licensed under CANN Open Software License Agreement Version 2.0.
+// Copyright (c) 2026, Lu Lu
+// Modified by SimpleBrightMan 2026
 #pragma once
 #include <cstdint>
 #if defined(__CCE_AICORE__) || defined(__NPU_DEVICE__)

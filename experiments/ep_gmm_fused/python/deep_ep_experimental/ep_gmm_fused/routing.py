@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# Copyright (c) 2026, Lu Lu
+# Modified by SimpleBrightMan 2026
 # Modified by zhu-mingzhe71 2026
 """Route-table helpers matching CatCCOS ``moe_route_table.h`` exactly."""
 
