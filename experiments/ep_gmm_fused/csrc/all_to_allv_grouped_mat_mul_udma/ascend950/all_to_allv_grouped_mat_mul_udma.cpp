@@ -19,6 +19,9 @@
 
 #include "catccos/dgemm/device/kernel_adapter.hpp"
 #include "catccos/dgemm/moe_route_metadata.hpp"
+#if defined(DEEPEP_EP_GMM_V3)
+#include "catccos/dgemm/v3_forward_plan.hpp"
+#endif
 #include "platform/platform_ascendc.h"
 
 #include <algorithm>
@@ -69,6 +72,9 @@ struct TilingProfile {
     uint32_t mSplit;
     uint32_t exportCoreCount;
     uint32_t selfCopyCores;
+#if defined(DEEPEP_EP_GMM_V3)
+    bool v3Forward{false};
+#endif
 };
 
 constexpr TilingProfile kDefaultTiling{KernelVariant::kM0_128, 128, 256, 256, 10, 64, 64, 1, 16, 1280, 2, 32, 1, 0, 1};
@@ -325,6 +331,9 @@ void InitializeAndLaunch(const TilingProfile& tiling, const Catlass::GemmCoord& 
         c10_npu::NPUCachingAllocator::recordStream(schedulerWorkspace.storage().data_ptr(),
                                                    c10_npu::getCurrentNPUStream());
         typename DeviceOp::Params params = deviceOp.params();
+#if defined(DEEPEP_EP_GMM_V3)
+        params.v3Forward = tiling.v3Forward;
+#endif
         params.ptrSchedulerWorkspace = reinterpret_cast<uint8_t*>(schedulerWorkspace.data_ptr());
         if constexpr (!Kernel::EXPORT_ALLTOALLV) {
             // V010: widen only self MTE tiles when both buffers fit the actual
@@ -351,6 +360,9 @@ void InitializeAndLaunch(const TilingProfile& tiling, const Catlass::GemmCoord& 
     }
 }
 
+#if defined(DEEPEP_EP_GMM_V3)
+template <bool V3Forward = false>
+#endif
 at::Tensor AllToAllVGroupedMatMulUdmaImpl(
     const at::Tensor& x, const at::Tensor& weight, const at::Tensor& localTokensPerExpert,
     const at::Tensor& globalTokensPerLocalExpert, int64_t epSize, int64_t expertNum, int64_t receivedRows64,
@@ -411,7 +423,31 @@ at::Tensor AllToAllVGroupedMatMulUdmaImpl(
     const uint32_t selfWorkers = TilingValidation::MaxSelfCopyCores(static_cast<uint32_t>(worldSize), blockDim);
     defaultTiling.selfCopyCores = std::min(defaultTiling.selfCopyCores, selfWorkers);
     defaultTiling.exportCoreCount = std::min(defaultTiling.exportCoreCount, blockDim);
+#if defined(DEEPEP_EP_GMM_V3)
+    TilingProfile tiling = ResolveTiling(defaultTiling, tilingValues, allToAllVOutputOptional.has_value());
+    if constexpr (V3Forward) {
+        const Catccos::DGemm::V3ForwardPlan plan{static_cast<uint32_t>(worldSize),
+                                                static_cast<uint32_t>(runtime.Rank()),
+                                                static_cast<uint32_t>(localExpertNum)};
+        const auto vectors = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAiv();
+        TORCH_CHECK(tilingValues.size() == 10 && outputOptional.has_value() &&
+                        !allToAllVOutputOptional.has_value() && !routeMetadataOptional.has_value() &&
+                        (tiling.m0 == 128 || tiling.m0 == 256) && tiling.n0 == 256 && tiling.k0 == 256 &&
+                        (tiling.commBlockM == 32 || tiling.commBlockM == 64 || tiling.commBlockM == 128) &&
+                        (tiling.localCopyTileRows == 2 || tiling.localCopyTileRows == 4 ||
+                         tiling.localCopyTileRows == 8 || tiling.localCopyTileRows == 16) &&
+                        tiling.workspaceStages == 2 && tiling.selfCopyCores == 1 &&
+                        tiling.mSplit == 1 && tiling.exportCoreCount == 0 &&
+                        (reinterpret_cast<uintptr_t>(runtime.Workspace() + dataBytes) & 63U) == 0 &&
+                        plan.Supported(m, k, n, ranksPerNode, blockDim, vectors, dataBytes) &&
+                        plan.OutputRows() == receivedRows,
+                    "V3 AllToAllVGMM requires a complete tiling and a supported canonical EP64/G14 or EP128/G7 "
+                    "profile, topology, workspace and output shape");
+        tiling.v3Forward = true;
+    }
+#else
     const TilingProfile tiling = ResolveTiling(defaultTiling, tilingValues, allToAllVOutputOptional.has_value());
+#endif
     TORCH_CHECK(tiling.stageRows > 0, "symmetric workspace cannot hold one M0 tile per EP rank");
     {
         const TilingValidation::AllToAllV requested{tiling.m0,
@@ -566,6 +602,18 @@ at::Tensor AllToAllVGroupedMatMulUdmaImpl(
     return output;
 }
 
+#if defined(DEEPEP_EP_GMM_V3)
+// Private experiment. The worker verifies the full, immutable routing matrix
+// and all ranks agree to this protocol before invoking this entry point.
+at::Tensor UniformForwardOut(const at::Tensor& x, const at::Tensor& weight, const at::Tensor& local,
+                             const at::Tensor& global, int64_t ep, int64_t experts, int64_t rows,
+                             const at::Tensor& out, at::IntArrayRef tiling)
+{
+    return AllToAllVGroupedMatMulUdmaImpl<true>(x, weight, local, global, ep, experts, rows, out, c10::nullopt,
+                                                c10::nullopt, tiling);
+}
+#endif
+
 at::Tensor AllToAllVGroupedMatMulUdmaNpu(const at::Tensor& x, const at::Tensor& weight,
                                          const at::Tensor& localTokensPerExpert,
                                          const at::Tensor& globalTokensPerLocalExpert, int64_t epSize,
@@ -670,6 +718,10 @@ std::tuple<at::Tensor, at::Tensor> AllToAllVGroupedMatMulUdmaOutExportMeta(
 
 TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 {
+#if defined(DEEPEP_EP_GMM_V3)
+    m.def("_uniform_forward_out(Tensor x, Tensor weight, Tensor local, Tensor global_counts, int ep, "
+          "int experts, int rows, Tensor(a!) out, int[] tiling=[]) -> Tensor(a!)");
+#endif
     m.def(
         "_attach_udma(Tensor device_anchor, int rank, int world_size, int workspace_address, int workspace_bytes, "
         "int ranks_per_node=0, int pipeline_chunks=-1) -> "
@@ -697,6 +749,9 @@ TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 
 TORCH_LIBRARY_IMPL(EXTENSION_MODULE_NAME, PrivateUse1, m)
 {
+#if defined(DEEPEP_EP_GMM_V3)
+    m.impl("_uniform_forward_out", UniformForwardOut);
+#endif
     m.impl("_attach_udma", AttachUdma);
     m.impl("_detach_udma", DetachUdma);
     m.impl("_tiling_hardware", TilingHardware);

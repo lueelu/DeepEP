@@ -1,5 +1,8 @@
 /* Copyright (c) 2026 Huawei Technologies Co., Ltd. */
 #include "large_ep_pipeline_kernel.hpp"
+#if defined(DEEPEP_EP_GMM_V3)
+#include "canonical_reverse_kernel.hpp"
+#endif
 #include "catccos/dgemm/device/kernel_adapter.hpp"
 namespace deepep::ep_gmm_fused {
 template <class Kernel>
@@ -28,4 +31,16 @@ template void LaunchLargeEp(const LargeEpParams<GroupedMatMulAllToAllVUdmaDefaul
 template void LaunchLargeEp(const LargeEpN128Params&, uint32_t, void*, uint64_t);
 template void LaunchLargeEp(const LargeEpParams<GroupedMatMulAllToAllVUdmaM0_256N0_256Config>&, uint32_t, void*,
                             uint64_t);
+#if defined(DEEPEP_EP_GMM_V3)
+template <class Config>
+void LaunchCanonicalReverse(const LargeEpParams<Config>& params, uint32_t blockDim, void* stream,
+                            uint64_t fftsAddress)
+{
+    Launch<LargeEpPipeline::CanonicalReverseKernel<Config>>(params, blockDim, stream, fftsAddress);
+}
+template void LaunchCanonicalReverse(const LargeEpParams<GroupedMatMulAllToAllVUdmaDefaultConfig>&,
+                                     uint32_t, void*, uint64_t);
+template void LaunchCanonicalReverse(const LargeEpParams<GroupedMatMulAllToAllVUdmaM0_256N0_256Config>&,
+                                     uint32_t, void*, uint64_t);
+#endif
 }  // namespace deepep::ep_gmm_fused

@@ -24,6 +24,9 @@
 #include "catccos/dgemm/kernel/alltoallv_gmm_expert_rows.hpp"
 #include "catccos/dgemm/moe_route_metadata.hpp"
 #include "catccos/dgemm/forward_stage_schedule.hpp"
+#if defined(DEEPEP_EP_GMM_V3)
+#include "catccos/dgemm/v3_forward_plan.hpp"
+#endif
 #include "catccos/layout/dist_matrix.hpp"
 #ifdef ENABLE_TIMER
 #include "AscendTimer_device.hpp"
@@ -160,6 +163,9 @@ public:
         uint32_t selfCopyCores;
         uint32_t ranksPerNode;
         uint32_t localCopyColumns{0};  // Zero preserves the original k0-sized local tile.
+#if defined(DEEPEP_EP_GMM_V3)
+        bool v3Forward{false};
+#endif
         BlockCommParams blockCommParams;
 
         CATLASS_HOST_DEVICE
@@ -322,6 +328,14 @@ public:
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIC>(Params const& params)
     {
+#if defined(DEEPEP_EP_GMM_V3)
+        if constexpr (USE_GM_SCHEDULER && USE_UDMA_PEER_SERIAL_SCHEDULE && !EXPORT_ALLTOALLV) {
+            if (params.v3Forward) {
+                RunV3Aic(params);
+                return;
+            }
+        }
+#endif
         if constexpr (USE_GM_SCHEDULER && USE_UDMA_PEER_SERIAL_SCHEDULE) {
             if (params.ranksPerNode != 0) {
                 // Aggregation and export both read the existing staging layout.
@@ -449,6 +463,14 @@ public:
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIV>(Params const& params)
     {
+#if defined(DEEPEP_EP_GMM_V3)
+        if constexpr (USE_GM_SCHEDULER && USE_UDMA_PEER_SERIAL_SCHEDULE && !EXPORT_ALLTOALLV) {
+            if (params.v3Forward) {
+                RunV3Aiv(params);
+                return;
+            }
+        }
+#endif
         BlockComm blockRemoteCopy(resource, params.blockCommParams, params.localCopyColumns);
         AllToAllVExportPipeline<EXPORT_ALLTOALLV, BlockExport> exportPipeline{resource, params.blockCommParams};
 
@@ -939,6 +961,9 @@ public:
     }
 
 private:
+#if defined(DEEPEP_EP_GMM_V3)
+#include "catccos/dgemm/kernel/v3_forward_impl.hpp"
+#endif
     template <class ExportCopy>
     CATLASS_DEVICE void ExportCurrentStage(Params const& params, uint32_t commIdx, uint32_t commShapeM,
                                            AscendC::GlobalTensor<ElementA> const& gmSymmetric,

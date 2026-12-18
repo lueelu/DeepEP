@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 
+from . import canonical_v3
 from .cases import CaseSpec
 from .installed import load_installed_ep_gmm_fused
 from ..reference.golden import route_matrix
@@ -95,7 +96,11 @@ def prepare(case, rank, package, torch, device, *, cache_dir=None, output_pool=N
             return output_pool[name][:rows, :columns]
         return torch.empty((rows, columns), device=device, dtype=x.dtype)
 
-    if case.operator == "gmm_alltoallv":
+    if canonical_v3.enabled(case):
+        rows = received if case.operator == "alltoallv_gmm" else case.m
+        call = canonical_v3.bind(case, rank, package, torch, device, table, x, w, local, glob,
+                                 output("out", rows, case.n))
+    elif case.operator == "gmm_alltoallv":
         options = {"out": output("out", case.m, case.n)} if case.preallocate else {}
 
         def call():
@@ -134,7 +139,8 @@ def prepare(case, rank, package, torch, device, *, cache_dir=None, output_pool=N
             w2.copy_(torch.from_numpy(second).to(device=device, dtype=w2.dtype))
 
     call.refresh = refresh
-    call.set_tiling = lambda profile: common.update(tiling=profile)
+    if not canonical_v3.enabled(case):
+        call.set_tiling = lambda profile: common.update(tiling=profile)
     call.reference_store = store
     call.close = lambda: store.__exit__(None, None, None) if store else None
     return call, table

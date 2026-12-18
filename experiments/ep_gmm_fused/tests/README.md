@@ -329,6 +329,34 @@ EP16 的四个 GLM shape 已保存为 `experiments/ep_gmm_fused/tests/cases/glm_
 `--cases` 也接受自己生成的 case JSON；文件内 EP 大小须与本轮进程组一致。
 新增 M/K/N 或专家数无需修改优化路径的 shape 白名单。搜索按本轮实际 K/N、工作区和物理核数筛选合法 tiling。
 
+### EP64 / EP128 固定路由 V3 实验
+
+这条实验路径默认关闭。按[构建说明](../README.md#构建)准备 Ascend950 依赖后，在仓库根目录构建一次，
+所有节点使用同一份 wheel 和测试代码。仅替换构建命令和上面 Event 调优命令，安装步骤保持一致。
+
+```bash
+DEEPEP_BUILD_EP_GMM_FUSED=ON DEEPEP_EP_GMM_V3=ON python -m build --wheel --no-isolation
+# 安装这次生成的 wheel 后，在每台节点执行
+export DEEPEP_UDMA_RANKS_PER_NODE=8 DEEPEP_LARGE_EP_PIPELINE_CHUNKS=2
+torchrun --nnodes="$NNODES" --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  -m experiments.ep_gmm_fused.tests.tune --v3 --top 4 --peak-tflops "$PEAK" \
+  --output "$OUT/$RUN_ID-v3"
+```
+
+- 使用单一 EP 域，8 或 16 个节点，每卡 32 个 Cube 核，BF16，512 MiB 数据区，控制区另计。
+  896 个专家按 rank 连续分配，EP64 每卡 14 个，EP128 每卡 7 个。
+- 每个源 rank 固定发送 65536 行，前 128 个全局专家各 74 行，剩余各 73 行。各源完全相同。
+  同样总行数、不同余数分布的路由也不支持。仅使用测试生成器和预分配连续输出，不导出中间张量。
+- 四项用例为 AllToAllV → GMM 的 K=3584、N=3072/6144 和 GMM → AllToAllV 的 K=3072/6144、N=3584。
+  正向分批预发并优先启动前四个专家，反向按两块流水传输。各批数据占独立空间，反向在末尾统一确认。
+  这条路径专用于上述规模，不能按专家数任意扩展。普通 API、默认调优和任意路由仍使用原实现。
+- `--v3` 自带用例，不能同时传 `--cases`。默认筛完去重后的有效候选，`--top 4` 保留种子及另外四项复测，
+  取最大 rank 耗时的中位数最小者。此处的 default 是 V3 种子，不能用作通用实现的基线。
+  EP128 种子需要实测。Event 搜索不做精度验收。
+- 将上方 `bench` 或 `accuracy` 的 `--cases` 指向 `$OUT/$RUN_ID-v3/selected-cases.json` 可复测。
+  保留文件中的 `canonical_v3` 标记及相同的编译、进程组和环境配置。显式选择 V3 后，条件不匹配时会报错。
+
 ## 64 卡多个 EP4 域与重放
 
 每节点执行（共享输出文件系统，node-rank 各不相同）：

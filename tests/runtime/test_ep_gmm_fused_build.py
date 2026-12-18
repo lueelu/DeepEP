@@ -345,6 +345,17 @@ def test_lineinfo_only_affects_component_builds(build, sdk_environment, ep_gmm_f
         assert configuration["ep_gmm_fused"]["lineinfo"] is (ep_gmm_fused and lineinfo == "ON")
 
 
+def test_canonical_v3_is_opt_in_and_has_a_separate_cache(build, sdk_environment):
+    env = dict(sdk_environment, DEEPEP_BUILD_EP_GMM_FUSED="ON")
+    regular = build.build_configuration(env)
+    experiment = build.build_configuration(dict(env, DEEPEP_EP_GMM_V3="ON"))
+    assert regular["ep_gmm_fused"]["canonical_v3"] is False
+    assert experiment["ep_gmm_fused"]["canonical_v3"] is True
+    assert build.build_cache_key(regular) != build.build_cache_key(experiment)
+    with pytest.raises(ValueError, match="DEEPEP_EP_GMM_V3"):
+        build.build_configuration(dict(env, DEEPEP_EP_GMM_V3="invalid"))
+
+
 @pytest.mark.parametrize("component", ["ep_gmm_fused", "other", "nested"])
 def test_disabled_component_check_leaves_other_experiments_alone(tmp_path, component):
     validator = load(ROOT / "scripts/validate_package.py")

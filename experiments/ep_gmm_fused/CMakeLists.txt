@@ -76,6 +76,11 @@ set(COMPILE_OPTIONS
     -DTORCH_MODE
 )
 
+option(DEEPEP_EP_GMM_V3 "Build private fixed-route EP64/EP128 benchmark kernels" OFF)
+if(DEEPEP_EP_GMM_V3)
+    list(APPEND COMPILE_OPTIONS -DDEEPEP_EP_GMM_V3=1)
+endif()
+
 set(OBJECTS_LIST "" CACHE INTERNAL "CatCCOS UDMA operator objects" FORCE)
 add_subdirectory(csrc)
 

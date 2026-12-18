@@ -13,6 +13,9 @@
 
 #include "grouped_mat_mul_all_to_allv_udma_device.hpp"
 #include "large_ep_pipeline_launch.hpp"
+#if defined(DEEPEP_EP_GMM_V3)
+#include "canonical_reverse_plan.hpp"
+#endif
 #include "../../all_to_allv_grouped_mat_mul_udma/ascend950/udma_runtime.hpp"
 #include "../../tiling_validation.hpp"
 #include "../../large_ep_profiles.hpp"
@@ -192,7 +195,11 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
                                           const at::Tensor& localTokensPerExpert,
                                           const at::Tensor& globalTokensPerLocalExpert, int64_t epSize,
                                           int64_t expertNum, const c10::optional<at::Tensor>& outputOptional,
+#if defined(DEEPEP_EP_GMM_V3)
+                                          at::IntArrayRef tilingValues, bool canonicalReverse = false)
+#else
                                           at::IntArrayRef tilingValues)
+#endif
 {
     const c10::OptionalDeviceGuard guard(x.device());
     CheckNpuTensor(x, "x", at::kBFloat16);
@@ -243,6 +250,9 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
     // Choose using collective-wide dimensions. The routed input row count may differ on each rank.
     auto defaultTiling = SelectTiling(k, n, static_cast<uint32_t>(worldSize), static_cast<uint32_t>(expertNum),
                                       multiNode && pipelineChunks != 0 ? ranksPerNode : 0, runtime.SymmetricDataBytes());
+#if defined(DEEPEP_EP_GMM_V3)
+    if (canonicalReverse) defaultTiling = kAggregateTiling;
+#endif
     const uint32_t selfWorkers = TilingValidation::MaxSelfCopyCores(static_cast<uint32_t>(worldSize), blockDim);
     defaultTiling.selfCopyCores = std::min(defaultTiling.selfCopyCores, selfWorkers);
     const TilingProfile tiling = ResolveTiling(defaultTiling, tilingValues);
@@ -312,6 +322,22 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
     CheckNoOverlap(output, localTokensPerExpert, "out", "local_tokens_per_expert");
     CheckNoOverlap(output, globalTokensPerLocalExpert, "out", "global_tokens_per_local_expert");
 
+#if defined(DEEPEP_EP_GMM_V3)
+    if (canonicalReverse) {
+        using Plan = LargeEpPipeline::CanonicalReversePlan;
+        const Plan plan(static_cast<uint32_t>(worldSize));
+        TORCH_CHECK(aggregatePipeline && dataBytes == runtime.SymmetricDataBytes() &&
+                        expertNum == Plan::kExperts && outputOptional.has_value() &&
+                        plan.Supported(static_cast<uint32_t>(runtime.Rank()), static_cast<uint32_t>(localExpertNum),
+                                       inputRows64, outputRows64, k, n, blockDim, ranksPerNode, pipelineChunks, dataBytes),
+                    "V3 reverse requires canonical EP64/G14 or EP128/G7 rows, 32 AIC, 8 ranks/node, "
+                    "two chunks and 512 MiB symmetric data");
+        TORCH_CHECK(stageRows == tiling.stageRows && localCopyRows == tiling.localCopyTileRows &&
+                        Plan::SupportedTiling(tiling.m0, tiling.n0, tiling.k0, tiling.stageRows, tiling.workspaceStages,
+                                              tiling.commInterval, tiling.selfCopyCores, localCopyRows),
+                    "unsupported V3 reverse tiling");
+    }
+#endif
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream(false);
     runtime.RecordStream(stream);
     Catlass::GemmCoord shape{m, n, k};
@@ -381,6 +407,18 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
         auto launch = [=]() -> int {
             // Keep the allocation alive while RunOpApi queues the launch callback.
             (void)schedulerWorkspace;
+#if defined(DEEPEP_EP_GMM_V3)
+            if (canonicalReverse) {
+                if constexpr (std::is_same_v<SelectedConfig, GroupedMatMulAllToAllVUdmaDefaultConfig> ||
+                              std::is_same_v<SelectedConfig, GroupedMatMulAllToAllVUdmaM0_256N0_256Config>) {
+                    LaunchCanonicalReverse(LargeEpParams<SelectedConfig>{params, pipelineChunks, ranksPerNode},
+                                           blockDim, stream, fftsAddress);
+                    return 0;
+                } else {
+                    TORCH_CHECK(false, "V3 reverse kernel configuration was not instantiated");
+                }
+            }
+#endif
             if constexpr (std::is_same_v<SelectedConfig, GroupedMatMulAllToAllVUdmaDefaultConfig> ||
                           std::is_same_v<SelectedConfig, LargeEpN128Config> ||
                           std::is_same_v<SelectedConfig, GroupedMatMulAllToAllVUdmaM0_256N0_256Config>) {
@@ -425,6 +463,21 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
     return output;
 }
 
+#if defined(DEEPEP_EP_GMM_V3)
+// The private worker validates both complete routing matrices collectively
+// before invoking this operation. A matching total alone is insufficient.
+at::Tensor CanonicalReverseOut(const at::Tensor& x, const at::Tensor& weight,
+                               const at::Tensor& local, const at::Tensor& global,
+                               const at::Tensor& out, at::IntArrayRef tiling)
+{
+    using Plan = LargeEpPipeline::CanonicalReversePlan;
+    TORCH_CHECK(weight.dim() == 3 && (weight.size(0) == 14 || weight.size(0) == 7),
+                "V3 reverse requires 14 or 7 local experts");
+    const int64_t epSize = Plan::kExperts / weight.size(0);
+    return GroupedMatMulAllToAllVUdmaImpl(x, weight, local, global, epSize, Plan::kExperts, out, tiling, true);
+}
+#endif
+
 at::Tensor GroupedMatMulAllToAllVUdmaNpu(const at::Tensor& x, const at::Tensor& weight,
                                          const at::Tensor& localTokensPerExpert,
                                          const at::Tensor& globalTokensPerLocalExpert, int64_t epSize,
@@ -447,6 +500,10 @@ at::Tensor GroupedMatMulAllToAllVUdmaOutNpu(const at::Tensor& x, const at::Tenso
 
 TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 {
+#if defined(DEEPEP_EP_GMM_V3)
+    m.def("_canonical_reverse_out(Tensor x, Tensor weight, Tensor local, Tensor global_counts, "
+          "Tensor(a!) out, int[] tiling=[]) -> Tensor(a!)");
+#endif
     m.def(
         "grouped_mat_mul_all_to_allv_udma(Tensor x, Tensor weight, Tensor local_tokens_per_expert, "
         "Tensor global_tokens_per_local_expert, int ep_size, int expert_num, int[] tiling=[]) -> Tensor");
@@ -458,6 +515,9 @@ TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 
 TORCH_LIBRARY_IMPL(EXTENSION_MODULE_NAME, PrivateUse1, m)
 {
+#if defined(DEEPEP_EP_GMM_V3)
+    m.impl("_canonical_reverse_out", CanonicalReverseOut);
+#endif
     m.impl("grouped_mat_mul_all_to_allv_udma", GroupedMatMulAllToAllVUdmaNpu);
     m.impl("grouped_mat_mul_all_to_allv_udma_out", GroupedMatMulAllToAllVUdmaOutNpu);
 }

@@ -14,5 +14,10 @@ using LargeEpN128Params = LargeEpParams<LargeEpN128Config>;
 
 template <class Config>
 void LaunchLargeEp(const LargeEpParams<Config>& params, uint32_t blockDim, void* stream, uint64_t fftsAddress);
+#if defined(DEEPEP_EP_GMM_V3)
+template <class Config>
+void LaunchCanonicalReverse(const LargeEpParams<Config>& params, uint32_t blockDim, void* stream,
+                            uint64_t fftsAddress);
+#endif
 }  // namespace deepep::ep_gmm_fused
 #endif
