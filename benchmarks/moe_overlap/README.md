@@ -17,9 +17,10 @@ The performance configuration uses BF16, ordinary GMM with gradient accumulation
 
 ## Running the benchmark
 
-Run commands from the repository root. To inspect the configuration and schedules without loading PyTorch or initializing devices, print the plan.
+Run commands from the repository root. Use `--preset` with a file name without its `.json` suffix, or `--config` with a JSON file path. The following commands print the same plan without loading PyTorch or initializing devices.
 
 ```bash
+python -m benchmarks.moe_overlap --preset v2_ep16_compact_perf
 python -m benchmarks.moe_overlap --config benchmarks/moe_overlap/configs/v2_ep16_compact_perf.json
 ```
 
@@ -39,6 +40,20 @@ python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=16 \
   --case layer --out compact-layer
 ```
 
+### NPU operators and compute stream limits
+
+Routed experts use `torch_npu.npu_grouped_matmul` for the forward pass and input gradients (`group_type=0`). For weight gradients, the same operator uses `group_type=2` and the benchmark accumulates the results into FP32 buffers. Shared expert projections, SwiGLU, gating and attention replay use PyTorch operations on NPU tensors.
+
+Set `compute_vector_cores` in a copy of a preset to control the compute stream independently of the communication core settings.
+
+| Value | Compute stream |
+| --- | --- |
+| Omitted or `null` | Keep the current stream and tensor format settings. |
+| `0` | Create a dedicated stream with the original vector core limit. |
+| Positive integer | Create a dedicated stream, apply the limit and verify the device readback. |
+
+Compare a positive limit against `0` with the same workload. Both runs use public tensor formats on the dedicated stream. The benchmark restores the previous stream and format settings on exit. Each rank records the requested, initial and effective limits in `compute_stream_limit`.
+
 ## Windows and layer schedules
 
 The default `--case layer` runs the full forward and backward passes under both schedules in every measurement round. EP4 and EP16 use the same schedules. In `serial`, each communication finishes before its paired computation starts. In `parallel`, the layer schedules the following pairs at successive stages of the pass.
@@ -51,25 +66,27 @@ The default `--case layer` runs the full forward and backward passes under both 
 
 Both schedules wait for `forward_combine` to finish before adding the shared expert output. Each window timing covers its communication, computation and waits. Profiler ranges use `moe/<window name>/<paired computation>`.
 
-Use `--case recompute_dispatch` to measure dispatch paired with causal attention replay. This diagnostic runs communication only, computation only, serial and overlap controls. Use `--case all` to run both the full layer and the diagnostic.
+### Recompute dispatch
+
+`--case recompute_dispatch` skips the MoE layer entirely. It allocates the dispatch inputs and attention weights without creating expert weights or gradients. It measures fresh dispatch alongside causal attention replay under four controls (`comm_only`, `compute_only`, `serial` and `overlap`). Dispatch sends all saved input tokens. Replay uses the first `min(tokens, attention_tokens)` tokens, with `attention_tokens` defaulting to 32.
+
+`--case all` checks both schedules for each workload before timing. It measures all layer rounds first, then all replay rounds using the same input tokens, routes and gates. Replay has its own timer and stays outside the layer's `total_us`.
+
+The `recompute_experts` setting controls a separate operation within the layer. When enabled, the backward pass rebuilds routed expert activations during cached dispatch. It never consumes the attention replay output.
 
 ## Reading results
 
 The default output directory is `benchmark-runs/moe-overlap/<out>/`. Each rank writes `rank<N>/report.json` with its configuration, correctness checks, environment and timings. Rank zero writes `summary.json` after all rank reports pass correctness and resource-release checks.
 
-Before warmup, each rank runs both schedules with fixed inputs, upstream gradients, routes, gates and weights. It clears accumulated gradients before each pass and saves an independent copy of the serial results. The comparison covers `Y`, `dX` and both projections' weight gradients for routed and shared experts. A mismatch stops the run. This checks schedule consistency only. Errors shared by both schedules can go undetected.
+Before warmup, each rank checks only the selected workloads. A mismatch stops the run. This checks schedule consistency only. Errors shared by both schedules can go undetected.
+
+- For `layer`, it runs both schedules with fixed inputs, upstream gradients, routes, gates and weights. It clears accumulated gradients before each pass and saves an independent copy of the serial results. The comparison covers `Y`, `dX` and both projections' weight gradients for routed and shared experts.
+- For `recompute_dispatch`, it compares `serial` and `overlap` on both the communication and attention outputs. An untimed combine returns dispatched tokens to source order for this check.
 
 The check uses the RMS of each serial output matrix as its scale, separately for each routed expert. The error RMS must be at most `precision_rtol` times that scale. Each element must also satisfy `abs(error) <= precision_rtol * abs(serial) + precision_atol * scale`. The defaults are 0.02 and 0.002 respectively. A zero matrix must stay zero. Nonfinite values fail the check.
 
 - For layer latency, use `modes.serial.total_us.mean` and the corresponding `modes.parallel.total_us.mean`. Both EP sizes also report `forward_dispatch_window_us`, `backward_cached_dispatch_window_us` and `backward_combine_window_us` for each schedule. Times are in microseconds. Every rank must supply a finite, positive time for each iteration. The slowest rank determines that iteration's sample.
-- For the effect of changing the schedule, read `overlap_benefit.parallel.total_us`. A positive `benefit_percent` means a shorter runtime. The 95% interval uses paired round means. Isolated window results are under `window_summary`. Measuring overlap as a fraction of device execution time requires a device trace.
-- For a DeepEP revision comparison, run the same workload and schedule with both builds. Keep the benchmark source and runtime environment fixed. The comparator reads two layer summaries and writes a same-mode comparison to `regression.json`.
+- For the effect of changing the schedule, read `overlap_benefit.parallel.total_us` and the three window entries alongside it. For each repeat, compute `100 * (serial_mean - parallel_mean) / serial_mean`. `benefit_percent` averages those paired reductions. `repeat_benefit_percent` and `stdev_percentage_points` show how much the result varies between repeats.
+- For the independent diagnostic, use `window_summary.recompute_dispatch.controls` and `window_summary.recompute_dispatch.overlap_benefit`. The latter compares the serial and overlap controls. A positive value indicates a shorter runtime. Measuring temporal overlap requires a device trace.
 
-```bash
-python -m benchmarks.moe_overlap --compare \
-  benchmark-runs/moe-overlap/base/summary.json \
-  benchmark-runs/moe-overlap/candidate/summary.json \
-  --out revision-comparison
-```
-
-Use `--margin-percent` to supply a regression margin calibrated for the workload and hardware. Use unprofiled runs for latency comparisons and separate profiled runs to inspect kernel overlap.
+Use unprofiled runs for latency comparisons. To capture device traces, set `profile_iterations` to a positive integer in a separate run. The profiler writes to `rank<N>/profile_<case>_<mode>/`.

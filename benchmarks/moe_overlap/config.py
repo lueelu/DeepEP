@@ -1,7 +1,9 @@
 """Standard-library configuration and plan generation."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 import math
+
+from .._config import load_config as load_json
 
 REFERENCE_DEEPEP_REVISION = "83252a54d2363734a706a7dd8368bebc3094af5a"
 
@@ -32,6 +34,8 @@ WINDOWS = {
     ),
 }
 DIAGNOSTICS = ("recompute_dispatch",)
+CASES = ("layer", *DIAGNOSTICS, "all")
+REPLAY_OUTPUTS = ("communication_output", "compute_output")
 CONTROLS = ("comm_only", "compute_only", "serial", "overlap")
 LAYER_MODES = {"serial": False, "parallel": True}
 LAYER_OUTPUTS = ("Y", "dX", "expert_dW1", "expert_dW2", "shared_dW1", "shared_dW2")
@@ -41,6 +45,12 @@ LAYER_METRICS = (
     "backward_combine_window_us",
     "total_us",
 )
+
+
+def selected_cases(case):
+    if case not in CASES:
+        raise ValueError(f"Unknown benchmark case: {case}")
+    return ("layer", *DIAGNOSTICS) if case == "all" else (case,)
 
 
 def layer_scope(ep):
@@ -58,7 +68,6 @@ class Config:
     ep: int = 4
     api: str = "v1_global_clos"
     num_sms: int = 32
-    wgrad_backend: str = "gmm_add"
     seed: int = 20260823
     warmup: int = 5
     iterations: int = 30
@@ -120,8 +129,6 @@ class Config:
                 raise ValueError(field_name)
         if self.api not in ("v1_global_clos", "v2_elastic"):
             raise ValueError("Unsupported communication API")
-        if self.wgrad_backend not in ("gmm_add", "pointer"):
-            raise ValueError("Unsupported wgrad")
         if type(self.num_sms) is not int or self.num_sms < 0 or self.num_sms % 2:
             raise ValueError("num_sms must be nonnegative and even")
         if self.api == "v2_elastic" and self.num_sms != 0:
@@ -144,24 +151,54 @@ class Config:
         return asdict(self)
 
 
-def build_test_plan(config):
+def load_config(path):
+    raw = load_json(path)
+    if not isinstance(raw, dict):
+        raise ValueError("Configuration must be a JSON object")
+    unknown = set(raw) - {field.name for field in fields(Config)}
+    if unknown:
+        raise ValueError("Unknown configuration fields: " + ", ".join(sorted(unknown)))
+    return Config(**raw).validate()
+
+
+def build_test_plan(config, case="layer"):
     config.validate()
-    return dict(
-        scope="real single MoE layer, fixed routes/gates; not full training",
+    cases = selected_cases(case)
+    plan = dict(
         configuration=config.dictionary(),
         reference_deepep_revision=REFERENCE_DEEPEP_REVISION,
-        cases=[*DIAGNOSTICS, "layer", "all"],
-        windows=WINDOWS,
-        modes={
-            mode: dict(
-                overlap_forward_dispatch=parallel,
-                overlap_backward_cached_dispatch=parallel,
-                overlap_backward_combine=parallel,
-            )
-            for mode, parallel in LAYER_MODES.items()
-        },
-        metrics=list(LAYER_METRICS),
-        correctness=list(LAYER_OUTPUTS),
+        cases=list(CASES),
+        selected_case=case,
+        isolated_windows_enabled="recompute_dispatch" in cases,
+        windows={},
         gates="frozen; no router parameter gradient coverage",
         interfaces="V1/V2 separate runs and separate baselines",
     )
+    if "layer" in cases:
+        plan.update(
+            scope="single MoE layer with fixed routes and gates",
+            windows={name: window for name, window in WINDOWS.items() if name not in DIAGNOSTICS},
+            modes={
+                mode: dict(
+                    overlap_forward_dispatch=parallel,
+                    overlap_backward_cached_dispatch=parallel,
+                    overlap_backward_combine=parallel,
+                )
+                for mode, parallel in LAYER_MODES.items()
+            },
+            metrics=list(LAYER_METRICS),
+            correctness=list(LAYER_OUTPUTS),
+        )
+    if "recompute_dispatch" in cases:
+        plan["windows"]["recompute_dispatch"] = WINDOWS["recompute_dispatch"]
+        replay = dict(
+            scope="isolated dispatch and attention replay",
+            modes=list(CONTROLS),
+            metrics=["window_us"],
+            correctness=list(REPLAY_OUTPUTS),
+        )
+        if case == "all":
+            plan["recompute_dispatch"] = replay
+        else:
+            plan.update(replay)
+    return plan

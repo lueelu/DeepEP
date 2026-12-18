@@ -2,9 +2,8 @@
 
 import torch
 
-from .config import CONTROLS, DIAGNOSTICS, LAYER_OUTPUTS
+from .config import CONTROLS, LAYER_OUTPUTS
 from .model import (
-    MoEMath,
     initialize_moe_data,
     expert_forward,
     weight_expert_rows,
@@ -50,17 +49,11 @@ class NPUEventTimer:
 
 
 class MoELayer:
-    def __init__(self, config, adapter, rank=0, *, ops=None, pointer=None):
-        npu = ops is not None
+    def __init__(self, config, adapter, rank):
         self.config, self.adapter = config, adapter
-        self.math = MoEMath(ops, pointer)
-        self.data = initialize_moe_data(
-            config, rank, "npu" if npu else "cpu", torch.bfloat16 if npu else torch.float64, all_experts=not npu
-        )
-        dtype = torch.float32 if npu else torch.float64
-        self.expert_dw1 = torch.zeros_like(self.data["w1"], dtype=dtype)
-        self.expert_dw2 = torch.zeros_like(self.data["w2"], dtype=dtype)
-        self.attention_fixture = None
+        self.data = initialize_moe_data(config, rank)
+        self.expert_dw1 = torch.zeros_like(self.data["w1"], dtype=torch.float32)
+        self.expert_dw2 = torch.zeros_like(self.data["w2"], dtype=torch.float32)
 
     def reset_expert_gradients(self):
         self.expert_dw1.zero_()
@@ -88,9 +81,7 @@ class MoELayer:
         mark("forward_dispatch_end")
         x, gates, expert_counts = adapter.unpack_expert_inputs(recv_tokens, dispatch_ctx)
         with torch.profiler.record_function("moe/experts_forward"):
-            expert_output, expert_ctx = expert_forward(
-                self.math, x, data["w1"], data["w2"], expert_counts, config.clamp
-            )
+            expert_output, expert_ctx = expert_forward(x, data["w1"], data["w2"], expert_counts, config.clamp)
             weighted_output = weight_expert_rows(expert_output, gates)
             combine_input = adapter.prepare_combine(weighted_output, dispatch_ctx)
         routed_output, completion_event = adapter.combine(combine_input, dispatch_ctx)
@@ -103,16 +94,14 @@ class MoELayer:
                 adapter.wait(completion_event)
             shared_dx, shared_dw1, shared_dw2 = shared_backward(data["dy"], data["sw1"], data["sw2"], shared_ctx)
             if config.recompute_experts:
-                _, expert_ctx = expert_forward(self.math, x, data["w1"], data["w2"], expert_counts, config.clamp)
+                _, expert_ctx = expert_forward(x, data["w1"], data["w2"], expert_counts, config.clamp)
             if parallel:
                 adapter.wait(completion_event)
         mark("backward_cached_dispatch_end")
         with torch.profiler.record_function("moe/pack_cached_gradient"):
             dy = adapter.pack_gradient(dy, dispatch_ctx)
         with torch.profiler.record_function("moe/experts_dgrad"):
-            packed_expert_dx, wgrad_ctx = expert_dgrad(
-                self.math, dy, gates, data["w1t"], data["w2t"], expert_counts, expert_ctx
-            )
+            packed_expert_dx, wgrad_ctx = expert_dgrad(dy, gates, data["w1t"], data["w2t"], expert_counts, expert_ctx)
             combine_input = adapter.prepare_combine(packed_expert_dx, dispatch_ctx)
         # Capture only after aggregate/casts have produced the final communication input.
         mark("backward_combine_start")
@@ -120,7 +109,7 @@ class MoELayer:
             dx, completion_event = adapter.combine(combine_input, dispatch_ctx)
             if not parallel:
                 adapter.wait(completion_event)
-            expert_wgrad(self.math, wgrad_ctx, expert_counts, self.expert_dw1, self.expert_dw2)
+            expert_wgrad(wgrad_ctx, expert_counts, self.expert_dw1, self.expert_dw2)
             if parallel:
                 adapter.wait(completion_event)
         mark("backward_combine_end")
@@ -152,32 +141,33 @@ class MoELayer:
         )
         return outputs, times
 
-    def prepare_windows(self, cases):
-        """Allocate attention proxy weights outside timed windows, only when needed."""
-        if "recompute_dispatch" not in cases or self.attention_fixture is not None:
-            return
-        config = self.config
-        x = self.data["x"][: min(config.tokens, config.attention_tokens)]
+
+class RecomputeDispatch:
+    """Pair fresh dispatch with attention replay, separately from the MoE forward/backward pass.
+
+    Both consume saved tokens. No MoE gradient consumes the attention result.
+    """
+
+    def __init__(self, config, adapter, data):
+        self.adapter = adapter
+        self.x, self.routes, self.gates = data["x"], data["routes"], data["gates"]
+        tokens = self.x[: min(config.tokens, config.attention_tokens)]
         generator = torch.Generator().manual_seed(config.seed + 50000)
         width = config.attention_heads * config.attention_head_dim
 
         def rand(shape):
-            return (torch.randn(shape, generator=generator) * 0.1).to(device=x.device, dtype=x.dtype)
+            return (torch.randn(shape, generator=generator) * 0.1).to(device=tokens.device, dtype=tokens.dtype)
 
         self.attention_fixture = (
-            x,
+            tokens,
             rand((config.hidden, 3 * width)),
             rand((width, config.hidden)),
             config.attention_heads,
         )
 
-    def run_diagnostic_window(self, case, control, *, timed=True):
-        """Measure recompute dispatch and the isolated attention proxy."""
-        if case not in DIAGNOSTICS or control not in CONTROLS:
-            raise ValueError("Unknown window/control")
-        if self.attention_fixture is None:
-            raise RuntimeError("Prepare recompute dispatch attention fixture before timing")
-        data = self.data
+    def run(self, control, *, timed=True):
+        if control not in CONTROLS:
+            raise ValueError("Unknown recompute dispatch control")
         adapter = self.adapter
         timer = NPUEventTimer() if timed else None
         if timer:
@@ -187,9 +177,7 @@ class MoELayer:
         completion_event = None
         communication_output = compute_output = None
         if comm:
-            communication_output, dispatch_ctx, completion_event = adapter.dispatch(
-                data["x"], data["routes"], data["gates"]
-            )
+            communication_output, dispatch_ctx, completion_event = adapter.dispatch(self.x, self.routes, self.gates)
         if control == "serial":
             adapter.wait(completion_event)
         if compute:

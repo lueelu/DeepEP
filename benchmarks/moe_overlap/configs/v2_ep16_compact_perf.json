@@ -12,7 +12,6 @@
   "dispatch_num_sms": 32,
   "combine_num_sms": 32,
   "reduce_num_sms": 32,
-  "wgrad_backend": "gmm_add",
   "recompute_experts": true,
   "clamp": 10.0,
   "seed": 20260823,

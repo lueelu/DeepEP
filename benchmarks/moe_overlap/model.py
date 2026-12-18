@@ -1,40 +1,19 @@
-"""SwiGLU forward, input gradients and deferred expert weight gradients."""
+"""SwiGLU MoE computation on NPU.
+
+Routed experts use torch_npu grouped matmuls. Shared experts, activation,
+gating and attention use PyTorch operators on the same NPU tensors.
+"""
 
 import torch
+import torch_npu
 
 
-class MoEMath:
-    def __init__(self, ops=None, pointer=None):
-        self.ops = ops
-        self.pointer = pointer
-
-    def grouped_matmul(self, x, w, expert_counts):
-        if self.ops is not None:
-            return self.ops.npu_grouped_matmul(
-                [x], [w], group_list=expert_counts, group_type=0, group_list_type=1, split_item=3
-            )[0]
-        out = []
-        offset = 0
-        for expert_id, token_count in enumerate(expert_counts.tolist()):
-            out.append(x[offset : offset + token_count] @ w[expert_id])
-            offset += token_count
-        return torch.cat(out, dim=0)
-
-    def wgrad(self, x, output_grad, expert_counts, target):
-        if self.pointer is not None:
-            self.pointer(x.contiguous(), output_grad.contiguous(), expert_counts, tuple(target.unbind()))
-        elif self.ops is not None:
-            dw = self.ops.npu_grouped_matmul(
-                [x.t()], [output_grad], group_list=expert_counts, group_type=2, group_list_type=1, split_item=3
-            )[0]
-            target.add_(dw.reshape_as(target))
-        else:
-            offset = 0
-            for expert_id, token_count in enumerate(expert_counts.tolist()):
-                target[expert_id].add_(
-                    x[offset : offset + token_count].t() @ output_grad[offset : offset + token_count]
-                )
-                offset += token_count
+def accumulate_wgrad(x, output_grad, expert_counts, target):
+    """Weight gradients split the reduction dimension (K) and accumulate into FP32 buffers."""
+    dw = torch_npu.npu_grouped_matmul(
+        [x.t()], [output_grad], group_list=expert_counts, group_type=2, group_list_type=1, split_item=3
+    )[0]
+    target.add_(dw.reshape_as(target))
 
 
 def swiglu_forward(pre_activation, clamp_limit=0):
@@ -62,10 +41,14 @@ def swiglu_backward(dactivation, activation_ctx):
     return torch.cat((dleft, dright), dim=-1)
 
 
-def expert_forward(math, x, w1, w2, expert_counts, clamp_limit=0):
-    pre_activation = math.grouped_matmul(x, w1, expert_counts)
+def expert_forward(x, w1, w2, expert_counts, clamp_limit=0):
+    pre_activation = torch_npu.npu_grouped_matmul(
+        [x], [w1], group_list=expert_counts, group_type=0, group_list_type=1, split_item=3
+    )[0]
     activation_output, activation_ctx = swiglu_forward(pre_activation, clamp_limit)
-    expert_output = math.grouped_matmul(activation_output, w2, expert_counts)
+    expert_output = torch_npu.npu_grouped_matmul(
+        [activation_output], [w2], group_list=expert_counts, group_type=0, group_list_type=1, split_item=3
+    )[0]
     return expert_output, (x, activation_output, activation_ctx)
 
 
@@ -76,19 +59,23 @@ def weight_expert_rows(x, gates):
     return x * gates[:, None]
 
 
-def expert_dgrad(math, dy, gates, w1t, w2t, expert_counts, expert_ctx):
+def expert_dgrad(dy, gates, w1t, w2t, expert_counts, expert_ctx):
     x, activation_output, activation_ctx = expert_ctx
     dz = weight_expert_rows(dy, gates)
-    dactivation = math.grouped_matmul(dz, w2t, expert_counts)
+    dactivation = torch_npu.npu_grouped_matmul(
+        [dz], [w2t], group_list=expert_counts, group_type=0, group_list_type=1, split_item=3
+    )[0]
     dpre_activation = swiglu_backward(dactivation, activation_ctx)
-    dx = math.grouped_matmul(dpre_activation, w1t, expert_counts)
+    dx = torch_npu.npu_grouped_matmul(
+        [dpre_activation], [w1t], group_list=expert_counts, group_type=0, group_list_type=1, split_item=3
+    )[0]
     return dx, (x, dpre_activation, activation_output, dz)
 
 
-def expert_wgrad(math, wgrad_ctx, expert_counts, dw1, dw2):
+def expert_wgrad(wgrad_ctx, expert_counts, dw1, dw2):
     x, dpre_activation, activation_output, dz = wgrad_ctx
-    math.wgrad(activation_output, dz, expert_counts, dw2)
-    math.wgrad(x, dpre_activation, expert_counts, dw1)
+    accumulate_wgrad(activation_output, dz, expert_counts, dw2)
+    accumulate_wgrad(x, dpre_activation, expert_counts, dw1)
 
 
 def shared_forward(x, w1, w2, clamp_limit=0):
@@ -118,46 +105,43 @@ def attention_replay(x, qkv_weight, out_weight, heads):
     return context @ out_weight
 
 
-def initialize_moe_data(config, rank, device, dtype, all_experts=False):
+def _rand(shape, seed, scale=0.1):
+    generator = torch.Generator().manual_seed(seed)
+    return (torch.randn(shape, generator=generator) * scale).to(device="npu", dtype=torch.bfloat16)
+
+
+def initialize_dispatch_inputs(config, rank):
+    """Build the same tokens and frozen routing for the layer and standalone dispatch replay."""
+    x = _rand((config.tokens, config.hidden), config.seed + rank)
+    generator = torch.Generator().manual_seed(config.seed + 2000 + rank)
+    routes = torch.stack(
+        [torch.randperm(config.experts, generator=generator)[: config.topk] for _ in range(config.tokens)]
+    ).to("npu")
+    gates = torch.full((config.tokens, config.topk), 1 / config.topk, device="npu", dtype=torch.float32)
+    return dict(x=x, routes=routes, gates=gates)
+
+
+def initialize_moe_data(config, rank):
     """Initialize each expert from its global ID and each shared branch from its rank."""
-
-    def rand(shape, seed, scale=0.1):
-        generator = torch.Generator().manual_seed(seed)
-        return (torch.randn(shape, generator=generator) * scale).to(device=device, dtype=dtype)
-
-    num_experts = config.experts if all_experts else config.experts // config.ep
-    first_expert_id = 0 if all_experts else rank * num_experts
+    num_experts = config.experts // config.ep
+    first_expert_id = rank * num_experts
     w1 = torch.stack(
         [
-            rand((config.hidden, 2 * config.width), config.seed + 10000 + expert_id, config.weight_init_std)
+            _rand((config.hidden, 2 * config.width), config.seed + 10000 + expert_id, config.weight_init_std)
             for expert_id in range(first_expert_id, first_expert_id + num_experts)
         ]
     )
     w2 = torch.stack(
         [
-            rand((config.width, config.hidden), config.seed + 20000 + expert_id, config.weight_init_std)
+            _rand((config.width, config.hidden), config.seed + 20000 + expert_id, config.weight_init_std)
             for expert_id in range(first_expert_id, first_expert_id + num_experts)
         ]
     )
-    sw1 = rand((config.hidden, 2 * config.shared_width), config.seed + 30000 + rank, config.weight_init_std)
-    sw2 = rand((config.shared_width, config.hidden), config.seed + 40000 + rank, config.weight_init_std)
-    x = rand((config.tokens, config.hidden), config.seed + rank)
-    dy = rand((config.tokens, config.hidden), config.seed + 1000 + rank)
-    generator = torch.Generator().manual_seed(config.seed + 2000 + rank)
-    routes = torch.stack(
-        [torch.randperm(config.experts, generator=generator)[: config.topk] for _ in range(config.tokens)]
-    ).to(device)
-    gates = torch.full(
-        (config.tokens, config.topk),
-        1 / config.topk,
-        device=device,
-        dtype=torch.float32 if dtype == torch.bfloat16 else dtype,
-    )
+    sw1 = _rand((config.hidden, 2 * config.shared_width), config.seed + 30000 + rank, config.weight_init_std)
+    sw2 = _rand((config.shared_width, config.hidden), config.seed + 40000 + rank, config.weight_init_std)
     return dict(
-        x=x,
-        dy=dy,
-        routes=routes,
-        gates=gates,
+        **initialize_dispatch_inputs(config, rank),
+        dy=_rand((config.tokens, config.hidden), config.seed + 1000 + rank),
         w1=w1,
         w2=w2,
         sw1=sw1,
