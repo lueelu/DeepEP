@@ -1,5 +1,5 @@
 // Copyright (c) 2026, Lu Lu
-// Modified by SimpleBrightMan 2026
+// Modified by SimpleBright_Man 2026
 
 /*!
  * \file mega_moe_quantized_tiling.hpp

@@ -1,5 +1,4 @@
 # Copyright (c) 2026, Lu Lu
-# Modified by SimpleBrightMan 2026
 # Modified by zhu-mingzhe71 2026
 
 set(GROUPED_MAT_MUL_ALL_TO_ALLV_UDMA_ASC_FLAGS

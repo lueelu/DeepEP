@@ -1,5 +1,5 @@
 // Copyright (c) 2026, Lu Lu
-// Modified by SimpleBrightMan 2026
+// Modified by SimpleBright_Man 2026
 
 #ifndef MEGA_MOE_CATLASS_BLOCK_PROLOGUE_A8W4_HPP
 #define MEGA_MOE_CATLASS_BLOCK_PROLOGUE_A8W4_HPP

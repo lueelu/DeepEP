@@ -1,5 +1,5 @@
 // Copyright (c) 2026, Lu Lu
-// Modified by SimpleBrightMan 2026
+// Modified by SimpleBright_Man 2026
 
 #ifndef DEEPEP_OPTIMIZED_MEGA_MOE_GMM_COMMON_H
 #define DEEPEP_OPTIMIZED_MEGA_MOE_GMM_COMMON_H

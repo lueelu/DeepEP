@@ -1,5 +1,5 @@
 // Copyright (c) 2026, Lu Lu
-// Modified by SimpleBrightMan 2026
+// Modified by SimpleBright_Man 2026
 
 #ifndef MEGA_MOE_BLOCK_MMAD_MX_H
 #define MEGA_MOE_BLOCK_MMAD_MX_H

@@ -1,5 +1,4 @@
 // Copyright (c) 2026, Lu Lu
-// Modified by SimpleBrightMan 2026
 // Modified by zhu-mingzhe71 2026
 
 #ifndef DEEPEP_EP_GMM_FUSED_UDMA_RUNTIME_HPP

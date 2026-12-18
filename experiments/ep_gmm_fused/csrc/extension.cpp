@@ -1,5 +1,4 @@
 // Copyright (c) 2026, Lu Lu
-// Modified by SimpleBrightMan 2026
 // Modified by zhu-mingzhe71 2026
 
 #define Py_LIMITED_API_VERSION 0x03080000

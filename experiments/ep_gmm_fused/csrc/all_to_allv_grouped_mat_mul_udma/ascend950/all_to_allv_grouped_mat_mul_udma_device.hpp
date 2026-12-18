@@ -1,5 +1,4 @@
 // Copyright (c) 2026, Lu Lu
-// Modified by SimpleBrightMan 2026
 // Modified by zhu-mingzhe71 2026
 
 #ifndef DEEPEP_EP_GMM_FUSED_ALL_TO_ALLV_GROUPED_MAT_MUL_UDMA_DEVICE_HPP

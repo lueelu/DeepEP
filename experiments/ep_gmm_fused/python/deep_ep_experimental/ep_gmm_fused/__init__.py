@@ -1,5 +1,4 @@
 # Copyright (c) 2026, Lu Lu
-# Modified by SimpleBrightMan 2026
 # Modified by zhu-mingzhe71 2026
 """Ascend950 fused communication/GMM operators; optional native wheel component."""
 

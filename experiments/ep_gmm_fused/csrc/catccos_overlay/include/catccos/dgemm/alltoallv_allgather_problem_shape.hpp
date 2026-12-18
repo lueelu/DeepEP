@@ -1,5 +1,4 @@
 // Copyright (c) 2026, Lu Lu
-// Modified by SimpleBrightMan 2026
 // Modified by zhu-mingzhe71 2026
 
 #ifndef CATCCOS_DGEMM_ALLTOALLV_ALLGATHER_PROBLEM_SHAPE_HPP
