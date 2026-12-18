@@ -1,6 +1,7 @@
 #include "shmem_instance.h"
 #include "runtime/instances.hpp"
 #include "runtime/instance_endpoint.hpp"
+#include "runtime/udma_qp_config.hpp"
 #include "runtime/kernel_trace.h"
 
 #include <algorithm>
@@ -472,11 +473,11 @@ void ShmemInstance::InitRuntime()
         attributes.runtime_config.sync_timeout_us = shmem_sync_timeout_us_;
         // SHMEM copies the masks and freezes process-wide QP settings on first init.
         if (first && udma) {
-            const auto qp_count = shared_jetty_ ? ascend_deepep::udma::kQpCount : kUdmaQpCount;
-            ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, qp_count));
-            const auto masks = shared_jetty_ ? PeerQpMasks() : std::vector<uint64_t>{};
-            ASCEND_DEEPEP_CHECK_SHMEM(
-                aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
+            if (shared_jetty_) {
+                deepep::udma_admission::ConfigureSparseQps(ascend_deepep::udma::kQpCount, world_size_, PeerQpMasks());
+            } else {
+                deepep::udma_admission::ConfigureDenseQps(kUdmaQpCount);
+            }
         }
         if (udma) {
             attributes.runtime_config.udma_shared_jetty =

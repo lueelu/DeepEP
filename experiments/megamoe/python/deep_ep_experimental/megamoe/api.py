@@ -132,6 +132,7 @@ class SymmBuffer:
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         bf16 = mma_type == "bf16xbf16"
         session_backend = "mte"
+        forced_mte = False
         mte_capable = True
         urma_capable = False
         urma_clos = False
@@ -152,8 +153,14 @@ class SymmBuffer:
                 if hidden % 256 or intermediate_hidden % 256:
                     raise ValueError("hidden must be divisible by 256; intermediate_hidden by 256")
             else:
-                from .backend import mte_config_supported, select_session_backend, urma_config_supported
+                from .backend import (
+                    get_backend_override,
+                    mte_config_supported,
+                    select_session_backend,
+                    urma_config_supported,
+                )
 
+                forced_mte = get_backend_override() == "mte"
                 ext_probe = _extension()
                 mte_capable = mte_config_supported(
                     size,
@@ -165,7 +172,7 @@ class SymmBuffer:
                     mma_type,
                     num_shared_experts,
                 )
-                urma_ok = urma_config_supported(
+                urma_ok = not forced_mte and urma_config_supported(
                     ext_probe,
                     size,
                     num_experts,
@@ -319,6 +326,7 @@ class SymmBuffer:
         self._shared_workspace = None
         self._mte_context = None
         self._session_backend = session_backend
+        self._forced_mte = forced_mte
         self._mte_capable = mte_capable
         self._mte_max_tokens = mte_max_tokens
         self._urma_capable = urma_capable
@@ -342,7 +350,7 @@ class SymmBuffer:
         error = None
         try:
             self.allocate_inputs()
-            if not bf16 and not urma_capable and hasattr(ext, "max_workspace_bytes"):
+            if not bf16 and not forced_mte and not urma_capable and hasattr(ext, "max_workspace_bytes"):
                 ws_bytes = int(
                     ext.max_workspace_bytes(
                         hidden,
@@ -437,6 +445,8 @@ class SymmBuffer:
                     raise RuntimeError("Compute replay cannot run during graph capture")
                 if default_key:
                     self._graph_plans[bs] = self._plan
+                if self._forced_mte:
+                    self._plans_by_key[plan_key] = self._plan
             if call_backend == "urma" and not capturing and hasattr(self._plan, "warmup_jit"):
                 modes = (
                     (shared_mode,) if shared_mode is not None else ((0, 1, 2) if self.num_shared_experts > 0 else (0,))
@@ -483,7 +493,11 @@ class SymmBuffer:
             workspace_hint = None
             if self._shared_workspace is not None and self._plan_bs not in self._retained_replay_bs:
                 workspace_hint = self._shared_workspace
-            elif previous is not None and self._plan_bs not in self._retained_replay_bs:
+            elif (
+                previous is not None
+                and self._plan_bs not in self._retained_replay_bs
+                and not (self._forced_mte and self._plan_key in self._plans_by_key)
+            ):
                 workspace_hint = previous.workspace_tensor
             runtime = self._runtime
             base_address = require_native("MegaMoE").megamoe_workspace_address(runtime.native)
@@ -535,7 +549,10 @@ class SymmBuffer:
                 self._shared_workspace = plan_ws
             if call_backend == "mte" and self._mte_context is None and hasattr(plan, "context_tensor"):
                 self._mte_context = plan.context_tensor
-            self._plans_by_key[plan_key] = plan
+            # Forced MTE allocates for the active BS. Retain captured plans
+            # with their own scratch, but do not pin every eager workspace.
+            if not self._forced_mte or capturing:
+                self._plans_by_key[plan_key] = plan
         if call_backend == "urma" and not capturing and hasattr(plan, "warmup_jit"):
             modes = (shared_mode,) if shared_mode is not None else ((0, 1, 2) if self.num_shared_experts > 0 else (0,))
             for m in modes:
@@ -919,9 +936,9 @@ def transform_weights_for_mega_moe(
     batch size. For the upstream compatibility kernel, request layout="legacy"
     and pass its actual BS to select the GMM1 layout. When preparing fused GMM1
     weights, keep_planar retains the planar alternative. Set keep_planar=False
-    to retain only the selected layout. With layout="auto" and packed FP4 shared
-    weights, the first forward for each needed layout also caches a legacy
-    projection. Prime those layouts before graph capture.
+    to retain only the selected layout. Set DEEPEP_MEGAMOE_BACKEND=mte before
+    transformation to skip eager URMA layouts for routed FP4 with layout="auto".
+    In that mode, prime any needed legacy layouts before graph capture.
     """
     import torch
     import torch_npu
@@ -931,6 +948,7 @@ def transform_weights_for_mega_moe(
     if layout not in ("auto", "tiled", "legacy") or type(keep_planar) is not bool:
         raise ValueError("layout must be auto, tiled or legacy and keep_planar must be bool")
     integer("legacy_batch_size", legacy_batch_size, 1, 65536)
+    from .backend import get_backend_override
     from .weights import _expert_group, prepare_weights_for_mega_moe
 
     if _expert_group(l1_weights) is not None or _expert_group(l2_weights) is not None:
@@ -974,6 +992,15 @@ def transform_weights_for_mega_moe(
     if layout == "tiled" and not tiled:
         raise ValueError("Tiled layout requires routed weights with N divisible by 256")
     legacy_fused = legacy_batch_size <= 256
+    # Auto can switch to URMA at a different BS. Only an explicit MTE
+    # override guarantees that the URMA projections can stay lazy.
+    prepack_urma = (
+        tiled
+        and layout == "auto"
+        and real_torch
+        and raw_weights[0].dtype in (torch.int8, torch.uint8)
+        and get_backend_override() != "mte"
+    )
 
     transformed = []
     for name, value in (("l1_weights", l1_weights), ("l2_weights", l2_weights)):
@@ -1020,7 +1047,7 @@ def transform_weights_for_mega_moe(
                         weight = _interleave_gate_up_128(weight)
                         scale = _interleave_gate_up_128(scale.view(torch.uint8)).view(torch.float8_e8m0fnu)
                     pre_urma = None
-                    if tiled and layout == "auto" and real_torch:
+                    if prepack_urma:
                         std_fused_w = _cast_fp4_nz(weight)
                         std_fused_s = scale.view(torch.uint8).clone().view(torch.float8_e8m0fnu)
                         _check_fp4_weight_format(std_fused_w, name)

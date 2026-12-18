@@ -55,7 +55,9 @@ def fp8_fp4_mega_moe(
 
 原始 GMM1 权重沿输出维先放 Gate，再放 Up。W4A8 优化入口使用按计算块打包的路由权重和 E8M0 scale，将 Gate 与 Up 按 128 列配对，所有支持的 BS 都沿用这套执行布局。与 GitCode 一致，`keep_planar` 默认为 `True`，准备融合 GMM1 布局时也保留一份 planar 布局。传入 `keep_planar=False` 可只保留执行所需的布局。W8A8 的 FP8 权重保持原布局。
 
-默认准备的路由权重可与 FP4 共享专家一起使用。首次调用会为实际 BS 准备并缓存兼容布局。图捕获前，先用同一组权重和批量范围（BS≤256 或 BS>256）执行一次普通前向。若需在模型加载阶段完成转换，可显式使用 `layout="legacy", legacy_batch_size=BS`。显式 `layout="tiled"` 要求使用优化入口。
+只使用 MTE 时，在创建 `SymmBuffer` 和转换权重前设置 `DEEPEP_MEGAMOE_BACKEND=mte`。量化工作区按实际 BS 在准备执行计划时分配。对于连续的 FP4 路由权重，`layout="auto"` 会跳过额外的 URMA 布局预转换。未设置该变量、设为 `auto` 或 `urma` 时，仍会预备可切换的布局。
+
+默认准备的路由权重可与 FP4 共享专家一起使用。若缺少兼容布局，首次调用会为实际 BS 准备并缓存。图捕获前，先用同一组权重和批量范围（BS≤256 或 BS>256）执行一次普通前向。若需在模型加载阶段完成转换，可显式使用 `layout="legacy", legacy_batch_size=BS`。显式 `layout="tiled"` 要求使用优化入口。
 
 请完整保留返回的 `w1` 和 `w2`，并将它们作为不可变权重使用。更新权重或更换设备时，从原始 ND 重新转换。W4A8 共享专家将首维 L 换成 S，并传入 `shared=True`，共享 GMM1 使用 planar 布局。
 原生 FP8 共享权重使用 `[S,2I,H]` 和 `[S,H,I]`，通过同一接口从 ND 准备为 NZ。FP4 共享权重继续使用打包维度。

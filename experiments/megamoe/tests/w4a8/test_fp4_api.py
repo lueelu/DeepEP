@@ -106,6 +106,9 @@ def test_shared_weight_formats_keep_routed_fp4_and_launch(backend, dtype):
 @pytest.mark.parametrize("keep_planar", [True, False])
 @pytest.mark.parametrize("capacity_fallback", [False, True])
 def test_default_routed_weights_can_use_legacy_layout(backend, monkeypatch, keep_planar, capacity_fallback):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    monkeypatch.setattr(sys.modules["torch"], "Tensor", Tensor, raising=False)
+    monkeypatch.setattr(sys.modules["torch"], "int16", "int16", raising=False)
     monkeypatch.setattr(backend.ext.Plan, "optimized_available", not capacity_fallback, raising=False)
     b = backend.buffer
     b.num_shared_experts = 1
@@ -249,6 +252,27 @@ def test_routed_layout_switches_with_actual_bs_without_hot_path_cast(backend, bf
     assert sum(isinstance(e, tuple) and e[0] == "format_cast" for e in backend.events) == casts
     with pytest.raises(ValueError, match="keep its returned l1 pair intact"):
         api.fp8_fp4_mega_moe(Tensor(np.zeros((257, 1024)), "bfloat16"), tuple(w1), w2, b)
+
+
+@pytest.mark.parametrize("override", [None, "auto", "urma", "mte"])
+@pytest.mark.parametrize("keep_planar", [False, True])
+def test_auto_fp4_preparation_respects_backend_override(backend, monkeypatch, override, keep_planar):
+    # Exercise the tensor path used with torch installed, including the extra NZ casts.
+    monkeypatch.setattr(sys.modules["torch"], "Tensor", Tensor, raising=False)
+    if override is None:
+        monkeypatch.delenv("DEEPEP_MEGAMOE_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", override)
+    raw = weights()
+    for weight, _ in raw:
+        weight.npu_format = 2
+    w1, w2 = api.transform_weights_for_mega_moe(*raw, keep_planar=keep_planar)
+    assert w1.tiled and w2.tiled
+    eager = override != "mte"
+    assert (w1._legacy_layouts is not None) == eager
+    assert (w2._legacy_layouts is not None) == eager
+    casts = sum(isinstance(e, tuple) and e[0] == "format_cast" for e in backend.events)
+    assert casts == (2 + int(keep_planar)) * (2 if eager else 1)
 
 
 @pytest.mark.parametrize(("options", "gmm1_tensors", "casts"), [({}, 4, 3), ({"keep_planar": False}, 2, 2)])
