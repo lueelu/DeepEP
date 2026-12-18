@@ -68,19 +68,47 @@ def test_kernel_csv_contract(tmp_path):
         st.kernel_durations(tmp_path, "combine_server_dedup_kernel", 1)
 
 
+@pytest.mark.parametrize("starts", [("", "20"), ("10", "10"), ("10", "nan")])
+def test_rounds_require_ordered_local_kernel_samples(tmp_path, starts):
+    csv_path = tmp_path / "kernel_details.csv"
+    csv_path.write_text(f"Name,Duration(us),Start Time(us)\nll,2,{starts[0]}\nll,4,{starts[1]}\n")
+    with pytest.raises(ValueError, match="distinct local start times"):
+        st.kernel_durations(tmp_path, "ll", 2)
+
+
 def test_tail_stats_and_reports(tmp_path):
     import json
     import csv
 
-    perf = st.summarize_kernel([[100, 2, 4], [1, 4, 8]], "dispatch_server_dedup_kernel", 2)
-    assert perf["slowest_rank"] == 1 and perf["max_rank_mean_kernel_us"] == 6
-    assert perf["ranks"][0]["samples"] == 2 and perf["ranks"][0]["kernel_us"] == [100, 2, 4]
+    # A different rank is slowest in each of the last two iterations.
+    perf = st.summarize_kernel([[100, 8, 2], [1, 4, 10]], "dispatch_server_dedup_kernel", 2)
+    assert perf["slowest_rank"] == 1 and perf["max_rank_mean_kernel_us"] == 7
+    assert perf["ranks"][0]["samples"] == 2 and perf["ranks"][0]["kernel_us"] == [100, 8, 2]
+    assert perf["round_max_kernel_us"] == [100, 8, 10]
+    assert perf["round_max_stats"] == st.sample_stats([8, 10])
     result = {"case_id": 0, "config": {"B": 8}, "route": "normal", "dispatch": perf}
     st.write_reports(tmp_path, {"results": [result]})
     assert json.loads((tmp_path / "summary.json").read_text())["results"] == [result]
     with (tmp_path / "ranks.csv").open() as stream:
         rows = list(csv.DictReader(stream))
-    assert len(rows) == 2 and rows[1]["mean_us"] == "6"
+    assert len(rows) == 2 and rows[1]["mean_us"] == "7"
+    with (tmp_path / "summary.csv").open() as stream:
+        row = next(csv.DictReader(stream))
+    assert float(row["round_max_mean_us"]) == 9
+    assert float(row["round_max_p95_us"]) == pytest.approx(9.9)
+    with (tmp_path / "rounds.csv").open() as stream:
+        rounds = [(int(r["iteration"]), float(r["round_max_kernel_us"])) for r in csv.DictReader(stream)]
+    assert rounds == [(1, 100), (2, 8), (3, 10)]
+
+
+def test_round_max_uses_all_measured_iterations_by_default():
+    args = st.parse_args([])
+    assert (args.warmup, args.num_iters, args.perf_tail) == (10, 50, 0)
+    perf = st.summarize_kernel([[100, 300], [300, 100]], "combine_server_dedup_kernel", args.perf_tail)
+    assert perf["round_max_stats"]["mean_us"] == 300
+    assert perf["max_rank_mean_kernel_us"] == 200
+    with pytest.raises(ValueError):
+        st.summarize_kernel([[100, 300], [300]], "combine_server_dedup_kernel", 1)
 
 
 def test_json_config_and_cli_override(tmp_path):
@@ -209,6 +237,8 @@ def test_case_result_omits_raw_samples_without_changing_statistics():
         assert result[operation]["ranks"][0]["kernel_us"] == [2, 4]
         assert summary[operation]["max_rank_mean_kernel_us"] == 6
         assert summary[operation]["ranks"][0]["mean_us"] == 3
+        assert summary[operation]["round_max_stats"]["mean_us"] == 6
+        assert "round_max_kernel_us" not in summary[operation]
 
 
 def test_explicit_endpoints_required():

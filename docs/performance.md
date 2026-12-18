@@ -13,7 +13,7 @@ Modified by Joyce_An 2026
 | --- | --- | --- |
 | HT profiler 入口 | torch_npu profiler 记录的 Notify、cached dispatch 或 combine kernel 耗时 | 保存各 rank 统计，不自动汇总 |
 | HT peer-table 入口 | NPU Event 计时；另有独立插桩采样 | 按每次采样取 rank MAX，再计算均值与中位数 |
-| LL 系统测试 | torch_npu profiler 记录的 dispatch/combine kernel task 耗时 | 先算各 rank 均值，再报告最大 rank 均值 |
+| LL 系统测试 | torch_npu profiler 记录的 dispatch/combine kernel task 耗时 | 每轮取各 rank 的最大耗时，再跨轮计算均值和分位数 |
 | 通用 benchmark 协议 | 同步 Host 墙钟，包含调用至结果可消费的等待 | 逐 iteration 取 rank MAX，再求均值与分位数 |
 
 HT、LL 入口可以执行设备测量；通用入口当前支持配置规划，其 native 测量适配器未接入。通用协议的 CPU 测试和 dry-run 不产生设备性能结论。
@@ -38,11 +38,47 @@ cached Dispatch 的采样默认开启前置 barrier，包括 API 墙钟、clean 
 
 dispatch 和 combine 分别采集 profiler 记录，combine 所需的 dispatch 和专家输入准备在其采集区间之外。统计只使用指定 kernel 的正有限耗时样本，单位为微秒，不包含整个 Python API 或 MoE 前向的全部工作。
 
-每个 rank 保存原始样本。`--perf-tail=N` 使用最后 N 个样本统计，0 表示全部。各 rank 分别计算 mean/min/median/max/p95/p99；分位数在线性位置 `(N-1)*p` 上插值。汇总字段 `max_rank_mean_kernel_us` 为各 rank 均值的最大值，不是逐轮 rank MAX 的均值。
+默认预热 10 轮、正式采样 50 轮。每次提交 dispatch 或 combine 前，各 rank 先等本卡工作完成，再等所有 rank 到齐。Profiler 提取目标 kernel 在本卡上从开始执行到结束的时长，集合发生在计时之前。各卡按本地 kernel 启动顺序匹配轮次。计算从全组最早启动到最晚结束的跨度还需要经过校准的跨卡时钟。
+
+`rounds.csv` 保存每轮最慢 rank 的 kernel 耗时（µs）。`summary.csv` 中的 `round_max_mean_us` 和 `round_max_p95_us` 分别是这些逐轮最大值的均值和 P95，另有中位数、P99、最小值和最大值。默认汇总全部正式样本，显式设置 `--perf-tail=N` 可只统计最后 N 轮。分位数在线性位置 `(N-1)*p` 上插值。原始逐 rank 样本保存在各 rank 的 `samples.json` 中。`max_rank_mean_kernel_us` 表示先对每张卡取均值，再选其中最大值。
 
 默认测量前检查 dispatch、combine 和重复调用的正确性。`--skip-check` 会标记跳过精度，不能将该结果写成精度通过。发布记录应保留配置、源码和依赖版本、各 rank 样本、profiler 输出及正常退出记录。`summary.json` 中的配置和路径可能包含本地信息，公开前检查导出内容。
 
 LL ST 不直接输出逻辑带宽，也不测量完整专家计算。不得将其 kernel 时间标为端到端时延，或把独立测量的 dispatch/combine 简单相加当作实测 roundtrip。
+
+每个算子预热结束后，若 Python 自动循环垃圾回收已开启，测试先主动回收一次，再暂停自动回收，直至校准和正式采样结束。退出采样区间时恢复原状态，包括异常退出。此处理不影响引用计数和逐轮释放输出。Profiler 使用十进制绝对时间戳检查任务间隔，避免浮点舍入将纳秒级间隔误报为重叠。
+
+### LL 逐轮设备时钟对齐
+
+从当前提交重新构建并安装 wheel，确保所有 rank 加载同一版本。默认关闭对齐，开启时只影响正式采样。先用下面的命令检查 EP16 参数，不需要 Torch 或设备。
+
+```bash
+python tests/elastic/test_ep_low_latency.py --plan --num-processes 8 --num-nodes 2 \
+  --num-tokens 16 --hidden 7168 --num-topk 8 --num-experts 128 --dtype bf16 \
+  --do-cpu-sync 0 1 --clock-align --num-iters 5
+```
+
+在两台各 8 卡的主机上，按[LL 测试说明](../tests/README.md)配置相同的 `MASTER_ADDR`、`MASTER_PORT`、`DEEPEP_SHMEM_ENDPOINT`，分别设置 `NODE_RANK=0` 和 `NODE_RANK=1`。将上面的 `--plan` 换成 `--node-rank "$NODE_RANK"` 即可运行。先加 `--dispatch-only` 检查 Dispatch，再去掉它验证 Dispatch 和 Combine。用相同参数去掉 `--clock-align` 做对照。保留正确性检查。JSON 配置使用同名下划线字段，如 `"clock_align": true`。
+
+| 参数 | 默认值 | 含义 |
+| --- | ---: | --- |
+| `--clock-align-samples` | 64 | 每窗正式交换 8–256 组四时间戳，至少 75% 有效，取最小往返时延样本 |
+| `--clock-align-warmup-samples` | 8 | 每窗预热 0–32 组，不参与拟合 |
+| `--clock-align-calibration-windows` | 3 | 3–16 个窗口，最后一窗独立验证，前面各窗拟合频率比和偏移 |
+| `--clock-align-calibration-gap-secs` | 5 | 拟合窗口间隔 0–120 秒，跨度过短可能无法分辨频率差 |
+| `--clock-align-model-max-age-secs` | 60 | 任一 rank 的频率模型到期或新锚点残差越界时，全组重新拟合 |
+| `--clock-align-lead-us` | 200000 | 从本轮最新公共时钟锚点预留的提前量，包含主机调度和 LL 输入准备时间 |
+| `--clock-align-interval-us` | 1000 | 相邻目标的最小间隔。逐轮同步和首轮 Exp 延迟可能拉长实际间隔 |
+| `--clock-align-timeout-secs` | 10 | 每次设备轮询超时，范围 1–60 秒 |
+| `--clock-align-max-pair-error-ns` | 未设 | 启动前校验同一轮最大的两个 deadline 误差界之和。未设置时只报告 |
+
+每个操作预热后，在现有 8 GiB 对称工作区的第一个窗口中使用 1536–1584 KiB 的控制槽。通过已有 MTE 映射与 rank 0 交换设备时间戳。模型沿用 [A 分支的有理数拟合](https://github.com/lueelu/DeepEP/blob/3424383ed406730d97bbd2a8518c2db1490e367c/deep_ep/utils/ll_clock_model.py)，v1 约定设备计数器为 1 GHz。校准失败、模型失效且重校失败或超出门限会终止测试。
+
+每轮完成 NPU 同步、rank barrier、再次同步后，采集新窗口并更新锚点。公共目标取「最新参考时间加提前量」与「上一目标加最小间隔」的较大值，反算本地 deadline 时向上取整。计数、索引转换和 tiling 上传完成提交后，直接在 LL 通信流上依次提交等待和目标 kernel。每轮结束仍同步、释放输出。Profiler 按本地起点检查等待和 LL 任务交替出现，剔除校准及等待耗时。若导出文件缺少 Stream ID，`samples.json` 中的 `profiler.stream_verified` 为 false，需用 trace 另核对流。
+
+运行目录的 `clock_alignment.json` 按 case 和操作保存各 rank 的模型、原始校准行、逐轮锚点、目标、deadline、实际释放计数和误差界。用 `calibration` 索引找到该轮模型，`reanchored` 为真时应用该轮 `anchors`。释放偏差按同轮换算后的最大值减最小值计算，迟到量按各 rank 释放时间减公共目标计算。两者均汇总全部正式轮次的 P50、P95、P99 和最大值，单位为 ns。检查迟到量以识别提交过晚的轮次，必要时增加提前量。模型界不覆盖非对称传输和后续 kernel 发射延迟。实际 LL 首指令的跨卡偏差仍需独立设备证据。
+
+`summary.json` 的 `environment` 保存测试检出提交、wheel 源码指纹、CANN 和 SHMEM 信息、库路径及哈希、设备和 rank 映射。区分 LL 编译使用的 AIV 数与设备暴露的核数，无法读取的属性记为 null。检查 `rounds.csv` 与各 rank 的 `samples.json` 对应列最大值一致，再按 `--perf-tail` 核对汇总。
 
 ## 通用 benchmark 协议
 

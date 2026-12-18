@@ -17,6 +17,7 @@
 #include "../kernels/combine/low_latency/ep_memory_server_dedup_combine_tiling.h"
 #include "../kernels/dispatch/low_latency/launch.hpp"
 #include "../kernels/combine/low_latency/launch.hpp"
+#include "../kernels/runtime/clock_alignment.h"
 
 namespace py = pybind11;
 namespace deepep {
@@ -47,6 +48,27 @@ uint8_t* tensor(py::handle value, const Shape& shape, const char* dtype)
         throw std::invalid_argument("LL tensor shape, dtype or contiguity mismatch");
     }
     return reinterpret_cast<uint8_t*>(obj.attr("data_ptr")().cast<uintptr_t>());
+}
+int clock_device(Session& session, uintptr_t stream_address)
+{
+    if (!stream_address || session.combine_only() || session.capacity() != DispatchDedup::kEpServerDedupPeerBytes ||
+        session.world() < 2 || session.world() > DispatchDedup::DISPATCH_DEDUP_MAX_RANK_SIZE) {
+        throw std::invalid_argument("LL clock alignment requires an LL Session and a valid stream");
+    }
+    session.workspace();  // Verify the owning ACL context before accepting device pointers.
+    int32_t device = -1;
+    if (aclrtGetDevice(&device) != 0) throw std::runtime_error("Cannot obtain current ACL device");
+    return device;
+}
+uint8_t* clock_tensor(py::handle value, const Shape& shape, const char* dtype, int device, uintptr_t alignment)
+{
+    auto* data = tensor(value, shape, dtype);
+    auto location = value.attr("device");
+    if (location.attr("type").cast<std::string>() != "npu" || location.attr("index").cast<int>() != device || !data ||
+        reinterpret_cast<uintptr_t>(data) % alignment) {
+        throw std::invalid_argument("LL clock tensor device or alignment mismatch");
+    }
+    return data;
 }
 DispatchDedup::EpMemoryServerDedupLayout layout(int p, int b, int h, int k, int e, bool fp8)
 {
@@ -110,6 +132,39 @@ void bind_low_latency(py::module_& module)
             }
         }
         return bytes(args);
+    });
+    // Compiled LL launch width, independent of the device's available core count.
+    module.attr("low_latency_aiv_cores") = DispatchDedup::kEpServerDedupCoreNum;
+    module.attr("low_latency_clock_alignment_version") = clock_alignment::kVersion;
+    module.attr("low_latency_clock_cycles_per_second") = clock_alignment::kCyclesPerSecond;
+    module.def("low_latency_clock_sync", [](Session& session, py::object comm_args, py::object samples,
+                                            uint32_t sample_count, uint32_t warmup_sample_count, uint64_t magic,
+                                            uint64_t timeout_cycles, uintptr_t stream_address) {
+        if (!magic || !timeout_cycles || !sample_count || sample_count > clock_alignment::kMaxSamples ||
+            warmup_sample_count > clock_alignment::kMaxWarmupSamples) {
+            throw std::invalid_argument("Invalid LL clock synchronization configuration");
+        }
+        const auto counts = DispatchDedup::DispatchServerDedupCountLayout(DispatchDedup::kEpServerDedupMaxExperts);
+        if (counts.stateBytes > clock_alignment::kRegionOffset) {
+            throw std::runtime_error("LL dispatch counts overlap clock slots");
+        }
+        const int device = clock_device(session, stream_address);
+        auto* comm = clock_tensor(comm_args, {sizeof(DispatchDedup::CommArgs)}, "uint8", device, 32U);
+        auto* output = clock_tensor(samples, {sample_count, clock_alignment::kSampleWords}, "int64", device, 32U);
+        py::gil_scoped_release release;
+        session.invalidate_dispatch_controls();
+        deepep_clock_sync_kernel_do(reinterpret_cast<void*>(stream_address), comm, output, sample_count,
+                                    warmup_sample_count, magic, timeout_cycles, session.instance_id(), session.rank(),
+                                    session.world());
+    });
+    module.def("low_latency_clock_sleep_at", [](Session& session, uint64_t local_deadline, py::object release_cycle,
+                                                uintptr_t stream_address) {
+        const int device = clock_device(session, stream_address);
+        // A zero deadline reads the device counter without waiting.
+        auto* output =
+            release_cycle.is_none() ? nullptr : clock_tensor(release_cycle, {1}, "int64", device, alignof(uint64_t));
+        py::gil_scoped_release release;
+        deepep_clock_sleep_at_kernel_do(reinterpret_cast<void*>(stream_address), local_deadline, output);
     });
     module.def("low_latency_dispatch_tiling", [](int p, int b, int h, int k, int e, const std::string& dtype,
                                                  int num_max_tokens_per_rank) {

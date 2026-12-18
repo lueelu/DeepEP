@@ -519,6 +519,10 @@ class ElasticBuffer:
                     runtime.notify_inflight = retained
                     for value in retained:
                         value.record_stream(runtime.stream)
+                    # Optional benchmark wait must follow all producer work on this stream.
+                    before_launch = getattr(runtime, "_ll_before_launch", None)
+                    if before_launch is not None:
+                        before_launch("dispatch")
                     record_native(
                         "low_latency_dispatch",
                         native.dispatch_low_latency,
@@ -648,6 +652,10 @@ class ElasticBuffer:
                     value.record_stream(runtime.stream)
                 runtime.notify_inflight = retained
                 try:
+                    # Optional benchmark wait must follow all producer work on this stream.
+                    before_launch = getattr(runtime, "_ll_before_launch", None)
+                    if before_launch is not None:
+                        before_launch("combine")
                     record_native(
                         "low_latency_combine",
                         native.combine_low_latency,

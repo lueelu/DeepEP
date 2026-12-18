@@ -9,6 +9,7 @@ Use --help for launch, configuration, and profiling options.
 
 import argparse
 import csv
+import gc
 import math
 import re
 import tempfile
@@ -20,7 +21,10 @@ import random
 import runpy
 import statistics
 import sys
+import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 
 __test__ = False
 
@@ -86,8 +90,8 @@ def make_parser():
     parser.add_argument(
         "--perf-tail",
         type=int,
-        default=30,
-        help="Statistics use last N samples; default: min(30, num_iters); 0 uses all",
+        default=0,
+        help="Statistics use the last N measured iterations; 0 (default) uses all",
     )
     parser.add_argument("--num-processes", type=int, default=8, help="Local spawned processes, as in DeepEP")
     parser.add_argument("--num-nodes", type=int, default=1)
@@ -145,34 +149,133 @@ def make_parser():
     parser.add_argument(
         "--delay-exp-after", type=int, default=None, help="Exp padding after the first kernel; default: 1000"
     )
-    parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--num-iters", type=int, default=50)
+    parser.add_argument(
+        "--clock-align",
+        action="store_true",
+        help="Wait on the LL stream for a common device time before each measured kernel",
+    )
+    parser.add_argument("--clock-align-samples", type=int, default=64, help="Four-timestamp samples per window")
+    parser.add_argument("--clock-align-warmup-samples", type=int, default=8)
+    parser.add_argument(
+        "--clock-align-calibration-windows", type=int, default=3, help="Training windows plus one independent holdout"
+    )
+    parser.add_argument("--clock-align-calibration-gap-secs", type=float, default=5.0)
+    parser.add_argument(
+        "--clock-align-model-max-age-secs",
+        type=float,
+        default=60.0,
+        help="Refit all ranks when any rate reaches this age, or a fresh anchor fails validation",
+    )
+    parser.add_argument(
+        "--clock-align-lead-us",
+        type=int,
+        default=200000,
+        help="Lead from the latest reference-domain anchor each round",
+    )
+    parser.add_argument(
+        "--clock-align-interval-us", type=int, default=1000, help="Minimum spacing between adjacent reference targets"
+    )
+    parser.add_argument(
+        "--clock-align-timeout-secs", type=int, default=10, help="Device timeout for each protocol poll"
+    )
+    parser.add_argument(
+        "--clock-align-max-pair-error-ns",
+        type=float,
+        help="Reject a round before launch when the two largest deadline error bounds sum above this",
+    )
     parser.add_argument("--dispatch-only", action="store_true")
     parser.add_argument("--repeat-combine", type=int, default=2)
     parser.add_argument("--output", help="New rank-0 JSON result file (will not overwrite)")
     return parser
 
 
-def kernel_durations(root, kernel, expected):
-    """Read only the requested device kernel from torch_npu text exports."""
+DISPATCH_KERNEL = "dispatch_server_dedup_kernel"
+COMBINE_KERNEL = "combine_server_dedup_kernel"
+CLOCK_WAIT_KERNEL = "deepep_clock_sleep_at_kernel"
+PROFILER_LOGICAL_NAMES = {
+    DISPATCH_KERNEL: DISPATCH_KERNEL,
+    "dispatch_jit": DISPATCH_KERNEL,
+    COMBINE_KERNEL: COMBINE_KERNEL,
+    CLOCK_WAIT_KERNEL: CLOCK_WAIT_KERNEL,
+}
+
+
+def profiler_kernel_records(root, entries, logical=None):
+    """Keep exact task names and provenance, ordered only by rank-local timestamps."""
+    pattern = re.compile(r"\b(?:" + "|".join(map(re.escape, entries)) + r")\b")
+    aliases = PROFILER_LOGICAL_NAMES if logical is None else logical
     rows = []
     for path in sorted(Path(root).rglob("kernel_details.csv")):
         with path.open(newline="", encoding="utf-8-sig") as stream:
             for row in csv.DictReader(stream):
-                normalized = {key.replace(" ", "").lower(): value for key, value in row.items() if key}
-                name = normalized.get("name", normalized.get("opname", ""))
-                if not re.search(r"\b" + re.escape(kernel) + r"\b", name):
+                fields = {key.replace(" ", "").lower(): value for key, value in row.items() if key}
+                name = fields.get("name") or fields.get("opname") or ""
+                match = pattern.search(name)
+                if not match:
                     continue
-                value = float(normalized.get("duration(us)", normalized.get("taskduration(us)", "nan")))
-                if not math.isfinite(value) or value <= 0:
-                    raise ValueError(f"Invalid kernel duration in {path}: {value}")
-                start = normalized.get("starttime(us)")
-                rows.append((float(start) if start else None, value))
-    if len(rows) != expected:
-        raise ValueError(f"{kernel}: expected {expected} profiler records, found {len(rows)} in {root}")
-    if all(start is not None for start, _ in rows):
-        rows.sort(key=lambda row: row[0])
-    return [value for _, value in rows]
+                entry = match.group()
+                duration = float(fields.get("duration(us)") or fields.get("taskduration(us)") or "nan")
+                if not math.isfinite(duration) or duration <= 0:
+                    raise ValueError(f"Invalid kernel duration in {path}: {duration}")
+                raw_start = fields.get("starttime(us)")
+                try:
+                    start = Decimal(raw_start) if raw_start else None
+                except InvalidOperation as exc:
+                    raise ValueError(f"Invalid kernel start time in {path}: {raw_start}") from exc
+                rows.append(
+                    dict(
+                        entry=entry,
+                        logical=aliases.get(entry, entry),
+                        name=name.strip(),
+                        duration=duration,
+                        start=start,
+                        stream=fields.get("streamid", fields.get("stream_id", fields.get("stream"))),
+                        source=str(path),
+                    )
+                )
+    if rows and all(row["start"] is not None and row["start"].is_finite() for row in rows):
+        rows.sort(key=lambda row: row["start"])
+    return rows
+
+
+def kernel_durations(root, kernel, expected, clock_align=False, *, audit=None):
+    """Verify one LL task per round and, when enabled, its preceding wait on the same stream."""
+    logical = PROFILER_LOGICAL_NAMES.get(kernel, kernel)
+    entries = PROFILER_LOGICAL_NAMES if logical in (DISPATCH_KERNEL, COMBINE_KERNEL) else (kernel,)
+    rows = profiler_kernel_records(root, entries)
+    samples = [row for row in rows if row["logical"] == logical]
+    if len(samples) != expected:
+        raise ValueError(f"{kernel}: expected {expected} profiler records, found {len(samples)} in {root}")
+    names = {row["name"] for row in samples}
+    if len(names) > 1:
+        raise ValueError(f"Mixed {kernel} profiler task names in {root}: {sorted(names)}")
+    if expected > 1 or clock_align:
+        starts = [row["start"] for row in rows]
+        if any(start is None or not start.is_finite() for start in starts) or len(set(starts)) != len(rows):
+            raise ValueError(f"{kernel}: distinct local start times are required to identify all {expected} iterations")
+    sequence = ([CLOCK_WAIT_KERNEL, logical] if clock_align else [logical]) * expected
+    if [row["logical"] for row in rows] != sequence:
+        raise ValueError(f"{kernel}: unexpected LL kernel count or order in {root}, expected {expected} rounds")
+    if clock_align:
+        streams = {row["stream"] for row in rows}
+        if len(streams) != 1 or "" in streams:
+            raise ValueError(f"{kernel}: wait and LL tasks must share one stream in {root}, found {streams}")
+        for before, after in zip(rows, rows[1:]):
+            # Epoch timestamps near 1e15 us lose sub-microsecond gaps as floats.
+            # Text exports round the start and duration fields independently.
+            if before["start"] + Decimal(str(before["duration"])) > after["start"] + Decimal("0.001"):
+                raise ValueError(f"{kernel}: overlapping wait or LL task in {root}")
+    if audit is not None:
+        audit.update(
+            task_names=sorted(names),
+            records=len(samples),
+            wait_records=len(rows) - len(samples),
+            stream_id=rows[0]["stream"] if rows else None,
+            stream_verified=clock_align and rows[0]["stream"] is not None,
+        )
+    return [row["duration"] for row in samples]
 
 
 def sample_stats(values):
@@ -180,23 +283,21 @@ def sample_stats(values):
         raise ValueError("Kernel samples must be finite and positive")
     ordered = sorted(values)
 
-    def percentile(p):
-        position = (len(ordered) - 1) * p
-        lo = int(position)
-        return ordered[lo] + (ordered[min(lo + 1, len(ordered) - 1)] - ordered[lo]) * (position - lo)
-
     return {
         "samples": len(values),
         "mean_us": statistics.mean(values),
         "min_us": ordered[0],
         "median_us": statistics.median(values),
         "max_us": ordered[-1],
-        "p95_us": percentile(0.95),
-        "p99_us": percentile(0.99),
+        "p95_us": percentile(ordered, 0.95),
+        "p99_us": percentile(ordered, 0.99),
     }
 
 
 def summarize_kernel(samples_by_rank, kernel, tail):
+    # Each column is one measured iteration. Device clocks are local to each rank.
+    round_max = [max(column) for column in zip(*samples_by_rank, strict=True)]
+    round_stats = sample_stats(round_max[-tail:] if tail else round_max)
     ranks = []
     for rank, raw in enumerate(samples_by_rank):
         selected = raw[-tail:] if tail else raw
@@ -207,6 +308,8 @@ def summarize_kernel(samples_by_rank, kernel, tail):
         "measurement": "kernel_duration_us",
         "kernel": kernel,
         "perf_tail": tail,
+        "round_max_kernel_us": round_max,
+        "round_max_stats": round_stats,
         "ranks": ranks,
         "min_rank_mean_kernel_us": fastest["mean_us"],
         "median_rank_mean_kernel_us": statistics.median(row["mean_us"] for row in ranks),
@@ -228,22 +331,28 @@ def case_result_summary(result):
                     for row in result[operation]["ranks"]
                 ],
             }
+            summary[operation].pop("round_max_kernel_us", None)
     return summary
 
 
 def write_reports(directory, report):
     directory = Path(directory)
     (directory / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
-    summaries, ranks = [], []
+    summaries, ranks, rounds = [], [], []
     for result in report["results"]:
         for operation in ("dispatch", "combine"):
             if operation not in result:
                 continue
             perf = result[operation]
             base = {"case_id": result["case_id"], **result["config"], "route": result["route"], "operation": operation}
+            round_stats = perf.get("round_max_stats", {})
             summaries.append(
                 {
                     **base,
+                    **{
+                        f"round_max_{key}": round_stats.get(key)
+                        for key in ("samples", "mean_us", "median_us", "p95_us", "p99_us", "min_us", "max_us")
+                    },
                     **{
                         key: perf[key]
                         for key in (
@@ -258,7 +367,11 @@ def write_reports(directory, report):
             ranks.extend(
                 {**base, **{key: value for key, value in rank.items() if key != "kernel_us"}} for rank in perf["ranks"]
             )
-    for filename, rows in (("summary.csv", summaries), ("ranks.csv", ranks)):
+            rounds.extend(
+                {**base, "iteration": iteration, "round_max_kernel_us": duration}
+                for iteration, duration in enumerate(perf.get("round_max_kernel_us", []), start=1)
+            )
+    for filename, rows in (("summary.csv", summaries), ("ranks.csv", ranks), ("rounds.csv", rounds)):
         if rows:
             with (directory / filename).open("w", newline="") as stream:
                 writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
@@ -317,9 +430,6 @@ def parse_args(argv=None):
                     ]
                 )
     args = make_parser().parse_args(configured + argv)
-    tail_explicit = any(option == "--perf-tail" or option.startswith("--perf-tail=") for option in configured + argv)
-    if not tail_explicit:
-        args.perf_tail = min(args.perf_tail, args.num_iters)
     resolve_delay_counts(args)
     if args.shmem_port is not None:
         if not 0 < args.shmem_port < 65536:
@@ -389,6 +499,24 @@ def validate_args(args, world):
         raise ValueError("Delay tensor dimensions must be positive and exp counts nonnegative")
     if not 0 <= args.perf_tail <= args.num_iters:
         raise ValueError("Require 0 <= perf-tail <= num-iters")
+    if args.clock_align and args.skip_perf_test:
+        raise ValueError("--clock-align requires performance sampling")
+    for name, low, high in (
+        ("samples", 8, 256),
+        ("warmup_samples", 0, 32),
+        ("calibration_windows", 3, 16),
+        ("calibration_gap_secs", 0, 120),
+        ("lead_us", 1000, 10_000_000),
+        ("interval_us", 100, 1_000_000),
+        ("timeout_secs", 1, 60),
+    ):
+        if not low <= getattr(args, "clock_align_" + name) <= high:
+            raise ValueError(f"clock-align-{name.replace('_', '-')} must be in [{low},{high}]")
+    if not 0 < args.clock_align_model_max_age_secs <= 3600:
+        raise ValueError("clock-align-model-max-age-secs must be in (0,3600]")
+    limit = args.clock_align_max_pair_error_ns
+    if limit is not None and (not math.isfinite(limit) or limit <= 0):
+        raise ValueError("clock-align-max-pair-error-ns must be positive and finite")
     if args.output and Path(args.output).exists():
         raise ValueError("Output file already exists")
     return m
@@ -617,7 +745,319 @@ def record_case_progress(args, rank, m, mode, phase, error=None):
         print("[LL ST] " + json.dumps(entry, ensure_ascii=False), flush=True)
 
 
-def measure(invoke, args, operation, profile_dir, progress=None):
+def percentile(values, fraction):
+    if not values or not 0.0 <= fraction <= 1.0:
+        raise ValueError("Percentile requires nonempty values and a fraction in [0,1]")
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * fraction
+    lo = int(position)
+    return ordered[lo] + (ordered[min(lo + 1, len(ordered) - 1)] - ordered[lo]) * (position - lo)
+
+
+def write_clock_report(directory, report):
+    path = Path(directory) / "clock_alignment.json"
+    tmp = path.with_suffix(".json.tmp")
+    with tmp.open("w", encoding="utf-8") as stream:
+        json.dump(report, stream, allow_nan=False)
+        stream.write("\n")
+    tmp.replace(path)
+
+
+def clock_run_report(args, world):
+    return dict(
+        schema="deepep_clock_alignment.per_round.v1",
+        enabled=args.clock_align,
+        status="running" if args.clock_align else "disabled",
+        world_size=world,
+        config=clock_config(args),
+        operations=[],
+        alignment_scope="Model-domain wait releases, not physical LL first-instruction times",
+    )
+
+
+def clock_config(args):
+    return {key: value for key, value in vars(args).items() if key.startswith("clock_align")}
+
+
+def gather_checked(args, stage, action):
+    """Exchange local results or errors before any rank starts the next exchange."""
+    import torch.distributed as dist
+
+    rank, world = dist.get_rank(), dist.get_world_size()
+    try:
+        item = dict(rank=rank, stage=stage, value=action())
+    except Exception as exc:
+        item = dict(rank=rank, stage=stage, error=f"{type(exc).__name__}: {exc}")
+    peers = [None] * world
+    trace_call(args, stage, dist.all_gather_object, peers, item)
+    if [(p["rank"], p["stage"]) for p in peers] != [(i, stage) for i in range(world)]:
+        raise RuntimeError(f"Inconsistent rank order or phase at {stage}")
+    errors = {p["rank"]: p["error"] for p in peers if "error" in p}
+    if errors:
+        raise RuntimeError(f"LL ST failed during {stage} by rank: {errors}")
+    return [p["value"] for p in peers]
+
+
+def clock_alignment_state(buffer, native=None):
+    from deep_ep._native import require_native
+    from deep_ep._runtime import runtime_of
+    from deep_ep.utils import ll_clock_model
+
+    native = native or require_native("LL clock alignment")
+    if (
+        getattr(native, "low_latency_clock_alignment_version", None) != 1
+        or getattr(native, "low_latency_clock_cycles_per_second", None) != ll_clock_model.CYCLES_PER_SECOND
+        or not all(
+            callable(getattr(native, name, None)) for name in ("low_latency_clock_sync", "low_latency_clock_sleep_at")
+        )
+    ):
+        raise RuntimeError("Rebuild and install the wheel with LL clock alignment v1 (1 GHz)")
+    runtime = runtime_of(buffer)
+    if runtime.low_latency_comm_args is None:
+        raise RuntimeError("Clock alignment requires initialized LL communication arguments")
+    return dict(runtime=runtime, native=native, clock=ll_clock_model)
+
+
+def clock_window(state, args, operation, window, keep_rows=False):
+    """Use a fresh protocol generation even for refits within a single case."""
+    import torch
+
+    runtime, clock = state["runtime"], state["clock"]
+    generation = getattr(args, "_clock_generation", 0) + 1
+    args._clock_generation = generation
+    if generation >= 1 << 32 or not 0 <= args.case_id < 1 << 16:
+        raise ValueError("Clock protocol generation exhausted")
+    magic = 0xC10C000000000000 | (args.case_id << 32) | generation
+    count = args.clock_align_samples
+    with torch.npu.stream(runtime.stream):
+        # Unwritten rows (e.g. after a device timeout) must never pass sample validation.
+        samples = torch.zeros((count, clock.SAMPLE_WORDS), dtype=torch.int64, device=f"npu:{runtime.device}")
+        state["native"].low_latency_clock_sync(
+            runtime.native,
+            runtime.low_latency_comm_args,
+            samples,
+            count,
+            args.clock_align_warmup_samples,
+            magic,
+            args.clock_align_timeout_secs * clock.CYCLES_PER_SECOND,
+            runtime.stream.npu_stream,
+        )
+    runtime.stream.synchronize()
+    rows = samples.cpu().tolist()
+    for index, row in enumerate(rows):
+        status = (row[6] >> 32) & 0xFFFFFFFF
+        if status not in (0, 1):
+            reason = "timeout" if status == 2 else f"device status {status}"
+            raise RuntimeError(f"{operation} clock window {window} sample {index}: {reason}")
+    anchor = clock.window_from_rows(rows, runtime.rank, window)
+    return (anchor, rows) if keep_rows else anchor
+
+
+def calibrate_clock_model(state, args, operation, reason="initial"):
+    """Keep training samples and a disjoint holdout. All peers admit the same model list."""
+    clock, runtime, report = state["clock"], state["runtime"], state["report"]
+    calibration = dict(reason=reason, success=False, windows=[])
+    report["calibrations"].append(calibration)
+    windows = []
+    for index in range(args.clock_align_calibration_windows):
+        peers = gather_checked(
+            args,
+            f"{operation}.clock.calibrate.{index}",
+            lambda: clock_window(state, args, operation, index, keep_rows=True),
+        )
+        windows.append(peers[runtime.rank][0])
+        if runtime.rank == 0:
+            calibration["windows"].append([dict(anchor=anchor, rows=rows) for anchor, rows in peers])
+        if index + 1 < args.clock_align_calibration_windows:
+            time.sleep(args.clock_align_calibration_gap_secs)
+    models = gather_checked(args, f"{operation}.clock.models", lambda: clock.fit_model(windows, runtime.rank))
+    calibration["models"] = models
+    clock.validate_models(models, runtime.world_size)
+    calibration["success"] = True
+    state["models"] = models
+
+
+def prepare_clock_alignment(buffer, args, operation):
+    import torch
+    import torch.distributed as dist
+
+    report = dict(
+        case_id=args.case_id, operation=operation, status="calibrating", calibrations=[], rounds=[], reference_rank=0
+    )
+    if dist.get_rank() == 0:
+        args._clock_report["operations"].append(report)
+    state = dict(report=report)
+
+    def initialize():
+        state.update(clock_alignment_state(buffer))
+        runtime = state["runtime"]
+        if (runtime.rank, runtime.world_size) != (dist.get_rank(), dist.get_world_size()):
+            raise RuntimeError("LL runtime and control group ranks differ")
+        with torch.npu.stream(runtime.stream):
+            state["releases"] = torch.zeros(args.num_iters, dtype=torch.int64, device=f"npu:{runtime.device}")
+        return state["clock"].MODEL_SCHEMA
+
+    schemas = gather_checked(args, f"{operation}.clock.initialize", initialize)
+    if len(set(schemas)) != 1:
+        raise RuntimeError(f"Inconsistent clock model versions: {schemas}")
+    report.update(
+        model_schema=schemas[0],
+        cycles_per_second=state["clock"].CYCLES_PER_SECOND,
+        config=case_config(args, args.num_max_tokens_per_rank or args.num_tokens),
+    )
+    calibrate_clock_model(state, args, operation)
+    report["status"] = "measuring"
+    return state
+
+
+def clock_round_plan(clock, models, previous_target, args):
+    """Refresh the base after B's barriers and padding. Interval is a minimum spacing."""
+    # Native v1 runs at 1 GHz. Keep absolute counters integral, including above 2**53.
+    target = max(clock.reference_now(model) for model in models) + args.clock_align_lead_us * 1000
+    if previous_target is not None:
+        target = max(target, previous_target + args.clock_align_interval_us * 1000)
+    peers = []
+    for model in models:
+        deadline = clock.local_deadline(model, target)
+        peers.append(
+            dict(rank=model["rank"], local_deadline=deadline, deadline_error=clock.error_budget(model, deadline))
+        )
+    errors = sorted((peer["deadline_error"]["total_ns"] for peer in peers), reverse=True)
+    return dict(
+        reference_target=target, ranks=peers, global_max_error_ns=errors[0], pair_error_bound_ns=sum(errors[:2])
+    )
+
+
+def prepare_clock_round(state, args, operation, iteration):
+    clock, runtime, report = state["clock"], state["runtime"], state["report"]
+    models = state["models"]
+
+    def refresh():
+        anchor = clock_window(state, args, operation, args.clock_align_calibration_windows + iteration)
+        # Each process checks only its own calibration age. Host clocks need not agree.
+        return anchor, clock.model_age_seconds(models[runtime.rank])
+
+    peers = gather_checked(args, f"{operation}.clock.anchor.{iteration}", refresh)
+    reason = None
+    for model, (anchor, age) in zip(models, peers, strict=True):
+        if age >= args.clock_align_model_max_age_secs:
+            reason = f"rank {model['rank']} rate expired"
+            break
+        if abs(clock.reanchor_residual(model, anchor)) > clock.reanchor_limit(model, anchor):
+            reason = f"rank {model['rank']} anchor residual exceeded prediction bound"
+            break
+    if reason:
+        calibrate_clock_model(state, args, operation, reason)
+    else:
+        state["models"] = [clock.reanchor(m, p[0]) for m, p in zip(models, peers, strict=True)]
+        clock.validate_models(state["models"], runtime.world_size)
+
+    previous = report["rounds"][-1]["reference_target"] if iteration else None
+    plan = clock_round_plan(clock, state["models"], previous, args)
+    plan.update(
+        iteration=iteration + 1,
+        calibration=len(report["calibrations"]) - 1,
+        anchors=[anchor for anchor, _ in peers],
+        reanchored=not reason,
+    )
+    report["rounds"].append(plan)
+    limit = args.clock_align_max_pair_error_ns
+    if limit is not None and plan["pair_error_bound_ns"] > limit:
+        raise RuntimeError(
+            f"Clock pair error bound {plan['pair_error_bound_ns']} ns exceeds "
+            f"--clock-align-max-pair-error-ns={limit} at {operation} round {iteration + 1}"
+        )
+    return plan["ranks"][runtime.rank]["local_deadline"]
+
+
+def enqueue_clock_alignment(state, iteration, deadline):
+    """Called inside the LL stream after producer waits, count reads and tiling uploads."""
+    runtime = state["runtime"]
+    state["native"].low_latency_clock_sleep_at(
+        runtime.native, deadline, state["releases"][iteration : iteration + 1], runtime.stream.npu_stream
+    )
+
+
+def aligned_invoke(state, operation, iteration, deadline, invoke):
+    runtime = state["runtime"]
+    submitted = False
+
+    def before_launch(name):
+        nonlocal submitted
+        if submitted or name != operation:
+            raise RuntimeError(f"Unexpected LL launch {name} during {operation} round {iteration + 1}")
+        enqueue_clock_alignment(state, iteration, deadline)
+        submitted = True
+
+    runtime._ll_before_launch = before_launch
+    try:
+        output = invoke()
+        if not submitted:
+            raise RuntimeError("Installed wheel lacks the LL pre-launch clock hook")
+        return output
+    finally:
+        del runtime._ll_before_launch
+
+
+def finish_clock_alignment(state, args, operation):
+    """Recover each release with the fit and anchor that produced that round's deadline."""
+    report, clock = state["report"], state["clock"]
+    releases = gather_checked(args, f"{operation}.clock.releases", lambda: state["releases"].cpu().tolist())
+    if any(len(row) != args.num_iters for row in releases) or len(report["rounds"]) != args.num_iters:
+        raise RuntimeError("Clock release count differs from measured rounds")
+    skews, lateness = [], []
+    for index, plan in enumerate(report["rounds"]):
+        models = report["calibrations"][plan["calibration"]]["models"]
+        corrected, errors = [], []
+        for rank, peer in enumerate(plan["ranks"]):
+            model = models[rank]
+            if plan["reanchored"]:
+                model = clock.reanchor(model, plan["anchors"][rank])
+            release = int(releases[rank][index])
+            if release < peer["local_deadline"]:
+                raise RuntimeError(f"Missing or early clock release on rank {rank}, round {index + 1}")
+            reference = clock.forward_reference(model, release)
+            error = clock.error_budget(model, release)
+            peer.update(
+                local_release_cycles=release,
+                reference_release=reference,
+                lateness_ns=reference - plan["reference_target"],
+                release_error=error,
+            )
+            corrected.append(reference)
+            errors.append(error["total_ns"])
+            lateness.append(peer["lateness_ns"])
+        skews.append(max(corrected) - min(corrected))
+        plan.update(release_skew_ns=skews[-1], release_pair_error_bound_ns=sum(sorted(errors)[-2:]))
+    summary = dict(
+        accuracy_status="reported_only" if args.clock_align_max_pair_error_ns is None else "threshold_met",
+        pair_error_bound_ns_max=max(p["pair_error_bound_ns"] for p in report["rounds"]),
+        global_max_error_ns=max(p["global_max_error_ns"] for p in report["rounds"]),
+        release_pair_error_bound_ns_max=max(p["release_pair_error_bound_ns"] for p in report["rounds"]),
+    )
+    for label, values in (("release_skew", skews), ("release_lateness", lateness)):
+        for quantile in (50, 95, 99):
+            summary[f"{label}_p{quantile}_ns"] = percentile(values, quantile / 100)
+        summary[f"{label}_max_ns"] = max(values)
+    report.update(status="completed", summary=summary)
+    return summary
+
+
+@contextmanager
+def sampling_gc_guard():
+    """Keep cyclic collections out of calibration and measured launches."""
+    enabled = gc.isenabled()
+    if enabled:
+        gc.collect()
+        gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def measure(invoke, args, operation, profile_dir, progress=None, *, buffer=None):
     """Measure exported device kernel tasks; never substitute Host wall time."""
     import torch
     import torch.distributed as dist
@@ -632,73 +1072,172 @@ def measure(invoke, args, operation, profile_dir, progress=None):
         assert output[-1].event is None
         trace_call(args, "device.synchronize", torch.npu.synchronize)
         del output
-    completion_boundary(args)
-    if progress:
-        progress(f"{operation}.profile")
-    Path(profile_dir).mkdir(parents=True, exist_ok=True)
-    with torch_npu.profiler.profile(
-        activities=[torch_npu.profiler.ProfilerActivity.CPU, torch_npu.profiler.ProfilerActivity.NPU],
-        schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=1, repeat=1, skip_first=0),
-        on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(profile_dir)),
-        experimental_config=torch_npu.profiler._ExperimentalConfig(
-            aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
-            profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
-            export_type=torch_npu.profiler.ExportType.Text,
-            l2_cache=False,
-            data_simplification=False,
-        ),
-        profile_memory=True,
-        with_stack=False,
-        with_flops=False,
-        with_modules=False,
-    ):
-        # One capture, no profiler.step(), matching profile_operator's launch pattern.
-        alignment = torch.randn(128, dtype=torch.float32, device=control_device(args, torch))
-        request = trace_call(
-            args, f"{operation}.alignment.initial", dist.all_reduce, alignment, op=dist.ReduceOp.SUM, async_op=True
-        )
-        trace_call(args, f"{operation}.alignment.wait", request.wait)
-        delay = torch.zeros(args.delay_rows, args.delay_cols, dtype=torch.float32, device="npu")
-        for _ in range(args.delay_exp_before):
-            torch.exp(delay, out=delay)
-        # Capture the first call before exp padding, then align ranks once.
-        with torch.profiler.record_function(f"deepep_ll_{operation}"):
-            if operation == "combine" and args.group_backend == "gloo":
+    with sampling_gc_guard():
+        completion_boundary(args)
+        state = None
+        if args.clock_align:
+            if progress:
+                progress(f"{operation}.calibrate")
+            state = prepare_clock_alignment(buffer, args, operation)
+        if progress:
+            progress(f"{operation}.profile")
+        Path(profile_dir).mkdir(parents=True, exist_ok=True)
+        with torch_npu.profiler.profile(
+            activities=[torch_npu.profiler.ProfilerActivity.CPU, torch_npu.profiler.ProfilerActivity.NPU],
+            schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=1, repeat=1, skip_first=0),
+            on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(profile_dir)),
+            experimental_config=torch_npu.profiler._ExperimentalConfig(
+                aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
+                profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
+                export_type=torch_npu.profiler.ExportType.Text,
+                l2_cache=False,
+                data_simplification=False,
+            ),
+            profile_memory=True,
+            with_stack=False,
+            with_flops=False,
+            with_modules=False,
+        ):
+            # One capture, no profiler.step(), matching profile_operator's launch pattern.
+            alignment = torch.randn(128, dtype=torch.float32, device=control_device(args, torch))
+            request = trace_call(
+                args, f"{operation}.alignment.initial", dist.all_reduce, alignment, op=dist.ReduceOp.SUM, async_op=True
+            )
+            trace_call(args, f"{operation}.alignment.wait", request.wait)
+            delay = torch.zeros(args.delay_rows, args.delay_cols, dtype=torch.float32, device="npu")
+            for _ in range(args.delay_exp_before):
+                torch.exp(delay, out=delay)
+            for iteration in range(args.num_iters):
                 completion_boundary(args)
-            output = trace_call(args, f"{operation}.invoke", invoke)
-        for _ in range(args.delay_exp_after):
-            torch.exp(delay, out=delay)
-        trace_call(
-            args,
-            f"{operation}.alignment.after_exp",
-            dist.all_reduce,
-            alignment,
-            op=dist.ReduceOp.SUM,
-            async_op=False,
-        )
-        # Remaining captured calls have no per-iteration all_reduce.
-        for iteration in range(1, args.num_iters):
-            with torch.profiler.record_function(f"deepep_ll_{operation}"):
-                if operation == "combine" and args.group_backend == "gloo":
-                    # CPU collectives cannot order completion of prior NPU combine calls.
-                    completion_boundary(args)
-                output = trace_call(args, f"{operation}.invoke", invoke)
-        # Finish device work once before exporting; no per-iteration NPU sync/event wait.
-        trace_call(args, "device.synchronize", torch.npu.synchronize)
-        del output, delay, alignment
+                if state is not None:
+                    deadline = prepare_clock_round(state, args, operation, iteration)
+                with torch.profiler.record_function(f"deepep_ll_{operation}"):
+                    if state is None:
+                        output = trace_call(args, f"{operation}.invoke", invoke)
+                    else:
+                        output = trace_call(
+                            args, f"{operation}.invoke", aligned_invoke, state, operation, iteration, deadline, invoke
+                        )
+                    assert output[-1].event is None
+                if iteration == 0:
+                    for _ in range(args.delay_exp_after):
+                        torch.exp(delay, out=delay)
+                    trace_call(
+                        args,
+                        f"{operation}.alignment.after_exp",
+                        dist.all_reduce,
+                        alignment,
+                        op=dist.ReduceOp.SUM,
+                        async_op=False,
+                    )
+                trace_call(args, "device.synchronize", torch.npu.synchronize)
+                # Match warmup: release this result before the next invocation allocates its outputs.
+                del output
+            del delay, alignment
+    if state is not None:
+        clock_summary = finish_clock_alignment(state, args, operation)
     if progress:
         progress(f"{operation}.read_profile")
     samples = []
 
     def parse_profile():
-        samples.extend(kernel_durations(profile_dir, kernel, args.num_iters))
+        audit = {}
+        samples.extend(kernel_durations(profile_dir, kernel, args.num_iters, clock_align=args.clock_align, audit=audit))
         Path(profile_dir).mkdir(parents=True, exist_ok=True)
-        (Path(profile_dir) / "samples.json").write_text(json.dumps({"kernel": kernel, "kernel_us": samples}) + "\n")
+        (Path(profile_dir) / "samples.json").write_text(
+            json.dumps({"kernel": kernel, "kernel_us": samples, "profiler": audit}) + "\n"
+        )
 
     agree_check(parse_profile, args, dist.get_rank())
     gathered = [None] * dist.get_world_size()
     trace_call(args, f"{operation}.samples.all_gather", dist.all_gather_object, gathered, samples)
-    return summarize_kernel(gathered, kernel, args.perf_tail)
+    result = summarize_kernel(gathered, kernel, args.perf_tail)
+    if state is not None:
+        result["clock_alignment"] = clock_summary
+    return result
+
+
+def benchmark_environment(args, rank, world, libraries):
+    """Distinguish the test checkout from the installed wheel and its bundled SHMEM."""
+    import socket
+    import subprocess
+
+    import deep_ep
+    import torch
+    import torch_npu
+
+    try:
+        git_commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=Path(__file__).resolve().parents[2],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            text=True,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        git_commit = None
+    try:
+        info = json.loads(Path(deep_ep.__file__).with_name("_build_info.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        info = {}
+    cann_version = None
+    if os.environ.get("ASCEND_HOME_PATH"):
+        version_file = Path(os.environ["ASCEND_HOME_PATH"]) / "compiler/version.info"
+        try:
+            lines = version_file.read_text(encoding="utf-8").splitlines()
+            cann_version = next((line.partition("=")[2].strip() for line in lines if line.startswith("Version=")), None)
+        except (OSError, ValueError):
+            pass
+    device = torch.npu.current_device()
+    try:
+        name = torch.npu.get_device_name(device)
+    except (AttributeError, RuntimeError):
+        name = None
+    try:
+        properties = torch.npu.get_device_properties(device)
+        device_aiv_cores = getattr(properties, "vector_core_num", None)
+    except (AttributeError, RuntimeError):
+        device_aiv_cores = None
+    native = sys.modules.get("deep_ep._C")
+    return {
+        "rank": rank,
+        "world_size": world,
+        "hostname": socket.gethostname(),
+        "local_rank": device,
+        "visible_devices": os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
+        "pid": os.getpid(),
+        "session": os.getsid(0) if hasattr(os, "getsid") else None,
+        "git_commit": git_commit,
+        "wheel_source_sha256": info.get("source_sha256"),
+        "cann_version": cann_version,
+        "build_cann_version": info.get("cann", {}).get("version"),
+        "shmem_revision": info.get("shmem", {}).get("revision"),
+        "torch_version": str(torch.__version__),
+        "torch_npu_version": str(torch_npu.__version__),
+        "npu_model": name,
+        "ll_aiv_cores": getattr(native, "low_latency_aiv_cores", None),
+        "device_aiv_cores": device_aiv_cores,
+        "clock_align": args.clock_align,
+        "libraries": libraries,
+    }
+
+
+def audit_environment(args, rank, world):
+    import hashlib
+
+    mapped = {line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines() if len(line.split()) >= 6}
+    classes = [
+        [p for p in mapped if "/deep_ep/_C." in p and p.endswith(".so")],
+        [p for p in mapped if p.endswith("/libdeepep_kernels.so")],
+        [p for p in mapped if p.endswith("/libshmem.so")],
+        [p for p in mapped if p.endswith("/aclshmem_bootstrap_config_store.so")],
+    ]
+    if not all(len(paths) == 1 for paths in classes):
+        raise AssertionError(f"Cannot audit native/SDK mappings: {classes}")
+    libraries = {paths[0]: hashlib.sha256(Path(paths[0]).read_bytes()).hexdigest() for paths in classes}
+    live = benchmark_environment(args, rank, world, libraries)
+    (Path(args.run_directory) / f"loaded_rank_{rank:03d}.json").write_text(json.dumps(live))
+    return live
 
 
 def run_case(buffer, args, rank, world, m, mode):
@@ -738,20 +1277,9 @@ def run_case(buffer, args, rank, world, m, mode):
             num_qps=args.num_qps,
         )
 
-    import hashlib
-
-    mapped = {line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines() if len(line.split()) >= 6}
-    classes = [
-        [p for p in mapped if "/deep_ep/_C." in p and p.endswith(".so")],
-        [p for p in mapped if p.endswith("/libdeepep_kernels.so")],
-        [p for p in mapped if p.endswith("/libshmem.so")],
-        [p for p in mapped if p.endswith("/aclshmem_bootstrap_config_store.so")],
-    ]
-    if not all(len(paths) == 1 for paths in classes):
-        raise AssertionError(f"Cannot audit native/SDK mappings: {classes}")
-    libraries = {paths[0]: hashlib.sha256(Path(paths[0]).read_bytes()).hexdigest() for paths in classes}
-    live = {"pid": os.getpid(), "session": os.getsid(0), "rank": rank, "libraries": libraries}
-    (Path(args.run_directory) / f"loaded_rank_{rank:03d}.json").write_text(json.dumps(live))
+    environment = gather_checked(args, "environment", lambda: audit_environment(args, rank, world))
+    if args.case_id == 0:
+        args._environment = environment
     progress("dispatch.check")
     completion_boundary(args)
     recv, recv_idx, recv_weights, handle, event = trace_call(args, "dispatch.invoke", dispatch)
@@ -779,7 +1307,7 @@ def run_case(buffer, args, rank, world, m, mode):
         if not args.skip_perf_test:
             profile = Path(args.run_directory) / f"case_{args.case_id:05d}" / mode
             result["dispatch"] = measure(
-                dispatch, args, "dispatch", profile / "dispatch" / f"rank_{rank:03d}", progress
+                dispatch, args, "dispatch", profile / "dispatch" / f"rank_{rank:03d}", progress, buffer=buffer
             )
         if rank == 0:
             print(json.dumps(result, ensure_ascii=False), flush=True)
@@ -831,7 +1359,9 @@ def run_case(buffer, args, rank, world, m, mode):
             print(f"[LL ST] timing dispatch/combine: warmup={args.warmup}, iterations={args.num_iters}", flush=True)
         profile = Path(args.run_directory) / f"case_{args.case_id:05d}" / mode
         rank_directory = f"rank_{rank:03d}"
-        result["dispatch"] = measure(dispatch, args, "dispatch", profile / "dispatch" / rank_directory, progress)
+        result["dispatch"] = measure(
+            dispatch, args, "dispatch", profile / "dispatch" / rank_directory, progress, buffer=buffer
+        )
         # Prepare fresh matching metadata and expert output outside the combine capture.
         progress("dispatch.refresh")
         completion_boundary(args)
@@ -845,6 +1375,7 @@ def run_case(buffer, args, rank, world, m, mode):
             "combine",
             profile / "combine" / rank_directory,
             progress,
+            buffer=buffer,
         )
     if rank == 0:
         print(json.dumps(result, ensure_ascii=False), flush=True)
@@ -882,6 +1413,7 @@ def worker(local_rank, args):
         timeout=timedelta(seconds=args.num_cpu_timeout_secs),
     )
     buffer = None
+    clock_report = clock_run_report(args, world)
     try:
         run_directory = [None]
 
@@ -911,6 +1443,27 @@ def worker(local_rank, args):
                 print(f"[LL ST] run directory: {args.run_directory}", flush=True)
 
         agree_check(save_plan, args, rank)
+        # Even a single rank with alignment disabled would diverge on the first exchange.
+        schedule = dict(
+            clock=clock_config(args),
+            cases=[case_config(c, validate_args(c, world)) for c in cases],
+            warmup=args.warmup,
+            iterations=args.num_iters,
+            dispatch_only=args.dispatch_only,
+            repeats=args.repeat_combine,
+            skip_check=args.skip_check,
+            skip_perf=args.skip_perf_test,
+            fresh_buffer=args.fresh_buffer_per_case,
+            without_buffer_group=args.without_buffer_group,
+            seed=args.seed,
+            do_handle_copy=args.do_handle_copy,
+            perf_tail=args.perf_tail,
+            delay=[args.delay_rows, args.delay_cols, args.delay_exp_before, args.delay_exp_after],
+        )
+        schedules = [None] * world
+        dist.all_gather_object(schedules, schedule)
+        if any(peer != schedule for peer in schedules):
+            raise RuntimeError("LL cases, clock configuration or sampling schedule differ across ranks")
         identity_args = (
             {"rank": rank, "world_size": world} if args.without_buffer_group else {"group": dist.group.WORLD}
         )
@@ -937,6 +1490,7 @@ def worker(local_rank, args):
                 case_m = validate_args(case, world)
                 case.run_directory = args.run_directory
                 case.case_id = case_id
+                case._clock_report = clock_report
                 if args.fresh_buffer_per_case:
                     buffer = create_buffer(case)
                 for mode in modes:
@@ -967,15 +1521,20 @@ def worker(local_rank, args):
                     trace_call(case, "buffer.destroy", buffer.destroy)
                     buffer = None
         if rank == 0:
+            if args.clock_align:
+                clock_report["status"] = "completed"
+            write_clock_report(args.run_directory, clock_report)
             report = {
+                "environment": cases[0]._environment,
+                "clock_alignment": {"enabled": args.clock_align, "report": "clock_alignment.json"},
                 "status": "completed",
                 "world_size": world,
                 "case_count": len(cases),
                 "result_count": len(results),
                 "config": vars(args),
                 "package": deep_ep.__file__,
-                "measurement": "torch_npu profiler kernel tasks; per-rank statistics and slowest rank mean",
-                "alignment": "separate dispatch/combine captures: all_reduce + exp padding; Gloo combine uses completion boundaries",
+                "measurement": "device kernel duration in us; maximum across ranks per iteration, then statistics across iterations",
+                "alignment": "all ranks complete prior NPU work before each measured dispatch and combine",
                 "results": results,
             }
             write_reports(args.run_directory, report)
@@ -988,9 +1547,18 @@ def worker(local_rank, args):
             print(
                 f"[LL ST] saved {len(cases)} combinations / {len(results)} results to {args.run_directory}", flush=True
             )
-    except Exception:
+    except Exception as exc:
         import traceback
 
+        if rank == 0 and hasattr(args, "run_directory"):
+            error = f"{type(exc).__name__}: {exc}"
+            clock_report.update(status="failed", error=error)
+            if clock_report["operations"] and clock_report["operations"][-1]["status"] != "completed":
+                clock_report["operations"][-1].update(status="failed", error=error)
+            try:
+                write_clock_report(args.run_directory, clock_report)
+            except (OSError, ValueError) as log_error:
+                print(f"Cannot save clock failure: {log_error}", flush=True)
         traceback.print_exc()
         raise
     finally:
@@ -1025,7 +1593,11 @@ def main(argv=None):
         cases = [
             {"case_id": i, **case_config(case, validate_args(case, world))} for i, case in enumerate(matrix_cases(args))
         ]
-        print(json.dumps({"world_size": world, "case_count": len(cases), "cases": cases}, indent=2))
+        print(
+            json.dumps(
+                {"world_size": world, "case_count": len(cases), "cases": cases, "clock": clock_config(args)}, indent=2
+            )
+        )
         return
     configure_endpoints(args, os.environ)
     if local is not None:

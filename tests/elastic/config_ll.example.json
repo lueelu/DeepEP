@@ -5,8 +5,8 @@
   "master_port": "xxxxx",
   "shmem_port": "xxxxx",
   "output_dir": "benchmark-runs",
-  "warmup": 5,
-  "loops": 20,
+  "warmup": 10,
+  "loops": 50,
   "perf_tail": 0,
   "route": "normal",
   "matrix": {
