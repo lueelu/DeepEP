@@ -36,7 +36,7 @@ EXPECTED_AOT = {
     "csrc/direct/kernels/permute/permute.cpp",
     "csrc/direct/kernels/unpermute/unpermute.cpp",
 }
-JIT_ONLY = {
+DISPATCH_SOURCES = {
     "csrc/kernels/dispatch/dispatch.cpp",
     "csrc/kernels/dispatch/low_latency.cpp",
     "csrc/direct/kernels/dispatch/dispatch.cpp",
@@ -44,8 +44,13 @@ JIT_ONLY = {
 }
 
 
+@pytest.fixture(scope="module", params=[True, False], ids=["jit-default", "aot"])
+def jit(request):
+    return request.param
+
+
 @pytest.fixture(scope="module", params=[False, True], ids=["fixed-meta", "dynamic-meta"])
-def configured(tmp_path_factory, request):
+def configured(tmp_path_factory, request, jit):
     if sys.platform != "linux":
         pytest.skip("The production device CMake graph requires Linux")
     cmake = os.environ.get("CMAKE_COMMAND") or shutil.which("cmake")
@@ -92,6 +97,8 @@ def configured(tmp_path_factory, request):
             "-DASCEND_HOME_PATH=" + str(cann),
             "-DSHMEM_ROOT=" + str(shmem),
         ]
+        if not jit:
+            command.append("-DDEEPEP_DISPATCH_JIT=OFF")
         result = subprocess.run(command, capture_output=True, text=True, timeout=90)
         assert result.returncode == 0, result.stdout + result.stderr
         return result
@@ -120,7 +127,7 @@ def configured(tmp_path_factory, request):
     return child, parent, dynamic, archive
 
 
-def test_actual_compile_commands_keep_non_dispatch_aot_and_exclude_payload_dispatch(configured):
+def test_only_dispatch_sources_switch_between_jit_and_aot(configured, jit):
     child, _, dynamic, _ = configured
     commands = json.loads((child / "compile_commands.json").read_text())
     sources = set()
@@ -138,9 +145,8 @@ def test_actual_compile_commands_keep_non_dispatch_aot_and_exclude_payload_dispa
             group = [Path(path).resolve().relative_to(ROOT).as_posix() for path in includes]
             sources.update(group)
             unity_groups.append(group)
-    assert sources == EXPECTED_AOT
-    assert not sources & JIT_ONLY
-    assert len(commands) == 10  # Six Mesh units; Direct ABI, two Combine units and one unity unit.
+    assert sources == (EXPECTED_AOT if jit else EXPECTED_AOT | DISPATCH_SOURCES)
+    assert len(commands) == (10 if jit else 14)
     assert len(unity_groups) == 1
     group = unity_groups[0]
     assert set(group) == {
@@ -160,11 +166,12 @@ def test_actual_compile_commands_keep_non_dispatch_aot_and_exclude_payload_dispa
         flags = item.get("arguments") or shlex.split(item["command"])
         assert {"--npu-arch=dav-3510", "-xasc", "-DMULTI_INSTANCE", "-DUSE_SIMT", "-DL2_CACHE_HINT"} <= set(flags)
         assert ("-dc" in flags) == dynamic
+        assert ("-DDEEPEP_DISPATCH_AOT=1" in flags) == (not jit)
     assert not list((child / "CMakeFiles").rglob("*.o")), "Configure-only audit unexpectedly compiled a target object"
     assert not list(child.glob("*.so")), "Configure-only audit unexpectedly linked a device library"
 
 
-def test_actual_device_codemodel_has_mesh_and_non_dispatch_direct_targets(configured):
+def test_dispatch_sources_belong_to_the_matching_device_library(configured, jit):
     child, _, dynamic, archive = configured
     reply = child / ".cmake/api/v1/reply"
     index = json.loads(next(reply.glob("index-*.json")).read_text())
@@ -192,10 +199,13 @@ def test_actual_device_codemodel_has_mesh_and_non_dispatch_direct_targets(config
         generated_sources = {
             Path(source["path"]).as_posix() for source in generated["sources"] if not source.get("isGenerated", False)
         }
-        assert not any(source.endswith(tuple(JIT_ONLY)) for source in generated_sources)
+        direct = target["name"] == "deepep_clos_kernels"
+        for source in DISPATCH_SOURCES:
+            belongs = source.startswith("csrc/direct/") == direct
+            assert any(path.endswith(source) for path in generated_sources) == (not jit and belongs)
 
 
-def test_actual_parent_import_and_install_rules_include_non_dispatch_direct_library(configured):
+def test_parent_passes_dispatch_mode_and_installs_both_device_libraries(configured, jit):
     _, parent, _, _ = configured
     targets = set((parent / "targets.txt").read_text().split(";"))
     assert targets == {"deepep_device", "deepep_clos_device", "device_build"}
@@ -208,3 +218,4 @@ def test_actual_parent_import_and_install_rules_include_non_dispatch_direct_libr
         generated.read_text() for generated in list(parent.rglob("*.make")) + list(parent.glob("*.ninja"))
     )
     assert "libdeepep_clos_kernels.so" in generated_build
+    assert f"-DDEEPEP_DISPATCH_JIT={'ON' if jit else 'OFF'}" in generated_build

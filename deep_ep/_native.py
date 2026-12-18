@@ -127,6 +127,11 @@ def require_native(operation):
         _unavailable(operation)
 
 
+def dispatch_jit_enabled(module):
+    """Use the native build mode. Earlier JIT-only extensions have no flag."""
+    return getattr(module, "dispatch_jit_enabled", True)
+
+
 @lru_cache(maxsize=1)
 def _load_native():
     spec = importlib.util.find_spec("deep_ep._C")

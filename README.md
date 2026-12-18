@@ -89,8 +89,8 @@ source /path/to/ascend-toolkit/set_env.sh
 export SHMEM_ROOT=/path/to/shmem-sdk
 ```
 
-wheel 包含 SHMEM 运行库及 Dispatch JIT 所需的头文件，动态模式还包含设备归档。安装后加载匹配的 CANN 工具链（含 Bisheng 和 ld.lld），
-无需设置 `SHMEM_ROOT` 或手动添加 SHMEM 的 `LD_LIBRARY_PATH`。首次使用所选入口时，DeepJIT 编译或加载已有缓存。
+wheel 包含 SHMEM 运行库，安装后无需设置 `SHMEM_ROOT` 或手动添加 SHMEM 的 `LD_LIBRARY_PATH`。
+默认启用 Dispatch JIT，运行时需加载匹配的 CANN 工具链（含 Bisheng 和 ld.lld）。DeepJIT 编译所选入口或加载已有缓存。
 
 ### 开发
 
@@ -112,6 +112,8 @@ python -m pip install -r requirements-build.txt
 python -m pip install -v --no-build-isolation --no-deps .
 ```
 
+如需[预编译 Dispatch](docs/build.md#dispatch-构建模式)，在最后一条安装命令前加 `DEEPEP_DISPATCH_JIT=OFF`。
+默认值为 `ON`。两种构建模式使用相同的自动拓扑选择逻辑，切换模式需要重新构建安装。
 发行包名为 `ascend-deepep`，Python 导入名为 `deep_ep`。Wheel 打包和多机安装见[构建指南](docs/build.md)。
 
 ### 安装 MegaMoE

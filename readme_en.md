@@ -99,8 +99,8 @@ source /path/to/ascend-toolkit/set_env.sh
 export SHMEM_ROOT=/path/to/shmem-sdk
 ```
 
-The wheel bundles the SHMEM runtime libraries, headers and any device archive required for Dispatch.
-Load the matching CANN toolkit with Bisheng and ld.lld. DeepJIT compiles the selected entry or loads
+The wheel bundles the SHMEM runtime libraries. Dispatch JIT is enabled by default and requires
+the matching CANN toolkit with Bisheng and ld.lld. DeepJIT compiles the selected entry or loads
 its cached artifact on first use. Deployment requires no external SHMEM SDK or library path.
 
 ### Development
@@ -123,6 +123,8 @@ python -m pip install -r requirements-build.txt
 python -m pip install -v --no-build-isolation --no-deps .
 ```
 
+To precompile Dispatch, prefix the last install command with `DEEPEP_DISPATCH_JIT=OFF` (default `ON`).
+Both builds use the same automatic topology selection. Switching modes requires rebuilding and reinstalling.
 The package name is `ascend-deepep`; the Python import is `deep_ep`. See the [build guide](docs/build.md) for wheel packaging and multi-node installation.
 
 ### Install MegaMoE

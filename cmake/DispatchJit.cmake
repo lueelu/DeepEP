@@ -1,9 +1,4 @@
 # Dispatch payloads are compiled for the selected topology. Other kernels retain their AOT build.
-find_package(Torch REQUIRED)
-if(NOT IS_DIRECTORY "${TORCH_NPU_PATH}/include")
-    message(FATAL_ERROR "Dispatch JIT requires TORCH_NPU_PATH pointing to torch_npu")
-endif()
-find_library(DEEPEP_TORCH_NPU NAMES torch_npu PATHS "${TORCH_NPU_PATH}/lib" NO_DEFAULT_PATH REQUIRED)
 include("${CMAKE_CURRENT_LIST_DIR}/DeepJIT.cmake")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${DEEPEP_DEEPJIT_HEADERS})
 
@@ -21,23 +16,8 @@ foreach(_relative IN LISTS _dispatch_headers)
 endforeach()
 string(SHA256 _dispatch_adapter_id "${_dispatch_identity}")
 
-separate_arguments(_torch_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
-set(_shmem_mode_header "${SHMEM_ROOT}/include/host_device/shmem_common_macros.h")
-if(EXISTS "${_shmem_mode_header}")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_shmem_mode_header}")
-    file(STRINGS "${_shmem_mode_header}" _jit_dynamic_meta REGEX "^#define ACLSHMEM_DYNAMIC_META 1$")
-endif()
-
 function(deepep_apply_dispatch_jit target)
     deepep_apply_deepjit(${target})
-    set_target_properties(${target} PROPERTIES CXX_STANDARD 20)
-    target_compile_options(${target} PRIVATE ${_torch_flags})
-    if(DEFINED DEEPEP_TORCH_CXX11_ABI)
-        target_compile_definitions(${target} PRIVATE _GLIBCXX_USE_CXX11_ABI=${DEEPEP_TORCH_CXX11_ABI})
-    endif()
-    if(_jit_dynamic_meta)
-        target_compile_definitions(${target} PRIVATE DEEPEP_JIT_DYNAMIC_SHMEM=1)
-    endif()
     # Keep the ACL bindings private to Dispatch. MegaMoE uses DeepJIT's lazy driver.
     target_compile_definitions(${target} PRIVATE deep_jit=deepep_dispatch_deepjit)
     # Only translation units that include DeepJIT depend on the adapter signature.

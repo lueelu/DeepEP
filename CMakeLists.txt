@@ -18,6 +18,11 @@ option(DEEPEP_BUILD_EP_GMM_FUSED "Build Ascend950 communication/GMM experiment" 
 find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
 find_package(pybind11 CONFIG REQUIRED)
 include(cmake/Dependencies.cmake)
+find_package(Torch REQUIRED)
+if(NOT IS_DIRECTORY "${TORCH_NPU_PATH}/include")
+    message(FATAL_ERROR "Direct requires TORCH_NPU_PATH pointing to torch_npu")
+endif()
+find_library(DEEPEP_TORCH_NPU NAMES torch_npu PATHS "${TORCH_NPU_PATH}/lib" NO_DEFAULT_PATH REQUIRED)
 option(DEEPEP_BUILD_MEGAMOE "Build Ascend950 MegaMoE" OFF)
 option(DEEPEP_MEGAMOE_TIMER "Compile MegaMoE device tracing" OFF)
 include(cmake/Device.cmake)
@@ -29,7 +34,9 @@ install(TARGETS deepep_instances LIBRARY DESTINATION .)
 pybind11_add_module(_C csrc/bindings/module.cpp csrc/runtime/session.cpp csrc/ops/notify.cpp csrc/ops/dispatch.cpp csrc/ops/combine.cpp csrc/ops/low_latency.cpp)
 target_include_directories(_C PRIVATE csrc "${ASCEND_HOME_PATH}/include" "${SHMEM_ROOT}/include")
 target_link_libraries(_C PRIVATE ascendcl shmem deepep_device deepep_instances ${CMAKE_DL_LIBS})
-include(cmake/DispatchJit.cmake)
+if(DEEPEP_DISPATCH_JIT)
+    include(cmake/DispatchJit.cmake)
+endif()
 target_compile_options(_C PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O2>" -Wall -Wextra -Werror -fstack-protector-strong)
 target_compile_options(_C PRIVATE "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=."
     "-ffile-prefix-map=${SHMEM_ROOT}=SHMEM_SDK" "-ffile-prefix-map=${ASCEND_HOME_PATH}=CANN_SDK")
@@ -39,6 +46,23 @@ target_link_options(_C PRIVATE -Wl,-z,relro,-z,now,-z,noexecstack)
 set_target_properties(_C PROPERTIES INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
 install(TARGETS _C LIBRARY DESTINATION .)
 include(cmake/Direct.cmake)
+separate_arguments(_torch_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
+foreach(_module _C _clos_C)
+    # Direct always includes Torch headers. Mesh needs them only for Dispatch JIT.
+    if(_module STREQUAL "_clos_C" OR DEEPEP_DISPATCH_JIT)
+        set_target_properties(${_module} PROPERTIES CXX_STANDARD 20)
+        target_compile_options(${_module} PRIVATE ${_torch_flags})
+        if(DEFINED DEEPEP_TORCH_CXX11_ABI)
+            target_compile_definitions(${_module} PRIVATE _GLIBCXX_USE_CXX11_ABI=${DEEPEP_TORCH_CXX11_ABI})
+        endif()
+    endif()
+    if(NOT DEEPEP_DISPATCH_JIT)
+        target_compile_definitions(${_module} PRIVATE DEEPEP_DISPATCH_AOT=1)
+    endif()
+    if(_deepep_dynamic_meta)
+        target_compile_definitions(${_module} PRIVATE DEEPEP_JIT_DYNAMIC_SHMEM=1)
+    endif()
+endforeach()
 if(DEEPEP_BUILD_MEGAMOE)
     target_compile_definitions(_C PRIVATE DEEPEP_BUILD_MEGAMOE=1)
     target_include_directories(_C PRIVATE experiments/megamoe/csrc)
@@ -55,7 +79,7 @@ endif()
 
 # Capability declarations live alongside the targets actually built above.
 # Packaging consumes this file instead of maintaining another operator list.
-file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/capabilities.json" CONTENT [=[
+set(_capabilities [=[
 {
   "capabilities": ["runtime-mte", "runtime-urma", "runtime-mpi-bootstrap", "runtime-shmem-huge1g-v1", "event", "elastic-notify-metadata-v7", "elastic-notify-profile-v1", "elastic-dispatch-expanded-v1", "elastic-combine-expanded-v3", "elastic-combine-rank-return-v1", "elastic-combine-return-slots-v2", "elastic-combine-chunk-tuning-v1", "elastic-combine-profile-v4", "elastic-combine-peers-v1", "elastic-combine-chunks-v2", "runtime-combine-sparse-qp-v1"],
   "communication_operations": ["ElasticBuffer.dispatch", "ElasticBuffer.combine"],
@@ -78,3 +102,9 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/capabilities.json" CONTENT [=[
   }
 }
 ]=])
+if(NOT DEEPEP_DISPATCH_JIT)
+    foreach(_backend mesh_clos mesh_pcie global_clos)
+        string(JSON _capabilities REMOVE "${_capabilities}" machine_backends ${_backend} device_jit)
+    endforeach()
+endif()
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/capabilities.json" CONTENT "${_capabilities}")

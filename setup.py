@@ -19,19 +19,28 @@ from build_support import (  # noqa: E402
     ConfiguredBuild,
     SourceDistribution,
     VariantBuild,
+    dispatch_jit_enabled,
     enabled,
 )
 
 MEGAMOE = "experiments/megamoe/python"
+dispatch_jit = dispatch_jit_enabled()
 megamoe_enabled = os.environ.get("DEEPEP_BUILD_MEGAMOE", "OFF") == "ON"
 ep_gmm_fused = enabled("DEEPEP_BUILD_EP_GMM_FUSED")
 packages = find_packages(include=["deep_ep", "deep_ep.*", "ascend_deepep"])
 package_dir = {}
-cmdclass = {"build_ext": CMakeBuild, "install_lib": CheckedInstallLib, "sdist": SourceDistribution}
+cmdclass = {
+    "build": ConfiguredBuild,
+    "build_ext": CMakeBuild,
+    "install_lib": CheckedInstallLib,
+    "sdist": SourceDistribution,
+}
+licenses = ["LICENSE", "third-party/deepseek-deepep.LICENSE", "third-party/cann.LICENSE"]
+if dispatch_jit or megamoe_enabled:
+    licenses += ["third-party/deepseek-deepjit.LICENSE", "third-party/fmt/LICENSE"]
 if ep_gmm_fused:
     packages += ["deep_ep_experimental", "deep_ep_experimental.ep_gmm_fused"]
     package_dir["deep_ep_experimental"] = "experiments/ep_gmm_fused/python/deep_ep_experimental"
-    cmdclass["build"] = ConfiguredBuild
     cmdclass["egg_info"] = BuildEggInfo
 if megamoe_enabled:
     packages += [name for name in find_packages(where=MEGAMOE) if name not in packages]
@@ -44,13 +53,7 @@ setup(
     name="ascend-deepep",
     version=(ROOT / "VERSION").read_text(encoding="utf-8").strip(),
     description="DeepEP for Ascend: native runtime and optional communication/GMM operators",
-    license_files=[
-        "LICENSE",
-        "third-party/deepseek-deepep.LICENSE",
-        "third-party/cann.LICENSE",
-        "third-party/deepseek-deepjit.LICENSE",
-        "third-party/fmt/LICENSE",
-    ],
+    license_files=licenses,
     python_requires=">=3.11",
     packages=packages,
     package_dir=package_dir,

@@ -130,27 +130,46 @@ def inspect_wheel(path):
         if "deep_ep/libdeepep_notify.so" in names:
             raise RuntimeError("Wheel contains a stale libdeepep_notify.so; rebuild the package")
         backends = info.get("machine_backends", {})
-        jit = info.get("jit_sources") is not None or any("device_jit" in entry for entry in backends.values())
-        if jit:
-            mesh = {"schema": 1, "scope": "dispatch", "source_root": "jit/kernels/dispatch"}
-            direct = {"schema": 2, "scope": "dispatch", "source_root": "jit/direct"}
-            if backends.get("mesh_clos", {}).get("device_jit") != mesh:
-                raise RuntimeError("Invalid Mesh Device JIT metadata")
-            direct_backends = [backends.get(name, {}) for name in ("mesh_pcie", "global_clos")]
-            if any(entry.get("device_jit") != direct for entry in direct_backends):
-                raise RuntimeError("Invalid Direct Device JIT metadata")
+        # Old wheels predate the explicit switch. New builds must agree with
+        # their CMake backend manifest and the actual installed contents.
+        has_jit = any("device_jit" in entry for entry in backends.values())
+        jit = info.get("dispatch_jit_enabled", has_jit)
+        if jit is not has_jit or (
+            jit and "dispatch_jit_enabled" in info and not isinstance(info.get("dispatch_jit"), dict)
+        ):
+            raise RuntimeError("Dispatch JIT mode differs from the build metadata")
+        if not jit and (
+            "dispatch_jit" in info or "jit_sources" in info or any(n.startswith("deep_ep/jit/") for n in names)
+        ):
+            raise RuntimeError("Stale Dispatch JIT payload in an AOT wheel")
+        direct_backends = [backends.get(name, {}) for name in ("mesh_pcie", "global_clos")]
+        if jit or "dispatch_jit_enabled" in info:
+            if (
+                "deep_ep/libdeepep_kernels.so" not in names
+                or backends.get("mesh_clos", {}).get("device_library") != "libdeepep_kernels.so"
+            ):
+                raise RuntimeError("Mesh operators require their packaged Device library")
             if "deep_ep/libdeepep_clos_kernels.so" not in names or any(
                 entry.get("device_library") != "libdeepep_clos_kernels.so" for entry in direct_backends
             ):
                 raise RuntimeError("Direct AOT operators require their packaged Device library")
             if len([n for n in names if n.startswith("deep_ep/_clos_C.") and n.endswith(".so")]) != 1:
-                raise RuntimeError("Direct Device JIT requires exactly one Host extension")
+                raise RuntimeError("Direct requires exactly one Host extension")
+        if jit:
+            mesh = {"schema": 1, "scope": "dispatch", "source_root": "jit/kernels/dispatch"}
+            direct = {"schema": 2, "scope": "dispatch", "source_root": "jit/direct"}
+            if backends.get("mesh_clos", {}).get("device_jit") != mesh:
+                raise RuntimeError("Invalid Mesh Device JIT metadata")
+            if any(entry.get("device_jit") != direct for entry in direct_backends):
+                raise RuntimeError("Invalid Direct Device JIT metadata")
             manifest = Path(__file__).resolve().parents[1] / "cmake/DispatchJitSources.txt"
             expected = set(manifest.read_text(encoding="utf-8").splitlines()) | {"DeepJIT.LICENSE"}
             sources = info.get("jit_sources")
             if not isinstance(sources, dict) or set(sources) != expected:
                 raise RuntimeError("Device JIT sources differ from the build manifest")
             check_payload(archive, "deep_ep/jit/", sources)
+        needs_sdk = jit or (megamoe_enabled and "dispatch_jit_enabled" in info)
+        if needs_sdk:
             sdk = info.get("shmem", {})
             headers = {
                 key: digest for key, digest in sdk.get("sha256", {}).items() if key.startswith(("include/", "src/"))
@@ -158,6 +177,8 @@ def inspect_wheel(path):
             if not {"include/shmem.h", "src/device/gm2gm/shmemi_device_cc.h"} <= headers.keys():
                 raise RuntimeError("Missing SHMEM JIT headers")
             check_payload(archive, "deep_ep/_kernel_src/shmem/", headers)
+        elif not megamoe_enabled and any(n.startswith("deep_ep/_kernel_src/") for n in names):
+            raise RuntimeError("Stale JIT SDK in an AOT wheel")
         operations = info.get("communication_operations")
         known = {
             "Buffer.get_dispatch_layout",
@@ -183,7 +204,7 @@ def inspect_wheel(path):
             raise RuntimeError("Wheel must contain the complete SHMEM runtime manifest")
         if not any(n.endswith("cann.LICENSE") for n in names):
             raise RuntimeError("Missing CANN license for bundled SHMEM")
-        if jit:
+        if needs_sdk:
             if sdk["sha256"].get("lib/libshmem.so") != runtime["libshmem.so"]:
                 raise RuntimeError("JIT SHMEM SDK differs from the bundled runtime")
             if sdk.get("metadata_mode") == "dynamic":
@@ -271,12 +292,21 @@ def main():
             or len(set(devices)) != len(devices)
         ):
             parser.error("Runtime tests require an explicit, distinct device per rank and DEEPEP_SHMEM_ENDPOINT")
+    dispatch_mode = env.get("DEEPEP_DISPATCH_JIT", "ON")
+    if dispatch_mode not in {"ON", "OFF"}:
+        parser.error("DEEPEP_DISPATCH_JIT must be ON or OFF")
+    dispatch_jit = dispatch_mode == "ON"
+    needs_deepjit = dispatch_jit or env.get("DEEPEP_BUILD_MEGAMOE") == "ON"
     # Include the locked JIT headers in the sdist as well as the checkout build.
-    if (source / ".git").exists() and not all(
-        (source / path).is_file()
-        for path in (
-            "third-party/deep_jit/include/deep_jit/backend/ascend/backend.hpp",
-            "third-party/fmt/include/fmt/format.h",
+    if (
+        needs_deepjit
+        and (source / ".git").exists()
+        and not all(
+            (source / path).is_file()
+            for path in (
+                "third-party/deep_jit/include/deep_jit/backend/ascend/backend.hpp",
+                "third-party/fmt/include/fmt/format.h",
+            )
         )
     ):
         git_env = {key: value for key, value in env.items() if key not in {"LD_LIBRARY_PATH", "LD_PRELOAD"}}
@@ -335,6 +365,8 @@ def main():
     )
     wheel = one(output / "dist", "*.whl")
     info = inspect_wheel(wheel)
+    if info.get("dispatch_jit_enabled") is not dispatch_jit:
+        raise RuntimeError("Wheel Dispatch mode differs from DEEPEP_DISPATCH_JIT")
     unpacked = output / "sdist"
     unpacked.mkdir()
     with tarfile.open(one(output / "dist", "*.tar.gz")) as archive:
@@ -394,11 +426,15 @@ def main():
         "import pathlib,sys,json; import deep_ep; from deep_ep._native import require_native; "
         "root=pathlib.Path(sys.prefix).resolve(); p=pathlib.Path(deep_ep.__file__).resolve(); "
         "assert p.is_relative_to(root), 'Package shadowed by another installation'; "
-        "m=require_native('installation check'); import torch,torch_npu; "
+        "import torch,torch_npu; m=require_native('installation check'); "
         "assert pathlib.Path(m.__file__).resolve().is_relative_to(root); "
-        "from deep_ep import _jit; _jit.initialize(m,p.parent); "
-        "assert not torch.npu.is_initialized(); print('Installed native package verified')"
+        "from deep_ep.backends.direct._native import load_native_module; direct=load_native_module(); "
+        "assert pathlib.Path(direct.__file__).resolve().is_relative_to(root); "
+        f"assert m.dispatch_jit_enabled is direct.dispatch_jit_enabled is {dispatch_jit!r}; "
     )
+    if dispatch_jit:
+        probe += "from deep_ep import _jit; _jit.initialize(m,p.parent); "
+    probe += "assert not torch.npu.is_initialized(); print('Installed native package verified')"
     if info.get("ep_gmm_fused", {}).get("enabled", False):
         # Both extensions must coexist and load exactly the same external SDK.
         probe += (

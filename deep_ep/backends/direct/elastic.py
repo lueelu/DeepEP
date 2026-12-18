@@ -170,7 +170,7 @@ class ElasticBuffer(BufferLifecycle):
         if type(fused_layout_notify) is not bool:
             raise TypeError("fused_layout_notify must be a bool")
         self._fused_layout_notify = fused_layout_notify
-        # Construction prepares the Dispatch module and synchronizes ranks before returning.
+        # Construction synchronizes ranks and prepares Dispatch for JIT builds.
         if _is_capturing():
             raise RuntimeError("construct ElasticBuffer outside NPU graph capture")
         rank, num_ranks, resolved_group = _resolve_group_or_comm(group, None)

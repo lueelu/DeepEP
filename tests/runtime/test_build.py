@@ -45,7 +45,12 @@ def test_shmem_metadata_identity(build, tmp_path, dynamic):
     destination = tmp_path / "wheel"
     (destination / ".libs").mkdir(parents=True)
     shutil.copy2(tmp_path / "lib/libshmem.so", destination / ".libs")
-    configuration = {"SHMEM_ROOT": str(tmp_path), "shmem": identity}
+    configuration = {
+        "SHMEM_ROOT": str(tmp_path),
+        "shmem": identity,
+        "dispatch_jit_enabled": True,
+        "megamoe": {"enabled": False},
+    }
     build.bundle_kernel_sources(destination, configuration)
     assert (destination / "_kernel_src/shmem/include" / header).read_bytes() == files["include/" + header]
     assert (destination / ".libs/libshmem_device.a").exists() == dynamic
@@ -53,6 +58,12 @@ def test_shmem_metadata_identity(build, tmp_path, dynamic):
     with pytest.raises(RuntimeError, match="changed during packaging"):
         build.bundle_kernel_sources(destination, configuration)
     (tmp_path / "include" / header).write_bytes(files["include/" + header])
+    configuration["dispatch_jit_enabled"] = False
+    build.bundle_kernel_sources(destination, configuration)
+    assert not (destination / "_kernel_src").exists()
+    (destination / ".libs/libshmem.so").write_bytes(b"different runtime")
+    with pytest.raises(RuntimeError, match="changed during packaging"):
+        build.bundle_kernel_sources(destination, configuration)
     identity["metadata_mode"] = "fixed" if dynamic else "dynamic"
     manifest.write_text(json.dumps(identity))
     with pytest.raises(RuntimeError, match="metadata mode"):
@@ -90,7 +101,7 @@ def test_install_rejects_renamed_backend_staging(build, tmp_path, monkeypatch, o
 
 def native_backends():
     text = (ROOT / "CMakeLists.txt").read_text()
-    return json.loads(text.split("CONTENT [=[", 1)[1].split("]=])", 1)[0])["machine_backends"]
+    return json.loads(text.split("set(_capabilities [=[", 1)[1].split("]=])", 1)[0])["machine_backends"]
 
 
 def test_native_topology_manifest_and_direct_source_paths():
@@ -175,9 +186,11 @@ def test_platform_and_architecture_rejected(build, monkeypatch):
 
 
 @pytest.mark.parametrize("value", ["on", "yes", "1", ""])
-def test_beta_never_silently_enabled(build, value):
+def test_invalid_build_modes_are_rejected(build, value):
     with pytest.raises(RuntimeError, match="MegaMoE"):
         build.build_configuration({"DEEPEP_NPU_ARCH": "Ascend950", "DEEPEP_BUILD_MEGAMOE": value})
+    with pytest.raises(ValueError, match="DEEPEP_DISPATCH_JIT"):
+        build.build_configuration({"DEEPEP_NPU_ARCH": "Ascend950", "DEEPEP_DISPATCH_JIT": value})
 
 
 def test_missing_sdk_rejected(build):
@@ -235,7 +248,7 @@ def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, vers
     header.parent.mkdir(parents=True)
     header.write_text("stub")
     monkeypatch.setattr(build, "ROOT", source)
-    monkeypatch.setattr(build, "source_fingerprint", lambda: "test")
+    monkeypatch.setattr(build, "source_fingerprint", lambda **kwargs: "test")
     monkeypatch.setattr(build, "find_host_compiler", lambda env: (sys.executable, b"test"))
     monkeypatch.setattr(build.shutil, "which", lambda *args, **kwargs: sys.executable)
     monkeypatch.setattr(build.subprocess, "check_output", lambda *args, **kwargs: "cmake version test")
@@ -322,6 +335,23 @@ def test_metadata_no_sdk_or_framework(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ascend-deepep"
+
+
+def test_sdist_requires_deepjit_only_for_runtime_compilation(build, tmp_path, monkeypatch):
+    from setuptools import Distribution
+
+    monkeypatch.setattr(build, "ROOT", tmp_path)
+    monkeypatch.setattr(build.sdist, "run", lambda self: "sdist")
+    command = build.SourceDistribution(Distribution())
+    monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "OFF")
+    monkeypatch.delenv("DEEPEP_DISPATCH_JIT", raising=False)
+    with pytest.raises(RuntimeError, match="DeepJIT and fmt headers"):
+        command.run()
+    monkeypatch.setenv("DEEPEP_DISPATCH_JIT", "OFF")
+    assert command.run() == "sdist"
+    monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "ON")
+    with pytest.raises(RuntimeError, match="DeepJIT and fmt headers"):
+        command.run()
 
 
 @pytest.mark.parametrize(
@@ -487,28 +517,23 @@ def test_cache_survives_source_edits_but_not_toolchain_changes(build):
         assert build.build_cache_key({**configuration, name: value}) != key
 
 
-def test_mandatory_dispatch_dependencies_track_headers_framework_and_abi(build, monkeypatch, tmp_path):
+def test_dispatch_dependencies_track_headers_framework_and_abi(build, monkeypatch, tmp_path):
     dependency = tmp_path / "third-party/deep_jit"
     header = dependency / "include/deep_jit/backend/ascend/backend.hpp"
     header.parent.mkdir(parents=True)
     header.write_bytes(b"initial device backend")
     monkeypatch.setattr(build, "ROOT", tmp_path)
-    identity, paths = build.dispatch_jit_configuration()
-    assert identity["mesh_dispatch_abi"] == 4 and identity["direct_jit_abi"] == 6
-    assert identity["direct_device_schema"] == "transport-v4"
+    identity, paths = build.framework_configuration()
     assert identity["torch"] == "test-torch" and identity["torch_npu"] == "test-torch-npu"
     assert identity["torch_cxx11_abi"] is True
-    assert "enabled" not in identity
     assert set(paths) == {"Torch_DIR", "TORCH_NPU_PATH"}
-    key = build.build_cache_key({"dispatch_jit": identity})
+    key = build.build_cache_key({"headers": build.deepjit_headers()})
     header.write_bytes(b"changed device backend")
-    changed, _ = build.dispatch_jit_configuration()
-    assert changed["headers"] != identity["headers"]
-    assert build.build_cache_key({"dispatch_jit": changed}) != key
+    assert build.build_cache_key({"headers": build.deepjit_headers()}) != key
     monkeypatch.setattr(sys.modules["torch"]._C, "_GLIBCXX_USE_CXX11_ABI", False)
-    different_abi, _ = build.dispatch_jit_configuration()
+    different_abi, _ = build.framework_configuration()
     assert different_abi["torch_cxx11_abi"] is False
-    assert build.build_cache_key({"dispatch_jit": different_abi}) != build.build_cache_key({"dispatch_jit": changed})
+    assert build.build_cache_key({"direct": different_abi}) != build.build_cache_key({"direct": identity})
 
 
 def test_dispatch_adapter_edits_reuse_cmake_build_directory(build, monkeypatch, tmp_path):
@@ -519,22 +544,19 @@ def test_dispatch_adapter_edits_reuse_cmake_build_directory(build, monkeypatch, 
     adapter.parent.mkdir(parents=True)
     adapter.write_bytes(b"first")
     monkeypatch.setattr(build, "ROOT", tmp_path)
-    original, _ = build.dispatch_jit_configuration()
+    original = build.deepjit_headers()
     adapter.write_bytes(b"second")
-    updated, _ = build.dispatch_jit_configuration()
+    updated = build.deepjit_headers()
     assert build.build_cache_key({"dispatch_jit": original}) == build.build_cache_key({"dispatch_jit": updated})
 
 
 def test_dispatch_build_requires_framework_and_vendored_sources(build, monkeypatch, tmp_path):
     monkeypatch.setattr(build, "ROOT", tmp_path)
     with pytest.raises(RuntimeError, match="initialize the third-party/deep_jit submodule"):
-        build.dispatch_jit_configuration()
-    header = tmp_path / "third-party/deep_jit/include/deep_jit/backend/ascend/backend.hpp"
-    header.parent.mkdir(parents=True)
-    header.write_bytes(b"stub")
+        build.deepjit_headers()
     monkeypatch.setitem(sys.modules, "torch_npu", None)
     with pytest.raises(RuntimeError, match="require torch and torch_npu"):
-        build.dispatch_jit_configuration()
+        build.framework_configuration()
 
 
 @pytest.fixture
@@ -665,6 +687,46 @@ def test_jit_source_manifest_covers_transitive_direct_sources(build, source_nati
         assert set(manifest) == {name.as_posix() for name in build.jit_source_paths()}
 
 
+@pytest.mark.parametrize("megamoe", [False, True])
+def test_switch_to_aot_retires_only_managed_jit_sources(build, source_native, megamoe):
+    package, destination, _ = source_native
+    build.publish_source_native(destination)
+    sources = build.packaged_jit_sources(destination)
+    (destination / "_build_info.json").write_text(json.dumps({"jit_sources": sources}))
+    foreign = destination / "jit/foreign.hpp"
+    foreign.write_bytes(b"unmanaged")
+    with pytest.raises(RuntimeError, match="stale Device JIT"):
+        build.packaged_jit_sources(destination, enabled=False)
+    assert foreign.read_bytes() == b"unmanaged"
+    foreign.unlink()
+    assert build.packaged_jit_sources(destination, enabled=False) == {}
+    assert not (destination / "jit").exists()
+    if not megamoe:
+        shutil.rmtree(destination / "_kernel_src")
+    build.publish_source_native(destination, dispatch_jit=False, megamoe=megamoe)
+    assert not (package / "jit").is_symlink()
+    assert (package / "_kernel_src").is_symlink() is megamoe
+    assert (package / "libdeepep_clos_kernels.so").is_file()
+
+
+@pytest.mark.parametrize("side", ["build_dir", "install_dir"])
+@pytest.mark.parametrize("stale", ["_build_info.json", "jit/old.h", "_kernel_src/old.h", ".libs/libshmem_device.a"])
+def test_aot_skip_build_rejects_stale_jit_staging(build, monkeypatch, tmp_path, side, stale):
+    from setuptools import Distribution
+
+    monkeypatch.setenv("DEEPEP_DISPATCH_JIT", "OFF")
+    monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "OFF")
+    command = build.CheckedInstallLib(Distribution())
+    command.build_dir = str(tmp_path / "build")
+    command.install_dir = str(tmp_path / "install")
+    path = Path(getattr(command, side)) / "deep_ep" / stale
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"dispatch_jit_enabled": True}))
+    with pytest.raises(RuntimeError, match="Stale .*JIT staging"):
+        command.install()
+    assert path.is_file()
+
+
 @pytest.mark.parametrize("side", ["build_dir", "install_dir"])
 def test_skip_build_install_preserves_direct_aot_library(build, monkeypatch, tmp_path, side):
     from setuptools import Distribution
@@ -728,7 +790,11 @@ def test_direct_jit_wheel_requires_complete_source_closure(build, tmp_path, shme
     if fault == "missing_library_metadata":
         backends["mesh_pcie"].pop("device_library")
     info = dict(
-        communication_operations=[], jit_sources={} if fault == "manifest" else manifest, machine_backends=backends
+        communication_operations=[],
+        dispatch_jit_enabled=True,
+        dispatch_jit={"mesh_dispatch_abi": 4},
+        jit_sources={} if fault == "manifest" else manifest,
+        machine_backends=backends,
     )
     missing = {
         "missing_ll_entry": "kernels/dispatch/low_latency.cpp",
@@ -743,6 +809,7 @@ def test_direct_jit_wheel_requires_complete_source_closure(build, tmp_path, shme
     wheel = tmp_path / "direct-jit.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr("deep_ep/_C.fake.so", b"Host fixture")
+        archive.writestr("deep_ep/libdeepep_kernels.so", b"Mesh AOT library")
         if fault != "missing_host":
             archive.writestr("deep_ep/_clos_C.fake.so", b"Direct Host fixture")
         if fault != "missing_library":
@@ -763,7 +830,43 @@ def test_direct_jit_wheel_requires_complete_source_closure(build, tmp_path, shme
         for name, data in sources.items():
             archive.writestr("deep_ep/jit/" + name, data)
     if fault not in (None, "dynamic"):
-        with pytest.raises(RuntimeError, match="JIT|Direct.*(?:Library|library)"):
+        with pytest.raises(RuntimeError, match="JIT|Direct.*(?:extension|library)"):
+            validator.inspect_wheel(wheel)
+    else:
+        assert validator.inspect_wheel(wheel) == info
+
+
+@pytest.mark.parametrize("fault", [None, "mesh", "direct", "metadata", "mode", "jit", "sdk", "archive"])
+def test_aot_wheel_excludes_dispatch_jit(tmp_path, shmem_wheel_payload, fault):
+    validator = load(ROOT / "scripts/validate_package.py")
+    backends = native_backends()
+    for entry in backends.values():
+        entry.pop("device_jit")
+    info = dict(communication_operations=[], dispatch_jit_enabled=False, machine_backends=backends)
+    if fault == "metadata":
+        info["jit_sources"] = {}
+    if fault == "mode":
+        info["dispatch_jit_enabled"] = True
+    wheel = tmp_path / "aot.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("deep_ep/_C.fake.so", b"Mesh Host")
+        archive.writestr("deep_ep/_clos_C.fake.so", b"Direct Host")
+        archive.writestr("licenses/deepseek-deepep.LICENSE", b"license")
+        if fault != "mesh":
+            archive.writestr("deep_ep/libdeepep_kernels.so", b"Mesh AOT")
+        if fault != "direct":
+            archive.writestr("deep_ep/libdeepep_clos_kernels.so", b"Direct AOT")
+        stale = {
+            "jit": "jit/DeepJIT.LICENSE",
+            "sdk": "_kernel_src/shmem/include/shmem.h",
+            "archive": ".libs/libshmem_device.a",
+        }
+        if fault in stale:
+            archive.writestr("deep_ep/" + stale[fault], b"stale")
+        info["shmem_runtime"] = shmem_wheel_payload(archive)
+        archive.writestr("deep_ep/_build_info.json", json.dumps(info))
+    if fault:
+        with pytest.raises(RuntimeError, match="JIT|Device library"):
             validator.inspect_wheel(wheel)
     else:
         assert validator.inspect_wheel(wheel) == info
@@ -913,6 +1016,7 @@ def test_source_native_recovers_after_build_directory_removed(build, source_nati
     assert all((package / name).is_file() for name in names)
 
 
+@pytest.mark.parametrize("jit", [True, False])
 @pytest.mark.parametrize(
     "beta,timer,inplace,schedule,clos_debug",
     [
@@ -923,7 +1027,7 @@ def test_source_native_recovers_after_build_directory_removed(build, source_nati
     ],
 )
 def test_packaging_uses_cmake_capabilities_and_removes_old_library(
-    build, monkeypatch, tmp_path, beta, timer, inplace, schedule, clos_debug
+    build, monkeypatch, tmp_path, beta, timer, inplace, schedule, clos_debug, jit
 ):
     from setuptools import Distribution, Extension
 
@@ -958,9 +1062,12 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
         "build_type": "RelWithDebInfo",
         "python_executable": "/private/python",
         "build_environment": {"CXXFLAGS": "-I/private/include"},
-        "dispatch_jit": {"headers": {"runtime.hpp": "sha256"}, "torch_cxx11_abi": False},
-        "dispatch_jit_paths": {"Torch_DIR": "/private/torch/cmake", "TORCH_NPU_PATH": "/private/torch_npu"},
+        "dispatch_jit_enabled": jit,
+        "direct": {"torch_cxx11_abi": False},
+        "framework_paths": {"Torch_DIR": "/private/torch/cmake", "TORCH_NPU_PATH": "/private/torch_npu"},
     }
+    if jit:
+        configuration["dispatch_jit"] = {"headers": {"runtime.hpp": "sha256"}, "torch_cxx11_abi": False}
     monkeypatch.setattr(build, "build_configuration", lambda: configuration)
     # CMakeBuild.run checks these flags before calling build_configuration().
     monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "ON" if beta else "OFF")
@@ -992,7 +1099,7 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
         if "--install" in argv:
             (destination / "libdeepep_kernels.so").write_bytes(b"new")
             (destination / "libdeepep_clos_kernels.so").write_bytes(b"new non-Dispatch AOT")
-            for name in build.jit_source_paths():
+            for name in build.jit_source_paths() if jit else ():
                 path = destination / "jit" / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"installed JIT source")
@@ -1000,7 +1107,7 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     monkeypatch.setattr(build, "checked_run", run)
     monkeypatch.setattr(build, "bundle_shmem_runtime", lambda sdk, target: {"test": "hash"})
     published = []
-    monkeypatch.setattr(build, "publish_source_native", published.append)
+    monkeypatch.setattr(build, "publish_source_native", lambda path, **kwargs: published.append((path, kwargs)))
     command.inplace = inplace
 
     def setuptools_run(self):
@@ -1010,13 +1117,14 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
 
     monkeypatch.setattr(build.build_ext, "run", setuptools_run)
     command.run()
-    assert published == ([] if inplace else [destination.resolve()])
+    assert published == ([] if inplace else [(destination.resolve(), {"dispatch_jit": jit, "megamoe": beta})])
     assert "-DCMAKE_BUILD_TYPE=RelWithDebInfo" in calls[0]
     assert "-DDEEPEP_DEVICE_JOBS=6" in calls[0]
     assert f"-DDEEPEP_CLOS_DEBUG={'ON' if clos_debug else 'OFF'}" in calls[0]
     assert "-DTorch_DIR=/private/torch/cmake" in calls[0]
     assert "-DTORCH_NPU_PATH=/private/torch_npu" in calls[0]
     assert "-DDEEPEP_TORCH_CXX11_ABI=0" in calls[0]
+    assert f"-DDEEPEP_DISPATCH_JIT={'ON' if jit else 'OFF'}" in calls[0]
     assert f"-DDEEPEP_BUILD_MEGAMOE={'ON' if beta else 'OFF'}" in calls[0]
     assert f"-DDEEPEP_MEGAMOE_TIMER={'ON' if timer else 'OFF'}" in calls[0]
     assert f"-DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE={schedule}" in calls[0]
@@ -1031,7 +1139,10 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     else:
         assert len(calls) == 3
         assert not (kernel_src / "megamoe").exists()
-    assert (kernel_src / "shmem/include/shmem.h").read_text() == "SHMEM header"
+    if beta or jit:
+        assert (kernel_src / "shmem/include/shmem.h").read_text() == "SHMEM header"
+    else:
+        assert not kernel_src.exists()
     assert not (destination / "libdeepep_notify.so").exists()
     assert (destination / "libdeepep_clos_kernels.so").read_bytes() == b"new non-Dispatch AOT"
     assert all(not (destination / name).exists() for name in obsolete_modules)
@@ -1040,9 +1151,14 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     assert info["source_sha256"] == "current"
     assert info["megamoe"] == configuration["megamoe"]
     assert info["clos_debug"] is clos_debug
-    assert info["dispatch_jit"] == configuration["dispatch_jit"]
-    assert set(info["jit_sources"]) == {name.as_posix() for name in build.jit_source_paths()}
-    assert "dispatch_jit_paths" not in info
+    assert info["dispatch_jit_enabled"] is jit
+    if jit:
+        assert info["dispatch_jit"] == configuration["dispatch_jit"]
+        assert set(info["jit_sources"]) == {name.as_posix() for name in build.jit_source_paths()}
+    else:
+        assert not (destination / "jit").exists()
+        assert not {"dispatch_jit", "jit_sources"}.intersection(info)
+    assert "framework_paths" not in info
     assert "CATLASS_ROOT" not in info
     assert not {"cmake_path", "compiler_path", "python_executable", "build_environment"}.intersection(info)
 
@@ -1099,7 +1215,7 @@ def test_compiler_symlink_keeps_invocation_name(build, monkeypatch, tmp_path):
     cmake.chmod(0o755)
     lock = json.loads((ROOT / "dependencies.lock.json").read_text())
     monkeypatch.setitem(sys.modules, "pybind11", SimpleNamespace(__version__=lock["python_build"]["pybind11"]))
-    monkeypatch.setattr(build, "source_fingerprint", lambda: "test sources")
+    monkeypatch.setattr(build, "source_fingerprint", lambda **kwargs: "test sources")
     config = build.build_configuration(
         {
             "DEEPEP_NPU_ARCH": "Ascend950",

@@ -14,7 +14,9 @@
 #include "common/check.h"
 #include "common/dispatch_output.h"
 #include "common/platform.h"
+#ifndef DEEPEP_DISPATCH_AOT
 #include "jit/runtime.hpp"
+#endif
 #include "ops/launcher.h"
 #include "ops/unpermute.h"
 #include "ops/combine.h"
@@ -23,7 +25,11 @@
 #include "shmem.h"
 #include "tiling/platform/platform_ascendc.h"
 
+#ifdef DEEPEP_DISPATCH_AOT
+extern "C" uint64_t direct_multi_instance_abi_5();
+#else
 extern "C" uint64_t direct_aot_dispatch_split_abi_5();
+#endif
 
 namespace ascend_deepep::runtime {
 namespace {
@@ -144,12 +150,19 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
           combine_notify, fused_layout_notify, shmem_init_timeout_secs)),
       notify_host_wait_(shmem_->HostWaitControl())
 {
-    TORCH_CHECK(direct_aot_dispatch_split_abi_5() == ((uint64_t(sizeof(ascend_deepep::DispatchTilingData)) << 32) |
-                                                      uint64_t(sizeof(ascend_deepep::CombineTilingData))),
+#ifdef DEEPEP_DISPATCH_AOT
+    const auto kernel_abi = direct_multi_instance_abi_5();
+#else
+    const auto kernel_abi = direct_aot_dispatch_split_abi_5();
+#endif
+    TORCH_CHECK(kernel_abi == ((uint64_t(sizeof(ascend_deepep::DispatchTilingData)) << 32) |
+                               uint64_t(sizeof(ascend_deepep::CombineTilingData))),
                 "Kernel/native tiling ABI mismatch; rebuild and install with scripts/build.sh");
 
+#ifndef DEEPEP_DISPATCH_AOT
     // Payload Dispatch must have been prepared collectively before SHMEM initialization.
     direct_jit::ensure_prepared(transport_ == "udma" ? "udma" : "mte");
+#endif
     ValidateHugePageMode(use_1g_huge_pages_, num_bytes_, data_op_engine_type_);
     num_device_aiv_ = GetDeviceNumAiv();
     try {

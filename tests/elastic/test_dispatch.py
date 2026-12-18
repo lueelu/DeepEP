@@ -9,9 +9,6 @@ NPU: python tests/elastic/test_dispatch.py --ep-size 2 --nproc-per-node 2 \
 
 import argparse
 from contextlib import contextmanager, nullcontext
-import csv
-import math
-import statistics
 import json
 import os
 from pathlib import Path
@@ -589,7 +586,7 @@ def test_forward_list_covers_unique_expert_rows():
                 assert output[rank] == [(source, token) for source, token, _ in expert_rows(routes, experts, rank)]
 
 
-def _host_elastic_buffer(monkeypatch):
+def _host_elastic_buffer(monkeypatch, *, jit_enabled=True):
     """Exercise Python orchestration with real CPU tensors and a fake native backend."""
     from collections import Counter
     from contextlib import nullcontext
@@ -671,10 +668,14 @@ def _host_elastic_buffer(monkeypatch):
         return prepared
 
     def dispatch(session, tensors, *args):
-        assert tensors["jit_prepared"] is prepared
+        if jit_enabled:
+            assert tensors["jit_prepared"] is prepared
+        else:
+            assert "jit_prepared" not in tensors
         calls.update(["dispatch", "rank_dispatch" if tensors["dedup_group_size"] == 1 else "server_dispatch"])
 
     native = SimpleNamespace(
+        dispatch_jit_enabled=jit_enabled,
         notify_check_mapping=lambda _: calls.update(["mapping"]),
         notify_layout=notify_layout,
         notify=notify,
@@ -748,6 +749,35 @@ def test_inference_dispatch_combine_and_cached_host_work(monkeypatch):
         with pytest.raises(ValueError, match="Cached routing was modified"):
             buffer.dispatch(x, handle=handle)
         assert calls["combine"] == calls["dispatch"] == 3
+
+
+def test_aot_ht_checks_cross_host_routes_without_jit_preflight(monkeypatch):
+    import pytest
+
+    torch = pytest.importorskip("torch")
+    dist = pytest.importorskip("torch.distributed")
+    buffer, tensor, calls = _host_elastic_buffer(monkeypatch, jit_enabled=False)
+    runtime = buffer._runtime
+    runtime.group, runtime.ht_route_check_pending = object(), True
+    runtime.native.check_ht_routes = lambda: calls.update(["route"])
+    monkeypatch.setenv("DEEPEP_DISPATCH_JIT", "ON")
+    monkeypatch.setitem(sys.modules, "deep_ep._jit", None)
+    monkeypatch.setattr(dist, "get_backend", lambda _: "gloo")
+
+    def gather(peers, local, group):
+        assert local[:4].tolist() == [0, 1, 3, 0]  # Only the deferred QP0 route check.
+        assert calls["route"] == 1 and calls["notify"] == 0
+        calls["gather"] += 1
+        for peer in peers:
+            peer.copy_(local)
+
+    monkeypatch.setattr(dist, "all_gather", gather)
+    x, indices = tensor((2, 128), torch.bfloat16), tensor((2, 1), torch.int64)
+    _, _, _, handle, _ = buffer.dispatch(x, topk_idx=indices, num_experts=2)
+    buffer.dispatch(x, handle=handle, do_cpu_sync=False)
+    assert calls["route"] == calls["gather"] == calls["notify"] == 1
+    assert calls["mapping"] == calls["dispatch"] == 2
+    assert calls["jit_prepare"] == 0 and runtime.ht_dispatch_program is None
 
 
 def test_warm_fresh_errors_stay_local_without_debug(monkeypatch):
@@ -1308,6 +1338,13 @@ void notify_dispatch_barrier_kernel_do(void*, unsigned cores, uint32_t instance_
     barrier_cores.push_back(cores);
     calls += 'B';
 }
+#ifdef DEEPEP_DISPATCH_AOT
+void dispatch_kernel_do(void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t* config)
+{
+    assert(reinterpret_cast<DispatchTiling*>(config)->workspace_bytes > 0);
+    calls += 'K';
+}
+#else
 namespace dispatch_jit {
 struct Prepared { unsigned num_blocks = 64; };
 void launch(const Prepared& prepared, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, const DispatchTiling&)
@@ -1316,6 +1353,7 @@ void launch(const Prepared& prepared, void*, uint8_t*, uint8_t*, uint8_t*, uint8
     calls += 'K';
 }
 }
+#endif
 struct DevicePhaseTiming {
     explicit DevicePhaseTiming(bool enabled)
     {
@@ -1339,7 +1377,9 @@ std::vector<float> run(Session& session, const DispatchTiling& t, bool with_weig
     uint8_t *destinations = nullptr, *forward = nullptr, *counts = nullptr, *scales = nullptr;
     uint8_t* weights = with_weights ? workspace : nullptr;
     auto config = t;
+#ifndef DEEPEP_DISPATCH_AOT
     const dispatch_jit::Prepared prepared{};
+#endif
 """
         + body
         + r"""
@@ -1358,7 +1398,9 @@ int main()
         assert(calls == (cold ? "SH" + std::string(clears, 'Z') + "SH" + launch : launch));
         const auto barriers = benchmark ? 2U : (entry ? 1U : 0U);
         assert(barrier_cores == std::vector<unsigned>(barriers, 64));
+#ifndef DEEPEP_DISPATCH_AOT
         assert(kernel_cores == std::vector<unsigned>(1, 64));
+#endif
     };
     for (bool fp8 : {false, true})
         for (bool weights : {false, true}) {
@@ -1402,10 +1444,13 @@ int main()
         encoding="utf-8",
     )
     binary = tmp_path / ("dispatch_controls.exe" if sys.platform == "win32" else "dispatch_controls")
-    subprocess.run(
-        [compiler, "-std=c++17", "-I", str(root / "csrc"), str(source), "-o", str(binary)], check=True, timeout=60
-    )
-    subprocess.run([str(binary)], check=True, timeout=30)
+    for flags in ([], ["-DDEEPEP_DISPATCH_AOT"]):
+        subprocess.run(
+            [compiler, "-std=c++17", *flags, "-I", str(root / "csrc"), str(source), "-o", str(binary)],
+            check=True,
+            timeout=60,
+        )
+        subprocess.run([str(binary)], check=True, timeout=30)
 
 
 def test_dispatch_destination_initialization():
@@ -1545,78 +1590,9 @@ def expected_payload(routes, experts, rank, generation, fp8, *, entries=None, wi
     return hidden, scales, weights
 
 
-_PROFILE_KERNELS = {"notify": "notify_full_kernel", "dispatch": "dispatch_jit_kernel", "combine": "combine_kernel"}
-
-
 add_profile_args = _profile["add_profile_args"]
 validate_profile_args = _profile["validate_profile_args"]
-
-
-def _statistics(kernel, durations):
-    return dict(
-        kernel=kernel,
-        unit="us",
-        samples=len(durations),
-        durations_us=durations,
-        avg_us=statistics.mean(durations),
-        median_us=statistics.median(durations),
-        min_us=min(durations),
-        max_us=max(durations),
-    )
-
-
-def read_kernel_summary(directory, operator, expected_samples):
-    """Select one CSV source only; retain all samples and reject incomplete captures."""
-    kernel = _PROFILE_KERNELS[operator]
-    wanted = {kernel}
-    if operator == "combine":
-        wanted.add("combine_prepare_kernel")
-    for pattern in ("kernel_details*.csv", "op_summary*.csv", "task_time*.csv"):
-        tables = []
-        for path in sorted(Path(directory).rglob(pattern)):
-            values = {name: [] for name in wanted}
-            with path.open(encoding="utf-8-sig", newline="") as stream:
-                reader = csv.DictReader(stream)
-                headers = {key.strip(): key for key in reader.fieldnames or ()}
-                name_key = next((headers[k] for k in ("Name", "Op Name", "Kernel Name") if k in headers), None)
-                units = [
-                    (f"{prefix}({unit})", scale)
-                    for unit, scale in (("us", 1.0), ("ns", 0.001), ("ms", 1000.0))
-                    for prefix in ("Duration", "Task Duration")
-                ]
-                duration = next(((headers[k], scale) for k, scale in units if k in headers), None)
-                if name_key is None or duration is None:
-                    continue
-                duration_key, scale = duration
-                for row in reader:
-                    name = (row.get(name_key) or "").strip()
-                    if name not in wanted:
-                        continue
-                    try:
-                        value = float(row[duration_key]) * scale
-                    except (ValueError, TypeError) as exc:
-                        raise ValueError(f"Invalid duration for {name} in {path}") from exc
-                    if not math.isfinite(value) or value <= 0:
-                        raise ValueError(f"Invalid duration for {name} in {path}: {value}")
-                    values[name].append(value)
-            if values[kernel]:
-                tables.append((path, values))
-        if not tables:
-            continue
-        if len(tables) != 1:
-            raise ValueError(f"Ambiguous {kernel} capture: {len(tables)} {pattern} tables under {directory}")
-        path, values = tables[0]
-        for name in wanted:
-            if len(values[name]) != expected_samples:
-                raise ValueError(f"{name}: expected {expected_samples} samples, found {len(values[name])} in {path}")
-        summary = _statistics(kernel, values[kernel])
-        summary.update(
-            expected_samples=expected_samples, source_csv=str(path.resolve()), metric="device_kernel_duration"
-        )
-        if operator == "combine":
-            summary["prepare"] = _statistics("combine_prepare_kernel", values["combine_prepare_kernel"])
-        return summary
-    raise ValueError(f"No {kernel} duration records found in {directory}")
+read_kernel_summary = _profile["read_kernel_summary"]
 
 
 def capture_calls(profiler, invoke, synchronize, warmup, iterations, log):

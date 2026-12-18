@@ -30,6 +30,8 @@ def run_host(code, *, dtypes=True):
 
 def test_multi_buffer_bootstrap_uses_fresh_uid_and_capacity_independent_identity():
     run_host("""
+        import os
+        os.environ["DEEPEP_DISPATCH_JIT"] = "OFF"
         from deep_ep.backends.direct import buffer, _jit
         keys, uids, prepared = [], [], []
         _jit.prepare = lambda native, transport: prepared.append(transport)
@@ -214,6 +216,67 @@ def test_legacy_runtime_prepares_dispatch_before_first_native_construction():
         assert events == [('initialize', native), ('prepare', 'mte'), ('construct', (0, 2, 0, 'auto'), options)]
         assert old.ShmemInstance is object
         assert _native.get_native_class('BufferRuntime') is Runtime
+    """)
+
+
+def test_direct_loader_rejects_mixed_extensions_before_construction():
+    run_host("""
+        from deep_ep.backends.direct import _native
+
+        sys.modules["torch_npu"] = ModuleType("torch_npu")
+        for field, message in (("dispatch_jit_enabled", "Dispatch JIT"), ("shmem_dynamic_meta", "SHMEM")):
+            _native._load_package_shmem_libs = lambda: SimpleNamespace(**{field: False})
+            sys.modules["deep_ep._clos_C"] = SimpleNamespace(**{field: True})
+            try:
+                _native.load_native_module()
+            except ImportError as error:
+                assert message in str(error)
+            else:
+                raise AssertionError("mixed native extensions must fail")
+            assert _native._NATIVE_MODULE is None
+    """)
+
+
+def test_aot_direct_bootstrap_and_legacy_runtime_agree_before_native_construction():
+    run_host("""
+        import ascend_deepep as old
+        from deep_ep import _machine
+        from deep_ep.backends.direct import buffer
+
+        sys.modules["deep_ep.backends.direct._jit"] = None
+        events = []
+        group = object()
+        native = SimpleNamespace(dispatch_jit_enabled=False, get_shmem_bootstrap=lambda key: (0, []),
+                                 get_shmem_unique_id=lambda: events.append("uid") or [1])
+        buffer.load_native_module = lambda: native
+        buffer.get_native_class = lambda name: lambda *args: events.append("construct")
+        def gather(group, comm, size, value):
+            events.append("gather")
+            if mixed:
+                options, state, uid, error = value
+                peer = (options[0], True, *options[2:])
+                return [value, (peer, state, uid, error)]
+            return [value] * size
+        buffer._bootstrap_all_gather = gather
+        _machine.gather_records = lambda group, value: [value, (1, 2, "mte", mixed, None)]
+        def bootstrap():
+            return buffer._prepare_shmem_bootstrap(group, None, 0, 2, 64 << 20, "mte", False, None)
+        def legacy():
+            return old.BufferRuntime(0, 2, 64 << 20, "mte", group=group)
+        mixed = True
+        for construct in (bootstrap, legacy):
+            try:
+                construct()
+            except ValueError as error:
+                assert "Dispatch JIT build mode" in str(error)
+            else:
+                raise AssertionError("mixed AOT/JIT ranks must fail")
+        assert events == ["gather"]
+        mixed = False
+        events.clear()
+        assert bootstrap()[0] == [1]
+        legacy()
+        assert events == ["gather", "uid", "gather", "construct"]
     """)
 
 

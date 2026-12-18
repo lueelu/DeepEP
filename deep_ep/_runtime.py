@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import UUID
 
 from ._machine import gather_records, placement_hosts
-from ._native import npu_api, require_native
+from ._native import dispatch_jit_enabled, npu_api, require_native
 from ._store import StoreGroup
 
 from ._backend_lock import LOCK as _LOCK
@@ -192,11 +192,12 @@ class Runtime:
             )
             instance_id = native.next_instance_id()
             dynamic_meta = getattr(native, "shmem_dynamic_meta", False)
+            jit_enabled = dispatch_jit_enabled(native)
             ll_world = 16 <= size <= 256
             preload_error = None
             # Dynamic SHMEM registers device modules before its first arena.
             # A later arena in the same group can have an 8 GiB LL workspace.
-            if dynamic_meta and udma and not combine_only and not busy:
+            if jit_enabled and dynamic_meta and udma and not combine_only and not busy:
                 try:
                     from ._jit import preload_mesh
 
@@ -215,7 +216,9 @@ class Runtime:
                 def digest(value):
                     return int.from_bytes(hashlib.sha256(value.encode()).digest()[:7], "little")
 
-                local_values = [capacity, timeout, digest(address), int(busy) + 2 * int(preload_error is not None)]
+                # AOT skips the JIT first-use collectives. Check the mode in the existing exchange.
+                status = int(busy) + 2 * int(preload_error is not None) + 4 * int(not jit_enabled)
+                local_values = [capacity, timeout, digest(address), status]
                 if megamoe:
                     host_id = _host_boot_id()
                     visible_devices = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "")
@@ -257,6 +260,8 @@ class Runtime:
                     ) from preload_error
                 if any(value[3] & 1 for value in values):
                     raise RuntimeError("A rank already owns a SHMEM runtime; destroy it collectively first")
+                if any((value[3] & 4) != (values[0][3] & 4) for value in values):
+                    raise ValueError("Ranks disagree on the Dispatch JIT build mode")
                 if any(value[:3] != values[0][:3] for value in values):
                     raise ValueError("Ranks disagree on workspace capacity, timeout or bootstrap endpoint")
                 if any(value[-1] != values[0][-1] for value in values):

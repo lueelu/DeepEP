@@ -3,6 +3,7 @@
 
 cmake_minimum_required(VERSION 3.20)
 project(deepep_device LANGUAGES CXX)
+option(DEEPEP_DISPATCH_JIT "Compile Dispatch on demand" ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -53,8 +54,7 @@ target_link_libraries(deepep_kernels PRIVATE ascend_runtime ascendcl shmem ${CMA
 set_target_properties(deepep_kernels PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE
     INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
 
-# Only payload Dispatch is JIT. Preserve the other Direct operators' AOT
-# launchers and original translation-unit grouping.
+# Layout, Notify and Combine are always compiled into the device libraries.
 set(_direct "${DEEPEP_SOURCE_DIR}/csrc/direct")
 add_library(deepep_clos_kernels SHARED
     "${_direct}/kernels/kernel_trace.cpp"
@@ -63,6 +63,18 @@ add_library(deepep_clos_kernels SHARED
     "${_direct}/kernels/notify/notify_combine.cpp" "${_direct}/kernels/combine/combine.cpp"
     "${_direct}/kernels/combine/combine_udma.cpp" "${_direct}/kernels/permute/permute.cpp"
     "${_direct}/kernels/unpermute/unpermute.cpp")
+if(NOT DEEPEP_DISPATCH_JIT)
+    target_compile_definitions(deepep_kernels PRIVATE DEEPEP_DISPATCH_AOT=1)
+    target_sources(deepep_kernels PRIVATE
+        "${DEEPEP_SOURCE_DIR}/csrc/kernels/dispatch/dispatch.cpp"
+        "${DEEPEP_SOURCE_DIR}/csrc/kernels/dispatch/low_latency.cpp")
+    set(_direct_dispatch
+        "${_direct}/kernels/dispatch/dispatch.cpp"
+        "${_direct}/kernels/dispatch/dispatch_udma.cpp")
+    target_compile_definitions(deepep_clos_kernels PRIVATE DEEPEP_DISPATCH_AOT=1)
+    target_sources(deepep_clos_kernels PRIVATE ${_direct_dispatch})
+    set_source_files_properties(${_direct_dispatch} PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+endif()
 get_target_property(_direct_options deepep_kernels COMPILE_OPTIONS)
 get_target_property(_direct_includes deepep_kernels INCLUDE_DIRECTORIES)
 target_compile_options(deepep_clos_kernels PRIVATE ${_direct_options} -Xhost-start -ftrapv -Xhost-end)
@@ -84,10 +96,6 @@ set_source_files_properties(
 
 # PR #1016's installed header selects the metadata ABI. Each final device
 # library must own its module symbol and register it before SHMEM init.
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${SHMEM_ROOT}/include/host_device/shmem_common_macros.h")
-file(STRINGS "${SHMEM_ROOT}/include/host_device/shmem_common_macros.h"
-    _deepep_dynamic_meta REGEX "^#define ACLSHMEM_DYNAMIC_META 1$")
 if(_deepep_dynamic_meta)
     set(SHMEM_DEVICE_LIBRARY "${SHMEM_ROOT}/lib/libshmem_device.a")
     if(NOT EXISTS "${SHMEM_DEVICE_LIBRARY}")

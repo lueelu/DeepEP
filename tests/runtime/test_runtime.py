@@ -509,14 +509,14 @@ def test_debug_collectives_requires_bool_and_group(monkeypatch, debug):
 
 @pytest.mark.parametrize("kind", ["ordinary", "combine", "mpi", "combine-mpi"])
 @pytest.mark.parametrize("huge", [False, True])
-@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("dynamic,jit_enabled", [(False, True), (True, True), (True, False)])
 @pytest.mark.parametrize("world,capacity", [(2, 8 << 30), (32, 2 << 20), (32, 8 << 30)])
-def test_huge_page_option_reaches_native_factory(monkeypatch, kind, huge, dynamic, world, capacity):
+def test_huge_page_option_reaches_native_factory(monkeypatch, kind, huge, dynamic, jit_enabled, world, capacity):
     calls, preloads = [], []
 
     def factory(*args):
         expected = []
-        if dynamic and "combine" not in kind:
+        if jit_enabled and dynamic and "combine" not in kind:
             expected.append("ht")
             if world == 32:
                 expected.append("ll")
@@ -540,6 +540,7 @@ def test_huge_page_option_reaches_native_factory(monkeypatch, kind, huge, dynami
             instance_unique_id=lambda: [0] * 128,
             runtime_busy=lambda: False,
             shmem_dynamic_meta=dynamic,
+            dispatch_jit_enabled=jit_enabled,
             preload_mesh_dispatch_jit=lambda: preloads.append("ht"),
             prepare_mesh_ll_dispatch_jit=lambda: preloads.append("ll"),
         ),
@@ -632,6 +633,7 @@ assert callable(deep_ep.permute) and callable(deep_ep.unpermute)
         "engine",
         "debug",
         "preload_peer",
+        "dispatch_mode",
         "metadata_mode",
         "instance",
         "megamoe_backend",
@@ -682,6 +684,7 @@ def test_bootstrap_without_host_device_checks(monkeypatch, mismatch, debug, inst
                     "engine": 4,
                     "debug": 4,
                     "preload_peer": 3,
+                    "dispatch_mode": 3,
                     "metadata_mode": 4,
                     "instance": 4,
                     "megamoe_backend": 4,
@@ -689,6 +692,7 @@ def test_bootstrap_without_host_device_checks(monkeypatch, mismatch, debug, inst
                 peers[1][index] ^= {
                     "debug": 16,
                     "preload_peer": 2,
+                    "dispatch_mode": 4,
                     "metadata_mode": 128,
                     "instance": 256,
                     "megamoe_backend": 64,
@@ -707,6 +711,7 @@ def test_bootstrap_without_host_device_checks(monkeypatch, mismatch, debug, inst
             "engine": "runtime engines",
             "debug": "debug_collectives",
             "preload_peer": r"preload failed on ranks \[1\] before SHMEM",
+            "dispatch_mode": "Dispatch JIT build mode",
             "metadata_mode": "SHMEM metadata mode",
             "instance": "runtime engines",
             "megamoe_backend": "runtime engines",

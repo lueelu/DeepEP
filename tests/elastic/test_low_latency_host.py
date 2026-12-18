@@ -131,7 +131,8 @@ def test_ll_agrees_on_peer_mappings_before_work(monkeypatch, cross_host, dynamic
 
 
 @pytest.mark.parametrize("cross_host", [False, True])
-def test_ll_checks_new_inputs_after_caching_address_table(monkeypatch, cross_host):
+@pytest.mark.parametrize("jit_enabled,dynamic", [(True, True), (False, True), (False, False)])
+def test_ll_checks_new_inputs_after_caching_address_table(monkeypatch, cross_host, jit_enabled, dynamic):
     from deep_ep.utils import event
 
     buf = make_buffer(group=object())
@@ -141,7 +142,8 @@ def test_ll_checks_new_inputs_after_caching_address_table(monkeypatch, cross_hos
     rt.notify_lock, rt.notify_failed = Lock(), False
     rt.stream = SimpleNamespace(device="npu:0", npu_stream=1)
     rt.native, rt.low_latency_comm_args = object(), None
-    native = Mock(shmem_dynamic_meta=True)
+    native = Mock(dispatch_jit_enabled=jit_enabled, shmem_dynamic_meta=dynamic)
+    monkeypatch.setitem(sys.modules, "deep_ep._jit", None)
     agree = Mock()
     monkeypatch.setitem(sys.modules, "torch", Mock())
     monkeypatch.setattr(elastic, "require_native", lambda _: native)

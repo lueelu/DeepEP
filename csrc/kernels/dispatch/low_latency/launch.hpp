@@ -42,3 +42,7 @@ static_assert(offsetof(EpServerDedupKernelArgs, inputScales) == 120, "input pack
 
 static_assert(offsetof(EpServerDedupKernelArgs, instance_id) == 128, "SHMEM instance id");
 }  // namespace deepep
+
+#ifdef DEEPEP_DISPATCH_AOT
+extern "C" void dispatch_server_dedup_kernel_do(void* stream, const deepep::EpServerDedupKernelArgs* args);
+#endif

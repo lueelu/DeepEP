@@ -253,6 +253,7 @@ def test_cross_host_mesh_v1_preserves_resource_constructor(monkeypatch, ep_group
 
 
 @pytest.mark.parametrize("combine_only", [False, True])
+@pytest.mark.parametrize("machine,jit_enabled", [("pod", True), ("auto", False)])
 @pytest.mark.parametrize(
     "host_layout,route_error",
     [
@@ -263,7 +264,9 @@ def test_cross_host_mesh_v1_preserves_resource_constructor(monkeypatch, ep_group
         ("A" * 8 + "BC" * 4, "missing Clos"),
     ],
 )
-def test_mesh_runtime_uses_ep_rank_order(monkeypatch, ep_group, combine_only, host_layout, route_error):
+def test_mesh_runtime_uses_ep_rank_order(
+    monkeypatch, ep_group, combine_only, machine, jit_enabled, host_layout, route_error
+):
     pytest.importorskip("torch")
     import torch.distributed as dist
     from types import SimpleNamespace
@@ -272,17 +275,19 @@ def test_mesh_runtime_uses_ep_rank_order(monkeypatch, ep_group, combine_only, ho
     from deep_ep.backends.mesh_clos import elastic
 
     group = ep_group(host_layout)
+    monkeypatch.setattr(_machine, "detect", lambda _: {"machine_type": "mesh_clos", "source": "test"})
     world = len(host_layout)
     close, abort = Mock(), Mock()
     if route_error == "missing MTE":
         abort.side_effect = RuntimeError("SHMEM cleanup failed")
     runtime = Mock(
         return_value=SimpleNamespace(
-            peer_access_error="", ht_route_check_pending=False, close=close, abort_initialization=abort
+            peer_access_error="", ht_route_check_pending=not combine_only, close=close, abort_initialization=abort
         )
     )
     combine = Mock(return_value=runtime.return_value)
     native = SimpleNamespace(
+        dispatch_jit_enabled=jit_enabled,
         next_instance_id=lambda: 0,
         instance_unique_id=lambda: [0] * 128,
         runtime_busy=lambda: False,
@@ -300,7 +305,9 @@ def test_mesh_runtime_uses_ep_rank_order(monkeypatch, ep_group, combine_only, ho
     monkeypatch.setattr(dist, "all_gather_object", lambda out, value, group: out.__setitem__(0, value))
     admission = Mock(return_value=[""] * (world - 1) + [route_error])
     monkeypatch.setattr(_runtime, "gather_records", admission)
-    args = dict(group=group, machine_type="pod", num_bytes=2 << 20, explicitly_destroy=True, combine_only=combine_only)
+    args = dict(
+        group=group, machine_type=machine, num_bytes=2 << 20, explicitly_destroy=True, combine_only=combine_only
+    )
     if route_error:
         # Rank 0 must call abort_initialization() when rank 15 reports an error, even if its own checks passed.
         with pytest.raises(RuntimeError, match=f"EP rank 15: {route_error}") as raised:
@@ -311,6 +318,8 @@ def test_mesh_runtime_uses_ep_rank_order(monkeypatch, ep_group, combine_only, ho
         close.assert_not_called()
     else:
         buffer = deep_ep.ElasticBuffer(**args)
+        assert buffer.machine_type == "mesh_clos"
+        assert buffer._runtime.ht_route_check_pending == (host_layout != "AAAA" and not combine_only)
         buffer.destroy()
         close.assert_called_once()
         abort.assert_not_called()

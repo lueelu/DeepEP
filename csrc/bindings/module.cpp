@@ -12,7 +12,9 @@
 #include "ops/dispatch.hpp"
 #include "ops/combine.hpp"
 #include "ops/low_latency.hpp"
+#ifndef DEEPEP_DISPATCH_AOT
 #include "kernels/dispatch/jit_launcher.hpp"
+#endif
 
 namespace py = pybind11;
 #ifdef DEEPEP_BUILD_MEGAMOE
@@ -30,10 +32,18 @@ PYBIND11_MODULE(_C, module)
         const auto* bytes = reinterpret_cast<const uint8_t*>(&uid);
         return std::vector<uint8_t>(bytes, bytes + sizeof(uid));
     });
+#ifdef DEEPEP_JIT_DYNAMIC_SHMEM
+    module.attr("shmem_dynamic_meta") = true;
+#else
+    module.attr("shmem_dynamic_meta") = false;
+#endif
+#ifdef DEEPEP_DISPATCH_AOT
+    module.attr("dispatch_jit_enabled") = false;
+#else
+    module.attr("dispatch_jit_enabled") = true;
     module.attr("dispatch_jit_abi") = 4;
     py::class_<deepep::dispatch_jit::Prepared>(module, "_PreparedDispatch");
 #ifdef DEEPEP_JIT_DYNAMIC_SHMEM
-    module.attr("shmem_dynamic_meta") = true;
     module.def("preload_mesh_dispatch_jit", &deepep::dispatch_jit::preload, py::call_guard<py::gil_scoped_release>());
 #endif
     module.def("init_dispatch_jit", &deepep::jit::initialize);
@@ -61,6 +71,7 @@ PYBIND11_MODULE(_C, module)
             return result;
         },
         py::arg("world"));
+#endif
     module.def("shmem_library_path", []() {
         Dl_info info{};
         if (dladdr(reinterpret_cast<void*>(&aclshmemx_init_attr), &info) == 0 || info.dli_fname == nullptr) {

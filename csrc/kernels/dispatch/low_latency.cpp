@@ -65,8 +65,18 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void dispatch_ser
 #undef DISPATCH_SERVER_DEDUP_RUN
 }
 
+#ifdef DEEPEP_DISPATCH_AOT
+#include "low_latency/launch.hpp"
+extern "C" DEEPEP_EXPORT void dispatch_server_dedup_kernel_do(void* stream, const deepep::EpServerDedupKernelArgs* args)
+{
+    const auto& a = *args;
+    dispatch_server_dedup_kernel<<<64, DEEPEP_KERNEL_LAUNCH_UB(0), stream>>>(
+        a.commArgs, a.x, a.expertIds, a.expertScales, a.expandXOut, a.dynamicScalesOut, a.expertTokenNumsOut,
+        a.sendCountsOut, a.tokenTypeOut, a.destinationIndexOut, a.relayReadIndexOut, a.sourceMaskOut, a.expertScalesOut,
+        a.tilingData, a.reservedMagic, a.inputScales, a.instance_id);
+}
+#elif defined(DEEPEP_JIT_SHARED_MODULE)
 // The mixed SHMEM module uses Bisheng's host stub to register and launch the kernel.
-#ifdef DEEPEP_JIT_SHARED_MODULE
 #include "low_latency/launch.hpp"
 extern "C" DEEPEP_EXPORT const char* deepep_jit_entry_name()
 {

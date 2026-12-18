@@ -573,9 +573,13 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         channel_prefix_matrix, recv_channel_prefix_matrix, recv_src_idx, send_head, tiling, ffts_addr);
 }
 
-#ifdef DEEPEP_JIT_SHARED_MODULE
+#if defined(DEEPEP_DISPATCH_AOT) || defined(DEEPEP_JIT_SHARED_MODULE)
+#ifdef DEEPEP_DISPATCH_AOT
+extern "C" ASCEND_DEEPEP_EXPORT void direct_dispatch_kernel_do(
+#else
 #include "kernels/dispatch/jit_thunk.h"
 static void LaunchSharedPayload(
+#endif
     uint32_t block_dim, void* stream, uint8_t* x, uint8_t* x_scales, uint8_t* topk_idx, uint8_t* topk_weights,
     uint8_t* num_tokens_per_rank, uint8_t* is_token_in_rank, uint8_t* num_tokens_per_expert, uint8_t* symmetric_buffer,
     uint8_t* recv_x, uint8_t* recv_x_scales, uint8_t* recv_topk_idx, uint8_t* recv_topk_weights,
@@ -588,5 +592,7 @@ static void LaunchSharedPayload(
         symmetric_buffer, recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights, rank_prefix_matrix,
         channel_prefix_matrix, recv_channel_prefix_matrix, recv_src_idx, send_head, *td, ffts_addr);
 }
+#ifdef DEEPEP_JIT_SHARED_MODULE
 DEEPEP_DIRECT_EXPORT_JIT_THUNK(direct_dispatch_kernel, LaunchSharedPayload)
+#endif
 #endif

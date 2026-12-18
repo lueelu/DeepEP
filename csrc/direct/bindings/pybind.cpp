@@ -14,7 +14,9 @@
 
 #include "common/platform.h"
 #include "common/types.h"
+#ifndef DEEPEP_DISPATCH_AOT
 #include "jit/runtime.hpp"
+#endif
 #include "runtime/kernel_trace.h"
 #include "runtime/shmem_instance.h"
 #include "ops/dispatch_host_timing.h"
@@ -115,17 +117,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
                                 c10::optional<torch::Tensor> values, torch::Tensor mapping, int64_t num_sms) {
         return ascend_deepep::ops::Unpermute(x, weights, values, mapping, ResolveLocalNumAiv(num_sms), LocalFftsAddr());
     });
-    m.attr("direct_jit_abi") = 6;
 #ifdef DEEPEP_JIT_DYNAMIC_SHMEM
     m.attr("shmem_dynamic_meta") = true;
 #else
     m.attr("shmem_dynamic_meta") = false;
 #endif
+#ifdef DEEPEP_DISPATCH_AOT
+    m.attr("dispatch_jit_enabled") = false;
+#else
+    m.attr("dispatch_jit_enabled") = true;
+    m.attr("direct_jit_abi") = 6;
     m.attr("direct_jit_types_sha256") = DEEPEP_DIRECT_TYPES_SHA256;
     m.def("init_direct_jit", &ascend_deepep::direct_jit::initialize,
           pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("prepare_direct_jit", &ascend_deepep::direct_jit::prepare, pybind11::arg("transport"),
           pybind11::call_guard<pybind11::gil_scoped_release>());
+#endif
     m.def("get_shmem_unique_id", &GetShmemUniqueId);
     m.attr("kernel_trace_recorder_version") = 1;
     m.attr("kernel_trace_diagnostic_version") = 4;
