@@ -55,12 +55,10 @@ jobs:
 
   a5:
     needs: prepare
-    runs-on:
-      - self-hosted
-      - linux
-      - ascend950
-      - deepep-ci
-      - "${{ inputs.ci_mode == 'auto' && 'deepep-auto-ht' || 'deepep-mesh-pcie' }}"
+    runs-on: >-
+      ${{ fromJSON(inputs.ci_mode == 'auto' &&
+      '["self-hosted","linux","ascend950","deepep-ci","deepep-auto-ht"]' ||
+      '["self-hosted","linux","ascend950","deepep-ci"]') }}
     timeout-minutes: 300
     permissions:
       contents: read

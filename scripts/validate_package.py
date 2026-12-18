@@ -385,6 +385,8 @@ def main():
     # Keep source-dependent checks runnable without putting the checkout on sys.path.
     for name in ("csrc", "scripts"):
         (output / name).symlink_to(source / name, target_is_directory=True)
+    (output / "experiments/megamoe").mkdir(parents=True)
+    (output / "experiments/megamoe/csrc").symlink_to(source / "experiments/megamoe/csrc", target_is_directory=True)
     run(
         [
             python,

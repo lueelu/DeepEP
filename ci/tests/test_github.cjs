@@ -5,8 +5,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { request, validateReport, expectedStages, markPending, dispatchFromComment, prepare, finalize } =
-  require('../github.cjs');
+const {
+  request, validateReport, expectedStages, markPending, dispatchFromComment, prepare, finalize,
+  prepareDaily, finalizeDaily,
+} = require('../github.cjs');
 
 const env = {
   CI_PR: '8', CI_MODE: 'quick', CI_HEAD_SHA: 'a'.repeat(40), CI_BASE_SHA: 'b'.repeat(40),
@@ -23,7 +25,7 @@ function report(mode = 'quick') {
 }
 
 test('reject malformed dispatch parameters', () => {
-  for (const CI_PR of ['', '-1', '1;echo', '1.0', '9007199254740992']) {
+  for (const CI_PR of [undefined, '', ' ', '-1', '1;echo', '1.0', '9007199254740992']) {
     assert.throws(() => request({ ...env, CI_PR }));
   }
   assert.throws(() => request({ ...env, CI_MODE: 'scoped' }));
@@ -65,7 +67,7 @@ function mocks() {
     summary: { addHeading() { return this; }, addRaw() { return this; }, addTable() { return this; }, async write() {} },
   };
   const context = {
-    actor: 'admin', ref: 'refs/heads/main', repo: { owner: 'owner', repo: 'DeepEP' },
+    actor: 'admin', ref: 'refs/heads/main', sha: env.CI_TRUSTED_SHA, repo: { owner: 'owner', repo: 'DeepEP' },
     serverUrl: 'https://github.com', runId: 100, issue: { number: 8 },
     payload: { pull_request: pr, comment: { body: '' } },
   };
@@ -157,6 +159,28 @@ test('prepare checks the current authorizer and default branch definition', asyn
   await assert.rejects(prepare(revoked), /write access/);
 });
 
+test('Daily authorizes quick and full for the exact default branch revision', async () => {
+  const m = mocks();
+  m.github.rest.pulls.get = async () => assert.fail('Looked up a PR');
+  m.github.rest.repos.getBranch = async () => assert.fail('Looked up a moving branch tip');
+  for (const mode of ['quick', 'full']) {
+    m.env = { ...env, CI_PR: '', CI_MODE: mode };
+    await prepareDaily(m);
+  }
+  assert.deepEqual(m.statuses, []);
+  await assert.rejects(prepareDaily({ ...m, env: { ...m.env, CI_MODE: 'auto' } }), /only quick and full/);
+  await assert.rejects(prepareDaily({ ...m, context: { ...m.context, ref: 'refs/heads/topic' } }), /default branch/);
+  await assert.rejects(prepareDaily({ ...m, context: { ...m.context, sha: env.CI_HEAD_SHA } }), /workflow revision/);
+  for (const role_name of ['write', 'maintain']) {
+    m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission: 'write', role_name } });
+    await prepareDaily(m);
+  }
+  for (const permission of ['read', 'triage', 'none']) {
+    m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission } });
+    await assert.rejects(prepareDaily(m), /write access/);
+  }
+});
+
 function writeArtifacts(workspace, result) {
   const auto = result.mode === 'auto';
   const directory = path.join(workspace, 'reports');
@@ -196,6 +220,26 @@ function writeArtifacts(workspace, result) {
     fs.writeFileSync(path.join(directoryForRank, 'bs_32', 'accuracy.json'), JSON.stringify(accuracy));
   }
 }
+
+test('default branch runs verify archived evidence without writing PR gate statuses', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-main-npu-'));
+  try {
+    fs.mkdirSync(path.join(workspace, 'reports'));
+    const m = mocks();
+    m.github.rest.pulls.get = async () => assert.fail('Looked up a PR');
+    m.github.rest.repos.getBranch = async () => assert.fail('Looked up a moving branch tip');
+    m.env = { ...env, CI_PR: '', CI_MODE: 'full', CI_HEAD_SHA: env.CI_TRUSTED_SHA, GITHUB_WORKSPACE: workspace };
+    writeArtifacts(workspace, { ...report('full'), pr: '', head_sha: env.CI_TRUSTED_SHA });
+    await finalizeDaily({ core: m.core, env: m.env });
+    assert.deepEqual(m.failures, []);
+    fs.rmSync(path.join(workspace, 'reports/mesh-pcie/dispatch/rank-0.json'));
+    await finalizeDaily({ core: m.core, env: m.env });
+    assert.match(m.failures.at(-1), /rank report count/);
+    assert.deepEqual(m.statuses, []);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
 
 test('publish failures for missing artifacts, canceled jobs and changed PRs', async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-gate-'));

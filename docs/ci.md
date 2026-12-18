@@ -16,16 +16,10 @@ CPU 版 PyTorch 用于运行 CPU tensor 和 runtime mock 测试。NPU package �
 
 ## 单机 NPU runner 的准备
 
-在各台 Ascend 950 Linux 测试机上分别注册 GitHub Actions runner。保留 GitHub 默认添加的
-`self-hosted` 和 `linux`，并给两台机器都添加 `ascend950` 和 `deepep-ci`。再按用途添加专用标签。
-
-| 专用标签 | 触发模式 | 测试环境 |
-| --- | --- | --- |
-| `deepep-auto-ht` | `auto` | 能自动识别为 `mesh_clos` 的 A5 HT 环境 |
-| `deepep-mesh-pcie` | `quick`、`full` | 支持 Direct MTE 和 MegaMoE 的环境 |
-
-在仓库 Settings → Actions → Runners 注册或编辑 Runner 标签。设备 job 要求同时匹配四个公共标签和模式对应的专用标签。
-两台机器分别使用各自服务账号下的 `~/deepep-ci/runner.env`。
+在仓库 Settings → Actions → Runners 注册或编辑标签。PR 的 `quick`、`full` 和 Daily 作业都要求
+`self-hosted`、`linux`、`ascend950`、`deepep-ci` 四个标签，测试环境需支持 Direct MTE 和 MegaMoE。
+PR 的 `auto` 作业额外要求 `deepep-auto-ht`，由能自动识别为 `mesh_clos` 的 A5 HT 环境接收。
+各台机器使用各自服务账号下的 `~/deepep-ci/runner.env`。
 
 在 runner 服务使用的 Python 环境准备：
 
@@ -81,6 +75,7 @@ EP4/8 和自动机型检查（auto）使用固定卡列表。端口也需预留�
 自托管 runner 会以服务账号执行待检 PR 代码，该账号也能修改家目录里的配置。
 使用专用账号和可重置的测试节点，隔离生产网络、凭据和私有源码。
 有组织 runner group 时，将其限制到默认分支上的 `.github/workflows/npu-ci.yml`。
+接收 Nightly CI 作业的 runner group 也需要允许默认分支上的 `.github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml`。
 公共仓库的设备节点应采用每作业重置的环境，并在部署时验证只有预期的工作流可以访问 runner。
 写状态的 prepare/finalize 在 GitHub-hosted runner 上执行，设备 job 只授予 contents read，checkout 不保留 Git 凭据。
 作业脚本回收超时、取消或异常退出的子进程。宿主机故障或强制杀死 runner 后，复用设备前检查残留进程。
@@ -99,6 +94,13 @@ workflow 合入默认分支后，具有仓库写权限的协作者可在 PR 评�
 评论触发要求 Write 或更高仓库权限。工作流使用默认分支的 CI 定义，接受指向默认分支的非草稿、未关闭 PR。
 触发前，把当前默认分支合入 PR 分支或将 PR 分支变基到当前默认分支。
 评论 workflow 需要存在于默认分支才会接收 issue_comment 事件。
+
+### DeepEP Nightly CI
+
+具有仓库 Write 或更高权限的协作者可以在 **Actions → DeepEP Nightly CI → Run workflow** 选择默认分支 `main`，
+`ci_mode` 选 `quick` 或 `full`。这是无需 PR 的手动工作流。
+作业检出触发时的默认分支提交，使用与 PR 的 `quick`、`full` 相同的 runner 标签，运行环境、打包、Dispatch、Combine 和 MegaMoE 检查。
+结果见 Actions Summary 和归档产物。
 
 ### quick 和 full
 

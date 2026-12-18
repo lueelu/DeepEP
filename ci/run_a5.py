@@ -357,7 +357,7 @@ def main():
         def check_environment():
             actual = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
             if actual != env["CI_HEAD_SHA"]:
-                raise ValueError("Checkout does not match the requested PR revision")
+                raise ValueError("Checkout does not match the requested source revision")
             ancestor = subprocess.run(
                 ["git", "-C", str(source), "merge-base", "--is-ancestor", env["CI_BASE_SHA"], actual],
                 check=False,

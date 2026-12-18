@@ -669,7 +669,8 @@ class MetadataNative:
 
 
 def load_trace_module():
-    spec = importlib.util.spec_from_file_location("trace_metadata_test", ROOT / "deep_ep/utils/kernel_trace.py")
+    installed = importlib.util.find_spec("deep_ep.utils.kernel_trace")
+    spec = importlib.util.spec_from_file_location("trace_metadata_test", installed.origin)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
