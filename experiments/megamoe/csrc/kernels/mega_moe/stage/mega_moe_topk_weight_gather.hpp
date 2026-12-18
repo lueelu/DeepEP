@@ -352,34 +352,27 @@ __aicore__ inline uint64_t ValidRouteCount(__gm__ int32_t* rows, uint64_t begin,
     return first;
 }
 
-template <bool HasDropped, typename Plan>
-__aicore__ inline Plan MakeGatherPlan(uint64_t totalRoutes, uint32_t coreIndex, uint32_t coreCount,
-                                      bool allowMultipleWindows, GM_ADDR indices)
-{
-    if constexpr (HasDropped) {
-        Plan plan(totalRoutes, coreIndex, coreCount, allowMultipleWindows);
-        plan.count =
-            static_cast<uint32_t>(ValidRouteCount(reinterpret_cast<__gm__ int32_t*>(indices), plan.begin, plan.count));
-        return plan;
-    } else {
-        return Plan(totalRoutes, coreIndex, coreCount, allowMultipleWindows);
-    }
-}
-
 // The gather pipe is released before Dispatch/transport allocates its UB.
 // The BF16 two-window implementation retains its established instruction path.
-template <typename TopkWeightT = bfloat16_t, bool HasDropped = false>
+template <typename TopkWeightT = bfloat16_t>
 __aicore__ inline bool TryGatherTopkWeights(AscendC::TPipe& pipe, GM_ADDR weightsAddr, GM_ADDR sortedIndicesAddr,
                                             GM_ADDR outputAddr, uint64_t totalRoutes, uint32_t coreIndex,
-                                            uint32_t coreCount, bool allowMultipleWindows = false)
+                                            uint32_t coreCount, bool allowMultipleWindows = false,
+                                            bool hasDropped = false)
 {
     using namespace AscendC;
     static_assert(std::is_same_v<TopkWeightT, bfloat16_t> || std::is_same_v<TopkWeightT, float>,
                   "TopK weights must be BF16 or FP32");
     using WeightBitsT = std::conditional_t<sizeof(TopkWeightT) == sizeof(uint16_t), uint16_t, uint32_t>;
     using Plan = TopkWeightGatherPlanFor<sizeof(TopkWeightT)>;
-    const Plan plan =
-        MakeGatherPlan<HasDropped, Plan>(totalRoutes, coreIndex, coreCount, allowMultipleWindows, sortedIndicesAddr);
+    const Plan plan = [&]() __aicore__ {
+        Plan result(totalRoutes, coreIndex, coreCount, allowMultipleWindows);
+        if (hasDropped) {
+            result.count = static_cast<uint32_t>(
+                ValidRouteCount(reinterpret_cast<__gm__ int32_t*>(sortedIndicesAddr), result.begin, result.count));
+        }
+        return result;
+    }();
     if (!plan.enabled) {
         return false;
     }

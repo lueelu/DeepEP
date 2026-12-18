@@ -120,7 +120,6 @@ private:
     template <uint32_t SaveMode, bool TransW>
     __aicore__ inline void ProcessWave(TPipe& firstPipe);
     __aicore__ inline void FinishForward(int64_t oriOverflowMode);
-    template <bool HasDropped = false>
     __aicore__ inline void PrepareDispatchInputs(TPipe& pipe);
     __aicore__ inline void FirstBuffInit(TPipe* tPipe);
     __aicore__ inline void ResetWorkSpaceFlagList();
@@ -129,7 +128,6 @@ private:
     __aicore__ inline void CrossRankSyncCntPerExpertCompact();
     __aicore__ inline void ExpertTokenNumCopyOut();
     __aicore__ inline void SaveForwardState();
-    template <bool HasDropped = false>
     __aicore__ inline void GatherRoutedTopkWeights();
     __aicore__ inline void ResetTokenPerExpert();
     template <bool HasDropped = false>
@@ -334,22 +332,21 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::InitForwardWorkspace(GM_
 }
 
 template <typename TopkWeightT>
-template <bool HasDropped>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::PrepareDispatchInputs(TPipe& pipe)
 {
     bool needsFallback = false;
     if constexpr (g_coreType == AscendC::AIV) {
         if (params_.tilingData->routeWeightBeforeGmm2) {
             MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_GATHER_TOPK_WEIGHTS);
-            needsFallback = !MegaMoeBF16Routing::TryGatherTopkWeights<TopkWeightT, HasDropped>(
+            needsFallback = !MegaMoeBF16Routing::TryGatherTopkWeights<TopkWeightT>(
                 pipe, params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx,
                 params_.peermemInfo.ptrRoutedTopkWeights, static_cast<uint64_t>(m_) * topK_, aivCoreIdx_, blockAivNum_,
-                true);
+                true, hasDropped_);
         }
     }
     FirstBuffInit(&pipe);
     if (needsFallback) {
-        GatherRoutedTopkWeights<HasDropped>();
+        GatherRoutedTopkWeights();
     }
 }
 
@@ -652,7 +649,6 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CrossRankSyncCntPerExper
 }
 
 template <typename TopkWeightT>
-template <bool HasDropped>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights()
 {
     MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_GATHER_TOPK_WEIGHTS);
@@ -666,9 +662,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights(
                              : indexBase + routesPerCore > totalRoutes ? totalRoutes - indexBase
                                                                        : routesPerCore;
     const int64_t elements =
-        HasDropped ? static_cast<int64_t>(MegaMoeBF16Routing::ValidRouteCount(
-                         reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.expandedRowIdx), indexBase, assigned))
-                   : assigned;
+        hasDropped_ ? static_cast<int64_t>(MegaMoeBF16Routing::ValidRouteCount(
+                          reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.expandedRowIdx), indexBase, assigned))
+                    : assigned;
     if (elements == 0) {
         return;
     }
@@ -815,11 +811,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
     }
 
     TPipe firstPipe;
-    if (hasDropped_) {
-        PrepareDispatchInputs<true>(firstPipe);
-    } else {
-        PrepareDispatchInputs(firstPipe);
-    }
+    PrepareDispatchInputs(firstPipe);
     SyncAll<true>();
 
     ResetWorkSpaceFlagList();

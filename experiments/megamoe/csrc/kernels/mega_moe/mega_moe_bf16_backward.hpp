@@ -1136,14 +1136,12 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward()
         // Accumulate in FP32 and round once; BF16 scatter_add may use a different rounding tree.
         for (int32_t expId = 0; expId < static_cast<int32_t>(topK_); ++expId) {
             int32_t rowIdx = expandedRowIdxGather(tokenIdx * static_cast<int32_t>(topK_) + expId);
-            if constexpr (HasDropped) {
-                if (rowIdx < 0) {
-                    if (expId == 0) {
-                        Duplicate(dataResFp32, 0.0F, k_);
-                        PipeBarrier<PIPE_V>();
-                    }
-                    continue;
+            if (HasDropped && rowIdx < 0) {
+                if (expId == 0) {
+                    Duplicate(dataResFp32, 0.0F, k_);
+                    PipeBarrier<PIPE_V>();
                 }
+                continue;
             }
             auto event = (expId % 2 == 0) ? EVENT_ID0 : EVENT_ID1;
             auto dataInBf16 = (expId % 2 == 0) ? dataIn0Bf16 : dataIn1Bf16;
@@ -1412,13 +1410,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteTopkGrad()
     __gm__ GradientBits* routedDp = reinterpret_cast<__gm__ GradientBits*>(params_.peermemInfo.ptrTopkGrad);
     __gm__ GradientBits* gradTopk = reinterpret_cast<__gm__ GradientBits*>(gradTopkWeightsGmAddr_);
     for (int32_t route = coreOffset; route < coreOffset + coreLen; ++route) {
-        if constexpr (HasDropped) {
-            const int32_t packedRow = routeToPacked[route];
-            const GradientBits dpBits = packedRow < 0 ? GradientBits{0} : ReadGmByPassDCache(routedDp + packedRow);
-            WriteGmByPassDCache(gradTopk + route, dpBits);
-            continue;
-        }
-        const GradientBits dpBits = ReadGmByPassDCache(routedDp + routeToPacked[route]);
+        const int32_t packedRow = routeToPacked[route];
+        const GradientBits dpBits =
+            HasDropped && packedRow < 0 ? GradientBits{0} : ReadGmByPassDCache(routedDp + packedRow);
         // Each slot has one owner. Preserve its bits and bypass cross-AIV DCache writeback.
         WriteGmByPassDCache(gradTopk + route, dpBits);
     }
