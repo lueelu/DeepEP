@@ -38,11 +38,15 @@ struct UnpermutePlan {
     }
 };
 
+template <bool HasDropped = false>
 __aicore__ inline void LoadUnpermuteInput(AscendC::LocalTensor<bfloat16_t> input,
                                           AscendC::GlobalTensor<bfloat16_t> expandedX, int32_t row, uint32_t hidden,
                                           uint32_t slot)
 {
     using namespace AscendC;
+    if (HasDropped && row < 0) {
+        return;
+    }
     const auto event = slot == 0 ? EVENT_ID0 : EVENT_ID1;
     WaitFlag<HardEvent::V_MTE2>(event);
     DataCopy(input, expandedX[uint64_t{static_cast<uint32_t>(row)} * hidden], hidden);
@@ -85,7 +89,7 @@ __aicore__ inline float RouteWeight(GM_ADDR address, uint64_t route)
 
 // Called only after Combine completion and the existing cross-rank barrier.
 // False selects the bounded-scratch path below.
-template <typename TopkWeightT = bfloat16_t>
+template <typename TopkWeightT = bfloat16_t, bool HasDropped = false>
 __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, GM_ADDR outputAddr, uint32_t hidden,
                                     uint32_t topK, uint32_t tokenBegin, uint32_t tokenCount, uint32_t ubBytes,
                                     GM_ADDR weightsAddr = nullptr, bool applyWeights = false)
@@ -137,23 +141,30 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
 
             // Prime two inputs before consuming either. The other input can
             // arrive while Vector consumes this one, including for odd TopK.
-            LoadUnpermuteInput(rows[2 * hidden], expandedX, indices.GetValue(indexBase), hidden, 0);
+            LoadUnpermuteInput<HasDropped>(rows[2 * hidden], expandedX, indices.GetValue(indexBase), hidden, 0);
             if (topK > 1) {
-                LoadUnpermuteInput(rows[3 * hidden], expandedX, indices.GetValue(indexBase + 1), hidden, 1);
+                LoadUnpermuteInput<HasDropped>(rows[3 * hidden], expandedX, indices.GetValue(indexBase + 1), hidden, 1);
             }
             for (uint32_t expert = 0; expert < topK; ++expert) {
                 const uint32_t inputSlot = expert % 2;
                 const auto inputEvent = inputSlot == 0 ? EVENT_ID0 : EVENT_ID1;
                 auto input = rows[(2 + inputSlot) * hidden];
-                WaitFlag<HardEvent::MTE2_V>(inputEvent);
-                const float weight =
-                    applyWeights
-                        ? RouteWeight<TopkWeightT>(weightsAddr, (uint64_t{tokenBegin} + offset + token) * topK + expert)
-                        : 1.0F;
-                AccumulateUnpermuteRoute(sum, converted, input, hidden, expert == 0, applyWeights, weight);
-                SetFlag<HardEvent::V_MTE2>(inputEvent);
+                if (!HasDropped || indices.GetValue(indexBase + expert) >= 0) {
+                    WaitFlag<HardEvent::MTE2_V>(inputEvent);
+                    const float weight = applyWeights
+                                             ? RouteWeight<TopkWeightT>(
+                                                   weightsAddr, (uint64_t{tokenBegin} + offset + token) * topK + expert)
+                                             : 1.0F;
+                    AccumulateUnpermuteRoute(sum, converted, input, hidden, expert == 0, applyWeights, weight);
+                    SetFlag<HardEvent::V_MTE2>(inputEvent);
+                } else if (expert == 0) {
+                    Duplicate(sum, 0.0F, hidden);
+                    PipeBarrier<PIPE_V>();
+                }
+                // Prefetch the next use of this buffer even when the current slot was dropped.
                 if (expert + 2 < topK) {
-                    LoadUnpermuteInput(input, expandedX, indices.GetValue(indexBase + expert + 2), hidden, inputSlot);
+                    LoadUnpermuteInput<HasDropped>(input, expandedX, indices.GetValue(indexBase + expert + 2), hidden,
+                                                   inputSlot);
                 }
             }
             // Reusing a BF16 writeback slot must wait for its previous DMA.
@@ -177,7 +188,7 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
     return true;
 }
 
-template <typename TopkWeightT = bfloat16_t>
+template <typename TopkWeightT = bfloat16_t, bool HasDropped = false>
 __aicore__ inline void UnpermuteByHiddenChunk(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, GM_ADDR outputAddr,
                                               uint32_t hidden, uint32_t topK, uint32_t tokenBegin, uint32_t tokenCount,
                                               GM_ADDR weightsAddr = nullptr, bool applyWeights = false)
@@ -209,6 +220,13 @@ __aicore__ inline void UnpermuteByHiddenChunk(GM_ADDR indicesAddr, GM_ADDR expan
             const uint32_t count = remaining < chunkCols ? remaining : chunkCols;
             for (uint32_t route = 0; route < topK; ++route) {
                 const auto index = static_cast<uint32_t>(indices.GetValue(token * topK + route));
+                if (HasDropped && static_cast<int32_t>(index) < 0) {
+                    if (route == 0) {
+                        Duplicate(sum, 0.0F, count);
+                        PipeBarrier<PIPE_V>();
+                    }
+                    continue;
+                }
                 DataCopy(row, expandedX[uint64_t{index} * hidden + col], count);
                 SyncFunc<HardEvent::MTE2_V>();
                 const float weight = applyWeights ? RouteWeight<TopkWeightT>(weightsAddr, token * topK + route) : 1.0F;

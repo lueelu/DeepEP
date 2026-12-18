@@ -329,19 +329,50 @@ __aicore__ inline bool GatherTopkWeightsWindows(AscendC::TPipe& pipe, GM_ADDR we
     return true;
 }
 
+// Only packed indices have a -1 suffix. Keep the original source windows intact.
+__aicore__ inline uint64_t ValidRouteCount(__gm__ int32_t* rows, uint64_t begin, uint64_t count)
+{
+    if (count == 0 || AscendC::ReadGmByPassDCache(rows + begin + count - 1) >= 0) {
+        return count;
+    }
+    if (AscendC::ReadGmByPassDCache(rows + begin) < 0) {
+        return 0;
+    }
+    // Only the core straddling the boundary needs to find the first dropped row.
+    uint64_t first = 1;
+    uint64_t last = count - 1;
+    while (first < last) {
+        const uint64_t mid = first + (last - first) / 2;
+        if (AscendC::ReadGmByPassDCache(rows + begin + mid) < 0) {
+            last = mid;
+        } else {
+            first = mid + 1;
+        }
+    }
+    return first;
+}
+
 // The gather pipe is released before Dispatch/transport allocates its UB.
 // The BF16 two-window implementation retains its established instruction path.
 template <typename TopkWeightT = bfloat16_t>
 __aicore__ inline bool TryGatherTopkWeights(AscendC::TPipe& pipe, GM_ADDR weightsAddr, GM_ADDR sortedIndicesAddr,
                                             GM_ADDR outputAddr, uint64_t totalRoutes, uint32_t coreIndex,
-                                            uint32_t coreCount, bool allowMultipleWindows = false)
+                                            uint32_t coreCount, bool allowMultipleWindows = false,
+                                            bool hasDropped = false)
 {
     using namespace AscendC;
     static_assert(std::is_same_v<TopkWeightT, bfloat16_t> || std::is_same_v<TopkWeightT, float>,
                   "TopK weights must be BF16 or FP32");
     using WeightBitsT = std::conditional_t<sizeof(TopkWeightT) == sizeof(uint16_t), uint16_t, uint32_t>;
     using Plan = TopkWeightGatherPlanFor<sizeof(TopkWeightT)>;
-    const Plan plan(totalRoutes, coreIndex, coreCount, allowMultipleWindows);
+    const Plan plan = [&]() __aicore__ {
+        Plan result(totalRoutes, coreIndex, coreCount, allowMultipleWindows);
+        if (hasDropped) {
+            result.count = static_cast<uint32_t>(
+                ValidRouteCount(reinterpret_cast<__gm__ int32_t*>(sortedIndicesAddr), result.begin, result.count));
+        }
+        return result;
+    }();
     if (!plan.enabled) {
         return false;
     }

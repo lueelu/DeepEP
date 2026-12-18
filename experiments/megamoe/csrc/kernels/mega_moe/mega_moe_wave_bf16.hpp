@@ -130,6 +130,7 @@ private:
     __aicore__ inline void SaveForwardState();
     __aicore__ inline void GatherRoutedTopkWeights();
     __aicore__ inline void ResetTokenPerExpert();
+    template <bool HasDropped = false>
     __aicore__ inline void Unpermute();
     __aicore__ inline void CrossRankSyncInWorldSize();
 
@@ -187,6 +188,7 @@ private:
     uint32_t subBlockIdx_ = GetSubBlockIdx();
 
     uint32_t dispatchCopyElementsPerPing_ = 0;
+    bool hasDropped_ = false;
     bool useSplitTrainingState_ = false;
     uint32_t waveGroups_ = 1;
     uint32_t waveCount_ = 0;
@@ -339,7 +341,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::PrepareDispatchInputs(TP
             needsFallback = !MegaMoeBF16Routing::TryGatherTopkWeights<TopkWeightT>(
                 pipe, params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx,
                 params_.peermemInfo.ptrRoutedTopkWeights, static_cast<uint64_t>(m_) * topK_, aivCoreIdx_, blockAivNum_,
-                true);
+                true, hasDropped_);
         }
     }
     FirstBuffInit(&pipe);
@@ -656,9 +658,13 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights(
     const int64_t totalRoutes = static_cast<int64_t>(m_) * topK_;
     const int64_t routesPerCore = Ops::Base::CeilDiv(totalRoutes, static_cast<int64_t>(blockAivNum_));
     const int64_t indexBase = static_cast<int64_t>(aivCoreIdx_) * routesPerCore;
-    const int64_t elements = indexBase >= totalRoutes                  ? 0
+    const int64_t assigned = indexBase >= totalRoutes                  ? 0
                              : indexBase + routesPerCore > totalRoutes ? totalRoutes - indexBase
                                                                        : routesPerCore;
+    const int64_t elements =
+        hasDropped_ ? static_cast<int64_t>(MegaMoeBF16Routing::ValidRouteCount(
+                          reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.expandedRowIdx), indexBase, assigned))
+                    : assigned;
     if (elements == 0) {
         return;
     }
@@ -721,6 +727,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ResetTokenPerExpert()
 }
 
 template <typename TopkWeightT>
+template <bool HasDropped>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Unpermute()
 {
     MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_UNPERMUTE);
@@ -729,13 +736,13 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Unpermute()
     }
     int32_t coreLen, coreOffset;
     MegaMoeImpl::TilingByCore(m_, coreLen, coreOffset, 1);
-    if (MegaMoeBF16Routing::TryUnpermute<TopkWeightT>(params_.workspaceInfo.expandedRowIdxGather,
-                                                      params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_, coreOffset,
-                                                      coreLen, Catlass::Arch::Ascend950::UB_SIZE, params_.probsGmAddr,
-                                                      params_.tilingData->routeWeightBeforeGmm2 == 0U)) {
+    if (MegaMoeBF16Routing::TryUnpermute<TopkWeightT, HasDropped>(
+            params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_,
+            coreOffset, coreLen, Catlass::Arch::Ascend950::UB_SIZE, params_.probsGmAddr,
+            params_.tilingData->routeWeightBeforeGmm2 == 0U)) {
         return;
     }
-    MegaMoeBF16Routing::UnpermuteByHiddenChunk<TopkWeightT>(
+    MegaMoeBF16Routing::UnpermuteByHiddenChunk<TopkWeightT, HasDropped>(
         params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_, coreOffset,
         coreLen, params_.probsGmAddr, params_.tilingData->routeWeightBeforeGmm2 == 0U);
 }
@@ -799,7 +806,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
             InitBf16Routes(params_.expertIdxGmAddr, params_.aGmAddr, params_.peermemInfo.sourceTokens,
                            params_.peermemInfo.routeIndices, tokenPerExpertCurRankAddr_,
                            params_.workspaceInfo.expandedRowIdx, params_.workspaceInfo.expandedRowIdxGather, m_ * topK_,
-                           topK_, k_, worldSize_ * expertPerRank_, aivCoreIdx_, blockAivNum_);
+                           topK_, k_, worldSize_ * expertPerRank_, aivCoreIdx_, blockAivNum_, &hasDropped_);
         }
     }
 
@@ -1659,7 +1666,11 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::FinishForward(int64_t or
         ResetTokenPerExpert();
         SyncAll<true>();
         CrossRankSyncInWorldSize();  // 全卡软同步，确认combine send完成
-        Unpermute();
+        if (hasDropped_) {
+            Unpermute<true>();
+        } else {
+            Unpermute();
+        }
         PipeBarrier<PIPE_ALL>();
         // Publish a safe-to-reuse boundary only after the last SHMEM payload
         // reader has drained. A faster rank may enqueue the next invocation as
