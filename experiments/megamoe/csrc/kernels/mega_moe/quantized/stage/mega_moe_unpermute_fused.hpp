@@ -1,7 +1,6 @@
 // Copyright (c) 2026, Lu Lu
 // Modified by Jimsu7 2026
 
-// For the BF16 register unpack/pack source, see third-party/README.md.
 // Copyright (c) 2026 DeepSeek. MIT License:
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to deal
