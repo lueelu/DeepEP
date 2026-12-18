@@ -11,21 +11,36 @@ MegaMoE 和 EpGmmFused 各有一个可选构建开关。启用 MegaMoE 后，推
 
 ## Dispatch 构建模式
 
-在仓库根目录构建时设置 `DEEPEP_DISPATCH_JIT`。默认 `ON`，只接受大写 `ON` 或 `OFF`。
+默认预编译 Dispatch（AOT）。在仓库根目录从源码构建时，可设置 `DEEPEP_DISPATCH_JIT`，只接受大写 `ON` 或 `OFF`。
 
 | 设置 | 制作 wheel 时 | 使用 wheel 时 |
 | --- | --- | --- |
+| 未设置或 `OFF` | Bisheng 把 Mesh HT、LL 编进 `libdeepep_kernels.so`，把 Direct MTE、UDMA 编进 `libdeepep_clos_kernels.so` | 直接启动预编译的 Dispatch，不查 JIT 缓存 |
 | `ON` | 打包 Dispatch 设备源码 | DeepJIT 按所选后端准备程序，命中缓存时复用 |
-| `OFF` | Bisheng 把 Mesh HT、LL 编进 `libdeepep_kernels.so`，把 Direct MTE、UDMA 编进 `libdeepep_clos_kernels.so` | 直接启动预编译的 Dispatch，不查 JIT 缓存 |
 
 两种模式都沿用自动拓扑选择和跨机检查，也都支持固定地址和动态元数据 SHMEM。
 例如选到 Mesh+PCIe 时，两种模式都走 Direct MTE。切换模式需要重新构建、安装并重启作业，
 同一 EP 组的所有 rank 请使用同一份 wheel。启动作业时再设置变量不会切换已安装的实现。
 
-完成下文的依赖准备后，可用以下命令安装 AOT 版本并查看当前导入的包。改回 `ON` 即可重建 JIT 版本。
+完成下文的依赖准备后，通常直接执行安装命令即可。若当前终端曾启用 JIT，先清除设置再构建默认的 AOT 版本。
 
 ```bash
-DEEPEP_DISPATCH_JIT=OFF python -m pip install -v --no-build-isolation --no-deps --force-reinstall .
+unset DEEPEP_DISPATCH_JIT
+python -m pip install -v --no-build-isolation --no-deps --force-reinstall .
+```
+
+需要 JIT 时改用以下命令。最后一行清除当前终端中的设置，不影响刚安装的包。
+
+```bash
+git submodule update --init third-party/deep_jit third-party/fmt
+export DEEPEP_DISPATCH_JIT=ON
+python -m pip install -v --no-build-isolation --no-deps --force-reinstall .
+unset DEEPEP_DISPATCH_JIT
+```
+
+在仓库目录外检查实际安装的 wheel。
+
+```bash
 python - <<'PY'
 import json
 from pathlib import Path
@@ -106,7 +121,9 @@ python tests/clos/source/test_metadata_address.py --metadata-mode dynamic \
 ## 前置条件
 
 - Linux、Python ≥3.11、CMake ≥3.20，以及 Make 或 Ninja。构建工具须在 PATH 中。
-  两种模式均需要 C++20 Host 编译器，Direct 扩展在两种模式下都依赖 PyTorch 头文件。
+- 默认 AOT 沿用 C++17。Direct 扩展 `_clos_C` 使用 PyTorch 头文件。如果 PyTorch 在 CMake 中声明了更高标准，
+  该扩展会跟随它。例如 PyTorch 要求 C++20 时，AOT 的 `_clos_C` 使用 C++20，Mesh 扩展 `_C` 仍使用 C++17。
+  启用 Dispatch JIT 后，这两个 Host 扩展都需要至少 C++20。
 - CANN 版本须不低于 9.2.0，并配套匹配的驱动/框架，目标 Ascend950。
   SHMEM 构建脚本和运行时构建均读取 `ASCEND_HOME_PATH/compiler/version.info` 的 `Version`，
   按主、次、补丁版本号比较；`9.2` 按 `9.2.0` 处理，`9.2.0` 和 `9.2.1` 均通过检查。
@@ -187,7 +204,7 @@ V1/V2 首次加载原生扩展时先校验并加载包内 SHMEM 运行库。Disp
 DeepJIT 默认将编译产物缓存在 `$HOME/.dj`。可在启动作业前用 `DJ_JIT_CACHE_DIR` 统一指定目录，
 或分别使用 `EP_JIT_CACHE_DIR`（Mesh）和 `EP_DIRECT_JIT_CACHE_DIR`（Direct）覆盖该设置。
 同一用户的多个进程共享支持文件锁的缓存目录时，同一键只由一个进程编译。其他进程等待后复查产物。
-设备验证可给 `python -m scripts.jit.validate_dispatch` 加 `--timing --shared-cache`。首次使用空的
+使用 JIT 版做设备验证时，可给 `python -m scripts.jit.validate_dispatch` 加 `--timing --shared-cache`。首次使用空的
 `--cache-root`，随后用新进程复用该目录并更换 `--output`。每个 rank 的结果中，`initial_compile_ms`
 记录该程序在本进程首次准备时的后端编译耗时，直接命中或等待其他进程发布时为 0，后续复用仍保留首次值。
 `warm_prepare_us` 是进程内连续 100 次准备的均值。`buffer_ms` 是构造耗时，`dispatch_ms` 依次记录

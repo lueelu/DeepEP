@@ -292,7 +292,7 @@ def main():
             or len(set(devices)) != len(devices)
         ):
             parser.error("Runtime tests require an explicit, distinct device per rank and DEEPEP_SHMEM_ENDPOINT")
-    dispatch_mode = env.get("DEEPEP_DISPATCH_JIT", "ON")
+    dispatch_mode = env.get("DEEPEP_DISPATCH_JIT", "OFF")
     if dispatch_mode not in {"ON", "OFF"}:
         parser.error("DEEPEP_DISPATCH_JIT must be ON or OFF")
     dispatch_jit = dispatch_mode == "ON"

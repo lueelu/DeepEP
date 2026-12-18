@@ -132,7 +132,7 @@ def _worker(local_rank, args):
     selection = select_jit_backend(dist.group.WORLD)
     native = require_native("dispatch JIT validation")
     if getattr(native, "dispatch_jit_abi", None) != 4:
-        raise RuntimeError("Reinstall the wheel with Mesh Dispatch JIT ABI 4")
+        raise RuntimeError("Mesh Dispatch JIT ABI 4 required. Rebuild and reinstall with DEEPEP_DISPATCH_JIT=ON")
     # Guard against accidentally launching differing matrices across machines.
     peer_cases = [None] * world
     plan = (cases, args.shared_cache, args.timing)

@@ -44,13 +44,18 @@ DISPATCH_SOURCES = {
 }
 
 
-@pytest.fixture(scope="module", params=[True, False], ids=["jit-default", "aot"])
-def jit(request):
+@pytest.fixture(scope="module", params=[None, "OFF", "ON"], ids=["aot-default", "aot", "jit"])
+def jit_mode(request):
     return request.param
 
 
+@pytest.fixture(scope="module")
+def jit(jit_mode):
+    return jit_mode == "ON"
+
+
 @pytest.fixture(scope="module", params=[False, True], ids=["fixed-meta", "dynamic-meta"])
-def configured(tmp_path_factory, request, jit):
+def configured(tmp_path_factory, request, jit_mode):
     if sys.platform != "linux":
         pytest.skip("The production device CMake graph requires Linux")
     cmake = os.environ.get("CMAKE_COMMAND") or shutil.which("cmake")
@@ -97,9 +102,11 @@ def configured(tmp_path_factory, request, jit):
             "-DASCEND_HOME_PATH=" + str(cann),
             "-DSHMEM_ROOT=" + str(shmem),
         ]
-        if not jit:
-            command.append("-DDEEPEP_DISPATCH_JIT=OFF")
-        result = subprocess.run(command, capture_output=True, text=True, timeout=90)
+        if jit_mode is not None:
+            command.append(f"-DDEEPEP_DISPATCH_JIT={jit_mode}")
+        env = os.environ.copy()
+        env.pop("DEEPEP_DISPATCH_JIT", None)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=90, env=env)
         assert result.returncode == 0, result.stdout + result.stderr
         return result
 

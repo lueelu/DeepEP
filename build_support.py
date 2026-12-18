@@ -73,7 +73,7 @@ def enabled(name, environment=None):
 
 def dispatch_jit_enabled(environment=None):
     env = os.environ if environment is None else environment
-    mode = env.get("DEEPEP_DISPATCH_JIT", "ON")
+    mode = env.get("DEEPEP_DISPATCH_JIT", "OFF")
     if mode not in {"ON", "OFF"}:
         raise ValueError(f"DEEPEP_DISPATCH_JIT must be ON or OFF, got {mode!r}")
     return mode == "ON"

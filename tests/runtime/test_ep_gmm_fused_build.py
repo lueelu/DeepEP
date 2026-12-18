@@ -233,12 +233,13 @@ def test_editable_restriction_only_applies_to_component(build, monkeypatch, ep_g
 
 @pytest.mark.parametrize("ep_gmm_fused", [False, True])
 @pytest.mark.parametrize("option", [None, "build_lib", "build_temp", "build_platlib"])
-@pytest.mark.parametrize("jit", ["ON", "OFF"])
+@pytest.mark.parametrize("jit", [None, "OFF", "ON"])
 def test_build_directories_preserve_core_defaults_and_explicit_paths(build, monkeypatch, ep_gmm_fused, option, jit):
     import setuptools
 
     monkeypatch.setenv("DEEPEP_BUILD_EP_GMM_FUSED", "ON" if ep_gmm_fused else "OFF")
-    monkeypatch.setenv("DEEPEP_DISPATCH_JIT", jit)
+    if jit is not None:
+        monkeypatch.setenv("DEEPEP_DISPATCH_JIT", jit)
     # Even an invalid experiment-only value must be ignored by the core build.
     monkeypatch.setenv("DEEPEP_LINEINFO", "ON" if ep_gmm_fused else "invalid")
     monkeypatch.setitem(sys.modules, "build_support", build)
@@ -257,7 +258,7 @@ def test_build_directories_preserve_core_defaults_and_explicit_paths(build, monk
         expected = getattr(baseline, name)
         explicit = option == name or (name == "build_lib" and option == "build_platlib")
         if not explicit:
-            if jit == "OFF":
+            if jit != "ON":
                 expected += "-dispatch-aot"
             if ep_gmm_fused:
                 expected += "-ep-gmm-fused-shared-lineinfo"
@@ -448,7 +449,12 @@ def sdk_environment(build, monkeypatch, tmp_path):
     ],
 )
 def test_lineinfo_only_affects_component_builds(build, sdk_environment, ep_gmm_fused, lineinfo, explicit, expected):
-    env = {**sdk_environment, "DEEPEP_BUILD_EP_GMM_FUSED": "ON" if ep_gmm_fused else "OFF", "DEEPEP_LINEINFO": lineinfo}
+    env = {
+        **sdk_environment,
+        "DEEPEP_BUILD_EP_GMM_FUSED": "ON" if ep_gmm_fused else "OFF",
+        "DEEPEP_LINEINFO": lineinfo,
+        "DEEPEP_DISPATCH_JIT": "ON",
+    }
     if explicit:
         env["DEEPEP_BUILD_TYPE"] = explicit
     if expected is None:
@@ -474,16 +480,16 @@ def test_lineinfo_only_affects_component_builds(build, sdk_environment, ep_gmm_f
 @pytest.mark.parametrize("ep_gmm_fused", ["OFF", "ON"])
 def test_aot_dispatch_keeps_framework_abi_without_deepjit(build, sdk_environment, ep_gmm_fused):
     env = {**sdk_environment, "DEEPEP_BUILD_EP_GMM_FUSED": ep_gmm_fused}
-    jit = build.build_configuration(env)
+    jit = build.build_configuration({**env, "DEEPEP_DISPATCH_JIT": "ON"})
     assert jit["dispatch_jit_enabled"] is True
-    assert jit == build.build_configuration({**env, "DEEPEP_DISPATCH_JIT": "ON"})
     assert jit["dispatch_jit"]["mesh_dispatch_abi"] == 4
     assert jit["dispatch_jit"]["direct_jit_abi"] == 6
     assert jit["dispatch_jit"]["direct_device_schema"] == "transport-v4"
     assert "enabled" not in jit["dispatch_jit"]
     shutil.rmtree(build.ROOT / "third-party/deep_jit")
-    aot = build.build_configuration({**env, "DEEPEP_DISPATCH_JIT": "OFF"})
+    aot = build.build_configuration(env)
     assert aot["dispatch_jit_enabled"] is False
+    assert aot == build.build_configuration({**env, "DEEPEP_DISPATCH_JIT": "OFF"})
     assert "dispatch_jit" not in aot
     assert build.build_cache_key(jit) != build.build_cache_key(aot)
     for key in ("framework_paths", "direct", "ep_gmm_fused"):

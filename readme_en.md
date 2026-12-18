@@ -99,9 +99,9 @@ source /path/to/ascend-toolkit/set_env.sh
 export SHMEM_ROOT=/path/to/shmem-sdk
 ```
 
-The wheel bundles the SHMEM runtime libraries. Dispatch JIT is enabled by default and requires
-the matching CANN toolkit with Bisheng and ld.lld. DeepJIT compiles the selected entry or loads
-its cached artifact on first use. Deployment requires no external SHMEM SDK or library path.
+The wheel bundles the SHMEM runtime libraries and precompiles Dispatch by default (AOT).
+Enabling Dispatch JIT requires the matching CANN toolkit with Bisheng and ld.lld at runtime.
+Deployment requires no external SHMEM SDK or library path.
 
 ### Development
 
@@ -117,14 +117,19 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and the [test
 ```bash
 git clone https://github.com/lueelu/DeepEP.git
 cd DeepEP
-git submodule update --init third-party/deep_jit third-party/fmt
 export DEEPEP_NPU_ARCH=Ascend950
 python -m pip install -r requirements-build.txt
 python -m pip install -v --no-build-isolation --no-deps .
 ```
 
-To precompile Dispatch, prefix the last install command with `DEEPEP_DISPATCH_JIT=OFF` (default `ON`).
-Both builds use the same automatic topology selection. Switching modes requires rebuilding and reinstalling.
+To [compile Dispatch on demand](docs/build.md#dispatch-构建模式), run these two commands before the final install command.
+
+```bash
+git submodule update --init third-party/deep_jit third-party/fmt
+export DEEPEP_DISPATCH_JIT=ON
+```
+
+Both modes use the same automatic topology selection. To return to AOT, run `unset DEEPEP_DISPATCH_JIT`, rebuild and reinstall.
 The package name is `ascend-deepep`; the Python import is `deep_ep`. See the [build guide](docs/build.md) for wheel packaging and multi-node installation.
 
 ### Install MegaMoE
@@ -330,6 +335,7 @@ See the [MegaMoE BF16 guide](experiments/megamoe/README.md#bf16前向与训练) 
 | --- | --- |
 | `DEEPEP_NPU_ARCH` | Build target: `Ascend950` |
 | `SHMEM_ROOT` | SHMEM SDK directory used at build time |
+| `DEEPEP_DISPATCH_JIT` | Build Dispatch ahead of time by default (`OFF`). Set to `ON` at build time to enable JIT. |
 | `DJ_JIT_CACHE_DIR` | Dispatch cache directory, default `$HOME/.dj`. Mesh and Direct accept overrides via `EP_JIT_CACHE_DIR` and `EP_DIRECT_JIT_CACHE_DIR`, respectively. |
 | `DEEPEP_SHMEM_ENDPOINT` | Shared initialization endpoint for the EP job |
 | `ASCEND_RT_VISIBLE_DEVICES` | NPU devices assigned to the job |

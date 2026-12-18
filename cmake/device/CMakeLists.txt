@@ -3,7 +3,7 @@
 
 cmake_minimum_required(VERSION 3.20)
 project(deepep_device LANGUAGES CXX)
-option(DEEPEP_DISPATCH_JIT "Compile Dispatch on demand" ON)
+option(DEEPEP_DISPATCH_JIT "Compile Dispatch on demand" OFF)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

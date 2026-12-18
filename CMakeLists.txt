@@ -47,10 +47,17 @@ set_target_properties(_C PROPERTIES INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LI
 install(TARGETS _C LIBRARY DESTINATION .)
 include(cmake/Direct.cmake)
 separate_arguments(_torch_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
+# Torch's CXX_STANDARD is not inherited by targets that link against it.
+get_target_property(_torch_standard torch CXX_STANDARD)
 foreach(_module _C _clos_C)
     # Direct always includes Torch headers. Mesh needs them only for Dispatch JIT.
     if(_module STREQUAL "_clos_C" OR DEEPEP_DISPATCH_JIT)
-        set_target_properties(${_module} PROPERTIES CXX_STANDARD 20)
+        if(DEEPEP_DISPATCH_JIT)
+            target_compile_features(${_module} PRIVATE cxx_std_20)
+        endif()
+        if(_torch_standard GREATER CMAKE_CXX_STANDARD)
+            target_compile_features(${_module} PRIVATE cxx_std_${_torch_standard})
+        endif()
         target_compile_options(${_module} PRIVATE ${_torch_flags})
         if(DEFINED DEEPEP_TORCH_CXX11_ABI)
             target_compile_definitions(${_module} PRIVATE _GLIBCXX_USE_CXX11_ABI=${DEEPEP_TORCH_CXX11_ABI})

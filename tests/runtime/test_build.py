@@ -345,6 +345,8 @@ def test_sdist_requires_deepjit_only_for_runtime_compilation(build, tmp_path, mo
     command = build.SourceDistribution(Distribution())
     monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "OFF")
     monkeypatch.delenv("DEEPEP_DISPATCH_JIT", raising=False)
+    assert command.run() == "sdist"
+    monkeypatch.setenv("DEEPEP_DISPATCH_JIT", "ON")
     with pytest.raises(RuntimeError, match="DeepJIT and fmt headers"):
         command.run()
     monkeypatch.setenv("DEEPEP_DISPATCH_JIT", "OFF")
