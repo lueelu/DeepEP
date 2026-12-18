@@ -1,5 +1,7 @@
 # Copyright (c) 2026, Lu Lu
 
+include_guard(GLOBAL)
+
 # Locked DeepJIT build headers and the two Host-standard-library adaptations.
 #
 # DeepJIT is a pinned third-party checkout. We never edit it in place: a build

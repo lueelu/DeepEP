@@ -75,9 +75,10 @@ def test_consensus_rejects_mixed_backends_and_local_errors(monkeypatch):
 
     class Group:
         def allgather(self, record):
-            return [record, {"selection": {"machine_type": "global_clos"}, "error": None}]
+            return [record, {**record, "selection": {"machine_type": "global_clos"}}]
 
     monkeypatch.setitem(sys.modules, "mpi4py.MPI", SimpleNamespace(Comm=Group))
+    monkeypatch.setattr(_machine, "host_identity", lambda: "one-host")
     with pytest.raises(ValueError, match="different"):
         _machine.select("mesh_clos", Group())
     monkeypatch.setattr(_machine, "detect", lambda _: (_ for _ in ()).throw(ValueError("bad topology")))
@@ -219,9 +220,7 @@ def test_aliases_preserve_defaults_and_reject_conflicts():
 def test_backend_is_selected_once_and_constructor_defaults_are_preserved(monkeypatch):
     monkeypatch.setattr(sys.modules[__name__], "require_native", lambda _: None, raising=False)
     calls = []
-    monkeypatch.setattr(
-        _machine, "select", lambda *args, **kw: calls.append((args, kw)) or {"machine_type": "mesh_clos"}
-    )
+    monkeypatch.setattr(_machine, "detect", lambda path: calls.append(path) or {"machine_type": "mesh_clos"})
 
     class ElasticBuffer(metaclass=_machine.MachineSelector):
         from deep_ep._compat import public_keywords
@@ -281,13 +280,26 @@ def machine_script():
     return module
 
 
-def write_clos_files(tmp_path):
-    root, topo = topology()
+def write_clos_files(tmp_path, kind="clos"):
+    root, topo = topology(kind)
     topo_path, root_path = tmp_path / "topo.json", tmp_path / "root.json"
     topo_path.write_text(json.dumps(topo), encoding="utf-8")
     root["topo_file_path"] = str(topo_path)
     root_path.write_text(json.dumps(root), encoding="utf-8")
     return root_path
+
+
+@pytest.mark.parametrize("board", [0x03, 0x07])
+def test_cross_host_pod_checks_rootinfo_board_once(monkeypatch, tmp_path, board):
+    rootinfo = write_clos_files(tmp_path, "mesh_clos")
+    queries = []
+    monkeypatch.setattr(_machine, "physical_device", lambda: 0)
+    monkeypatch.setattr(_machine, "host_identity", lambda: "A")
+    monkeypatch.setattr(_machine, "gather_records", lambda _, record: [record] * 8 + [{**record, "host": "B"}] * 8)
+    monkeypatch.setattr(_machine, "board_id", lambda physical: queries.append(physical) or board)
+    selection = _machine.select("auto", object(), rootinfo)
+    assert (selection["source"], selection["machine_type"]) == ("rootinfo", "mesh_clos")
+    assert queries == [0]
 
 
 @pytest.mark.parametrize("expected,code", [("global_clos", 0), ("mesh_clos", 1), ("mesh_pcie", 1)])

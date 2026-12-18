@@ -12,7 +12,8 @@ from functools import partial
 from pathlib import Path
 from uuid import UUID
 
-from ._native import npu_api, require_native
+from ._machine import gather_records, placement_hosts
+from ._native import dispatch_jit_enabled, npu_api, require_native
 from ._store import StoreGroup
 
 from ._backend_lock import LOCK as _LOCK
@@ -175,6 +176,7 @@ class Runtime:
         npu = npu_api()
         self.device = npu.current_device()
         self.group = group
+        self.ht_dispatch_program = None
         self.low_latency_comm_args = None
         self.closed = False
         with _LOCK:
@@ -189,16 +191,34 @@ class Runtime:
                 for owner in _OWNERS
             )
             instance_id = native.next_instance_id()
+            dynamic_meta = getattr(native, "shmem_dynamic_meta", False)
+            jit_enabled = dispatch_jit_enabled(native)
+            ll_world = 16 <= size <= 256
+            preload_error = None
+            # Dynamic SHMEM registers device modules before its first arena.
+            # A later arena in the same group can have an 8 GiB LL workspace.
+            if jit_enabled and dynamic_meta and udma and not combine_only and not busy:
+                try:
+                    from ._jit import preload_mesh
 
+                    preload_mesh(native, low_latency=ll_world)
+                except Exception as error:
+                    preload_error = error
             if group is None:
                 if busy:
                     raise RuntimeError("This process already owns a SHMEM runtime")
+                if preload_error is not None:
+                    raise RuntimeError(
+                        f"Mesh Dispatch preload failed before SHMEM init: {preload_error}"
+                    ) from preload_error
             else:
 
                 def digest(value):
                     return int.from_bytes(hashlib.sha256(value.encode()).digest()[:7], "little")
 
-                local_values = [capacity, timeout, digest(address), int(busy)]
+                # AOT skips the JIT first-use collectives. Check the mode in the existing exchange.
+                status = int(busy) + 2 * int(preload_error is not None) + 4 * int(not jit_enabled)
+                local_values = [capacity, timeout, digest(address), status]
                 if megamoe:
                     host_id = _host_boot_id()
                     visible_devices = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "")
@@ -209,8 +229,10 @@ class Runtime:
                             _physical_device_id(self.device, visible_devices),
                         ]
                     )
+                # Reserve eight flag bits: MegaMoE URMA and SHMEM metadata
+                # mode must not alias each other or the runtime instance ID.
                 local_values.append(
-                    128 * instance_id
+                    256 * instance_id
                     + int(udma)
                     + 2 * int(combine_only)
                     + 4 * int(dense_qps)
@@ -218,6 +240,7 @@ class Runtime:
                     + 16 * int(debug_collectives)
                     + 32 * int(self._megamoe_train)
                     + 64 * int(self._megamoe and megamoe_backend == "urma")
+                    + 128 * int(dynamic_meta)
                 )
                 if store_group:
                     values = group.all_gather(local_values, "runtime configuration")
@@ -229,13 +252,22 @@ class Runtime:
                         peers = [torch.empty_like(local) for _ in range(size)]
                     dist.all_gather(peers, local, group=group)
                     values = [value.cpu().tolist() for value in peers]
-                if any(value[3] for value in values):
+                failed = [peer for peer, value in enumerate(values) if value[3] & 2]
+                if failed:
+                    detail = f": {preload_error}" if preload_error is not None else ""
+                    raise RuntimeError(
+                        f"Mesh Dispatch preload failed on ranks {failed} before SHMEM init{detail}"
+                    ) from preload_error
+                if any(value[3] & 1 for value in values):
                     raise RuntimeError("A rank already owns a SHMEM runtime; destroy it collectively first")
+                if any((value[3] & 4) != (values[0][3] & 4) for value in values):
+                    raise ValueError("Ranks disagree on the Dispatch JIT build mode")
                 if any(value[:3] != values[0][:3] for value in values):
                     raise ValueError("Ranks disagree on workspace capacity, timeout or bootstrap endpoint")
                 if any(value[-1] != values[0][-1] for value in values):
                     raise ValueError(
-                        "Ranks disagree on MTE/URMA runtime engines, QP configuration, page size or debug_collectives"
+                        "Ranks disagree on MTE/URMA runtime engines, QP configuration, page size, "
+                        "debug_collectives or SHMEM metadata mode"
                     )
                 if megamoe:
                     invalid_hosts = [i for i, value in enumerate(values) if value[4] == 0]
@@ -275,25 +307,44 @@ class Runtime:
             self.notify_failed = False
             self.notify_inflight = None
             self.stream = npu.current_stream(self.device) if self._megamoe_train else npu.Stream(device=self.device)
+            hosts = placement_hosts(group) if udma and group is not None else ()
+            self.cross_host = bool(hosts)
+            placement = (hosts,) if hosts else ()
             self.native = (
                 native.create_combine_runtime(
-                    rank, size, capacity, address, timeout, bootstrap == "mpi", use_1g_huge_pages, uid
+                    rank, size, capacity, address, timeout, bootstrap == "mpi", use_1g_huge_pages, uid, *placement
                 )
                 if combine_only
                 else native.create_mpi_runtime(rank, size, capacity, timeout, use_1g_huge_pages)
                 if bootstrap == "mpi"
                 else (
-                    native.Runtime(rank, size, capacity, address, timeout, udma, use_1g_huge_pages, uid)
+                    native.Runtime(rank, size, capacity, address, timeout, udma, use_1g_huge_pages, uid, *placement)
                     if not megamoe
                     else factory(rank, size, capacity, address, timeout)
                 )
             )
+            try:
+                peer_error = getattr(self.native, "peer_access_error", "")
+                self.ht_route_check_pending = self.cross_host and self.native.ht_route_check_pending
+                if self.cross_host:
+                    # Report any rank's peer access failure to the whole group before the first device barrier.
+                    errors = gather_records(group, peer_error)
+                    peer_error = next((f"EP rank {i}: {err}" for i, err in enumerate(errors) if err), "")
+                if peer_error:
+                    raise RuntimeError(peer_error)
+            except Exception as error:
+                if not self.cross_host:
+                    self.close()
+                    raise
+                try:
+                    self.native.abort_initialization()
+                except Exception as cleanup_error:
+                    error.add_note(f"native initialization cleanup: {cleanup_error}")
+                finally:
+                    self.closed = True
+                raise
             _OWNERS.add(self)
-            peer_error = getattr(self.native, "peer_access_error", "")
-            if peer_error:
-                self.close()
-                raise RuntimeError(peer_error)
-            if capacity == 8 << 30 and 16 <= size <= 256:
+            if capacity == 8 << 30 and ll_world:
                 # LL peers must finish initialization before any payload writes.
                 self.native.barrier()
 
@@ -312,6 +363,7 @@ class Runtime:
             self.stream.synchronize()
             self.native.close()
             self.notify_inflight = None
+            self.ht_dispatch_program = None
             self.low_latency_comm_args = None
             self.closed = True
             _OWNERS.discard(self)

@@ -127,6 +127,11 @@ def require_native(operation):
         _unavailable(operation)
 
 
+def dispatch_jit_enabled(module):
+    """Use the native build mode. Earlier JIT-only extensions have no flag."""
+    return getattr(module, "dispatch_jit_enabled", True)
+
+
 @lru_cache(maxsize=1)
 def _load_native():
     spec = importlib.util.find_spec("deep_ep._C")
@@ -140,6 +145,12 @@ def _load_native():
     info = json.loads((directory / "_build_info.json").read_text(encoding="utf-8"))
     bundle = _load_bundled_shmem(directory, info)
     _preload_dynamic_device_libraries(directory, info)
+    # The JIT Host extension links the framework libraries, even on the first Buffer call.
+    try:
+        importlib.import_module("torch")
+        importlib.import_module("torch_npu")
+    except ImportError as exc:
+        raise ImportError("Loading deep_ep._C requires matching torch and torch_npu installations") from exc
     try:
         module = importlib.import_module("deep_ep._C")
     except ImportError as exc:

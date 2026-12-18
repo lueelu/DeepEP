@@ -2205,7 +2205,7 @@ void run()
     helpers += section("constexpr uint32_t kWeightThreads =", "__aicore__ inline __gm__ uint64_t* WeightFlag(")
     # Compile the production dispatch schedule too: Notify and Combine must
     # agree with it for every high-rank source/destination and credit edge.
-    dispatch_code = (root / "csrc/kernels/dispatch/dispatch.cpp").read_text(encoding="utf-8")
+    dispatch_code = (root / "csrc/kernels/dispatch/dispatch_impl.hpp").read_text(encoding="utf-8")
     helpers += "\nnamespace dispatch_contract {\n"
     helpers += dispatch_code[
         dispatch_code.index("constexpr uint32_t kMaxDispatchGroupWidth") : dispatch_code.index(

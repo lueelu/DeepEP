@@ -9,6 +9,7 @@ from threading import RLock
 from typing import Any, List, Optional, Tuple, Union
 
 from deep_ep._backend_lock import LOCK as _BOOTSTRAP_LOCK
+from deep_ep._native import dispatch_jit_enabled
 from deep_ep.utils.api_statistics import initialize_api_statistics, record_native
 
 from deep_ep.errors import NotifyWaitAborted
@@ -225,7 +226,6 @@ class Buffer(BufferLifecycle):
         from ...utils.kernel_trace import _recorder_enabled, attach_trace_session
 
         trace_enabled = resolved_transport == "udma" and _recorder_enabled()
-        native_type = get_native_class("BufferRuntime")
         with _BOOTSTRAP_LOCK:
             unique_id, bootstrap_key = _prepare_shmem_bootstrap(
                 resolved_group,
@@ -248,6 +248,7 @@ class Buffer(BufferLifecycle):
                     else {}
                 ),
             )
+            native_type = get_native_class("BufferRuntime")
             self._native = native_type(
                 rank,
                 resolved_num_ranks,
@@ -1400,6 +1401,48 @@ def _validate_shmem_init_timeout(seconds: int) -> None:
         raise ValueError("shmem_init_timeout_secs must be in [1, 4294967] seconds")
 
 
+def create_buffer_runtime(rank, num_ranks, num_bytes, transport, *args, group=None, **kwargs):
+    """Construct the legacy Torch runtime with the caller's existing SHMEM endpoint or UID.
+
+    Pass the same EP group or MPI communicator on all ranks to agree on Dispatch preparation.
+    The original group-less signature prepares locally and never assumes the world group.
+    """
+    with _BOOTSTRAP_LOCK:
+        error = jit_enabled = None
+        try:
+            if _is_capturing():
+                raise RuntimeError("construct BufferRuntime outside NPU graph capture")
+            native = load_native_module()
+            jit_enabled = dispatch_jit_enabled(native)
+            if jit_enabled:
+                from ._jit import prepare
+
+                prepare(native, transport)
+            native_type = get_native_class("BufferRuntime")
+        except Exception as exc:
+            if group is None:
+                raise
+            error = f"{type(exc).__name__}: {exc}"
+
+        if group is not None:
+            from ..._machine import gather_records
+
+            peers = gather_records(group, (rank, num_ranks, transport, jit_enabled, error))
+            for i, (peer_rank, size, engine, mode, failure) in enumerate(peers):
+                if failure:
+                    stage = "JIT" if mode else "BufferRuntime"
+                    raise RuntimeError(
+                        f"Direct {stage} preparation failed collectively before SHMEM initialization: "
+                        f"rank {i}: {failure}"
+                    )
+                if mode != peers[0][3]:
+                    raise ValueError("BufferRuntime ranks disagree on the Dispatch JIT build mode")
+                if peer_rank != i or size != len(peers) or engine != peers[0][2]:
+                    raise ValueError("BufferRuntime ranks must match the EP group and use the same transport")
+
+        return native_type(rank, num_ranks, num_bytes, transport, *args, **kwargs)
+
+
 def _prepare_shmem_bootstrap(
     group,
     comm,
@@ -1418,9 +1461,28 @@ def _prepare_shmem_bootstrap(
     shmem_init_timeout_secs=600,
     trace_enabled=False,
 ):
-    native = load_native_module()
+    def gather(value):
+        return _bootstrap_all_gather(group, comm, size, value)
+
+    def check_errors(stage, errors):
+        failures = [f"rank {i}: {error}" for i, error in enumerate(errors) if error is not None]
+        if failures:
+            raise RuntimeError(f"Direct {stage} failed collectively before SHMEM initialization: {'; '.join(failures)}")
+
+    # This key is compared only within this process. Buffer retains group, so
+    # its identity cannot be recycled while the associated runtime is alive.
+    key = repr((id(group) if comm is None else id(comm), transport, udma_schedule, udma_peer_options))
+    # Check the build mode before ranks decide whether to enter the JIT collective.
+    state = uid = error = jit_enabled = None
+    try:
+        native = load_native_module()
+        jit_enabled = dispatch_jit_enabled(native)
+        state, uid = native.get_shmem_bootstrap(key)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
     options = (
         trace_enabled,
+        jit_enabled,
         num_bytes,
         transport,
         use_1g_huge_pages,
@@ -1435,21 +1497,30 @@ def _prepare_shmem_bootstrap(
     )
     if udma_auto_options is not None:
         options += (udma_auto_options,)
-    # This key is compared only within this process. Buffer retains group, so
-    # its identity cannot be recycled while the associated runtime is alive.
-    key = repr((id(group) if comm is None else id(comm), transport, udma_schedule, udma_peer_options))
-    state, uid = native.get_shmem_bootstrap(key)
-    peers = _bootstrap_all_gather(group, comm, size, (options, state, uid))
+    peers = gather((options, state, uid, error))
+    check_errors("native bootstrap", (peer[3] for peer in peers))
     if any(peer[0][0] != trace_enabled for peer in peers):
         raise ValueError(
             "all EP ranks must agree on trace enablement (DEEPEP_TRACE_RECORDER_ENABLE and DEEPEP_TRACE_DIR)"
         )
+    if any(peer[0][1] != jit_enabled for peer in peers):
+        raise ValueError("Direct ranks disagree on the Dispatch JIT build mode")
     if any(peer[0] != options for peer in peers):
         raise ValueError("all EP ranks must use the same workspace/transport/huge-page/bootstrap options")
     if any(peer[1] < 0 for peer in peers):
         raise RuntimeError("CANN SHMEM already has an active Buffer for a different group or configuration")
     if any(peer[1] != state or peer[2] != uid for peer in peers):
         raise RuntimeError("EP ranks disagree on the next Buffer instance ID")
+
+    if jit_enabled:
+        # Even on a cache hit, wait for every peer before opening a UID listener or SHMEM.
+        try:
+            from ._jit import prepare
+
+            prepare(native, transport)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        check_errors("JIT preparation", gather(error))
     if ip_port is not None:
         return [], key
 
@@ -1461,7 +1532,7 @@ def _prepare_shmem_bootstrap(
             result = (native.get_shmem_unique_id(), None)
         except Exception as exc:
             result = (None, str(exc))
-    result = _bootstrap_all_gather(group, comm, size, result)[0]
+    result = gather(result)[0]
     if result[1] is not None:
         raise RuntimeError(f"EP rank 0 failed to create a SHMEM unique ID: {result[1]}")
     return result[0], key

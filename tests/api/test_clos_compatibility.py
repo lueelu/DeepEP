@@ -30,8 +30,11 @@ def run_host(code, *, dtypes=True):
 
 def test_multi_buffer_bootstrap_uses_fresh_uid_and_capacity_independent_identity():
     run_host("""
-        from deep_ep.backends.direct import buffer
-        keys, uids = [], []
+        import os
+        os.environ["DEEPEP_DISPATCH_JIT"] = "OFF"
+        from deep_ep.backends.direct import buffer, _jit
+        keys, uids, prepared = [], [], []
+        _jit.prepare = lambda native, transport: prepared.append(transport)
         def state(key):
             keys.append(key)
             return len(keys) - 1, []
@@ -46,6 +49,7 @@ def test_multi_buffer_bootstrap_uses_fresh_uid_and_capacity_independent_identity
         second = buffer._prepare_shmem_bootstrap(group, None, 0, 2, 128 << 20, 'udma', False, None, 129)
         assert first[0] != second[0] and first[1] == second[1]
         assert keys[0] == keys[1] and len(uids) == 2
+        assert prepared == ["udma", "udma"]
     """)
 
 
@@ -118,11 +122,14 @@ def test_multi_buffer_bootstrap_rejects_incompatible_or_divergent_ids_before_uid
             raise AssertionError('must reject before opening a UID listener')
         buffer.load_native_module = lambda: SimpleNamespace(
             get_shmem_bootstrap=lambda key: (1, []), get_shmem_unique_id=forbidden)
-        buffer._bootstrap_all_gather = lambda group, comm, size, value: [value, (value[0], {peer_state}, [])]
+        def gather(group, comm, size, value):
+            return [value, (value[0], {peer_state}, [], None)]
+        buffer._bootstrap_all_gather = gather
         try:
             buffer._prepare_shmem_bootstrap(object(), None, 0, 2, 64 << 20, 'udma', False, None)
-        except RuntimeError:
-            pass
+        except RuntimeError as error:
+            expected = 'different group or configuration' if {peer_state} < 0 else 'next Buffer instance ID'
+            assert expected in str(error), str(error)
         else:
             raise AssertionError('rank disagreement accepted')
     """)
@@ -178,6 +185,99 @@ def test_legacy_first_import_is_lazy_and_uses_public_entries(first):
     """,
         dtypes=False,
     )
+
+
+def test_legacy_runtime_prepares_dispatch_before_first_native_construction():
+    run_host("""
+        import ascend_deepep as old
+        from deep_ep.backends import direct
+        from deep_ep.backends.direct import _jit, _native
+
+        events = []
+        class Runtime:
+            def __init__(self, *args, **kwargs):
+                events.append(('construct', args, kwargs))
+        torch.classes = SimpleNamespace(AscendDeepEP=SimpleNamespace(BufferRuntime=Runtime, ShmemInstance=object))
+        sys.modules['torch_npu'] = ModuleType('torch_npu')
+        native = SimpleNamespace(topk_idx_t=direct.topk_idx_t,
+                                 prepare_direct_jit=lambda name: events.append(('prepare', name)))
+        sys.modules['deep_ep._clos_C'] = native
+        _native._load_package_shmem_libs = lambda: None
+        _jit.initialize = lambda module, root: events.append(('initialize', module))
+        assert old.BufferRuntime is direct.BufferRuntime
+        assert _native._NATIVE_MODULE is None
+        args = (0, 2, 64 << 20, 'udma', False, 'tcp://127.0.0.1:19091', False, [], 'session', True)
+        assert type(old.BufferRuntime(*args)) is Runtime
+        assert events == [('initialize', native), ('prepare', 'udma'), ('construct', args, {})]
+        events.clear()
+        options = dict(low_latency_mode=False, ip_port='', use_1g_huge_pages=False,
+                       unique_id=[1, 2, 3], bootstrap_key='uid', shared_jetty=False)
+        assert type(direct.BufferRuntime(rank=0, num_ranks=2, num_bytes=0, transport='auto', **options)) is Runtime
+        assert events == [('initialize', native), ('prepare', 'mte'), ('construct', (0, 2, 0, 'auto'), options)]
+        assert old.ShmemInstance is object
+        assert _native.get_native_class('BufferRuntime') is Runtime
+    """)
+
+
+def test_direct_loader_rejects_mixed_extensions_before_construction():
+    run_host("""
+        from deep_ep.backends.direct import _native
+
+        sys.modules["torch_npu"] = ModuleType("torch_npu")
+        for field, message in (("dispatch_jit_enabled", "Dispatch JIT"), ("shmem_dynamic_meta", "SHMEM")):
+            _native._load_package_shmem_libs = lambda: SimpleNamespace(**{field: False})
+            sys.modules["deep_ep._clos_C"] = SimpleNamespace(**{field: True})
+            try:
+                _native.load_native_module()
+            except ImportError as error:
+                assert message in str(error)
+            else:
+                raise AssertionError("mixed native extensions must fail")
+            assert _native._NATIVE_MODULE is None
+    """)
+
+
+def test_aot_direct_bootstrap_and_legacy_runtime_agree_before_native_construction():
+    run_host("""
+        import ascend_deepep as old
+        from deep_ep import _machine
+        from deep_ep.backends.direct import buffer
+
+        sys.modules["deep_ep.backends.direct._jit"] = None
+        events = []
+        group = object()
+        native = SimpleNamespace(dispatch_jit_enabled=False, get_shmem_bootstrap=lambda key: (0, []),
+                                 get_shmem_unique_id=lambda: events.append("uid") or [1])
+        buffer.load_native_module = lambda: native
+        buffer.get_native_class = lambda name: lambda *args: events.append("construct")
+        def gather(group, comm, size, value):
+            events.append("gather")
+            if mixed:
+                options, state, uid, error = value
+                peer = (options[0], True, *options[2:])
+                return [value, (peer, state, uid, error)]
+            return [value] * size
+        buffer._bootstrap_all_gather = gather
+        _machine.gather_records = lambda group, value: [value, (1, 2, "mte", mixed, None)]
+        def bootstrap():
+            return buffer._prepare_shmem_bootstrap(group, None, 0, 2, 64 << 20, "mte", False, None)
+        def legacy():
+            return old.BufferRuntime(0, 2, 64 << 20, "mte", group=group)
+        mixed = True
+        for construct in (bootstrap, legacy):
+            try:
+                construct()
+            except ValueError as error:
+                assert "Dispatch JIT build mode" in str(error)
+            else:
+                raise AssertionError("mixed AOT/JIT ranks must fail")
+        assert events == ["gather"]
+        mixed = False
+        events.clear()
+        assert bootstrap()[0] == [1]
+        legacy()
+        assert events == ["gather", "uid", "gather", "construct"]
+    """)
 
 
 def test_legacy_extra_exports_reuse_backend_objects():
@@ -1247,9 +1347,9 @@ def test_fused_layout_rank_disagreement_rejected_before_initialization():
         from deep_ep.backends.direct import buffer as b
         b.load_native_module = lambda: SimpleNamespace(get_shmem_bootstrap=lambda key: (0, []))
         def gather(group, comm, size, value):
-            options, state, uid = value
+            options, state, uid, error = value
             peer = options[:-2] + (not options[-2], options[-1])
-            return [value, (peer, state, uid)]
+            return [value, (peer, state, uid, error)]
         b._bootstrap_all_gather = gather
         try:
             b._prepare_shmem_bootstrap(object(), None, 0, 2, 64 << 20, 'udma', False,
@@ -1319,9 +1419,9 @@ def test_shmem_init_timeout_rank_disagreement_rejected_before_uid(endpoint):
         from deep_ep.backends.direct import buffer as b
         b.load_native_module = lambda: SimpleNamespace(get_shmem_bootstrap=lambda key: (0, []))
         def gather(group, comm, size, value):
-            options, state, uid = value
+            options, state, uid, error = value
             peer = options[:-1] + (options[-1] + 1,)
-            return [value, (peer, state, uid)]
+            return [value, (peer, state, uid, error)]
         b._bootstrap_all_gather = gather
         try:
             b._prepare_shmem_bootstrap(object(), None, 0, 2, 64 << 20, 'udma', False,

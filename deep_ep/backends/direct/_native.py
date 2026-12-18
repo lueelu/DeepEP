@@ -7,16 +7,18 @@ from threading import Lock
 from types import ModuleType
 from typing import Optional
 
+from ..._native import dispatch_jit_enabled
+
 
 _NATIVE_MODULE: Optional[ModuleType] = None
 _NATIVE_LOCK = Lock()
 
 
-def _load_package_shmem_libs() -> None:
+def _load_package_shmem_libs() -> ModuleType:
     # Both native modules resolve the same SDK SONAME. Never ship a second SDK.
     from deep_ep._native import require_native
 
-    require_native("Direct backend SHMEM dependency")
+    return require_native("Direct backend SHMEM dependency")
 
 
 def load_native_module() -> ModuleType:
@@ -29,7 +31,7 @@ def load_native_module() -> ModuleType:
     with _NATIVE_LOCK:
         if _NATIVE_MODULE is not None:
             return _NATIVE_MODULE
-        _load_package_shmem_libs()
+        core = _load_package_shmem_libs()
 
         import torch
 
@@ -39,6 +41,10 @@ def load_native_module() -> ModuleType:
             raise ImportError("torch_npu must be installed and loadable before using deep_ep native APIs") from exc
 
         module = importlib.import_module("deep_ep._clos_C")
+        if dispatch_jit_enabled(module) != dispatch_jit_enabled(core):
+            raise ImportError("Direct and core extensions were built with different Dispatch JIT modes")
+        if getattr(module, "shmem_dynamic_meta", False) != getattr(core, "shmem_dynamic_meta", False):
+            raise ImportError("Direct and core extensions were built with different SHMEM metadata modes")
 
         from .dtypes import topk_idx_t
 

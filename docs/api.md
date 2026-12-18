@@ -103,22 +103,29 @@ combine 先完整生成连续 unpermute 输出，再使用普通 combine 发送�
 
 当前 HT `test_dispatch.py`、`test_combine.py` 使用此方式：`group=None, rank=rank, world_size=ep_size`。Buffer 直接以显式身份初始化 SHMEM，无需创建 Gloo/HCCL 进程组。
 
-`group` 默认值为 `None`，可以省略；此时必须提供 `rank/world_size`，不会自动使用框架的默认进程组。库仅执行本 rank 的配置检查，调用方保证所有 rank 的配置、设备映射和调用顺序一致。LL 也支持此方式，但返回容量缓冲区 `[C,H]`，即使设置 `do_cpu_sync=True`，也不会通过进程组取得精确接收行数。
+`group=None` 时必须提供 `rank/world_size`，不会自动使用框架的默认进程组。Mesh+Clos 仅在本 rank 检查配置和 JIT 准备结果，调用方须保证各 rank 的配置、设备映射和调用顺序一致，并负责处理单个 rank 失败。LL 此时返回容量缓冲区 `[C,H]`，即使设置 `do_cpu_sync=True` 也无法通过进程组取得精确接收行数。
 
 ### 可选的 Gloo/HCCL 进程组
 
 框架已有 EP 进程组、需要借助它进行跨 rank 配置检查，或 LL 需要精确接收行数时，可以传入 `group=ep_group`。首页示例使用此方式。该组必须已初始化，后端为 Gloo 或 HCCL；由组内成员顺序确定 EP rank 和 world size，不能同时传入 `rank/world_size`。
 
-| 使用位置 | 进程组的作用 |
+| Mesh+Clos 使用位置 | 进程组的作用 |
 | --- | --- |
-| Buffer 初始化 | `all_gather` 检查工作区容量、超时、endpoint 和资源状态等配置 |
-| HT dispatch/combine | 默认只做本地检查；`debug_collectives=True` 时通过 `all_gather` 检查调用参数及错误状态 |
+| Buffer 初始化 | `all_gather` 检查 Dispatch 构建模式、工作区容量、超时、endpoint 和资源状态。JIT 版使用动态元数据 SHMEM 时也汇总预加载结果 |
+| HT fresh dispatch（新建路由） | JIT 版每个 Runtime 首次使用 HT 时执行两次 `all_gather`，分别在 Notify 和发送数据前确认各 rank 已准备好。后续默认仅做本地检查 |
+| HT cached dispatch（复用 handle） | 跳过 Notify。JIT 版每个 Runtime 首次使用 HT 时执行一次 `all_gather`，后续默认不再交换准备结果 |
+| HT combine | 默认仅在本地检查参数，`debug_collectives=True` 时通过 `all_gather` 检查参数和错误状态 |
 | LL dispatch，`do_cpu_sync=None/True` | `all_reduce` 汇总路由计数，返回精确的 `[R,H]` |
 | LL dispatch，`do_cpu_sync=False` | 不通过该组汇总精确接收行数，仍返回容量缓冲区 `[C,H]` |
 
 两种身份配置方式下，token payload 均由 SHMEM 和对应 kernel 传输。Gloo/HCCL 在此承担协调和计数，不替代 dispatch/combine 的数据通信后端。LL 系统测试默认使用 HCCL 进程组，测试控制组与 Buffer 是否接收该组的区别见[测试说明](../tests/README.md#ll-正确性与性能)。
 
-`ElasticBuffer(debug_collectives=True)` 需要传入进程组，且各 rank 设置一致。默认模式保留本地参数校验，某个 rank 报错后由框架终止整个作业；调试模式增加跨 rank 检查及 Host 等待，不用于性能测量。
+默认构建预编译版（`DEEPEP_DISPATCH_JIT=OFF`），跳过 JIT 准备及其集体检查。JIT 版首次使用 HT 时，准备结果随表中的第一次检查交换。即使本机命中缓存，也要等其他 rank 通过检查后再保存程序句柄。
+若同一逻辑 Mesh 跨主机且会话支持 LL，两种构建的首次 HT Dispatch 都会先用一次 `all_gather` 汇总 [QP0 路由检查](machine_backends.md)结果。
+两种构建在跨机首次使用 LL 时都检查地址表准备结果。固定地址 SHMEM 的 JIT 版首次使用 LL 时还会汇总程序准备结果，跨机时两项共用一次 `all_gather`，与 `do_cpu_sync` 无关。
+
+`ElasticBuffer(debug_collectives=True)` 需要传入进程组，且各 rank 设置一致。调试模式逐次核对 HT dispatch 参数，检查 HT combine、单独调用的 Notify，并在新建路由时同步通信流。
+默认模式下，各 rank 必须按相同的顺序调用，并一致选择新建或复用路由。首次 HT 准备成功后，新建和复用路由均只做本地检查。若某个 rank 检查失败，调用方需要终止整个作业。
 
 库不创建或销毁调用方的进程组，不初始化、重置或释放调用方的 NPU 设备。使用和销毁 Buffer 时保持创建时的设备与 ACL context。
 
@@ -206,7 +213,9 @@ Mesh+Clos 忘记销毁时只发出警告并保留资源，不在 Python GC 或�
 
 `EventOverlap` 保留事件及相关 Tensor；空包装只表示没有可等待的事件，不代表设备已完成执行。`register_hook_after_wait()` 注册的 hook 在添加等待后执行一次，不是设备执行完成回调。上下文管理器退出时仅对非空事件添加等待。指定 `release_handle=True` 后清除事件及内部资源，保留 `extra_tensors`；该空包装不能再次显式等待。
 
-HT 的 `async_with_compute_stream=True` 不在返回前为计算流添加输出依赖，调用方通过返回事件连接后续计算。fresh Notify 仍回读计数；cached Dispatch 支持 `do_cpu_sync=False`，复用 handle 的计数。Dispatch 控制区首次使用或布局变化时仍有原生 Host 同步，开启 `debug_collectives` 也会增加 Host 等待。cached Combine 复用 handle 的计数和布局，通过通信流上的 barrier 保护工作区，不保证所有调用均无 Host 阻塞。LL 只接受默认流选项。`ElasticBuffer.barrier()` 只支持显式 `with_cpu_sync=True, sequential=True` 的同步用法。
+HT 的 `async_with_compute_stream=True` 不在返回前为计算流添加输出依赖，调用方通过返回事件连接后续计算。fresh Notify 仍回读计数。cached dispatch 支持 `do_cpu_sync=False` 并复用 handle 的计数。首次准备 HT、首次使用控制区或布局变化时仍可能有 Host 同步。
+
+cached combine 复用 handle 的计数和布局，通过通信流上的 barrier 保护工作区，不保证所有调用均无 Host 阻塞。LL 只接受默认流选项。`ElasticBuffer.barrier()` 只支持显式 `with_cpu_sync=True, sequential=True` 的同步用法。
 
 ## 接口兼容范围
 

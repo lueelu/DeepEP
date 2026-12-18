@@ -74,7 +74,7 @@ DeepEP/
 | --- | --- |
 | 平台 | Linux、Ascend950、CANN 9.2.0（此版本包含达成极致性能所需的配置，该版本计划于10.15发布） |
 | Python | ≥ 3.11 |
-| 构建工具 | C++17、CMake ≥ 3.20、Make 或 Ninja、Ascend C/Bisheng |
+| 构建工具 | C++20、CMake ≥ 3.20、Make 或 Ninja、Ascend C/Bisheng |
 | 驱动和固件 | 请配套使用华为发布的Q3 HDK版本，此版本包含达成极致性能所需的配置，该版本计划于10.15发布 |
 | 框架 | PyTorch 与 `torch_npu` |
 | 通信 | [dependencies.lock.json](dependencies.lock.json) 固定版本的 SHMEM；URMA 运行时 |
@@ -89,8 +89,8 @@ source /path/to/ascend-toolkit/set_env.sh
 export SHMEM_ROOT=/path/to/shmem-sdk
 ```
 
-wheel 包含构建所用的 SHMEM 运行库。安装后只需加载匹配的 CANN 环境，
-无需设置 `SHMEM_ROOT` 或手动添加 SHMEM 的 `LD_LIBRARY_PATH`；`SHMEM_ROOT` 仅用于选择构建 SDK。
+wheel 包含 SHMEM 运行库，安装后无需设置 `SHMEM_ROOT` 或手动添加 SHMEM 的 `LD_LIBRARY_PATH`。
+Dispatch 默认在构建 wheel 时预编译（AOT）。启用 JIT 后，运行时需要匹配的 CANN 工具链（含 Bisheng 和 ld.lld）。
 
 ### 开发
 
@@ -111,6 +111,14 @@ python -m pip install -r requirements-build.txt
 python -m pip install -v --no-build-isolation --no-deps .
 ```
 
+如需[按需编译 Dispatch](docs/build.md#dispatch-构建模式)，在最后一条安装命令前执行以下两行。
+
+```bash
+git submodule update --init third-party/deep_jit third-party/fmt
+export DEEPEP_DISPATCH_JIT=ON
+```
+
+两种模式使用相同的自动拓扑选择逻辑。切回 AOT 时，执行 `unset DEEPEP_DISPATCH_JIT` 并重新构建安装。
 发行包名为 `ascend-deepep`，Python 导入名为 `deep_ep`。Wheel 打包和多机安装见[构建指南](docs/build.md)。
 
 ### 安装 MegaMoE
@@ -315,7 +323,9 @@ buffer.destroy()
 | 变量 | 用途 |
 | --- | --- |
 | `DEEPEP_NPU_ARCH` | 构建目标：`Ascend950` |
-| `SHMEM_ROOT` | SHMEM SDK 目录 |
+| `SHMEM_ROOT` | 构建时选择的 SHMEM SDK 目录 |
+| `DEEPEP_DISPATCH_JIT` | 构建时选择 Dispatch 实现，默认 `OFF`（预编译），设为 `ON` 启用 JIT |
+| `DJ_JIT_CACHE_DIR` | Dispatch 编译缓存目录，默认 `$HOME/.dj`。Mesh 和 Direct 可分别用 `EP_JIT_CACHE_DIR` 和 `EP_DIRECT_JIT_CACHE_DIR` 覆盖 |
 | `DEEPEP_SHMEM_ENDPOINT` | EP 作业共享初始化 endpoint |
 | `ASCEND_RT_VISIBLE_DEVICES` | 分配给作业的 NPU 设备 |
 

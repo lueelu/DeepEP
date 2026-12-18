@@ -22,3 +22,8 @@ set_target_properties(ascend_runtime PROPERTIES IMPORTED_LOCATION "${ASCEND_RUNT
 add_library(shmem SHARED IMPORTED)
 set_target_properties(shmem PROPERTIES IMPORTED_LOCATION "${SHMEM_LIBRARY}")
 include("${CMAKE_CURRENT_LIST_DIR}/ShmemDoorbell.cmake")
+
+# Both Host bindings and Device libraries must use the installed SHMEM metadata ABI.
+set(_shmem_mode_header "${SHMEM_ROOT}/include/host_device/shmem_common_macros.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_shmem_mode_header}")
+file(STRINGS "${_shmem_mode_header}" _deepep_dynamic_meta REGEX "^#define ACLSHMEM_DYNAMIC_META 1$")

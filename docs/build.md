@@ -5,9 +5,53 @@ Modified by Joyce_An 2026
 
 # 构建、打包与安装
 
-wheel 包含 Host 运行时、Notify 及 HT/LL dispatch/combine kernel。输入和执行约束见 [Elastic 接口](elastic.md)，资源与事件见 [API 指南](api.md)。
+wheel 包含 Host 运行时、已编译的 Notify 和 Combine，以及所选模式的 Dispatch。输入和执行约束见 [Elastic 接口](elastic.md)，资源与事件见 [API 指南](api.md)。
 MegaMoE 和 EpGmmFused 各有一个可选构建开关。启用 MegaMoE 后，推理与训练一起构建。
 包名为 `ascend-deepep`，导入名仍为 `deep_ep`；不要与其他提供 `deep_ep` 的包装在同一环境。
+
+## Dispatch 构建模式
+
+默认预编译 Dispatch（AOT）。在仓库根目录从源码构建时，可设置 `DEEPEP_DISPATCH_JIT`，只接受大写 `ON` 或 `OFF`。
+
+| 设置 | 制作 wheel 时 | 使用 wheel 时 |
+| --- | --- | --- |
+| 未设置或 `OFF` | Bisheng 把 Mesh HT、LL 编进 `libdeepep_kernels.so`，把 Direct MTE、UDMA 编进 `libdeepep_clos_kernels.so` | 直接启动预编译的 Dispatch，不查 JIT 缓存 |
+| `ON` | 打包 Dispatch 设备源码 | DeepJIT 按所选后端准备程序，命中缓存时复用 |
+
+两种模式都沿用自动拓扑选择和跨机检查，也都支持固定地址和动态元数据 SHMEM。
+例如选到 Mesh+PCIe 时，两种模式都走 Direct MTE。切换模式需要重新构建、安装并重启作业，
+同一 EP 组的所有 rank 请使用同一份 wheel。启动作业时再设置变量不会切换已安装的实现。
+
+完成下文的依赖准备后，通常直接执行安装命令即可。若当前终端曾启用 JIT，先清除设置再构建默认的 AOT 版本。
+
+```bash
+unset DEEPEP_DISPATCH_JIT
+python -m pip install -v --no-build-isolation --no-deps --force-reinstall .
+```
+
+需要 JIT 时改用以下命令。最后一行清除当前终端中的设置，不影响刚安装的包。
+
+```bash
+git submodule update --init third-party/deep_jit third-party/fmt
+export DEEPEP_DISPATCH_JIT=ON
+python -m pip install -v --no-build-isolation --no-deps --force-reinstall .
+unset DEEPEP_DISPATCH_JIT
+```
+
+在仓库目录外检查实际安装的 wheel。
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+import deep_ep
+
+info = Path(deep_ep.__file__).with_name("_build_info.json")
+print(json.loads(info.read_text())["dispatch_jit_enabled"])
+PY
+```
+
+输出 `False` 表示 AOT，`True` 表示 JIT。两种 wheel 使用相同的包名和版本号，分发时请分目录保存。
 
 ## 可选动态 SHMEM metadata
 
@@ -76,7 +120,10 @@ python tests/clos/source/test_metadata_address.py --metadata-mode dynamic \
 
 ## 前置条件
 
-- Linux、Python ≥3.11、C++17 编译器、CMake ≥3.20，以及 Make 或 Ninja；构建工具须在 PATH 中。
+- Linux、Python ≥3.11、CMake ≥3.20，以及 Make 或 Ninja。构建工具须在 PATH 中。
+- 默认 AOT 沿用 C++17。Direct 扩展 `_clos_C` 使用 PyTorch 头文件。如果 PyTorch 在 CMake 中声明了更高标准，
+  该扩展会跟随它。例如 PyTorch 要求 C++20 时，AOT 的 `_clos_C` 使用 C++20，Mesh 扩展 `_C` 仍使用 C++17。
+  启用 Dispatch JIT 后，这两个 Host 扩展都需要至少 C++20。
 - CANN 版本须不低于 9.2.0，并配套匹配的驱动/框架，目标 Ascend950。
   SHMEM 构建脚本和运行时构建均读取 `ASCEND_HOME_PATH/compiler/version.info` 的 `Version`，
   按主、次、补丁版本号比较；`9.2` 按 `9.2.0` 处理，`9.2.0` 和 `9.2.1` 均通过检查。
@@ -86,7 +133,7 @@ python tests/clos/source/test_metadata_address.py --metadata-mode dynamic \
 - 由本仓子模块构建或使用外部固定提交的 SHMEM SDK（见 `dependencies.lock.json`），安装根包含 `include/`、
   `lib/libshmem.so` 以及 `src/device`、`src/device_simt` 等 Device 头文件。
 - 普通（HT）dispatch/combine 依赖 SHMEM 的 shared-jetty 支持，包括 Host 配置接口和 Device 共享队列状态；使用锁文件固定的 `cann/shmem` dev 提交，不直接跟随分支最新版本。
-- CANN 安装中须包含 `tools/bisheng_compiler/bin/bisheng`，Device 使用 `-xasc` 编译。
+- 构建时 CANN 安装中须包含 `tools/bisheng_compiler/bin/bisheng`。使用 Dispatch JIT 时运行节点也需要 Bisheng 和 ld.lld。
 - CPU 测试使用 `requirements-dev.txt` 和 PyTorch，安装命令见[测试说明](../tests/README.md#cpu-回归)。wheel 构建依赖固定在 `pyproject.toml`。
 - wheel 构建不自动下载/编译外部 SDK。构建时将所选 SHMEM SDK 的运行库打入 wheel；驱动和 CANN 仍由部署环境提供。
 
@@ -119,9 +166,11 @@ python -m pip install -r requirements-build.txt
 准备脚本默认要求 SHMEM 源码干净且提交与锁文件一致；已有 build/install 时要求显式 `--rebuild`（会再生成这些构建产物）。
 更换 SDK 前停止使用它的作业，之后重建 wheel。完整边界及离线依赖见 [第三方依赖](../third-party/README.md)。
 
-已有外部 SDK 时，加载 CANN 环境、设置 `DEEPEP_NPU_ARCH=Ascend950` 并安装 `requirements-build.txt` 后，跳过子模块准备和 SHMEM 构建，改用：
+已有外部 SDK 时，加载 CANN 环境、设置 `DEEPEP_NPU_ARCH=Ascend950` 并安装 `requirements-build.txt` 后，可跳过 SHMEM 构建。
 
 ```bash
+# 仅 Dispatch JIT 或 MegaMoE 需要。
+git submodule update --init third-party/deep_jit third-party/fmt
 export SHMEM_ROOT=/path/to/pinned/shmem-sdk
 # 仅未登记身份的 SDK 运行一次；不能改 manifest 来绕过源码/二进制检查。
 python scripts/record_shmem_sdk.py --sdk "$SHMEM_ROOT" \
@@ -129,7 +178,7 @@ python scripts/record_shmem_sdk.py --sdk "$SHMEM_ROOT" \
 # 启用 MegaMoE 且不用仓内子模块时，再设置 CATLASS_ROOT=/path/to/pinned/catlass。
 ```
 
-sdist 不携带子模块，解包后构建需显式设置 SHMEM_ROOT，以及启用 MegaMoE 时所需的 CATLASS_ROOT；EpGmmFused 的外部源码路径按其构建说明设置。
+启用 Dispatch JIT 或 MegaMoE 时，sdist 需携带 DeepJIT 和 fmt 头文件。解包后构建需显式设置 SHMEM_ROOT，以及启用 MegaMoE 时所需的 CATLASS_ROOT。EpGmmFused 的外部源码路径按其构建说明设置。
 下方自动化验证入口会将原 checkout 的默认依赖路径固定为绝对路径，确保 sdist 重建使用相同 SDK。
 
 版本声明由 SDK 提供方负责，脚本校验固定公共头文件、记录头文件及库的校验和；不把“头文件一致”等同于“二进制来源可信”。
@@ -142,11 +191,25 @@ sdist 不携带子模块，解包后构建需显式设置 SHMEM_ROOT，以及启
 ON 的构建与使用方式见 [MegaMoE 文档](../experiments/megamoe/README.md)。
 安装产物没有构建机绝对 RPATH。`deep_ep/.libs/` 携带 `libshmem.so`、`libshmem_utils.so`、
 `aclshmem_bootstrap_config_store.so` 和 `aclshmem_bootstrap_uid.so`，哈希记录在 `_build_info.json` 中。
-公开接口首次使用 native 时先校验这些文件，再按包内绝对路径加载；V1/V2 共用此入口。
+启用 Dispatch JIT 或 MegaMoE 时，wheel 还包含 `deep_ep/_kernel_src/shmem/` 中的 SDK 头文件，动态模式下另含 `deep_ep/.libs/libshmem_device.a`。
+V1/V2 首次加载原生扩展时先校验并加载包内 SHMEM 运行库。Dispatch JIT 初始化时另行核对 SDK 头文件和动态模式所需的设备归档。
 安装后只需加载匹配的 CANN 环境，不需要设置 `SHMEM_ROOT` 或向 `LD_LIBRARY_PATH` 添加 SHMEM 路径。
 `SHMEM_ROOT` 仅用于构建时选择 SDK，不能覆盖已安装 wheel 的运行库。
 缺库或哈希不符会要求重新安装，不回退到外部 SDK；若进程已加载另一套 SHMEM，则报冲突并要求重启干净进程。
 同一进程内其他 SHMEM 使用者也必须遵守该单一运行库约束。
+
+启用 Dispatch JIT 后，固定地址模式下 Direct 在构造 Buffer 时准备所选入口，Mesh 在首次使用 HT 或 LL 时准备相应入口。
+动态模式需要在 SHMEM 初始化前注册设备模块，构造 Buffer 时可能已触发编译。
+编译环境和设备源码不变时，Mesh HT 在支持的 EP 规模间复用同一程序，Direct UDMA 的 peer 和 token 调度也共用一份程序。
+DeepJIT 默认将编译产物缓存在 `$HOME/.dj`。可在启动作业前用 `DJ_JIT_CACHE_DIR` 统一指定目录，
+或分别使用 `EP_JIT_CACHE_DIR`（Mesh）和 `EP_DIRECT_JIT_CACHE_DIR`（Direct）覆盖该设置。
+同一用户的多个进程共享支持文件锁的缓存目录时，同一键只由一个进程编译。其他进程等待后复查产物。
+使用 JIT 版做设备验证时，可给 `python -m scripts.jit.validate_dispatch` 加 `--timing --shared-cache`。首次使用空的
+`--cache-root`，随后用新进程复用该目录并更换 `--output`。每个 rank 的结果中，`initial_compile_ms`
+记录该程序在本进程首次准备时的后端编译耗时，直接命中或等待其他进程发布时为 0，后续复用仍保留首次值。
+`warm_prepare_us` 是进程内连续 100 次准备的均值。`buffer_ms` 是构造耗时，`dispatch_ms` 依次记录
+新建路由和可选的复用路由，分别给出到设备完成的墙钟时间和 payload 的设备事件时间。计时会引入同步。
+
 
 ## 编译与安装
 
@@ -154,7 +217,7 @@ Host 编译器优先使用 `CXX` 指定的可执行文件；未设置时依次�
 `c++`、`g++`、`clang++`、`bisheng++`、`bisheng`，再查找 CANN 的
 `tools/bisheng_compiler/bin`。自动探测会跳过无法执行 `--version` 的候选；
 显式指定的 `CXX` 无效则报错。保留 `c++ -> ccache` 等符号链接的调用名称，
-不要把 `CXX` 设成裸 `ccache`。编译器是否满足 C++17 和链接要求仍由 CMake/实际构建验证。
+不要把 `CXX` 设成裸 `ccache`。编译器是否满足所选模式的 C++ 标准和链接要求仍由 CMake/实际构建验证。
 日志会输出选中的 Host 编译器路径，Device kernel 继续使用 CANN Bisheng。
 
 单机编译并安装仍使用：

@@ -5,6 +5,7 @@
 set(DEEPEP_DEVICE_BINARY_DIR "${CMAKE_BINARY_DIR}/device")
 set(DEEPEP_DEVICE_LIBRARY "${DEEPEP_DEVICE_BINARY_DIR}/libdeepep_kernels.so")
 set(DEEPEP_DEVICE_JOBS "4" CACHE STRING "Parallel Device compilation jobs")
+option(DEEPEP_DISPATCH_JIT "Compile Dispatch on demand instead of building its kernels into the device libraries" OFF)
 option(DEEPEP_CLOS_DEBUG "Check Clos dispatch plan bounds, order and channel prefixes, and log device failures" OFF)
 if(NOT DEEPEP_DEVICE_JOBS MATCHES "^[0-9]+$" OR
    DEEPEP_DEVICE_JOBS LESS 1 OR DEEPEP_DEVICE_JOBS GREATER 64)
@@ -23,6 +24,7 @@ add_custom_target(device_build
         "-DCMAKE_CXX_FLAGS:STRING=${CMAKE_CXX_FLAGS}"
         "-DCMAKE_SHARED_LINKER_FLAGS:STRING=${CMAKE_SHARED_LINKER_FLAGS}"
         "-DDEEPEP_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
+        "-DDEEPEP_DISPATCH_JIT=${DEEPEP_DISPATCH_JIT}"
         "-DDEEPEP_CLOS_DEBUG=${DEEPEP_CLOS_DEBUG}"
         "-DASCEND_HOME_PATH=${ASCEND_HOME_PATH}" "-DSHMEM_ROOT=${SHMEM_ROOT}"
     COMMAND "${CMAKE_COMMAND}" --build "${DEEPEP_DEVICE_BINARY_DIR}" --parallel "${DEEPEP_DEVICE_JOBS}"

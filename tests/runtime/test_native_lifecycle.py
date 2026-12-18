@@ -14,6 +14,10 @@ import pytest
 
 @pytest.fixture(scope="module")
 def lifecycle_binary(tmp_path_factory):
+    return _build_lifecycle(tmp_path_factory, "-rdynamic")
+
+
+def _build_lifecycle(tmp_path_factory, *options):
     root = Path(__file__).resolve().parents[2]
     compiler = shutil.which("g++")
     if sys.platform != "linux" or compiler is None or not (root / "csrc").is_dir():
@@ -27,7 +31,7 @@ def lifecycle_binary(tmp_path_factory):
             "-Wextra",
             "-Werror",
             "-O2",
-            "-rdynamic",
+            *options,
             "-I" + str(root / "tests/runtime/stubs"),
             "-I" + str(root / "csrc"),
             "-I" + str(root / "experiments/megamoe/csrc"),
@@ -65,6 +69,8 @@ def lifecycle_binary(tmp_path_factory):
         "udma",
         "qp-masks",
         "qp-mask-fault",
+        "split-mesh",
+        "split-ll",
         "megamoe",
         "megamoe-train",
         "megamoe-urma",
@@ -101,6 +107,13 @@ def lifecycle_binary(tmp_path_factory):
 )
 def test_native_lifecycle_faults(lifecycle_binary, case):
     result = subprocess.run([lifecycle_binary, case], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+
+
+def test_split_mesh_missing_host_state(tmp_path_factory):
+    # Without -rdynamic, dlsym cannot find the test binary's SHMEM state (g_state).
+    binary = _build_lifecycle(tmp_path_factory)
+    result = subprocess.run([binary, "split-no-query"], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
 
 

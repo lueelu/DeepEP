@@ -299,6 +299,36 @@ def check_shmem_pin(source, sdk):
     return revision
 
 
+def prepare_jit_dependencies(source, output, env):
+    """Populate source/sdist headers at PR gitlinks using trusted repository URLs."""
+    trusted = Path(__file__).resolve().parents[1]
+    names = ("third-party/deep_jit", "third-party/fmt")
+    git_env = {key: value for key, value in env.items() if key not in {"LD_LIBRARY_PATH", "LD_PRELOAD"}}
+
+    def git(root, *args):
+        return subprocess.check_output(["git", "-C", str(root), *args], env=git_env, text=True).strip()
+
+    config = []
+    for name in names:
+        key = f"submodule.{name}"
+        path = git(source, "config", "--blob=HEAD:.gitmodules", "--get", f"{key}.path")
+        if path != name:
+            raise ValueError(f"Unexpected JIT dependency path: {name}")
+        url = git(trusted, "config", "--blob=HEAD:.gitmodules", "--get", f"{key}.url")
+        config += ["-c", f"{key}.url={url}"]
+        # Reused CI clones fetch through their own remotes, not the parent URL.
+        if (source / name / ".git").exists():
+            for remote in git(source / name, "remote").splitlines():
+                git(source / name, "remote", "set-url", remote, url)
+    run(
+        ["git", "-C", source, *config, "submodule", "update", "--init", "--checkout", "--", *names],
+        cwd=output,
+        env=git_env,
+        log=output / "jit-dependencies.log",
+        timeout=600,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
@@ -365,6 +395,7 @@ def main():
             if ancestor.returncode != 0:
                 raise ValueError("PR head must contain the current base commit. Update the PR and rerun NPU CI.")
             report["shmem_revision"] = check_shmem_pin(source, Path(env["SHMEM_ROOT"]))
+            prepare_jit_dependencies(source, output, env)
             run(
                 [sys.executable, source / "scripts/record_shmem_sdk.py", "--sdk", env["SHMEM_ROOT"], "--check"],
                 cwd=output,

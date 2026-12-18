@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional, Tuple, Union
 
-from ..._native import _unavailable, npu_api, require_native
+from ..._native import _unavailable, dispatch_jit_enabled, npu_api, require_native
 from ..._runtime import Runtime, rank_and_world, runtime_of, warn_unclosed
 from ..._machine import HandleSelector
 from ..._compat import public_keywords
@@ -43,9 +43,9 @@ _PERSISTENT = (
 )
 
 
-def _collective_check(runtime, error, signature, operation, phase=0):
-    """Validate locally, or exchange fixed-size preflight records in debug mode."""
-    if not runtime.debug_collectives or runtime.group is None:
+def _collective_check(runtime, error, signature, operation, phase=0, *, force=False):
+    """Exchange fixed-size records for debug checks, route validation or JIT preparation."""
+    if runtime.group is None or not (runtime.debug_collectives or force):
         if error is not None:
             raise error
         return
@@ -71,6 +71,22 @@ def _collective_check(runtime, error, signature, operation, phase=0):
         raise ValueError(f"{operation} preflight failed on ranks {failed}: {error or 'see the failing rank log'}")
     if any(row[3:] != gathered[0][3:] for row in gathered):
         raise ValueError(f"{operation} ranks disagree on call parameters or configured capacity")
+
+
+def _check_ht_routes(runtime):
+    """Check deferred QP0 routes under notify_lock before HT Dispatch. Cache only group-wide success."""
+    if not getattr(runtime, "ht_route_check_pending", False):
+        return
+    # A failed launch may have left peers unable to join another preflight.
+    if runtime.notify_failed:
+        raise RuntimeError("A previous communication launch failed; restart the distributed job")
+    error = None
+    try:
+        runtime.native.check_ht_routes()
+    except Exception as exc:
+        error = exc
+    _collective_check(runtime, error, [], "Dispatch", phase=3, force=True)
+    runtime.ht_route_check_pending = False
 
 
 def _payload_empty(shape, *, dtype, device):
@@ -212,8 +228,9 @@ class ElasticBuffer:
         Dispatch and LL require combine_only=False. SDKs with peer-mask support
         use sparse channels; DEEPEP_SHMEM_DENSE_QPS=1 forces dense admission.
         All ranks must agree on configuration and collective call order.
-        debug_collectives=True requires a group and enables HT preflight collectives.
-        Otherwise HT checks parameters locally; the caller handles job-wide failure.
+        With an EP group, the first HT dispatch checks preparation across ranks.
+        debug_collectives=True also checks later HT calls, Notify and Combine.
+        Without a group, checks are local; the caller handles job-wide failure.
         num_bytes is the entire symmetric workspace, cleared at construction.
         The workspace uses 1 GiB pages by default; allocation failure does not fall back to smaller pages.
         Dispatch validates exactly 8 GiB when selecting LL; no extra allocation.
@@ -467,6 +484,34 @@ class ElasticBuffer:
         with runtime.notify_lock:
             if runtime.notify_failed:
                 raise RuntimeError("A previous communication launch failed; restart the distributed job")
+            first = runtime.low_latency_comm_args is None
+            preload = first and dispatch_jit_enabled(native) and not getattr(native, "shmem_dynamic_meta", False)
+            prepare_table = first and runtime.cross_host
+            error, pending = None, None
+            try:
+                # The address table is cached, but each call can supply new tensors.
+                device = runtime.stream.device
+                for value in (hidden, topk_idx, topk_weights, scales):
+                    if value is not None and value.device != device:
+                        raise ValueError(f"LL Dispatch inputs must be on the buffer NPU ({device}), got {value.device}")
+                if preload:
+                    from ..._jit import preload_mesh
+
+                    preload_mesh(native, low_latency=True)
+                if prepare_table:
+                    # Each rank builds its own MTE address table and queues the upload.
+                    # Cache it only after all ranks report success. The addresses stay local.
+                    with npu.stream(runtime.stream):
+                        table = native.low_latency_comm_args(runtime.native)
+                        pending = self._upload_low_latency(table, device)
+            except Exception as exc:
+                error = exc
+            if preload or prepare_table:
+                _collective_check(runtime, error, [], "Dispatch", phase=2, force=True)
+            elif error is not None:
+                raise error
+            if pending is not None:
+                runtime.low_latency_comm_args = pending
             producer = EventHandle()
             with npu.stream(runtime.stream):
                 producer.current_stream_wait()
@@ -703,18 +748,23 @@ class ElasticBuffer:
         Fresh calls with resolved num_max_tokens_per_rank <= 256 prefer LL;
         unsupported LL options use HT only before payload launch. HT supports
         fresh/cached expanded routing with expert_alignment=1, num_qps=0/2,
-        and num_compute_units=0/32 for BF16 or 0/64 for FP8. These hints do
-        not change the peer-table rear-core schedule.
+        and num_compute_units hints 0/32 for BF16 or 0/64 for FP8. These hints
+        do not change the fixed 64-block HT launch. JIT preparation rejects
+        devices with fewer than 64 available AIVs before Notify.
         HT does not insert collective entry/exit barrier kernels. Its returned
         event follows incoming completion checks and local output stores;
         consumers on another stream must wait on it. Ranks must invoke calls
         in the same order. Fresh control storage still requires collective
         initialization before its first use.
         Fresh HT dispatch requires do_cpu_sync=None/True to read receive counts.
-        Cached HT dispatch also accepts False and reuses the handle's counts;
-        control-layout changes may still require native host synchronization.
+        Cached HT dispatch also accepts False and reuses the handle's counts.
+        With an EP group, first JIT use checks readiness before Notify (fresh only)
+        and before payload launch. Cross-host route checks apply to both builds.
+        Control-layout changes may still require host synchronization.
         LL returns no expanded weights: its combine applies the saved weights
-        internally, so expert output must not be preweighted. With CPU sync
+        internally, so expert output must not be preweighted. On a fixed-address
+        SDK, JIT builds prepare the device entry on first LL use. Both builds
+        check cross-host address tables before payload launch. With CPU sync
         and an existing EP group LL returns exact R rows; otherwise it returns
         P*M*min(K,E/P) capacity rows. Default M resolution is unchanged.
         """
@@ -727,9 +777,8 @@ class ElasticBuffer:
         native, npu = require_native("ElasticBuffer.dispatch"), npu_api()
         if getattr(runtime, "combine_only", False):
             raise ValueError("Dispatch requires combine_only=False when constructing ElasticBuffer")
-        if issubclass(type(handle), EPHandle) and handle.is_low_latency:
-            raise NotImplementedError("Cached dispatch is not supported for LL handles")
-        if handle is None:
+        fresh = handle is None
+        if fresh:
             hidden = x[0] if isinstance(x, tuple) and len(x) == 2 else x
             if isinstance(hidden, torch.Tensor) and hidden.ndim == 2:
                 capacity = (
@@ -769,8 +818,13 @@ class ElasticBuffer:
                         x, topk_idx, topk_weights, num_experts, capacity, do_handle_copy, do_cpu_sync, plan
                     )
         with runtime.notify_lock:
-            error, signature = None, []
+            _check_ht_routes(runtime)
             try:
+                # First use is per Runtime, independent of a rank's local compiler cache.
+                prepared = runtime.ht_dispatch_program
+                first_ht = prepared is None and dispatch_jit_enabled(native)
+                if issubclass(type(handle), EPHandle) and handle.is_low_latency:
+                    raise NotImplementedError("Cached dispatch is not supported for LL handles")
                 if runtime.notify_failed:
                     raise RuntimeError("A previous communication launch failed; restart the distributed job")
                 for name, value in (
@@ -871,22 +925,34 @@ class ElasticBuffer:
                     raise ValueError("topk differs from buffer configuration")
                 if topk_weights is not None and not check_tensor(topk_weights, torch.float32, (tokens, topk)):
                     raise ValueError("topk_weights must be contiguous FP32 [T,K] on the buffer NPU without grad")
-                native.notify_check_mapping(runtime.native)
-                signature = [
-                    tokens,
-                    topk,
-                    num_experts,
-                    width,
-                    num_max_tokens_per_rank,
-                    int(fp8),
-                    int(topk_weights is not None),
-                    int(handle is not None),
-                ]
-            except Exception as exc:
-                error = exc
-            _collective_check(runtime, error, signature, "Dispatch")
+                if not fresh:  # Fresh routes check the mapping in _notify.
+                    native.notify_check_mapping(runtime.native)
+                signature = []
+                check_dispatch = runtime.group is not None and (first_ht or runtime.debug_collectives)
+                if check_dispatch:
+                    signature = [
+                        tokens,
+                        topk,
+                        num_experts,
+                        width,
+                        num_max_tokens_per_rank,
+                        int(fp8),
+                        int(topk_weights is not None),
+                        int(not fresh),
+                        runtime.world_size,
+                    ]
+                if first_ht:
+                    from ..._jit import prepare
 
-            if handle is None:
+                    # Check AIV capacity before Notify. The program uses runtime tiling.
+                    with npu.stream(runtime.stream):
+                        prepared = prepare(native, runtime.world_size)
+            except Exception as exc:
+                _collective_check(runtime, exc, [], "Dispatch", force=first_ht)
+                raise
+
+            # Only a collective Dispatch preflight needs Notify to report errors to peers.
+            if fresh:
                 _, _, _, handle, _ = self._notify(
                     hidden,
                     topk_idx,
@@ -907,9 +973,9 @@ class ElasticBuffer:
                     True,
                     False,
                     False,
+                    dispatch_signature=signature if check_dispatch else None,
                 )
             error, tensors = None, {}
-            payload_signature = signature + [0, int(runtime.native.peer_table), int(hasattr(handle, "_peer_plan"))]
             try:
                 rows, local_rows = handle.address_stride, handle.num_expanded_tokens
                 layout_key = (runtime.world_size, tokens, topk, num_experts, rows, fp8, topk_weights is not None, width)
@@ -926,7 +992,6 @@ class ElasticBuffer:
                     raise ValueError(
                         f"Dispatch needs at least {2 * layout['num_bytes']} SHMEM bytes per rank for the actual receive counts"
                     )
-                payload_signature[-3] = rows
                 if previous_event is not None:
                     previous_event.current_stream_wait()
                 producer = EventHandle()
@@ -967,9 +1032,12 @@ class ElasticBuffer:
                         scales=scales,
                         output_scales=out_scales,
                     )
+                    if prepared is not None:
+                        tensors["jit_prepared"] = prepared
                     # Private benchmark hook; ordinary API calls do not allocate
                     # profile buffers or create device timing events.
                     diagnostics = getattr(self, "_dispatch_diagnostics", None)
+                    launch_flags = 0
                     if diagnostics is not None:
                         tensors["benchmark_barriers"] = diagnostics.get("benchmark_barriers", False)
                         tensors["benchmark_entry_barrier"] = diagnostics.get("benchmark_entry_barrier", False)
@@ -978,6 +1046,18 @@ class ElasticBuffer:
                         tensors["rotation_wqes"] = diagnostics.get("rotation_wqes", 4)
                         tensors["detail_profile"] = diagnostics.get("detail_profile")
                         tensors["detail_mode"] = diagnostics.get("detail_mode", 0)
+                        # Match native dispatch: an exit barrier also implies an entry barrier.
+                        exit_barrier = bool(tensors["benchmark_barriers"])
+                        entry_barrier = exit_barrier or bool(tensors["benchmark_entry_barrier"])
+                        launch_flags = int(tensors["profile"] is not None) | (entry_barrier << 1) | (exit_barrier << 2)
+                    if signature:
+                        signature += [
+                            rows,
+                            int(runtime.native.peer_table),
+                            int(peer_plan is not None),
+                            launch_flags,
+                            tensors["dedup_group_size"],
+                        ]
                     retained = tuple(value for value in tensors.values() if torch.is_tensor(value)) + (
                         handle.topk_idx,
                         *(getattr(handle, name) for name in _PERSISTENT),
@@ -993,12 +1073,14 @@ class ElasticBuffer:
                             *(("_peer_plan",) if peer_plan is not None else ()),
                         )
                     }
-                    # Debug preflight also propagates asynchronous preparation errors.
                     if runtime.debug_collectives and not handle._routing_versions:
                         runtime.stream.synchronize()
             except Exception as exc:
                 error = exc
-            _collective_check(runtime, error, payload_signature, "Dispatch", phase=1)
+            _collective_check(runtime, error, signature, "Dispatch", phase=int(fresh), force=first_ht)
+            if first_ht:
+                # Publish only after all ranks have passed preparation, so a retry stays collective.
+                runtime.ht_dispatch_program = prepared
             runtime.notify_inflight = retained
             try:
                 with npu.stream(runtime.stream):
@@ -1332,6 +1414,7 @@ class ElasticBuffer:
         aligned_sf,
         chunk_tokens=256,
         rank_dedup=None,
+        dispatch_signature=None,
     ):
         import torch
         from ...utils.event import EventHandle, EventOverlap
@@ -1443,7 +1526,10 @@ class ElasticBuffer:
                 signature = [tokens, topk, num_experts, hidden, capacity, chunk_tokens, notify_cores, int(rank_dedup)]
             except Exception as exc:
                 error = exc
-            _collective_check(runtime, error, signature, "Notify")
+            if dispatch_signature is None:
+                _collective_check(runtime, error, signature, "Notify")
+            elif error is not None:
+                _collective_check(runtime, error, [], "Dispatch", force=True)
 
             # Prepare routing storage and order input copies on the communication stream.
             tensors = {}
@@ -1470,7 +1556,10 @@ class ElasticBuffer:
                         runtime.stream.synchronize()
             except Exception as exc:
                 error = exc
-            _collective_check(runtime, error, signature, "Notify", phase=1)
+            if dispatch_signature is None:
+                _collective_check(runtime, error, signature, "Notify", phase=1)
+            else:
+                _collective_check(runtime, error, dispatch_signature + [int(rank_dedup)], "Dispatch", force=True)
             runtime.notify_inflight = (indices, tensors)
             try:
                 with npu.stream(runtime.stream):
@@ -1552,9 +1641,11 @@ class ElasticBuffer:
                     event.current_stream_wait(release_handle=True)
                 runtime.notify_inflight = None
                 return None, None, None, result, event
-            except Exception:
+            except Exception as exc:
                 runtime.notify_failed = True
-                # Keep all allocations until successful stream drain during destroy.
+                # Retain allocations until destroy. Peers may already be waiting to launch the payload.
+                if dispatch_signature is not None:
+                    _collective_check(runtime, exc, [], "Dispatch", phase=1, force=True)
                 raise
 
 

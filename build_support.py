@@ -19,6 +19,7 @@ from setuptools.command.build_ext import build_ext
 from setuptools.command.build import build
 from setuptools.command.egg_info import egg_info
 from setuptools.command.install_lib import install_lib
+from setuptools.command.sdist import sdist
 
 ROOT = Path(__file__).resolve().parent
 
@@ -70,6 +71,14 @@ def enabled(name, environment=None):
     return value in {"ON", "1", "TRUE"}
 
 
+def dispatch_jit_enabled(environment=None):
+    env = os.environ if environment is None else environment
+    mode = env.get("DEEPEP_DISPATCH_JIT", "OFF")
+    if mode not in {"ON", "OFF"}:
+        raise ValueError(f"DEEPEP_DISPATCH_JIT must be ON or OFF, got {mode!r}")
+    return mode == "ON"
+
+
 class ConfiguredBuild(build):
     def finalize_options(self):
         default_lib = (
@@ -78,13 +87,18 @@ class ConfiguredBuild(build):
         )
         default_temp = self.build_temp is None
         super().finalize_options()
-        if not enabled("DEEPEP_BUILD_EP_GMM_FUSED"):
+        # Switching back to a cached CMake build must not reuse newer binaries
+        # staged by the other Dispatch implementation.
+        variants = []
+        if not dispatch_jit_enabled():
+            variants.append("dispatch-aot")
+        if enabled("DEEPEP_BUILD_EP_GMM_FUSED"):
+            variants.append("ep-gmm-fused-shared")
+            if enabled("DEEPEP_LINEINFO"):
+                variants.append("lineinfo")
+        if not variants:
             return
-        # Registered only for the experiment; keep its default staging separate
-        # from the core build while respecting explicit output directories.
-        variant = "ep-gmm-fused-shared"
-        if enabled("DEEPEP_LINEINFO"):
-            variant += "-lineinfo"
+        variant = "-".join(variants)
         if default_lib:
             self.build_lib = str(Path(self.build_lib).with_name(Path(self.build_lib).name + "-" + variant))
         if default_temp:
@@ -96,8 +110,24 @@ class CheckedInstallLib(install_lib):
         # install_lib recursively copies staging, including stale native files
         # that build_py does not know about. Check even with bdist_wheel --skip-build.
         component_enabled = enabled("DEEPEP_BUILD_EP_GMM_FUSED")
+        dispatch_jit = dispatch_jit_enabled()
         for directory in (self.build_dir, self.install_dir):
             root = Path(directory)
+            package = root / "deep_ep"
+            metadata = package / "_build_info.json"
+            if metadata.is_file():
+                info = json.loads(metadata.read_text(encoding="utf-8"))
+                if info.get("dispatch_jit_enabled", "jit_sources" in info) is not dispatch_jit:
+                    raise RuntimeError(f"Stale DEEPEP_DISPATCH_JIT staging at {package}; rebuild before installing")
+            if not dispatch_jit:
+                stale = ["jit"]
+                if os.environ.get("DEEPEP_BUILD_MEGAMOE", "OFF") != "ON":
+                    stale += ["_kernel_src", ".libs/libshmem_device.a"]
+                for name in stale:
+                    if (package / name).exists():
+                        raise RuntimeError(
+                            f"Stale JIT staging at {package / name}; use a clean build/install directory"
+                        )
             # Renamed internal implementations must not survive in a reused
             # wheel staging directory alongside the canonical topology packages.
             for old in ("backends/clos", "backends/pod", "_clos_adapter.py", "_card_adapter.py"):
@@ -131,7 +161,20 @@ class CheckedInstallLib(install_lib):
         return super().install()
 
 
-def source_fingerprint():
+class SourceDistribution(sdist):
+    def run(self):
+        if not dispatch_jit_enabled() and os.environ.get("DEEPEP_BUILD_MEGAMOE") != "ON":
+            return super().run()
+        for dependency, header in (("deep_jit", "deep_jit/backend/ascend/backend.hpp"), ("fmt", "fmt/format.h")):
+            if not (ROOT / "third-party" / dependency / "include" / header).is_file():
+                raise RuntimeError(
+                    "Creating a source distribution requires the locked DeepJIT and fmt headers. "
+                    "Run git submodule update --init third-party/deep_jit third-party/fmt"
+                )
+        super().run()
+
+
+def source_fingerprint(*, deepjit):
     files = [
         ROOT / name
         for name in (
@@ -140,6 +183,7 @@ def source_fingerprint():
             "pyproject.toml",
             "build_support.py",
             "CMakeLists.txt",
+            "cmake/DispatchJitSources.txt",
             "dependencies.lock.json",
             "MANIFEST.in",
             "requirements-dev.txt",
@@ -148,6 +192,7 @@ def source_fingerprint():
             "experiments/ep_gmm_fused/tests/requirements.txt",
             "third-party/deepseek-deepep.LICENSE",
             "third-party/cann.LICENSE",
+            "third-party/deepseek-deepjit.LICENSE",
         )
     ]
     for name in (
@@ -159,12 +204,15 @@ def source_fingerprint():
         "benchmarks",
         "experiments/megamoe",
         "experiments/ep_gmm_fused",
+        *(("third-party/deep_jit/include", "third-party/fmt/include") if deepjit else ()),
     ):
         files.extend(
             path
             for path in (ROOT / name).rglob("*")
             if (path.suffix in {".sh", ".py", ".cpp", ".hpp", ".h", ".cmake", ".json"} or path.name == "CMakeLists.txt")
             and path.name != "_build_info.json"
+            and not path.is_relative_to(ROOT / "deep_ep/jit")
+            and not path.is_relative_to(ROOT / "deep_ep/_kernel_src")
         )
     digest = hashlib.sha256()
     for path in sorted(files):
@@ -191,12 +239,11 @@ def shmem_metadata_mode(root):
 
 def shmem_sdk_inputs(root):
     root = Path(root)
-    files = sorted(path for path in (root / "include").rglob("*") if path.suffix in {".h", ".hpp"})
-    files.append(root / "lib/libshmem.so")
+    files = {path for sub in ("include", "src") for path in (root / sub).rglob("*") if path.suffix in {".h", ".hpp"}}
+    files.add(root / "lib/libshmem.so")
     if shmem_metadata_mode(root) == "dynamic":
-        files += sorted(path for path in (root / "src").rglob("*") if path.suffix in {".h", ".hpp"})
-        files += [root / "lib/libshmem_device.a", root / "src/host_device/shmem_device_symbol.h"]
-    return sorted(set(files))
+        files.update((root / "lib/libshmem_device.a", root / "src/host_device/shmem_device_symbol.h"))
+    return sorted(files)
 
 
 def validate_shmem_headers(root, expected):
@@ -274,7 +321,37 @@ def find_host_compiler(env):
             continue
         return compiler, version
     prefix = "Explicit CXX is unusable" if explicit else "No runnable Host C++ compiler found"
-    raise RuntimeError(f"{prefix}. Set CXX to a C++17 compiler executable. Tried: " + "; ".join(failures))
+    raise RuntimeError(f"{prefix}. Set CXX to a working Host C++ compiler executable. Tried: " + "; ".join(failures))
+
+
+def framework_configuration():
+    """Direct uses Torch in both Dispatch modes. Share the same ABI with optional components."""
+    try:
+        import torch
+        import torch_npu
+    except ImportError as exc:
+        raise RuntimeError("Native builds require torch and torch_npu in the build environment") from exc
+    identity = dict(
+        torch=torch.__version__,
+        torch_npu=torch_npu.__version__,
+        torch_cxx11_abi=bool(torch._C._GLIBCXX_USE_CXX11_ABI),
+    )
+    paths = {
+        "Torch_DIR": str(Path(torch.__file__).parent / "share/cmake/Torch"),
+        "TORCH_NPU_PATH": str(Path(torch_npu.__file__).parent),
+    }
+    return identity, paths
+
+
+def deepjit_headers():
+    dependency = ROOT / "third-party/deep_jit"
+    if not (dependency / "include/deep_jit/backend/ascend/backend.hpp").is_file():
+        raise RuntimeError("JIT builds require DeepJIT headers; initialize the third-party/deep_jit submodule")
+    return {
+        path.relative_to(dependency).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted((dependency / "include").rglob("*"))
+        if path.is_file()
+    }
 
 
 def build_configuration(environment=None):
@@ -283,6 +360,7 @@ def build_configuration(environment=None):
         raise RuntimeError("Native wheels require Linux with an Ascend SDK")
     if env.get("DEEPEP_NPU_ARCH") != "Ascend950":
         raise RuntimeError("DEEPEP_NPU_ARCH must be Ascend950; other targets are unqualified")
+    dispatch_jit = dispatch_jit_enabled(env)
     megamoe = env.get("DEEPEP_BUILD_MEGAMOE", "OFF")
     timer = env.get("DEEPEP_MEGAMOE_TIMER", "OFF")
     if megamoe not in {"ON", "OFF"} or timer not in {"ON", "OFF"}:
@@ -341,16 +419,18 @@ def build_configuration(environment=None):
         "timestamp": versions.get("timestamp", "unknown"),
     }
     result["source_version"] = (ROOT / "VERSION").read_text().strip()
-    result["source_sha256"] = source_fingerprint()
-    import torch
-    import torch_npu
-
-    result["direct"] = {
-        "torch": torch.__version__,
-        "torch_npu": torch_npu.__version__,
-        "torch_cxx11_abi": bool(torch._C._GLIBCXX_USE_CXX11_ABI),
-        "topk_idx_bits": 64,
-    }
+    result["source_sha256"] = source_fingerprint(deepjit=dispatch_jit or megamoe_enabled)
+    result["dispatch_jit_enabled"] = dispatch_jit
+    framework, result["framework_paths"] = framework_configuration()
+    result["direct"] = dict(framework, topk_idx_bits=64)
+    if dispatch_jit:
+        result["dispatch_jit"] = dict(
+            framework,
+            headers=deepjit_headers(),
+            mesh_dispatch_abi=4,
+            direct_jit_abi=6,
+            direct_device_schema="transport-v4",
+        )
     compiler, compiler_version = find_host_compiler(env)
     result["compiler_path"] = compiler
     result["megamoe"] = {
@@ -359,6 +439,8 @@ def build_configuration(environment=None):
         "bf16_forward_schedule": forward_schedule,
     }
     if megamoe_enabled:
+        if not dispatch_jit:
+            result["megamoe"]["deepjit_headers"] = deepjit_headers()
         catlass = Path(env.get("CATLASS_ROOT", str(ROOT / "third-party/catlass")))
         if not (catlass / "include/catlass/gemm/tile/copy_l1_to_l0a.hpp").is_file():
             raise RuntimeError(
@@ -368,11 +450,8 @@ def build_configuration(environment=None):
         revision = subprocess.check_output(["git", "-C", str(catlass), "rev-parse", "HEAD"], text=True).strip()
         if revision != lock["megamoe"]["catlass_revision"]:
             raise RuntimeError("MegaMoE CATLASS revision differs from dependencies.lock.json")
-        import torch
-        import torch_npu
-
         result["CATLASS_ROOT"] = str(catlass.resolve())
-        result["megamoe"].update(torch=torch.__version__, torch_npu=torch_npu.__version__, catlass=revision)
+        result["megamoe"].update(torch=framework["torch"], torch_npu=framework["torch_npu"], catlass=revision)
     result["compiler_sha256"] = hashlib.sha256(Path(compiler).read_bytes()).hexdigest()
     result["compiler_version_sha256"] = hashlib.sha256(compiler_version).hexdigest()
     print(f"Host C++ compiler: {compiler}", flush=True)
@@ -405,31 +484,16 @@ def build_configuration(environment=None):
     for relative in ("include/shmem.h", "src/device/gm2gm/shmemi_device_cc.h"):
         if not (sdk_root / relative).is_file():
             raise RuntimeError(f"Kernels require the full installed SHMEM Device SDK: missing {relative}")
-    result["shmem_device_headers"] = {
-        p.relative_to(sdk_root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in sorted((sdk_root / "src").rglob("*"))
-        if p.is_file() and p.suffix in {".h", ".hpp"}
-    }
     result["ep_gmm_fused"] = {
         "enabled": ep_gmm_fused,
         "lineinfo": lineinfo,
     }
-    if result["ep_gmm_fused"]["enabled"]:
-        import torch
-        import torch_npu
-
-        result["ep_gmm_fused"].update(
-            torch=torch.__version__,
-            torch_npu=torch_npu.__version__,
-            torch_cxx11_abi=bool(torch._C._GLIBCXX_USE_CXX11_ABI),
-            shmem_revision=result["shmem"]["revision"],
-        )
+    if ep_gmm_fused:
+        result["ep_gmm_fused"].update(framework, shmem_revision=result["shmem"]["revision"])
         source = Path(env.get("SHMEM_SOURCE_PATH", ROOT / "third-party/shmem"))
         result["ep_gmm_fused_paths"] = {
             "CATCCOS_SOURCE_PATH": str(Path(env.get("CATCCOS_SOURCE_PATH", ROOT / "third-party/catccos")).resolve()),
             "SHMEM_SOURCE_PATH": str(source.resolve()),
-            "Torch_DIR": str(Path(torch.__file__).parent / "share/cmake/Torch"),
-            "TORCH_NPU_PATH": str(Path(torch_npu.__file__).parent),
         }
     return result
 
@@ -445,16 +509,30 @@ class VariantBuild(ConfiguredBuild):
 
 
 def bundle_kernel_sources(destination, configuration):
-    if not configuration.get("megamoe", {}).get("enabled", False):
-        return
+    """Share a single SDK snapshot across Dispatch and optional MegaMoE."""
     kernel_src = destination / "_kernel_src"
+    if kernel_src.is_symlink():
+        raise RuntimeError(f"Refusing to replace linked kernel staging: {kernel_src}")
     if kernel_src.exists():
         shutil.rmtree(kernel_src)
+    megamoe = configuration["megamoe"]["enabled"]
+    needs_sdk = configuration["dispatch_jit_enabled"] or megamoe
     shmem_source = Path(configuration["SHMEM_ROOT"])
-    for sub in ("include", "src"):
-        source = shmem_source / sub
-        if source.is_dir():
-            shutil.copytree(source, kernel_src / "shmem" / sub, dirs_exist_ok=True)
+    for relative, digest in configuration["shmem"]["sha256"].items():
+        # An AOT-only wheel still needs the same runtime library used at link time.
+        if not needs_sdk and relative != "lib/libshmem.so":
+            continue
+        if relative.startswith("lib/"):
+            target = destination / ".libs" / Path(relative).name
+        else:
+            target = kernel_src / "shmem" / relative
+        if relative != "lib/libshmem.so":  # Already copied by bundle_shmem_runtime.
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(shmem_source / relative, target)
+        if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
+            raise RuntimeError(f"SHMEM SDK changed during packaging: {relative}")
+    if not megamoe:
+        return
     catlass = Path(configuration["CATLASS_ROOT"])
     for sub in ("include", "examples/common"):
         source = catlass / sub
@@ -477,7 +555,49 @@ def bundle_kernel_sources(destination, configuration):
     )
 
 
-def publish_source_native(destination):
+def jit_source_paths():
+    """Canonical installed source closure for Mesh and Direct Dispatch JIT."""
+    manifest = ROOT / "cmake/DispatchJitSources.txt"
+    return {Path(name) for name in manifest.read_text(encoding="utf-8").splitlines()} | {Path("DeepJIT.LICENSE")}
+
+
+def packaged_jit_sources(destination, *, enabled=True):
+    """Record the complete installed payload; reject incomplete or stale staging."""
+    root = destination / "jit"
+    if root.is_symlink():
+        raise RuntimeError(f"Refusing to replace linked JIT staging: {root}")
+    expected = jit_source_paths() if enabled else set()
+    actual = {path.relative_to(root) for path in root.rglob("*") if path.is_file()}
+    # CMake overlays a reused wheel staging directory. Retire only intact files
+    # listed by that build, after confirming the new payload is complete.
+    retired = actual - expected
+    if retired and expected <= actual:
+        try:
+            previous = json.loads((destination / "_build_info.json").read_text(encoding="utf-8"))["jit_sources"]
+        except (FileNotFoundError, ValueError, KeyError, TypeError):
+            previous = {}
+        if isinstance(previous, dict) and all(
+            (root / path).resolve() == root.resolve() / path
+            and previous.get(path.as_posix()) == hashlib.sha256((root / path).read_bytes()).hexdigest()
+            for path in retired
+        ):
+            for path in retired:
+                (root / path).unlink()
+            actual -= retired
+    if actual != expected:
+        raise RuntimeError(
+            "Incomplete or stale Device JIT payload: "
+            f"missing={sorted(map(str, expected - actual))}, unexpected={sorted(map(str, actual - expected))}"
+        )
+    if not enabled and root.is_dir():
+        # Only remove empty directories left behind by verified, retired files.
+        for path in sorted(root.rglob("*"), reverse=True):
+            path.rmdir()
+        root.rmdir()
+    return {path.as_posix(): hashlib.sha256((root / path).read_bytes()).hexdigest() for path in sorted(expected)}
+
+
+def publish_source_native(destination, *, dispatch_jit=True, megamoe=False):
     """Expose a complete build to imports from the checkout, without mixing wheels.
 
     Keep a private, persistent copy: setuptools staging can be temporary or be
@@ -494,15 +614,21 @@ def publish_source_native(destination):
         "libdeepep_instances.so",
         "_build_info.json",
     ]
-    for name in names:
+    # Source imports must use the JIT headers from the same completed build as
+    # the native extension, even after setuptools removes its staging directory.
+    required = names.copy()
+    required.extend(Path(".libs") / name for name in SHMEM_RUNTIME_LIBRARIES)
+    directories = {".libs"}
+    if dispatch_jit:
+        directories.add("jit")
+        required.extend(Path("jit") / name for name in sorted(jit_source_paths()))
+    if dispatch_jit or megamoe:
+        directories.add("_kernel_src")
+        required.append("_kernel_src/shmem/include/shmem.h")
+    for name in required:
         if not (destination / name).is_file():
             raise RuntimeError(f"Incomplete native build: {destination / name}")
-    for name in SHMEM_RUNTIME_LIBRARIES:
-        if not (destination / ".libs" / name).is_file():
-            raise RuntimeError(f"Incomplete native build: {destination / '.libs' / name}")
-    names.append(".libs")
-    if (destination / "_kernel_src").is_dir():
-        names.append("_kernel_src")
+    names.extend(sorted(directories))
     anchor = package / ".native-build"
     storage = ROOT / "build" / "source-native"
     if anchor.exists() and not anchor.is_symlink():
@@ -520,7 +646,7 @@ def publish_source_native(destination):
     storage.mkdir(parents=True, exist_ok=True)
     snapshot = Path(tempfile.mkdtemp(prefix="build-", dir=storage)).resolve()
     for name in names:
-        if name in {".libs", "_kernel_src"}:
+        if name in directories:
             shutil.copytree(destination / name, snapshot / name)
         else:
             shutil.copy2(destination / name, snapshot / name)
@@ -528,9 +654,7 @@ def publish_source_native(destination):
     # the previous snapshot until the anchor is atomically replaced.
     for name in names:
         if name not in managed:
-            (package / name).symlink_to(
-                Path(".native-build") / name, target_is_directory=name in {".libs", "_kernel_src"}
-            )
+            (package / name).symlink_to(Path(".native-build") / name, target_is_directory=name in directories)
     pending = snapshot / "anchor"
     pending.symlink_to(os.path.relpath(snapshot, package), target_is_directory=True)
     os.replace(pending, anchor)
@@ -555,7 +679,8 @@ class CMakeBuild(build_ext):
         import pybind11
 
         configuration = build_configuration()
-        megamoe = configuration.get("megamoe", {})
+        dispatch_jit = configuration["dispatch_jit_enabled"]
+        megamoe = configuration["megamoe"]
         ep_gmm_fused = configuration.get("ep_gmm_fused", {}).get("enabled", False)
         fingerprint = build_cache_key(configuration)
         directory = Path(self.build_temp).resolve() / fingerprint
@@ -577,6 +702,8 @@ class CMakeBuild(build_ext):
             f"-DDEEPEP_CLOS_DEBUG={'ON' if configuration.get('clos_debug') else 'OFF'}",
             f"-DPython_EXECUTABLE={sys.executable}",
             f"-Dpybind11_DIR={pybind11.get_cmake_dir()}",
+            f"-DDEEPEP_DISPATCH_JIT={'ON' if dispatch_jit else 'OFF'}",
+            f"-DDEEPEP_TORCH_CXX11_ABI={int(configuration['direct']['torch_cxx11_abi'])}",
             f"-DCMAKE_CXX_COMPILER={configuration['compiler_path']}",
             f"-DASCEND_HOME_PATH={configuration['ASCEND_HOME_PATH']}",
             f"-DSHMEM_ROOT={configuration['SHMEM_ROOT']}",
@@ -587,6 +714,7 @@ class CMakeBuild(build_ext):
             f"-DDEEPEP_BUILD_EP_GMM_FUSED={'ON' if ep_gmm_fused else 'OFF'}",
             f"-DCMAKE_INSTALL_PREFIX={destination}",
         ]
+        arguments.extend(f"-D{name}={value}" for name, value in configuration["framework_paths"].items())
         if ep_gmm_fused:
             arguments.extend(
                 [
@@ -615,6 +743,7 @@ class CMakeBuild(build_ext):
                 "CATLASS_ROOT",
                 "compiler_path",
                 "ep_gmm_fused_paths",
+                "framework_paths",
                 "cmake_path",
                 "python_executable",
                 "build_environment",
@@ -622,6 +751,9 @@ class CMakeBuild(build_ext):
         }
         info["compiler"] = json.loads((directory / "compiler-info.json").read_text())
         info.update(json.loads((directory / "capabilities.json").read_text(encoding="utf-8")))
+        sources = packaged_jit_sources(destination, enabled=dispatch_jit)
+        if dispatch_jit:
+            info["jit_sources"] = sources
         info["shmem_runtime"] = bundle_shmem_runtime(configuration["SHMEM_ROOT"], destination)
         bundle_kernel_sources(destination, configuration)
         (destination / "_build_info.json").write_text(
@@ -645,4 +777,4 @@ class CMakeBuild(build_ext):
             )
         # Run only after every native artifact and its build identity is ready.
         if getattr(self, "_publish_source_links", not (self.inplace or self.editable_mode)):
-            publish_source_native(destination)
+            publish_source_native(destination, dispatch_jit=dispatch_jit, megamoe=megamoe["enabled"])

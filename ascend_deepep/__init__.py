@@ -64,9 +64,7 @@ __all__ = [
 
 def __getattr__(name):
     if name in {"BufferRuntime", "ShmemInstance"}:
-        from deep_ep.backends.direct._native import get_native_class
-
-        return get_native_class(name)
+        return getattr(_import_module("deep_ep.backends.direct"), name)
     if name in __all__:
         import deep_ep
 

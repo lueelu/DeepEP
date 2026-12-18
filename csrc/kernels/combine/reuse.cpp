@@ -90,10 +90,11 @@ struct Scratch {
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID1);
     }
 
-    __aicore__ inline void Put(GM_ADDR destination, GM_ADDR source, uint32_t bytes, uint32_t peer, uint32_t self)
+    __aicore__ inline void Put(GM_ADDR destination, GM_ADDR source, uint32_t bytes, uint32_t peer, uint32_t self,
+                               uint32_t cross_host_lanes = 0U)
     {
-        if (peer == self ||
-            (peer / 8U == self / 8U && (aclshmemi_get_state()->topo_list[peer] & ACLSHMEM_TRANSPORT_MTE))) {
+        const bool local = peer / 8U == self / 8U && (cross_host_lanes & (1U << (peer % 8U))) == 0U;
+        if (peer == self || (local && (aclshmemi_get_state()->topo_list[peer] & ACLSHMEM_TRANSPORT_MTE))) {
             if (peer != self) destination = reinterpret_cast<GM_ADDR>(aclshmem_ptr(destination, peer));
             GlobalTensor<uint8_t> src, dst;
             src.SetGlobalBuffer(source);
@@ -207,8 +208,8 @@ __aicore__ inline void Reuse(GM_ADDR workspace, GM_ADDR input, GM_ADDR forward, 
                         const uint64_t target = b.GetValue(item + 2U);
                         if (uint32_t(target >> 32U) != epoch) break;
                         s.Put(workspace + t.gather_input_offset_bytes + uint64_t(uint32_t(target)) * row_bytes,
-                              input + uint64_t(b.GetValue(item + 1U)) * row_bytes, uint32_t(row_bytes), peer,
-                              t.rank_id);
+                              input + uint64_t(b.GetValue(item + 1U)) * row_bytes, uint32_t(row_bytes), peer, t.rank_id,
+                              t.cross_host_lanes);
                         ++cursor[lane];
                     }
                     // Empty peers publish too, so sparse routes cannot strand a waiter.
@@ -257,7 +258,7 @@ __aicore__ inline void Reuse(GM_ADDR workspace, GM_ADDR input, GM_ADDR forward, 
                                 : input + uint64_t(f.GetValue(row + 2U)) * row_bytes;
                     s.Put(workspace + t.returned_partial_offset_bytes +
                               (uint64_t(token) * slots + t.rank_id / 8U) * row_bytes,
-                          payload, uint32_t(row_bytes), source, t.rank_id);
+                          payload, uint32_t(row_bytes), source, t.rank_id, t.cross_host_lanes);
                     i = f.GetValue(row);
                 }
                 s.Publish(workspace, kReturned + t.rank_id, epoch, source, t);

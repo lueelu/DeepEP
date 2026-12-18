@@ -84,7 +84,7 @@ See the [architecture guide](docs/architecture.md) for module responsibilities.
 | --- | --- |
 | Platform | Linux, Ascend950, CANN 9.2.0(Public availability is currently planned for around October 15 2026) |
 | Python | ≥ 3.11 |
-| Build tools | C++17, CMake ≥ 3.20, Make or Ninja, Ascend C/Bisheng |
+| Build tools | C++20, CMake ≥ 3.20, Make or Ninja, Ascend C/Bisheng |
 | Framework | PyTorch and `torch_npu` |
 | HDK and Firmware | Huawei's Q3 commercial HDK with a planned release date of October 15 2026 |
 | Communication | SHMEM pinned in [dependencies.lock.json](dependencies.lock.json); URMA runtime |
@@ -99,9 +99,9 @@ source /path/to/ascend-toolkit/set_env.sh
 export SHMEM_ROOT=/path/to/shmem-sdk
 ```
 
-The wheel bundles the build SDK's SHMEM runtime libraries. After installation,
-load the matching CANN environment; `SHMEM_ROOT` and an external SHMEM library
-path are not required at run time. `SHMEM_ROOT` selects the SDK only when building.
+The wheel bundles the SHMEM runtime libraries and precompiles Dispatch by default (AOT).
+Enabling Dispatch JIT requires the matching CANN toolkit with Bisheng and ld.lld at runtime.
+Deployment requires no external SHMEM SDK or library path.
 
 ### Development
 
@@ -122,6 +122,14 @@ python -m pip install -r requirements-build.txt
 python -m pip install -v --no-build-isolation --no-deps .
 ```
 
+To [compile Dispatch on demand](docs/build.md#dispatch-构建模式), run these two commands before the final install command.
+
+```bash
+git submodule update --init third-party/deep_jit third-party/fmt
+export DEEPEP_DISPATCH_JIT=ON
+```
+
+Both modes use the same automatic topology selection. To return to AOT, run `unset DEEPEP_DISPATCH_JIT`, rebuild and reinstall.
 The package name is `ascend-deepep`; the Python import is `deep_ep`. See the [build guide](docs/build.md) for wheel packaging and multi-node installation.
 
 ### Install MegaMoE
@@ -326,7 +334,9 @@ See the [MegaMoE BF16 guide](experiments/megamoe/README.md#bf16前向与训练) 
 | Variable | Purpose |
 | --- | --- |
 | `DEEPEP_NPU_ARCH` | Build target: `Ascend950` |
-| `SHMEM_ROOT` | SHMEM SDK directory |
+| `SHMEM_ROOT` | SHMEM SDK directory used at build time |
+| `DEEPEP_DISPATCH_JIT` | Build Dispatch ahead of time by default (`OFF`). Set to `ON` at build time to enable JIT. |
+| `DJ_JIT_CACHE_DIR` | Dispatch cache directory, default `$HOME/.dj`. Mesh and Direct accept overrides via `EP_JIT_CACHE_DIR` and `EP_DIRECT_JIT_CACHE_DIR`, respectively. |
 | `DEEPEP_SHMEM_ENDPOINT` | Shared initialization endpoint for the EP job |
 | `ASCEND_RT_VISIBLE_DEVICES` | NPU devices assigned to the job |
 

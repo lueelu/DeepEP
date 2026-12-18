@@ -3,6 +3,7 @@
 
 cmake_minimum_required(VERSION 3.20)
 project(deepep_device LANGUAGES CXX)
+option(DEEPEP_DISPATCH_JIT "Compile Dispatch on demand" OFF)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -26,11 +27,9 @@ find_path(DEVICE_RT_INCLUDE rt.h HINTS
     "${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/runtime/include"
     NO_DEFAULT_PATH)
 add_library(deepep_kernels SHARED "${DEEPEP_SOURCE_DIR}/csrc/kernels/instance_sync.cpp" "${DEEPEP_SOURCE_DIR}/csrc/kernels/notify/notify.cpp"
-    "${DEEPEP_SOURCE_DIR}/csrc/kernels/dispatch/dispatch.cpp"
     "${DEEPEP_SOURCE_DIR}/csrc/kernels/combine/combine.cpp"
     "${DEEPEP_SOURCE_DIR}/csrc/kernels/combine/reuse.cpp"
     "${DEEPEP_SOURCE_DIR}/csrc/kernels/combine/combine_ep8.cpp"
-    "${DEEPEP_SOURCE_DIR}/csrc/kernels/dispatch/low_latency.cpp"
     "${DEEPEP_SOURCE_DIR}/csrc/kernels/combine/low_latency.cpp")
 target_compile_options(deepep_kernels PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O2>" -xasc --npu-arch=dav-3510
     --cce-auto-infer-kernel-type=false
@@ -55,14 +54,27 @@ target_link_libraries(deepep_kernels PRIVATE ascend_runtime ascendcl shmem ${CMA
 set_target_properties(deepep_kernels PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE
     INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
 
-# Separate translation units and library preserve both backends' device ABI.
+# Layout, Notify and Combine are always compiled into the device libraries.
 set(_direct "${DEEPEP_SOURCE_DIR}/csrc/direct")
 add_library(deepep_clos_kernels SHARED
+    "${_direct}/kernels/kernel_trace.cpp"
+    "${_direct}/kernels/abi.cpp"
     "${_direct}/kernels/dispatch/dispatch_layout.cpp" "${_direct}/kernels/notify/notify_dispatch.cpp"
-    "${_direct}/kernels/dispatch/dispatch.cpp" "${_direct}/kernels/dispatch/dispatch_udma.cpp"
     "${_direct}/kernels/notify/notify_combine.cpp" "${_direct}/kernels/combine/combine.cpp"
     "${_direct}/kernels/combine/combine_udma.cpp" "${_direct}/kernels/permute/permute.cpp"
     "${_direct}/kernels/unpermute/unpermute.cpp")
+if(NOT DEEPEP_DISPATCH_JIT)
+    target_compile_definitions(deepep_kernels PRIVATE DEEPEP_DISPATCH_AOT=1)
+    target_sources(deepep_kernels PRIVATE
+        "${DEEPEP_SOURCE_DIR}/csrc/kernels/dispatch/dispatch.cpp"
+        "${DEEPEP_SOURCE_DIR}/csrc/kernels/dispatch/low_latency.cpp")
+    set(_direct_dispatch
+        "${_direct}/kernels/dispatch/dispatch.cpp"
+        "${_direct}/kernels/dispatch/dispatch_udma.cpp")
+    target_compile_definitions(deepep_clos_kernels PRIVATE DEEPEP_DISPATCH_AOT=1)
+    target_sources(deepep_clos_kernels PRIVATE ${_direct_dispatch})
+    set_source_files_properties(${_direct_dispatch} PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+endif()
 get_target_property(_direct_options deepep_kernels COMPILE_OPTIONS)
 get_target_property(_direct_includes deepep_kernels INCLUDE_DIRECTORIES)
 target_compile_options(deepep_clos_kernels PRIVATE ${_direct_options} -Xhost-start -ftrapv -Xhost-end)
@@ -78,16 +90,12 @@ set_target_properties(deepep_clos_kernels PROPERTIES BUILD_WITH_INSTALL_RPATH TR
 # Preserve the source build's translation-unit grouping. In particular its
 # local permute/unpermute helpers share the SHMEM/SIMT setup from notify.
 set_source_files_properties(
-    "${_direct}/kernels/dispatch/dispatch.cpp" "${_direct}/kernels/dispatch/dispatch_udma.cpp"
+    "${_direct}/kernels/abi.cpp"
     "${_direct}/kernels/combine/combine.cpp" "${_direct}/kernels/combine/combine_udma.cpp"
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 # PR #1016's installed header selects the metadata ABI. Each final device
 # library must own its module symbol and register it before SHMEM init.
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${SHMEM_ROOT}/include/host_device/shmem_common_macros.h")
-file(STRINGS "${SHMEM_ROOT}/include/host_device/shmem_common_macros.h"
-    _deepep_dynamic_meta REGEX "^#define ACLSHMEM_DYNAMIC_META 1$")
 if(_deepep_dynamic_meta)
     set(SHMEM_DEVICE_LIBRARY "${SHMEM_ROOT}/lib/libshmem_device.a")
     if(NOT EXISTS "${SHMEM_DEVICE_LIBRARY}")

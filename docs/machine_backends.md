@@ -118,6 +118,43 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 后端只在构造时选择一次。全 Clos 按实际 EP group 的 rank 数工作，保留单服务器
 16 卡，不加入 `rank // 8` 的分组假设。rank ID 和物理 device ID 不是同一个编号。
 
+**EP 组的主机分布**
+
+传入 EP 组时，各 rank 在核对后端选择的同一次交换中附上本机的 Linux boot ID
+（系统本次启动的标识）。所有 ID 相同表示同机，出现多个不同的 ID 表示跨机。
+显式指定 `machine_type` 时也会检查主机分布。
+
+- **Mesh+PCIe** 只支持同机。跨机或任一 rank 读不到 boot ID 时，在初始化 SHMEM 前报错。
+- **Global Clos** 同机和跨机都用 Direct UDMA。沿用按 EP 规模和通信预算选择的调度。
+  若有 rank 读不到 boot ID，省略主机分布信息，调度方式不变。
+- **Mesh+Clos** 要求所有 rank 都能读取 boot ID。跨机时仍用 Mesh+Clos。
+  V1 `Buffer` 只初始化单域 MTE 资源。V2 [`ElasticBuffer`](elastic.md) 根据各 rank
+  所在的主机配置发送队列。
+
+确认跨机后，`buffer.machine_selection` 增加 `cross_host=True` 和 `ranks_per_host`。
+主机按首次出现的顺序从 0 编号，`ranks_per_host` 按此顺序记录每台主机的 rank 数。
+Mesh+Clos 还用 `rank_hosts` 按 EP rank 顺序记录主机编号。例如 rank 0～3 分别在
+A、B、A、A 上，两个字段依次为 `[3, 1]` 和 `(0, 1, 0, 0)`。同机或未传 EP 组时省略这些字段。
+
+**Mesh+Clos V2 的跨机处理**
+
+高吞吐（HT）路径按 `rank // 8` 划分逻辑 Mesh。例如 EP16 的两组分别是 rank 0～7
+和 8～15。下面两种排列的 `ranks_per_host` 都是 `[8, 8]`，但组内的主机分布不同。
+
+| EP16 的 rank 排列 | 逻辑 Mesh 的位置 | UDMA 发送队列 |
+| --- | --- | --- |
+| rank 0～7 在 A，8～15 在 B | 第一组在 A，第二组在 B | 同一发送通道的不同对端可共享队列 |
+| 偶数 rank 在 A，奇数 rank 在 B | 两组都跨机 | 每个对端使用独立队列 |
+
+只要一个逻辑 Mesh 跨机，整个会话就关闭对端间的发送队列共享，避免多个核同时写同一队列。
+两种排列在构造时都要核对 SHMEM 为每个对端登记的 MTE 访问能力。
+
+- **HT** 同组跨机时，Dispatch 发送特征、Combine 收发专家输出都用第 0 号队列对（QP0）。
+  例如 rank 0 发往 rank 1 时，只有第二种排列需要核对该 QP0 是否通往 Clos。
+  支持低时延（LL）的会话在首次 HT Dispatch 时核对，其他会话在构造时核对。
+- **LL Dispatch** 首次跨机调用时，各 rank 分别建立对端地址表并提交上传到 NPU。
+  全组只交换准备状态，全部成功后各自缓存地址表。
+
 显式选择 Clos 的 V1 示例：
 
 ```python
