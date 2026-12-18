@@ -1,1 +1,1 @@
-"""Single-layer MoE scheduling benchmark. CPU checks never report NPU performance."""
+"""Single-layer MoE communication and compute scheduling benchmark."""

@@ -2,9 +2,49 @@
 
 from dataclasses import asdict, dataclass
 import math
-from .scenarios import DIAGNOSTICS, WINDOWS, LAYER_MODES, LAYER_METRICS
 
 REFERENCE_DEEPEP_REVISION = "83252a54d2363734a706a7dd8368bebc3094af5a"
+
+WINDOWS = {
+    "forward_dispatch": dict(
+        communication="forward_dispatch", computation="shared_expert_forward", relation="independent"
+    ),
+    "forward_combine": dict(
+        communication="forward_combine",
+        computation="output_add",
+        relation="depends_on_communication",
+        fidelity="output-add dependency control; excludes other same-layer computation",
+    ),
+    "recompute_dispatch": dict(
+        communication="recompute_dispatch",
+        computation="attention_recompute_proxy",
+        relation="independent",
+        fidelity="isolated eager attention replay; not full checkpoint recomputation",
+    ),
+    "backward_cached_dispatch": dict(
+        communication="backward_cached_dispatch",
+        computation="shared_expert_backward_and_expert_forward_recompute",
+        relation="independent",
+        fidelity="shared backward and expert recompute; excludes framework routing/packing overhead",
+    ),
+    "backward_combine": dict(
+        communication="backward_combine", computation="deferred_expert_wgrad", relation="independent"
+    ),
+}
+DIAGNOSTICS = ("recompute_dispatch",)
+CONTROLS = ("comm_only", "compute_only", "serial", "overlap")
+LAYER_MODES = {"serial": False, "parallel": True}
+LAYER_OUTPUTS = ("Y", "dX", "expert_dW1", "expert_dW2", "shared_dW1", "shared_dW2")
+LAYER_METRICS = (
+    "forward_dispatch_window_us",
+    "backward_cached_dispatch_window_us",
+    "backward_combine_window_us",
+    "total_us",
+)
+
+
+def layer_scope(ep):
+    return f"real_NPU_EP{ep}_single_MoE_layer"
 
 
 @dataclass(frozen=True)
@@ -26,12 +66,11 @@ class Config:
     profile_iterations: int = 0
     clamp: float = 0.0
     precision_rtol: float = 0.02
-    precision_atol: float = 0.002
+    precision_atol: float = 0.002  # Multiplier of the serial RMS for each output tensor.
     attention_tokens: int = 32
     attention_heads: int = 4
     attention_head_dim: int = 16
     recompute_experts: bool = False
-    source_reference_dtype: str = "fp32"
     weight_init_std: float = 0.006
     dispatch_num_sms: int = 0
     combine_num_sms: int = 0
@@ -68,8 +107,6 @@ class Config:
             raise ValueError("do_expand must be boolean")
         if self.api != "v2_elastic" and not self.do_expand:
             raise ValueError("do_expand=False requires V2")
-        if self.source_reference_dtype not in ("fp32", "bf16"):
-            raise ValueError("source_reference_dtype must be fp32 or bf16")
         if (
             type(self.weight_init_std) not in (int, float)
             or not math.isfinite(self.weight_init_std)
@@ -95,10 +132,12 @@ class Config:
                 raise ValueError(key + " must be nonnegative and even")
             if self.api != "v2_elastic" and value:
                 raise ValueError("Independent communication core controls require V2")
-        for field_name in ("clamp", "precision_rtol", "precision_atol"):
+        if not isinstance(self.clamp, (int, float)) or not math.isfinite(self.clamp) or self.clamp < 0:
+            raise ValueError("clamp")
+        for field_name in ("precision_rtol", "precision_atol"):
             value = getattr(self, field_name)
-            if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-                raise ValueError(field_name)
+            if type(value) not in (int, float) or not 0 <= value < 1:
+                raise ValueError(field_name + " must be in [0, 1)")
         return self
 
     def dictionary(self):
@@ -122,7 +161,7 @@ def build_test_plan(config):
             for mode, parallel in LAYER_MODES.items()
         },
         metrics=list(LAYER_METRICS),
-        correctness=["Y", "dX", "expert_dW1", "expert_dW2", "shared_dW1", "shared_dW2"],
+        correctness=list(LAYER_OUTPUTS),
         gates="frozen; no router parameter gradient coverage",
         interfaces="V1/V2 separate runs and separate baselines",
     )

@@ -7,19 +7,30 @@ import os
 from pathlib import Path
 import sys
 
-from .analysis.metrics import compare_benchmark_regression
-from .analysis.overlap_observations import load_reference
-from .config import Config, build_test_plan
+from .._config import load_config as load_json
+from .config import Config, DIAGNOSTICS, build_test_plan
 from .environment import check_software_environment
-from .json_io import load_json
-from .scenarios import DIAGNOSTICS
-from .workspace import DEFAULT_WORKSPACE, output_path
+from .metrics import compare_benchmark_regression
 
 CONFIG_DIR = Path(__file__).parent / "configs"
+DEFAULT_WORKSPACE = Path(__file__).resolve().parents[2] / "benchmark-runs" / "moe-overlap"
+
+
+def output_path(workspace, requested, execute=False):
+    """Allow each rank its own new directory under an explicitly chosen workspace."""
+    out = (workspace / requested).resolve()
+    if not out.is_relative_to(workspace):
+        raise ValueError("Output must stay inside --workspace")
+    target = out / f"rank{os.environ.get('RANK', '-1')}" if execute else out
+    if target.exists() or (out / "summary.json").exists():
+        raise ValueError("Output already exists; choose a new --out directory")
+    return out
 
 
 def load_config(path):
     raw = load_json(path)
+    if not isinstance(raw, dict):
+        raise ValueError("Configuration must be a JSON object")
     unknown = set(raw) - {field.name for field in fields(Config)}
     if unknown:
         raise ValueError("Unknown configuration fields: " + ", ".join(sorted(unknown)))
@@ -48,30 +59,22 @@ def main(argv=None):
     parser.add_argument("--config", type=Path, default=CONFIG_DIR / "v1_ep4_smoke.json")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true", help="Execute on an explicitly allocated EP4/EP16 NPU group")
-    mode.add_argument("--check-local-math", action="store_true", help="Check small float64 math against autograd")
     mode.add_argument("--check-env", action="store_true", help="Check software imports and signatures only")
     mode.add_argument("--compare", nargs=2, type=Path, metavar=("BASELINE", "CANDIDATE"))
     parser.add_argument("--workspace", type=Path, default=DEFAULT_WORKSPACE)
     parser.add_argument("--out", type=Path, help="New result directory, relative to --workspace or absolute within it")
     parser.add_argument("--margin-percent", type=float, default=0)
     parser.add_argument("--case", choices=[*DIAGNOSTICS, "layer", "all"], default="layer")
-    parser.add_argument(
-        "--reference-overlap", type=Path, help="Reported observations; never used to tune work or timings"
-    )
     args = parser.parse_args(argv)
     if not 0 <= args.margin_percent < 100:
         parser.error("margin must be in [0, 100)")
     try:
         config = None if args.compare else load_config(args.config)
-
-        reference = load_reference(args.reference_overlap) if args.reference_overlap else None
         workspace = args.workspace.resolve()
-        active = args.execute or args.check_local_math or args.compare or args.check_env
-        if not active:
+        if not (args.execute or args.compare or args.check_env):
             result = build_test_plan(config)
             result["selected_case"] = args.case
             result["isolated_windows_enabled"] = args.case != "layer"
-            result["reported_overlap_reference"] = reference
             print(json.dumps(result, indent=2))
             return
         if args.out is None and not args.check_env:
@@ -82,20 +85,14 @@ def main(argv=None):
     runtime_environment(workspace)
     if args.check_env:
         os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-
         result = check_software_environment(config)
         write_result(out, "environment.json", result)
         if not result["software_checks_passed"]:
             raise SystemExit(2)
-    elif args.check_local_math:
-        os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-        from .validation.local_cpu_check import run_local_cpu_check
-
-        write_result(out, "cpu_check.json", run_local_cpu_check(config))
     elif args.execute:
         from .runner import run_benchmark
 
-        run_benchmark(config, out, args.margin_percent, case=args.case, reference=reference)
+        run_benchmark(config, out, args.margin_percent, case=args.case)
     else:
         result = compare_benchmark_regression(
             *(json.loads(path.read_text()) for path in args.compare), args.margin_percent

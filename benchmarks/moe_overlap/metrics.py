@@ -3,8 +3,8 @@
 import math
 import statistics as st
 
-from ..scenarios import DIAGNOSTICS, WINDOWS, CONTROLS, LAYER_MODES, LAYER_METRICS, layer_scope
-from .overlap_observations import comparison
+from .._utils import aggregate_samples
+from .config import CONTROLS, DIAGNOSTICS, LAYER_METRICS, LAYER_MODES, WINDOWS, layer_scope
 
 
 def stats(values):
@@ -67,34 +67,31 @@ def paired_latency_comparison(baseline, candidate, margin=0):
     )
 
 
-def window_summary(reports, case, config, margin, reference):
-    controls = {}
-    for control in CONTROLS:
-        repetitions = [rank_report["windows"][case][control] for rank_report in reports]
-        if any(len(reps) != config["repeats"] for reps in repetitions):
-            raise ValueError("Wrong window repetition count")
-        means, values = [], []
-        for repeat_index in range(config["repeats"]):
-            arrays = [reps[repeat_index] for reps in repetitions]
-            if any(len(rank_samples) != config["iterations"] for rank_samples in arrays):
-                raise ValueError("Wrong window sample count")
-            samples = [
-                max(rank_samples[sample_index] for rank_samples in arrays)
-                for sample_index in range(config["iterations"])
-            ]
-            stats(samples)
-            values.extend(samples)
-            means.append(st.mean(samples))
-        controls[control] = dict(**stats(values), repeat_means=means)
+def _repeat_stats(rank_repeats, config, metric=None):
+    """Reduce aligned [rank][repeat][iteration] samples before computing repeat means."""
+    if any(len(repeats) != config["repeats"] for repeats in rank_repeats):
+        raise ValueError("Wrong repetition count")
+    means, values = [], []
+    for rows in zip(*rank_repeats):
+        if metric is not None:
+            rows = [[sample[metric] for sample in row] for row in rows]
+        maximums, _ = aggregate_samples(rows, config["ep"], config["iterations"])
+        means.append(st.mean(maximums))
+        values.extend(maximums)
+    return dict(**stats(values), repeat_means=means)
+
+
+def window_summary(reports, case, config, margin):
+    controls = {
+        control: _repeat_stats([report["windows"][case][control] for report in reports], config) for control in CONTROLS
+    }
     return dict(
         controls=controls,
         overlap_benefit=paired_latency_comparison(
             controls["serial"]["repeat_means"], controls["overlap"]["repeat_means"], margin
         ),
         benefit_kind="measured_window_time_reduction_not_temporal_overlap",
-        temporal_overlap=dict(status="requires_device_trace", derived_from_timings=False),
         scenario=WINDOWS[case],
-        reported_reference=comparison(reference, case, configuration=config),
     )
 
 
@@ -106,7 +103,6 @@ def summarize(reports, margin=0):
     ep = config["ep"]
     if ep not in (4, 16) or len(reports) != ep or {rank_report["rank"] for rank_report in reports} != set(range(ep)):
         raise ValueError("Exactly the configured EP group's rank reports are required")
-    reference = first.get("reported_overlap_reference")
     for rank_report in reports:
         if rank_report["config"] != config or not rank_report["precision_passed"] or not rank_report["destroyed"]:
             raise ValueError("Configuration/precision/lifecycle mismatch")
@@ -115,8 +111,6 @@ def summarize(reports, margin=0):
                 raise ValueError("Rank implementation mismatch: " + key)
         if rank_report.get("case", "all") != first.get("case", "all"):
             raise ValueError("Rank case mismatch")
-        if rank_report.get("reported_overlap_reference") != reference:
-            raise ValueError("Rank reference mismatch")
     common = dict(
         config=config,
         precision_passed=True,
@@ -124,7 +118,6 @@ def summarize(reports, margin=0):
         rank_environments=[rank_report["environment"] for rank_report in reports],
         units="us",
         method="per-sample slowest rank; CI uses independent repeat means",
-        reported_overlap_reference=reference,
     )
     if config.get("compute_vector_cores") is not None:
         requested = config["compute_vector_cores"]
@@ -142,35 +135,21 @@ def summarize(reports, margin=0):
         return dict(
             scope=f"real_NPU_EP{ep}_MoE_window_" + case,
             **common,
-            window_summary={case: window_summary(reports, case, config, margin, reference)},
+            window_summary={case: window_summary(reports, case, config, margin)},
         )
-    modes = LAYER_MODES
-    expected = {(mode, repeat_index) for mode in modes for repeat_index in range(config["repeats"])}
-    rank_trial_maps = []
-    for rank_report in reports:
-        indexed = {(trial["mode"], trial["repeat"]): trial for trial in rank_report["trials"]}
-        if set(indexed) != expected or len(indexed) != len(rank_report["trials"]):
+    repeats = range(config["repeats"])
+    expected = {(mode, rep) for mode in LAYER_MODES for rep in repeats}
+    rank_trials = []
+    for report in reports:
+        trials = report["trials"]
+        indexed = {(trial["mode"], trial["repeat"]): trial["samples"] for trial in trials}
+        if indexed.keys() != expected or len(indexed) != len(trials):
             raise ValueError("Missing/duplicate mode/repeat")
-        if any(len(trial["samples"]) != config["iterations"] for trial in indexed.values()):
-            raise ValueError("Wrong sample count")
-        rank_trial_maps.append(indexed)
+        rank_trials.append(indexed)
     rows = {}
-    for mode in modes:
-        rows[mode] = {}
-        for metric in LAYER_METRICS:
-            means, values = [], []
-            for repeat_index in range(config["repeats"]):
-                samples = [
-                    max(
-                        rank_trial_map[(mode, repeat_index)]["samples"][sample_index][metric]
-                        for rank_trial_map in rank_trial_maps
-                    )
-                    for sample_index in range(config["iterations"])
-                ]
-                stats(samples)
-                means.append(st.mean(samples))
-                values.extend(samples)
-            rows[mode][metric] = dict(**stats(values), repeat_means=means)
+    for mode in LAYER_MODES:
+        rank_repeats = [[trials[mode, rep] for rep in repeats] for trials in rank_trials]
+        rows[mode] = {metric: _repeat_stats(rank_repeats, config, metric) for metric in LAYER_METRICS}
     benefits = {
         mode: {
             metric: paired_latency_comparison(
@@ -178,7 +157,7 @@ def summarize(reports, margin=0):
             )
             for metric in LAYER_METRICS
         }
-        for mode in modes
+        for mode in LAYER_MODES
         if mode != "serial"
     }
     cases = set(first["windows"])
@@ -193,9 +172,7 @@ def summarize(reports, margin=0):
         modes=rows,
         overlap_benefit=benefits,
         benefit_kind="measured_layer_or_window_time_reduction_not_temporal_overlap",
-        window_summary={
-            case: window_summary(reports, case, config, margin, reference) for case in DIAGNOSTICS if case in cases
-        },
+        window_summary={case: window_summary(reports, case, config, margin) for case in DIAGNOSTICS if case in cases},
     )
 
 

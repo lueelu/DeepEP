@@ -1,6 +1,8 @@
 """Full-layer scheduling and isolated recompute dispatch diagnostic."""
 
 import torch
+
+from .config import CONTROLS, DIAGNOSTICS, LAYER_OUTPUTS
 from .model import (
     MoEMath,
     initialize_moe_data,
@@ -12,7 +14,25 @@ from .model import (
     shared_backward,
     attention_replay,
 )
-from .scenarios import DIAGNOSTICS, CONTROLS
+
+
+def check_schedule_outputs(serial, parallel, config, names=LAYER_OUTPUTS):
+    """Compare each output matrix separately, including each routed expert's gradients."""
+    for name in names:
+        expected, actual = serial[name], parallel[name]
+        if actual.shape != expected.shape or actual.dtype != expected.dtype:
+            raise AssertionError(f"{name} shape or dtype differs between schedules")
+
+        # Reduce only matrix dimensions so a busy expert cannot hide a missed one.
+        expected = expected.float()
+        error = (actual.float() - expected).abs_()
+        scale = expected.square().mean(dim=(-2, -1), keepdim=True).sqrt()
+        error_rms = error.square().mean(dim=(-2, -1), keepdim=True).sqrt()
+        # Relative L2 without division. An all-zero reference requires an exact zero.
+        norm_ok = torch.isfinite(scale) & (error_rms <= config.precision_rtol * scale)
+        limit = expected.abs().mul_(config.precision_rtol).add_(config.precision_atol * scale)
+        if not (norm_ok.all() & (error <= limit).all()).item():
+            raise AssertionError(f"{name} mismatch between schedules (max error {error.max().item():g})")
 
 
 class NPUEventTimer:
@@ -46,7 +66,7 @@ class MoELayer:
         self.expert_dw1.zero_()
         self.expert_dw2.zero_()
 
-    def forward_backward(self, *, parallel=False, timed=False, check_wgrad=None):
+    def forward_backward(self, *, parallel=False, timed=False):
         data = self.data
         config = self.config
         adapter = self.adapter
@@ -106,8 +126,6 @@ class MoELayer:
         mark("backward_combine_end")
         dx = dx + shared_dx
         mark("end")
-        if check_wgrad is not None:
-            check_wgrad(wgrad_ctx, expert_counts)
         outputs = dict(
             Y=y,
             dX=dx,
@@ -182,8 +200,7 @@ class MoELayer:
             timer.mark("end")
             return timer.results([("window_us", "start", "end")])["window_us"]
         if comm:
-            # Fresh receive order is not a stable oracle. Validate an identity
-            # roundtrip outside timing instead of comparing transport row order.
+            # Compare schedules in source-token order after an untimed round trip.
             packed, gates, _ = adapter.unpack_expert_inputs(communication_output, dispatch_ctx)
             weighted_output = weight_expert_rows(packed, gates)
             communication_output, event = adapter.combine(

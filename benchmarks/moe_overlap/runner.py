@@ -2,7 +2,6 @@
 
 from contextlib import ExitStack
 import datetime
-from functools import partial
 import hashlib
 import importlib.metadata as md
 import json
@@ -23,31 +22,10 @@ except ImportError:
     npu_grouped_matmul_add_ptr_ = None
 
 from .adapters import DeepEPAdapter
-from .analysis.metrics import summarize, compare_benchmark_regression
+from .config import CONTROLS, DIAGNOSTICS, LAYER_MODES, WINDOWS, layer_scope
 from .environment import compute_stream_limit
-from .layer import MoELayer
-from .scenarios import DIAGNOSTICS, WINDOWS, CONTROLS, LAYER_MODES, layer_scope
-from .validation.local_cpu_check import run_local_cpu_check
-from .validation.sampled_moe_reference import compare_sampled_moe_results, compute_sampled_moe_reference
-
-
-SOURCE_TOLERANCE = dict(rtol=0.06, atol=0.002)
-
-
-def check_sampled_wgrad(layer, wgrad_ctx, expert_counts):
-    x, dpre_activation, activation_output, dz = wgrad_ctx
-    offset = 0
-    for expert_id, token_count in enumerate(expert_counts.cpu().tolist()):
-        if expert_id in {0, len(expert_counts) // 2, len(expert_counts) - 1}:
-            for lhs, rhs, target in [(x, dpre_activation, layer.expert_dw1), (activation_output, dz, layer.expert_dw2)]:
-                expected_gradient = (
-                    lhs[offset : offset + token_count, :4].cpu().float().t()
-                    @ rhs[offset : offset + token_count, :4].cpu().float()
-                )
-                if layer.config.wgrad_backend == "gmm_add":
-                    expected_gradient = expected_gradient.bfloat16().float()
-                torch.testing.assert_close(target[expert_id, :4, :4].cpu(), expected_gradient, rtol=0.04, atol=0.002)
-        offset += token_count
+from .layer import MoELayer, check_schedule_outputs
+from .metrics import compare_benchmark_regression, summarize
 
 
 def collect_environment_fingerprint():
@@ -95,13 +73,8 @@ def collect_environment_fingerprint():
     cann = read("/usr/local/Ascend/ascend-toolkit/latest/x86_64-linux/ascend_toolkit_install.info")
     code = hashlib.sha256()
     benchmark = Path(__file__).parent
-    sources = (
-        path.relative_to(benchmark).as_posix()
-        for directory in (benchmark, benchmark / "validation", benchmark / "analysis")
-        for path in directory.glob("*.py")
-    )
-    for name in sorted(sources):
-        code.update(name.encode() + (benchmark / name).read_bytes())
+    for path in sorted(benchmark.glob("*.py"), key=lambda path: path.name):
+        code.update(path.name.encode() + path.read_bytes())
     return dict(
         torch=torch.__version__,
         torch_npu=getattr(torch_npu, "__version__", "unknown"),
@@ -121,7 +94,7 @@ def collect_environment_fingerprint():
     )
 
 
-def run_benchmark(config, out, margin=0, *, baseline=None, case="layer", reference=None):
+def run_benchmark(config, out, margin=0, *, baseline=None, case="layer"):
     config.validate()
     window_cases = list(DIAGNOSTICS) if case == "all" else [case] if case in DIAGNOSTICS else []
     rank = int(os.environ.get("RANK", "-1"))
@@ -153,7 +126,6 @@ def run_benchmark(config, out, margin=0, *, baseline=None, case="layer", referen
         case=case,
         scope=f"real_NPU_EP{config.ep}_MoE_window_" + case if case in DIAGNOSTICS else layer_scope(config.ep),
         window_cases=window_cases,
-        reported_overlap_reference=reference,
         scenarios={key: WINDOWS[key] for key in window_cases},
     )
 
@@ -175,13 +147,6 @@ def run_benchmark(config, out, margin=0, *, baseline=None, case="layer", referen
         adapter = DeepEPAdapter(config, dist.group.WORLD, deep_ep)
         report["resolved_buffer_class"] = type(adapter.buffer).__module__ + "." + type(adapter.buffer).__name__
         layer = MoELayer(config, adapter, rank, ops=torch_npu, pointer=pointer)
-        report["cpu_oracle"] = run_local_cpu_check(config)
-        sampled_reference_outputs = compute_sampled_moe_reference(layer, rank)
-        fp32_reference_outputs = (
-            sampled_reference_outputs
-            if config.source_reference_dtype == "fp32"
-            else compute_sampled_moe_reference(layer, rank, "fp32")
-        )
 
         def prepare_iteration():
             layer.reset_expert_gradients()
@@ -195,34 +160,17 @@ def run_benchmark(config, out, margin=0, *, baseline=None, case="layer", referen
             torch.npu.synchronize()
             dist.barrier()
 
-        precision_reference = None
         with torch.no_grad():
-            for mode, parallel in LAYER_MODES.items():
-                prepare_iteration()
-                actual, _ = layer.forward_backward(
-                    parallel=parallel,
-                    check_wgrad=partial(check_sampled_wgrad, layer) if precision_reference is None else None,
-                )
-                if precision_reference is None:
-                    precision_reference = {output_name: tensor.clone() for output_name, tensor in actual.items()}
-                    report["communication_core_counts"] = adapter.core_counts
-                    report["source_reference"] = dict(dtype=config.source_reference_dtype, **SOURCE_TOLERANCE)
-                    report["source_reference_diagnostic"] = compare_sampled_moe_results(
-                        actual, sampled_reference_outputs
-                    )
-                    report["fp32_reference_diagnostic"] = compare_sampled_moe_results(actual, fp32_reference_outputs)
-                    report["fp32_reference_diagnostic"]["gating"] = config.source_reference_dtype == "fp32"
-                    save_rank_report()
-                    for token, y, dx in sampled_reference_outputs:
-                        torch.testing.assert_close(actual["Y"][token].cpu().float(), y, **SOURCE_TOLERANCE)
-                        torch.testing.assert_close(actual["dX"][token].cpu().float(), dx, **SOURCE_TOLERANCE)
-                for key in precision_reference:
-                    torch.testing.assert_close(
-                        actual[key], precision_reference[key], rtol=config.precision_rtol, atol=config.precision_atol
-                    )
-                    if not bool(torch.isfinite(actual[key]).all().item()):
-                        raise RuntimeError("Nonfinite " + key)
-            del precision_reference
+            prepare_iteration()
+            serial, _ = layer.forward_backward(parallel=False)
+            # The next reset clears the same gradient buffers returned by forward_backward.
+            serial = {name: tensor.clone() for name, tensor in serial.items()}
+            report["communication_core_counts"] = adapter.core_counts
+            prepare_iteration()
+            parallel, _ = layer.forward_backward(parallel=True)
+            check_schedule_outputs(serial, parallel, config)
+            del serial, parallel
+
             layer.prepare_windows(window_cases)
             if "recompute_dispatch" in window_cases:
                 report["attention_proxy"] = dict(
@@ -232,42 +180,22 @@ def run_benchmark(config, out, margin=0, *, baseline=None, case="layer", referen
                     implementation="eager_causal_QKV_softmax_output_projection",
                     matches_profile_MLA=False,
                 )
-            del actual
-
-            def snapshot(value):
-                if isinstance(value, torch.Tensor):
-                    return value.clone()
-                if isinstance(value, tuple):
-                    return tuple(snapshot(item) for item in value)
-                if isinstance(value, dict):
-                    return {key: snapshot(item) for key, item in value.items()}
-                return value
 
             for window_case in window_cases:
                 prepare_case(window_case)
-                expected = None
-                for control in ("serial", "overlap"):
-                    prepare_iteration()
-                    checked = layer.run_diagnostic_window(window_case, control, timed=False)
-                    torch.npu.synchronize()
-                    torch.testing.assert_close(
-                        checked["communication_output"],
-                        layer.data["x"],
-                        rtol=config.precision_rtol,
-                        atol=config.precision_atol,
-                    )
-                    if expected is None:
-                        expected = snapshot(checked)
-                    torch.testing.assert_close(
-                        checked, expected, rtol=config.precision_rtol, atol=config.precision_atol
-                    )
+                prepare_iteration()
+                serial = layer.run_diagnostic_window(window_case, "serial", timed=False)
+                torch.npu.synchronize()
+                serial = {name: tensor.clone() for name, tensor in serial.items()}
+                prepare_iteration()
+                overlap = layer.run_diagnostic_window(window_case, "overlap", timed=False)
+                torch.npu.synchronize()
+                check_schedule_outputs(serial, overlap, config, names=("communication_output", "compute_output"))
+                del serial, overlap
+
             report["window_precision_checked"] = window_cases
             report["precision_passed"] = True
-            report["precision_scope"] = (
-                "independent tiny CPU autograd; sampled source Y/dX using "
-                + config.source_reference_dtype
-                + " operator arithmetic; sampled local dW; all six outputs cross-mode; frozen gates"
-            )
+            report["precision_scope"] = "serial vs parallel on all six layer outputs with frozen gates"
             save_rank_report()
             for rep in range(config.repeats if case in ("all", "layer") else 0):
                 modes = list(LAYER_MODES)

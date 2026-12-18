@@ -1,4 +1,4 @@
-"""Explicit SwiGLU dgrad/deferred wgrad; independent torch autograd is the oracle."""
+"""SwiGLU forward, input gradients and deferred expert weight gradients."""
 
 import torch
 
@@ -119,7 +119,7 @@ def attention_replay(x, qkv_weight, out_weight, heads):
 
 
 def initialize_moe_data(config, rank, device, dtype, all_experts=False):
-    """Global expert seeds let the source oracle reconstruct remote weights."""
+    """Initialize each expert from its global ID and each shared branch from its rank."""
 
     def rand(shape, seed, scale=0.1):
         generator = torch.Generator().manual_seed(seed)

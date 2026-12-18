@@ -17,7 +17,6 @@
   "clamp": 10.0,
   "seed": 20260823,
   "weight_init_std": 0.006,
-  "source_reference_dtype": "fp32",
   "warmup": 10,
   "iterations": 30,
   "repeats": 5
