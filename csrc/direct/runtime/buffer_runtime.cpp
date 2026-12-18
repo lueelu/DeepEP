@@ -1,5 +1,5 @@
 // Copyright (c) 2026, Lu Lu
-// Modified by SimpleBrightMan 2026
+// Modified by Jimsu7 2026
 
 #include "runtime/buffer_runtime.h"
 #include "runtime/instances.hpp"

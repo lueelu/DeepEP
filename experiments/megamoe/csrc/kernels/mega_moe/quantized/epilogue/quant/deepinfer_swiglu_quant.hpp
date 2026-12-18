@@ -1,5 +1,5 @@
 // Copyright (c) 2026, Lu Lu
-// Modified by SimpleBrightMan 2026
+// Modified by Jimsu7 2026
 
 // DeepInfer compatibility: FP32 SwiGLU -> MXFP8, without an intermediate BF16 rounding.
 // Scale rounding adapts the MIT implementation cited in third-party/README.md to separate
