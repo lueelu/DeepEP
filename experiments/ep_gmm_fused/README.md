@@ -225,5 +225,5 @@ from deep_ep_experimental.ep_gmm_fused import (
 - [编译辅助](../../cmake/ascend/) 提供本模块的 AscendC 工具链和算子编译规则。
 - [依赖准备脚本](../../scripts/prepare_ep_gmm_fused_dependencies.sh) 准备源码和固定版本 SDK，下载目录不纳入本仓提交。
 
-本组件中由 Lu Lu 持有权利的代码采用根目录 [BSD 2-Clause 许可证](../../LICENSE)。
+本组件中由 Lu Lu 持有权利的代码采用根目录 [MIT 许可证](../../LICENSE)。
 依赖代码保留各自的版权声明和许可证文本，包括 [CatCCOS overlay 许可证](csrc/catccos_overlay/LICENSE)。
