@@ -1,6 +1,4 @@
-/*
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- */
+// Copyright (c) 2026, Lu Lu
 // Modified by zhu-mingzhe71 2026
 
 #ifndef DEEPEP_EP_GMM_FUSED_GROUPED_MAT_MUL_ALL_TO_ALLV_UDMA_DEVICE_HPP

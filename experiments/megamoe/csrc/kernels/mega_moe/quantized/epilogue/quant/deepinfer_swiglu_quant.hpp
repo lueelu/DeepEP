@@ -1,5 +1,8 @@
+// Copyright (c) 2026, Lu Lu
+// Modified by Jimsu7 2026
+
 // DeepInfer compatibility: FP32 SwiGLU -> MXFP8, without an intermediate BF16 rounding.
-// Scale rounding follows DeepGEMM-Ascend simd/mega_moe.hpp (MIT), adapted to separate
+// Scale rounding adapts the MIT implementation to separate
 // gate/up UB tiles and compact row-major SF. Scheduling and completion remain with the caller.
 #ifndef DEEPEP_OPTIMIZED_MEGAMOE_DEEPINFER_SWIGLU_QUANT_HPP
 #define DEEPEP_OPTIMIZED_MEGAMOE_DEEPINFER_SWIGLU_QUANT_HPP

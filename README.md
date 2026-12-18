@@ -343,4 +343,4 @@ buffer.destroy()
 
 ---
 
-Lu Lu 持有权利的项目内容采用 [BSD 2-Clause 许可证](LICENSE)。其他来源代码保留各自的版权声明和许可证文本。
+Lu Lu 持有权利的项目内容采用 [MIT 许可证](LICENSE)。其他来源代码保留各自的版权声明和许可证文本。

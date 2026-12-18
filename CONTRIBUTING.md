@@ -40,4 +40,4 @@ API 契约、资源/事件、HT dispatch/combine 和 LL 的测试入口见[测�
 
 ## 许可证
 
-Lu Lu 持有权利的项目内容采用 [BSD 2-Clause 许可证](LICENSE)。引入依赖源码时应保留原版权和许可证信息，并在相应文件头及依赖文档中记录来源。采用的接口声明来源记录在[第三方依赖说明](third-party/README.md)中。
+Lu Lu 持有权利的项目内容采用 [MIT 许可证](LICENSE)。引入依赖源码时应保留原版权和许可证信息，并在相应文件头及依赖文档中记录来源。采用的接口声明来源记录在[第三方依赖说明](third-party/README.md)中。

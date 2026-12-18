@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# Copyright (c) 2026, Lu Lu
 # Modified by zhu-mingzhe71 2026
 
 set(ALL_TO_ALLV_GROUPED_MAT_MUL_UDMA_ASC_FLAGS

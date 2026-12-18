@@ -1,6 +1,4 @@
-/*
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- */
+// Copyright (c) 2026, Lu Lu
 // Modified by zhu-mingzhe71 2026
 
 #include "udma_runtime.hpp"
