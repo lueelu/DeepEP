@@ -87,7 +87,7 @@ python tests/clos/source/test_metadata_address.py --metadata-mode dynamic \
   `lib/libshmem.so` 以及 `src/device`、`src/device_simt` 等 Device 头文件。
 - 普通（HT）dispatch/combine 依赖 SHMEM 的 shared-jetty 支持，包括 Host 配置接口和 Device 共享队列状态；使用锁文件固定的 `cann/shmem` dev 提交，不直接跟随分支最新版本。
 - CANN 安装中须包含 `tools/bisheng_compiler/bin/bisheng`，Device 使用 `-xasc` 编译。
-- CPU 测试使用 `requirements-dev.txt` 和 PyTorch，安装命令见[测试说明](../tests/README.md#cpu-回归)。wheel 构建依赖固定在 `pyproject.toml`。
+- CPU 测试使用 `requirements-dev.txt` 和 PyTorch，安装命令见[测试说明](../tests/README.md#cpu-回归)。wheel 构建依赖见 `pyproject.toml`。
 - wheel 构建不自动下载/编译外部 SDK。构建时将所选 SHMEM SDK 的运行库打入 wheel；驱动和 CANN 仍由部署环境提供。
 
 ## 可选实验组件
@@ -103,7 +103,7 @@ EpGmmFused 通过 `DEEPEP_BUILD_EP_GMM_FUSED=ON` 构建 AllToAllV → GMM 和 GM
 
 ## 分步骤构建（外部 SDK、打包或 CI）
 
-先激活已安装匹配 Torch/torch_npu 的 Python 环境。以下命令在仓库根目录执行，使用仓内固定版本依赖：
+先激活已安装匹配 Torch/torch_npu 的 Python 环境，在仓库根目录执行以下命令。
 
 ```bash
 source /path/to/ascend-toolkit/set_env.sh
@@ -114,6 +114,9 @@ export DEEPEP_NPU_ARCH=Ascend950
 
 python -m pip install -r requirements-build.txt
 ```
+
+构建要求 `pybind11>=3.0.1`。`dependencies.lock.json` 中的 `3.0.4` 是参考版本，实际版本会写入 `deep_ep/_build_info.json`。
+若与 CANNBot-DSL 0.8.5 共用环境，可将上面的安装命令换为 `python -m pip install -r requirements-build.txt pybind11==3.0.1`。
 
 主构建默认查找 `third-party/shmem/install/shmem`；MegaMoE 启用时默认查找 `third-party/catlass`。
 准备脚本默认要求 SHMEM 源码干净且提交与锁文件一致；已有 build/install 时要求显式 `--rebuild`（会再生成这些构建产物）。
