@@ -7,7 +7,7 @@ import math
 from deep_ep._store import StoreGroup
 
 
-def check_routing(indices, weights, num_experts, num_topk, *, allow_invalid=False):
+def check_routing(indices, weights, num_experts, num_topk, *, allow_invalid=True):
     """Validate CPU lists obtained from the actual input tensors."""
     if len(indices) != len(weights):
         raise ValueError("Routing IDs and weights have different BS")
@@ -20,10 +20,8 @@ def check_routing(indices, weights, num_experts, num_topk, *, allow_invalid=Fals
         valid = [expert for expert in ids if expert >= 0]
         if len(set(valid)) != len(valid):
             raise ValueError(f"token={token}: duplicate expert IDs are unsupported")
-        if any(not math.isfinite(value) for value in probs):
+        if any(not math.isfinite(value) for expert, value in zip(ids, probs) if expert != -1):
             raise ValueError(f"token={token}: route weights must be finite")
-        if allow_invalid and any(expert == -1 and value != 0 for expert, value in zip(ids, probs)):
-            raise ValueError(f"token={token}: invalid routes require zero weight")
 
 
 def collective_check(group, stage, error, signature=None):

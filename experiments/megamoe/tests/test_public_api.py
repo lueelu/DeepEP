@@ -21,7 +21,7 @@ def test_output_and_stats_aliases_rejected_before_launch(backend):
     assert not any(isinstance(event, tuple) and event[0] == "launch" for event in backend.events)
 
 
-@pytest.mark.parametrize("bad", [-1, 4, 0])
+@pytest.mark.parametrize("bad", [-2, 4, 0])
 def test_collective_routing_preflight_rejects_bad_ids(backend, bad):
     backend.buffer.topk_idx.data[0, 1] = bad
     with pytest.raises(ValueError, match="rank=0.*token=0"):
