@@ -263,6 +263,7 @@ def _direct_buffer_size_hint(
     reserve_scales: bool,
     transport: str | None,
     reserve_cached_pack: bool = True,
+    v2_schedule: str | None = None,
 ) -> int:
     _validate_nonnegative_int("num_topk", num_topk)
     if num_topk > _MAX_TOPK_FOR_SIZE_HINT:
@@ -301,7 +302,11 @@ def _direct_buffer_size_hint(
         + num_tokens * scale_row
     )
     # Dispatch and combine reuse the same region after the fixed header and notify.
-    combine = slots * (align_up(combine_row_bytes, _WORKSPACE_ALIGNMENT) + weight_row)
+    # A source token returns at most once per distinct expert rank. Only
+    # V2 peer UDMA has the inverse routing plan. V1 and token/MTE keep
+    # fixed partitions, as does the worst-case Dispatch receive region.
+    returns = num_tokens * min(num_ranks, topk) if transport == "udma" and v2_schedule == "peer" else slots
+    combine = returns * (align_up(combine_row_bytes, _WORKSPACE_ALIGNMENT) + weight_row)
     total = align_up(header + notify + max(dispatch, combine), _SHMEM_ALLOCATION_ALIGNMENT)
     if total > (1 << 63) - 1:
         raise OverflowError("Direct workspace exceeds int64")

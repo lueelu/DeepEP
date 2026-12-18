@@ -86,6 +86,17 @@ def check_dispatch(out, args, rank, delta=0.0, cached=False, *, check_handle=Tru
         layout = out[3] if args.api == "v1" else out[3]._dispatch_layout
         golden._assert_equal("multi-buffer src_idx", layout[3], ref["recv_src_idx"])
         golden._assert_equal("multi-buffer send_head", layout[5], ref["send_head"])
+        if args.api == "v2" and args.ep_size > args.num_topk:
+            # Reconstruct both endpoints from the independent CPU routing reference.
+            # Ignore the padding between TX and RX, which no kernel consumes.
+            plan = out[3]._combine_plan
+            stride = (args.ep_size + 7) // 8 * 8
+            counts = torch.diff(ref["rank_prefix"], dim=0, prepend=torch.zeros_like(ref["rank_prefix"][:1]))
+            bases = counts.cumsum(dim=1, dtype=torch.int32) - counts
+            ends = ref["local_channel_prefix"]
+            starts = torch.cat((torch.zeros_like(ends[:, :1]), ends[:, :-1]), dim=1)
+            golden._assert_equal("combine TX bases", plan[:args.ep_size], bases[:, rank])
+            golden._assert_equal("combine RX starts", plan[stride:].view_as(starts), starts + bases[rank, :, None])
 
 
 def combine(buffer, out, args, rank, delta=0.0):
@@ -131,7 +142,7 @@ def run_rank(local_rank, args):
     small = copy(args)
     small.num_tokens = args.small_tokens
     fp8 = args.dtype == "fp8"
-    size_hint = Config(args.num_aiv).get_nvl_buffer_size_hint(
+    fixed_size = Config(args.num_aiv).get_nvl_buffer_size_hint(
         args.hidden * (1 if fp8 else 2),
         args.ep_size,
         args.num_tokens,
@@ -139,9 +150,13 @@ def run_rank(local_rank, args):
         use_fp8_dispatch=fp8,
         machine_type="global_clos",
     )
-    assert size_hint == ElasticBuffer.get_buffer_size_hint(
+    v2_size = ElasticBuffer.get_buffer_size_hint(
         group, args.num_tokens, args.hidden, args.num_topk, fp8, machine_type="global_clos"
     )
+    assert v2_size <= fixed_size
+    if args.ep_size <= args.num_topk:
+        assert v2_size == fixed_size
+    size_hint = fixed_size if args.api == "v1" else v2_size
 
     def create(capacity, shape):
         kw = dict(machine_type="global_clos", explicitly_destroy=True, num_max_tokens_per_rank=shape.num_tokens)

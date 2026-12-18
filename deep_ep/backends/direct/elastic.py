@@ -41,6 +41,31 @@ _MAX_SHMEM_INTRANODE_RANKS = 1024
 _MAX_TOPK = 128
 
 
+def _v2_size_hint(
+    num_ranks: int,
+    capacity: int,
+    hidden: int,
+    topk: int,
+    fp8: bool,
+    transport: Optional[str],
+    schedule: str,
+    *,
+    reserve_cached_pack: bool = True,
+) -> int:
+    """Use the same schedule and route bound for allocation and both Dispatch checks."""
+    return _direct_buffer_size_hint(
+        num_ranks,
+        capacity,
+        hidden * (1 if fp8 else _BF16_BYTES),
+        hidden * _BF16_BYTES,
+        topk,
+        reserve_scales=fp8,
+        transport=transport,
+        reserve_cached_pack=reserve_cached_pack,
+        v2_schedule=schedule,
+    )
+
+
 class EPHandle:
     """Routing metadata returned by DeepEP-compatible dispatch APIs."""
 
@@ -255,15 +280,8 @@ class ElasticBuffer(BufferLifecycle):
         if num_bytes is None:
             if num_max_tokens_per_rank <= 0 or hidden <= 0:
                 raise ValueError("num_max_tokens_per_rank and hidden must be positive when num_bytes is not provided")
-            num_bytes = self.get_buffer_size_hint(
-                resolved_group,
-                num_max_tokens_per_rank,
-                hidden,
-                num_topk,
-                use_fp8_dispatch,
-                allow_hybrid_mode,
-                allow_multiple_reduction,
-                transport,
+            num_bytes = _v2_size_hint(
+                num_ranks, num_max_tokens_per_rank, hidden, num_topk, use_fp8_dispatch, transport, udma_schedule
             )
 
         # SHMEM capacity and routing capacity are symmetric properties. Check
@@ -441,7 +459,8 @@ class ElasticBuffer(BufferLifecycle):
         to 1024 local experts per rank and 128 FP8 scale columns per token.
         It reserves metadata for all supported AIVs, including explicit
         64-AIV launches on Ascend950. UDMA receives payload in owned GM.
-        Its SHMEM workspace covers cached packed indices/weights and BF16 combine partials.
+        Peer UDMA budgets min(top-k, group size) BF16 returns per source
+        token. Dispatch metadata still covers worst-case receive skew.
         """
 
         _, num_ranks, _ = _resolve_group_or_comm(group, None)
@@ -456,15 +475,7 @@ class ElasticBuffer(BufferLifecycle):
         if not allow_multiple_reduction:
             raise NotImplementedError("combine without multiple reduction is not implemented")
 
-        return _direct_buffer_size_hint(
-            num_ranks,
-            num_max_tokens_per_rank,
-            hidden * (1 if use_fp8_dispatch else _BF16_BYTES),
-            hidden * _BF16_BYTES,
-            num_topk,
-            reserve_scales=use_fp8_dispatch,
-            transport=transport,
-        )
+        return _v2_size_hint(num_ranks, num_max_tokens_per_rank, hidden, num_topk, use_fp8_dispatch, transport, "peer")
 
     def _release_local_references(self) -> None:
         self.runtime = None
@@ -763,31 +774,21 @@ class ElasticBuffer(BufferLifecycle):
         )
         if do_expand and not cached_mode and not resolved_do_cpu_sync:
             raise NotImplementedError("first expanded dispatch requires do_cpu_sync=True for expert counts")
-        required_num_bytes = self.get_buffer_size_hint(
-            self.group,
+        workspace_shape = (
+            self.num_ranks,
             resolved_capacity,
             int(x_tensor.size(1)),
             int(resolved_topk_idx.size(1)),
             self.use_fp8_dispatch,
-            self.allow_hybrid_mode,
-            True,
             self.transport,
+            self._udma_schedule,
         )
+        required_num_bytes = _v2_size_hint(*workspace_shape)
         if self.num_bytes < required_num_bytes and self.transport == "udma":
             # Explicitly sized Buffers can fit this call without fitting every
             # possible channel count. Native dispatch checks its exact packed
             # tail before launching cached notify. Keep the other reservations.
-            hidden = int(x_tensor.size(1))
-            required_num_bytes = _direct_buffer_size_hint(
-                self.num_ranks,
-                resolved_capacity,
-                hidden * (1 if self.use_fp8_dispatch else _BF16_BYTES),
-                hidden * _BF16_BYTES,
-                int(resolved_topk_idx.size(1)),
-                reserve_scales=self.use_fp8_dispatch,
-                transport=self.transport,
-                reserve_cached_pack=False,
-            )
+            required_num_bytes = _v2_size_hint(*workspace_shape, reserve_cached_pack=False)
         if self.num_bytes < required_num_bytes:
             raise RuntimeError(
                 "elastic dispatch requires at least "
@@ -1187,6 +1188,12 @@ class ElasticBuffer(BufferLifecycle):
             handle._dispatch_layout = dispatch_layout
             handle.num_channels = resolved_notify_sms
             handle._dispatch_plan = dispatch_plan
+            handle._route_topk = int(resolved_topk_idx.size(1))
+            handle._combine_plan = None
+            if peer_udma and self.num_ranks > handle._route_topk:
+                if len(public_handle) != 6:
+                    raise RuntimeError("rebuild the Global Clos native libraries for compact Combine")
+                handle._combine_plan = public_handle[5]
             handle._permute_layout = permute_layout
 
         if probe is not None:
@@ -1384,6 +1391,8 @@ class ElasticBuffer(BufferLifecycle):
                 reduce_sms,
                 policy.native_plan() if policy else [],
                 send_channel_prefix_matrix,
+                handle._combine_plan,
+                handle._route_topk,
             )
             if previous_event_before_epilogue is not None:
                 previous_event_before_epilogue.current_stream_wait()

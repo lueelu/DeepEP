@@ -66,11 +66,19 @@ __aicore__ inline uint64_t ContributorSlot(const ascend_deepep::CombineTilingDat
     return uint64_t(contributor) * td.token_capacity + row;
 }
 
-__aicore__ inline uint64_t CompactWeightSlot(const ascend_deepep::CombineTilingData& td,
+__aicore__ inline uint64_t DenseReturnSlot(const ascend_deepep::CombineTilingData& td,
     AscendC::LocalTensor<int32_t>& send_prefix, uint32_t contributor, uint32_t token, uint32_t ordinal)
 {
     const uint32_t channel_tokens = (td.num_tokens + td.num_channels - 1U) / td.num_channels;
     const uint32_t channel = token / channel_tokens;
+    if (td.combine_return_slots) {
+        // Fresh Notify folded this contributor's base into every channel,
+        // including channel zero. The ordinal remains relative to that channel.
+        const uint32_t start = send_prefix.GetValue(contributor * td.num_channels + channel);
+        const uint64_t slot = uint64_t(start) + ordinal;
+        if (slot >= td.combine_return_slots) trap();
+        return slot;
+    }
     // Shared dense payload/weight mapping. Original send prefixes are
     // inclusive ends, unlike recv-channel starts.
     const uint32_t begin = channel ? send_prefix.GetValue(contributor * td.num_channels + channel - 1U) : 0U;
@@ -168,7 +176,7 @@ __aicore__ inline void CombineUdmaImpl(
         AscendC::GlobalTensor<int32_t> channel_starts;
         channel_starts.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(channel_prefix_matrix));
         // Communication is complete, so the reduction phase reuses UB from zero.
-        const bool compact_payload = tiling.combine_payload_max_rows > 1U;
+        const bool compact_payload = tiling.combine_return_slots || tiling.combine_payload_max_rows > 1U;
         // Reserve an aligned prefix table before the five payload buffers.
         // 14 bytes/element = 2*2 input + 4 temporary + 4 accumulator + 2 output.
         // Reduce cores are independent of the original dispatch channel count.
@@ -251,7 +259,7 @@ __aicore__ inline void CombineUdmaImpl(
                             contributor_ptr = reinterpret_cast<__gm__ uint8_t*>(x) + self_input_row * hidden_bytes;
                         } else {
                             const uint64_t local_slot = compact_payload
-                                ? CompactWeightSlot(tiling, payload_prefix_ub, contributor, token, ordinal)
+                                ? DenseReturnSlot(tiling, payload_prefix_ub, contributor, token, ordinal)
                                 : ContributorSlot(tiling, channel_starts, contributor, token, ordinal);
                             contributor_ptr = reinterpret_cast<__gm__ uint8_t*>(symmetric_buffer) + tiling.x_buffer_offset +
                                               local_slot * tiling.x_row_stride;
@@ -358,7 +366,7 @@ __aicore__ inline void CombineUdmaImpl(
                     const uint64_t local_slot = direct_self
                         ? CombineLocalInputRow(tiling, channel_starts, self_input_base, token, ordinal)
                         : (tiling.combine_compact_weights
-                            ? CompactWeightSlot(tiling, prefix_ub, contributor, token, ordinal)
+                            ? DenseReturnSlot(tiling, prefix_ub, contributor, token, ordinal)
                             : ContributorSlot(tiling, channel_starts, contributor, token, ordinal));
                     AscendC::DataCopyExtParams weight_copy_params(1, topk_weights_row_bytes, 0, 0, 0);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);

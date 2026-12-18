@@ -16,7 +16,8 @@ __aicore__ inline void CombineRemoteImpl(
 {
     // Separate VF-produced count from descriptors, indices and pressure scratch.
     constexpr uint32_t sender_base_bytes = kHeadersOffset + Capacity * Qps * (2U * kWqeBytes + sizeof(uint64_t));
-    const uint32_t sender_bytes = sender_base_bytes + (td.combine_payload_max_rows > 1U ? 32U : 0U);
+    const bool dense_payload = td.combine_return_slots || td.combine_payload_max_rows > 1U;
+    const uint32_t sender_bytes = sender_base_bytes + (dense_payload ? 32U : 0U);
     static_assert(sender_base_bytes + 32U + Capacity * kTileTokens * sizeof(int32_t) <= platform::kKernelUbBytes);
     auto wq = resource.template GetBufferByByte<uint8_t>(0);
     auto indices = resource.template GetBufferByByte<int32_t>(sender_bytes);
@@ -38,7 +39,9 @@ __aicore__ inline void CombineRemoteImpl(
     // here is per peer, so channel boundaries need not split the return stream.
     const uint32_t fields = td.has_topk_weights && !simt_weights && !compact_weights ? 2U : 1U;
     uint32_t row[Capacity]{}, end[Capacity]{}, loaded[Capacity]{}, cursor[Capacity]{}, field[Capacity]{};
-    uint32_t peer_begin[Capacity]{};
+    uint32_t peer_begin[Capacity]{}, dst_begin[Capacity]{};
+    AscendC::GlobalTensor<int32_t> tx_bases;
+    if (td.combine_return_slots) tx_bases.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(td.combine_tx_bases));
     uint32_t ready_chunk[Capacity];
     if constexpr (Phase == 3) {
         for (uint32_t p = 0; p < Capacity; ++p) ready_chunk[p] = UINT32_MAX;
@@ -56,6 +59,14 @@ __aicore__ inline void CombineRemoteImpl(
         if (end[p] < begin || length > td.token_capacity || end[p] > td.num_recv_tokens) {
             trap(); return;
         }
+        if (td.combine_return_slots) {
+            // Check the entire source segment before splitting it among workers.
+            // An empty segment may begin exactly one past the last slot.
+            dst_begin[p] = static_cast<uint32_t>(tx_bases.GetValue(peer));
+            if (uint64_t(dst_begin[p]) + length > td.combine_return_slots) {
+                trap(); return;
+            }
+        }
         const uint32_t lane = core % td.udma_workers_per_peer;
         row[p] = begin + uint64_t(length) * lane / td.udma_workers_per_peer;
         end[p] = begin + uint64_t(length) * (lane + 1U) / td.udma_workers_per_peer;
@@ -67,13 +78,14 @@ __aicore__ inline void CombineRemoteImpl(
             if (row[p] < end[p]) sender.BeginVisit(p);
             while (visit && row[p] < end[p]) {
                 if constexpr (Phase == 0) {
-                    if (td.combine_payload_max_rows > 1U) {
+                    if (dense_payload) {
                         // The whole peer input is already continuous. Preserve
                         // logical-row visits and worker slices, bypass index DMA.
                         const uint32_t available = end[p] - row[p];
                         trace.Count(Trace::PutRowsCalls);
                         const uint32_t count = sender.PutRows(
-                            p, nullptr, row[p], 0U, available < visit ? available : visit, peer_begin[p]);
+                            p, nullptr, row[p], 0U, available < visit ? available : visit,
+                            dst_begin[p] + (row[p] - peer_begin[p]));
                         row[p] += count;
                         remaining -= count;
                         visit -= count;
@@ -149,7 +161,7 @@ __aicore__ inline void CombineRemoteImpl(
                 const uint32_t finish = base + uint64_t(length) * (lane + 1U) / td.udma_workers_per_peer;
                 if (begin < finish) {
                     sender.BeginVisit(p);
-                    sender.PutCompactWeights(p, begin, base, finish - begin);
+                    sender.PutCompactWeights(p, begin, base, finish - begin, dst_begin[p]);
                 }
             }
         }

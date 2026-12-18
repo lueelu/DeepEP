@@ -69,7 +69,7 @@ int64_t CheckedMulInt64(int64_t lhs, int64_t rhs, const char* name)
     return lhs * rhs;
 }
 
-CombineWorkspaceLayout MakeCombineWorkspaceLayout(int64_t base_offset, int64_t world_size, int64_t num_tokens,
+CombineWorkspaceLayout MakeCombineWorkspaceLayout(int64_t base_offset, int64_t return_ranks, int64_t num_tokens,
                                                   int64_t hidden_bytes, int64_t topk_weights_row_bytes, bool use_udma,
                                                   int64_t symmetric_buffer_bytes)
 {
@@ -85,7 +85,7 @@ CombineWorkspaceLayout MakeCombineWorkspaceLayout(int64_t base_offset, int64_t w
 
     const int64_t token_capacity = num_tokens;
 
-    const int64_t total_slots = CheckedMulInt64(world_size, token_capacity, "combine workspace slots");
+    const int64_t total_slots = CheckedMulInt64(return_ranks, token_capacity, "combine workspace slots");
     const int64_t x_buffer_bytes = CheckedMulInt64(total_slots, x_row_stride, "combine x workspace");
     const int64_t topk_weights_buffer_bytes =
         CheckedMulInt64(total_slots, topk_weights_row_stride, "combine top-k weights workspace");
@@ -170,7 +170,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     std::function<void()> unpermute, c10::optional<torch::Tensor> pipeline_mapping,
     c10::optional<torch::Tensor> pipeline_values, int64_t pipeline_chunk_tokens, int64_t reduce_num_aiv,
     const std::vector<int64_t>& launch_plan, c10::optional<torch::Tensor> send_channel_prefix_matrix,
-    trace::KernelTrace* trace_sink)
+    trace::KernelTrace* trace_sink, c10::optional<torch::Tensor> combine_plan, int64_t route_topk)
 {
     const auto udma_launch =
         shmem.ResolveLaunch(launch_plan, true, udma_peers_per_worker, udma_wqes_per_visit, num_aiv);
@@ -178,7 +178,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     udma_wqes_per_visit = udma_launch.visit;
     StreamAllocator allocator(allocation_stream_id);
     allocator.Record({x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
-                      expanded_x, single_source_slots, send_channel_prefix_matrix});
+                      expanded_x, single_source_slots, send_channel_prefix_matrix, combine_plan});
     CheckNpuContiguous(x, "x");
     CheckNpuContiguous(src_idx, "src_idx");
     CheckNpuContiguous(rank_prefix_matrix, "rank_prefix_matrix");
@@ -300,8 +300,27 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     TORCH_CHECK(static_cast<int64_t>(notify_workspace_bytes) <= std::numeric_limits<int64_t>::max() - control_bytes,
                 "combine workspace base overflows int64");
     const int64_t workspace_base_offset = control_bytes + static_cast<int64_t>(notify_workspace_bytes);
+    // The original Top-K belongs to the route even when weights are absent.
+    // Legacy callers (route_topk == 0), MTE and token scheduling retain P slots.
+    TORCH_CHECK(route_topk >= 0 && route_topk <= kMaxCombineTopk, "invalid dispatch route width");
+    const bool compact = use_udma && epilogue && !shmem.TokenSchedule() && route_topk > 0 && route_topk < world_size;
+    TORCH_CHECK(compact == combine_plan.has_value(), "combine return plan does not match the dispatch route");
+    const int64_t return_ranks = compact ? route_topk : world_size;
+    const int64_t rank_stride = AlignUpInt64(world_size, 8);
+    if (compact) {
+        TORCH_CHECK(!unpermute && !pipeline_chunk_tokens && !expanded_x.has_value(),
+                    "compact Combine requires materialized peer rows");
+        TORCH_CHECK(!topk_weights || num_topk == route_topk, "combine weights must match the dispatch route width");
+        CheckNpuContiguous(*combine_plan, "combine_plan");
+        TORCH_CHECK(combine_plan->scalar_type() == torch::kInt32 && combine_plan->device() == x.device() &&
+                        combine_plan->dim() == 1 && combine_plan->numel() == rank_stride + world_size * num_channels,
+                    "invalid compact Combine return plan");
+        TORCH_CHECK(CheckedMulInt64(world_size, token_capacity, "combine route bound") <=
+                        std::numeric_limits<int32_t>::max(),
+                    "combine route offsets must fit int32");
+    }
     const CombineWorkspaceLayout workspace = MakeCombineWorkspaceLayout(
-        workspace_base_offset, world_size, token_capacity, hidden_bytes,
+        workspace_base_offset, return_ranks, token_capacity, hidden_bytes,
         topk_weights.has_value() ? topk_weights_row_bytes : 0, use_udma, static_cast<int64_t>(symmetric_buffer_bytes));
     TORCH_CHECK(num_tokens <= workspace.token_capacity, "combine requires capacity for ", num_tokens,
                 " original tokens per rank, but the symmetric workspace only provides ", workspace.token_capacity);
@@ -387,6 +406,10 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     tiling.x_dtype = x.scalar_type() == torch::kBFloat16 ? kCombineDtypeBfloat16 : kCombineDtypeFloat16;
     tiling.x_element_bytes = static_cast<uint32_t>(x_element_bytes);
     tiling.token_capacity = static_cast<uint32_t>(workspace.token_capacity);
+    if (compact) {
+        tiling.combine_return_slots = static_cast<uint32_t>(return_ranks * token_capacity);
+        tiling.combine_tx_bases = reinterpret_cast<uint64_t>(combine_plan->data_ptr());
+    }
     tiling.x_row_stride = static_cast<uint32_t>(workspace.x_row_stride);
     tiling.topk_weights_row_stride = static_cast<uint32_t>(workspace.topk_weights_row_stride);
     // The ordinary split path owns a fully materialized, contiguous input
@@ -429,13 +452,13 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     const bool compact_weights_enabled = !compact_weights || std::strcmp(compact_weights, "1") == 0;
     // V2 supplies the original send prefixes. Older native callers without
     // that mapping retain their token-addressed weight layout.
-    tiling.combine_compact_weights = compact_weights_enabled && send_channel_prefix_matrix.has_value() &&
+    // Fixed token-addressed weights cannot be used inside a compact buffer.
+    tiling.combine_compact_weights = (compact || compact_weights_enabled) && send_channel_prefix_matrix.has_value() &&
                                      topk_weights.has_value() && use_udma && epilogue && !tiling.udma_token_schedule &&
                                      !unpermute && !pipeline_chunk_tokens && !expanded_x.has_value();
-    // Reuse the row-limit field as the dense-payload contract. Mixed legacy
-    // weight descriptors and older native callers retain token-addressed rows.
+    // Mixed legacy weight descriptors still require token-addressed rows.
     if (topk_weights.has_value() && !tiling.combine_compact_weights) tiling.combine_payload_max_rows = 1U;
-    if (tiling.combine_compact_weights || tiling.combine_payload_max_rows > 1U) {
+    if (compact || tiling.combine_compact_weights || tiling.combine_payload_max_rows > 1U) {
         TORCH_CHECK(send_channel_prefix_matrix.has_value(),
                     "compact combine requires the original dispatch send channel prefixes");
         CheckNpuContiguous(*send_channel_prefix_matrix, "send_channel_prefix_matrix");
@@ -452,7 +475,9 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
                     "compact combine weight metadata exceeds UB capacity");
         TORCH_CHECK(AlignUpInt64(prefix_bytes, 32) + 14 * 64 <= platform::kKernelUbBytes,
                     "compact combine payload metadata exceeds UB capacity");
-        tiling.combine_send_channel_prefix = reinterpret_cast<uint64_t>(send_channel_prefix_matrix->data_ptr());
+        tiling.combine_send_channel_prefix = compact
+            ? tiling.combine_tx_bases + rank_stride * sizeof(int32_t)
+            : reinterpret_cast<uint64_t>(send_channel_prefix_matrix->data_ptr());
         // Retain the padded workspace reservation; the dense view fits inside
         // it, so changing this mode never reallocates the symmetric Buffer.
         if (tiling.combine_compact_weights)
@@ -526,6 +551,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
         (void)pipeline_values;
         (void)pipeline_ready;
         (void)send_channel_prefix_matrix;
+        (void)combine_plan;
         auto phase_tiling = tiling;
         auto* phase_trace_sink = trace_sink;
         auto phase_trace_metadata = trace_metadata;

@@ -59,20 +59,29 @@ def test_direct_workspace_hints_retain_combine_and_scale_capacity():
         config.topk_idx_bytes = 8
         public.require_native = lambda name: None
         _machine.select = lambda machine, **kwargs: dict(machine_type=machine)
-        # Values are MiB per rank for T=4096 and int64 top-k. The FP8
-        # H128 case is limited by dispatch metadata, H1536 by BF16 combine.
-        for world, hidden, topk, fp8, mte, udma in [
-            (8, 1536, 8, False, 100, 98), (8, 1536, 8, True, 98, 98),
-            (64, 1536, 8, False, 794, 778), (64, 1536, 8, True, 778, 778),
-            (64, 128, 8, True, 188, 182), (64, 1536, 0, True, 900, 936 if config._MAX_NUM_AIV == 64 else 930),
+        # MiB per rank. V1 and token scheduling retain fixed partitions.
+        unknown = 936 if config._MAX_NUM_AIV == 64 else 930
+        for world, hidden, topk, fp8, mte, udma, fixed in [
+            (8, 1536, 8, False, 100, 98, 98), (8, 1536, 8, True, 98, 98, 98),
+            (64, 1536, 8, False, 794, 98, 778), (64, 1536, 8, True, 778, 182, 778),
+            (64, 128, 8, True, 188, 182, 182), (64, 1536, 0, True, 900, unknown, unknown),
         ]:
+            assert direct._v2_size_hint(world, 4096, hidden, topk, fp8, "udma", "token") == fixed << 20
             for machine, expected in [('mesh_pcie', mte), ('global_clos', udma)]:
                 size = public.ElasticBuffer.get_buffer_size_hint(world, 4096, hidden, topk, fp8, machine_type=machine)
                 assert size == expected << 20, (machine, world, hidden, topk, fp8, size)
-                assert size >= world * 4096 * (hidden * 2 + (topk or 128) * 4)
-                assert Config(8).get_nvl_buffer_size_hint(hidden * (1 if fp8 else 2), world, 4096,
-                    num_topk=topk, use_fp8_dispatch=fp8, machine_type=machine) == size
+                slots = world if machine == "mesh_pcie" else min(world, topk or 128)
+                assert size >= slots * 4096 * (hidden * 2 + (topk or 128) * 4)
+                v1_size = Config(8).get_nvl_buffer_size_hint(hidden * (1 if fp8 else 2), world, 4096,
+                    num_topk=topk, use_fp8_dispatch=fp8, machine_type=machine)
+                assert v1_size == (mte if machine == "mesh_pcie" else fixed) << 20
                 assert Config(32).get_scaleup_buffer_size_hint(hidden * 2, world, 4096) >= size
+        config._MAX_NUM_AIV = 64
+        for world, bf16, fp8, unknown in [(256, 1798, 2854, 29698), (512, 1800, 4908, 29700)]:
+            for k, use_fp8, mib in [(8, False, bf16), (8, True, fp8), (0, False, unknown)]:
+                size = public.ElasticBuffer.get_buffer_size_hint(
+                    world, 16384, 7168, k, use_fp8, machine_type="global_clos")
+                assert size == mib << 20, (world, k, use_fp8, size)
     """)
 
 
@@ -332,8 +341,7 @@ def test_v2_core_defaults_and_handle_inheritance(operation, requested):
         def no_estimate(*args): raise AssertionError('default still uses theoretical estimator')
         obj = SimpleNamespace(_ensure_alive=lambda: None, _validate_handle=lambda _: None,
             use_fp8_dispatch=False, fused_layout_notify=False, num_max_tokens_per_rank=129, num_ranks=8, hidden=6144, num_topk=8,
-            get_buffer_size_hint=lambda *a: 0, group=None, allow_hybrid_mode=True,
-            num_bytes=1, num_device_aiv=64, get_theoretical_num_sms=no_estimate,
+            num_bytes=128 << 20, num_device_aiv=64, get_theoretical_num_sms=no_estimate,
             _udma_auto_policy=SimpleNamespace(for_launch=resolve), transport='udma', _udma_schedule="peer",
             _communication_stream=None, _unpack_bias=lambda _: (None, None),
             _udma_config=SimpleNamespace(udma_peers_per_worker=1, udma_wqes_per_visit=8))
@@ -406,8 +414,7 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
             raise Submitted
         obj = SimpleNamespace(_ensure_alive=lambda: None, _validate_handle=lambda _: None,
             use_fp8_dispatch=False, fused_layout_notify=False, num_max_tokens_per_rank=129,
-            num_ranks=8, hidden=2816, num_topk=8, num_bytes=1, num_device_aiv=64,
-            get_buffer_size_hint=lambda *a: 0, group=None, allow_hybrid_mode=True,
+            num_ranks=8, hidden=2816, num_topk=8, num_bytes=128 << 20, num_device_aiv=64,
             _udma_auto_policy=SimpleNamespace(for_launch=resolve), transport='udma',
             _udma_schedule='peer', _communication_stream=None, _unpermute_pipeline_chunk_tokens=0,
             _use_early_single_source_combine=False,
@@ -689,15 +696,15 @@ def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
         m._record_recv_outputs_on_current_stream = lambda *a: None
         layout = tuple(object() for _ in range(6))
         h = SimpleNamespace(num_sms=48, do_expand=False, _dispatch_layout=layout,
-                            num_max_tokens_per_rank=128)
+                            num_max_tokens_per_rank=128, _combine_plan=object(), _route_topk=3)
         for opts, expected in [({}, (48,48)),
                 ({'combine_num_sms':8}, (8,48)),
                 ({'reduce_num_sms':8}, (48,8)),
                 ({'num_sms':48,'combine_num_sms':20,'reduce_num_sms':8}, (20,8)),
                 ({'combine_num_sms':64,'reduce_num_sms':16}, (64,16))]:
             assert b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h, **opts) == ("out", None, "event")
-            assert (calls[-1][8], calls[-1][-3]) == expected
-            assert calls[-1][-1] is layout[1]
+            assert (calls[-1][8], calls[-1][-5]) == expected
+            assert calls[-1][-3:] == (layout[1], h._combine_plan, 3)
             assert policies[-1] == expected[0]
             assert calls[-1][6] is layout[2]
             assert h.num_sms == 48 and h._dispatch_layout is layout
@@ -720,12 +727,12 @@ def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
         h._permute_layout = (None, None, object(), None)
         b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h, combine_num_sms=8, reduce_num_sms=16)
         assert aggregates[-1][4] == 64
-        assert (calls[-1][8], calls[-1][-3]) == (8,16)
+        assert (calls[-1][8], calls[-1][-5]) == (8,16)
         for cores in (2, 8, 32, 48, 64):
             b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h,
                       combine_num_sms=8, reduce_num_sms=16, unpermute_num_sms=cores)
             assert aggregates[-1][4] == cores
-            assert (calls[-1][8], calls[-1][-3]) == (8,16)
+            assert (calls[-1][8], calls[-1][-5]) == (8,16)
             assert h.num_sms == 48
         b.num_device_aiv = 48
         b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h)
@@ -801,6 +808,7 @@ def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
         b._finish_comm_event = lambda *a: None
         x = SimpleNamespace(size=lambda dim: (128,2816)[dim],element_size=lambda:2,dtype='torch.bfloat16')
         h = SimpleNamespace(num_sms=32,do_expand=True,num_max_tokens_per_rank=128,
+            _combine_plan=object(),_route_topk=2,
             _dispatch_layout=tuple(object() for _ in range(6)),
             _permute_layout=(None,None,object(),None),_single_source_slots=object())
         base = resolve_udma_policy(True,4,'udma',None,None,None,None,None)
@@ -836,8 +844,8 @@ def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
                     b.combine(x,h,topk_weights=weights)
                     expected = base.for_launch(32,5632,'weighted' if weights is not None else 'combine',
                                                bf16=True,expanded=False)
-                    assert calls[-1][-2] == expected.native_plan()
-                    assert calls[-1][-1] is h._dispatch_layout[1]
+                    assert calls[-1][-4] == expected.native_plan()
+                    assert calls[-1][-3:] == (h._dispatch_layout[1], h._combine_plan, 2)
                     assert events == ['unpermute','begin']
                     assert calls[-1][15:19] == (None, None, None, 0)
         b._destroyed = True
@@ -1651,7 +1659,6 @@ def test_dispatch_cancellation_without_operation_lock(api):
             b.num_ranks, b.num_device_aiv = 2, 64
             b.hidden, b.num_topk = 2816, 8
             b.num_bytes = 128 << 20
-            b.get_buffer_size_hint = lambda *a: 1
             v2._validate_dispatch_scope = lambda *a: None
             v2._validate_dispatch_tensors = lambda *a: None
             v2._try_record_event = lambda *a: None

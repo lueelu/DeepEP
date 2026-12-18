@@ -639,6 +639,18 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
     }
+    // The existing local join above covers both rank-prefix producers.
+    // No remote reads or new rendezvous. Let core 0 publish host counts first.
+    if (tiling.combine_plan && core_idx * 8 < world_size) {
+        asc_vf_call<ascend_deepep::V2CombinePlanVf>(dim3(128),
+            reinterpret_cast<__gm__ int32_t*>(rank_prefix_matrix),
+            reinterpret_cast<__gm__ int32_t*>(num_tokens_per_rank),
+            reinterpret_cast<__gm__ int32_t*>(channel_prefix_matrix),
+            reinterpret_cast<__gm__ int32_t*>(tiling.combine_plan),
+            tiling.rank, tiling.world_size, tiling.rank_stride, tiling.num_channels, core_idx, core_num);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
+    }
     // Published channel rows were made visible by the earlier cross-rank
     // collective. The local SyncAll above also releases both scratch buffers.
     ascend_deepep::GatherRecvChannelPrefixes(

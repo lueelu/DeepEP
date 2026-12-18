@@ -535,7 +535,10 @@ def main():
     identity = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in identity_paths}
     group.agree(identity)
     capacity = max(s["tokens"] for s in shapes)
-    workspace = max(ElasticBuffer.get_buffer_size_hint(group, capacity, s["hidden"], s["topk"]) for s in shapes)
+    workspace = max(
+        ElasticBuffer.get_buffer_size_hint(group, capacity, s["hidden"], s["topk"], transport="udma")
+        for s in shapes
+    )
     out = args.output / f"rank{rank}"
     out.mkdir(parents=True, exist_ok=False)
     write(out / "identity.json", identity)

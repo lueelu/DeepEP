@@ -327,7 +327,10 @@ def test_full_runner_reuses_one_buffer_across_aiv_and_modes(tmp_path, monkeypatc
     instances, measured, configured = [], [], []
 
     class Buffer:
-        get_buffer_size_hint = staticmethod(lambda *args: 1024)
+        @staticmethod
+        def get_buffer_size_hint(group, capacity, hidden, topk, *, transport):
+            assert transport == "udma"
+            return 1024
 
         def __init__(self, *args, **kwargs):
             instances.append(self)

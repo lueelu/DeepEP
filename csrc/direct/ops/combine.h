@@ -71,6 +71,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     c10::optional<torch::Tensor> pipeline_mapping = c10::nullopt,
     c10::optional<torch::Tensor> pipeline_values = c10::nullopt, int64_t pipeline_chunk_tokens = 0,
     int64_t reduce_num_aiv = 0, const std::vector<int64_t>& launch_plan = {},
-    c10::optional<torch::Tensor> send_channel_prefix_matrix = c10::nullopt, trace::KernelTrace* trace_sink = nullptr);
+    c10::optional<torch::Tensor> send_channel_prefix_matrix = c10::nullopt, trace::KernelTrace* trace_sink = nullptr,
+    c10::optional<torch::Tensor> combine_plan = c10::nullopt, int64_t route_topk = 0);
 
 }  // namespace ascend_deepep::ops

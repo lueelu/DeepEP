@@ -188,7 +188,9 @@ static auto buffer_runtime_registry =
               torch::arg("pipeline_chunk_tokens") = int64_t(0),
               torch::arg("reduce_num_aiv") = int64_t(0),
               torch::arg("launch_plan") = std::vector<int64_t>{},
-              torch::arg("send_channel_prefix_matrix") = c10::IValue()})
+              torch::arg("send_channel_prefix_matrix") = c10::IValue(),
+              torch::arg("combine_plan") = c10::IValue(),
+              torch::arg("route_topk") = int64_t(0)})
         .def("permute", &BufferRuntime::Permute, "",
              {torch::arg("x"), torch::arg("x_scales"), torch::arg("topk_idx"), torch::arg("topk_weights"),
               torch::arg("num_tokens_per_expert"), torch::arg("expert_alignment"),
