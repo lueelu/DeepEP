@@ -69,9 +69,12 @@ SDK 提供方声明源码版本，`scripts/record_shmem_sdk.py` 校验固定头�
 
 ## 第三方源码署名
 
-[逐文件原始声明](SOURCE_NOTICES.md) 按源文件路径列出原版权、许可和修改记录。
-项目文件头中的署名仅适用于项目改动，第三方代码仍适用各自的许可。
-源码包和 wheel 都包含 `SOURCE_NOTICES.md`。
+下表列出引入第三方代码时的原始署名。项目对这些文件的修改不改变原有代码的许可。
+
+| 来源文件范围 | 原始版权声明 |
+| --- | --- |
+| `cmake/ascend/` 中的两个构建脚本，MegaMoE 的 `mc2_kernel_utils.hpp` 和 `quantize_functions.hpp` | Copyright (c) 2025 Huawei Technologies Co., Ltd. |
+| MegaMoE 中其余 58 个带华为署名的文件、EpGmmFused 中 31 个带华为署名的文件 | Copyright (c) 2026 Huawei Technologies Co., Ltd. |
 
 MegaMoE 的量化实现参考了 DeepGEMM-Ascend 的 `simd/mega_moe.hpp`（MIT）。
 
