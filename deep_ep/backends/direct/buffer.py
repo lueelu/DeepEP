@@ -514,7 +514,7 @@ class Buffer(BufferLifecycle):
                 resources = _compact_extra_tensors(extra_tensors)
                 if dispatch_consumers is None:
                     return EventOverlap._from_resources(event, resources)
-                # Native Layout and Dispatch protect inputs and outputs on the
+                # Native Layout, Dispatch and Permute protect inputs and outputs on the
                 # execution stream. Keep all owners, even for shared views.
                 return EventOverlap._from_resources(
                     event,
@@ -572,7 +572,9 @@ class Buffer(BufferLifecycle):
                 *layout_args,
             )
         outputs = (num_tokens_per_rank, num_tokens_per_rdma_rank, num_tokens_per_expert, is_token_in_rank)
-        event = self._finish_comm_event(async_finish, (topk_idx, *outputs), dispatch_consumers=outputs)
+        event = self._finish_comm_event(
+            async_finish, (topk_idx, *outputs), dispatch_consumers=_storage_representatives(*outputs)
+        )
         return (*outputs, event)
 
     def dispatch(
@@ -756,7 +758,7 @@ class Buffer(BufferLifecycle):
             # A plain V1 tuple may require a newly built, independent plan.
             outputs = (recv_x, recv_x_scales, recv_topk_weights)
             routes = (
-                _dispatch_route_tensors(handle, dispatch_plan, getattr(handle, "_combine_plan", None))
+                _storage_representatives(*handle, dispatch_plan, getattr(handle, "_combine_plan", None))
                 if async_finish
                 else (dispatch_plan,)
             )
@@ -866,7 +868,7 @@ class Buffer(BufferLifecycle):
         event = self._finish_comm_event(
             async_finish,
             (*outputs, *v1_handle, dispatch_plan, combine_plan),
-            dispatch_consumers=(*outputs, *_dispatch_route_tensors(v1_handle, dispatch_plan, combine_plan)),
+            dispatch_consumers=(*outputs, *_storage_representatives(*v1_handle, dispatch_plan, combine_plan)),
         )
         return (
             _pack_x_and_scales(recv_x, recv_x_scales, x_scales is not None),
@@ -1081,24 +1083,12 @@ class Buffer(BufferLifecycle):
                 int(recv_topk_idx.size(1)),
                 expert_alignment,
             )
-        _record_recv_outputs_on_current_stream(
-            expanded_x,
-            expanded_x_scales,
-            expanded_topk_weights,
-            handle.expert_offsets,
-            handle.actual_expert_counts,
-            handle.recv_to_expanded_idx,
-        )
+        outputs = (expanded_x, expanded_x_scales, expanded_topk_weights)
+        routes = (handle.expert_offsets, handle.actual_expert_counts, handle.recv_to_expanded_idx)
         event = self._finish_comm_event(
             async_finish,
-            (
-                expanded_x,
-                expanded_x_scales,
-                expanded_topk_weights,
-                handle.expert_offsets,
-                handle.actual_expert_counts,
-                handle.recv_to_expanded_idx,
-            ),
+            (*outputs, *routes),
+            dispatch_consumers=(*outputs, *_storage_representatives(*routes)),
         )
         return (
             _pack_x_and_scales(
@@ -1260,22 +1250,18 @@ def _pack_x_and_scales(x: Any, x_scales: Optional[Any], return_tuple: bool) -> U
     return x
 
 
-def _dispatch_route_tensors(layout, plan, combine_plan=None):
-    # record_stream tracks storage, including views with different offsets.
-    # Collapse UDMA prefixes, send head and plans only when they share storage.
-    # Older native builds, MTE and rebuilt plans keep separate registrations.
-    if hasattr(plan, "untyped_storage"):
-        storage = plan.untyped_storage()
-        if (
-            layout[0].untyped_storage() is storage
-            and layout[1].untyped_storage() is storage
-            and layout[2].untyped_storage() is storage
-            and layout[5].untyped_storage() is storage
-        ):
-            if combine_plan is None or combine_plan.untyped_storage() is storage:
-                return layout[0], layout[3], layout[4]
-            return layout[0], layout[3], layout[4], combine_plan
-    return (*layout, plan, combine_plan)
+def _storage_representatives(*tensors):
+    """Register each routing allocation once, including legacy or rebuilt plans."""
+    # Keep the Storage objects as keys. Different views may have different data
+    # pointers, and empty views can have a null data pointer.
+    representatives = {}
+    for tensor in tensors:
+        if tensor is None:
+            continue
+        if not hasattr(tensor, "untyped_storage"):
+            return tensors
+        representatives.setdefault(tensor.untyped_storage(), tensor)
+    return tuple(representatives.values())
 
 
 def _record_recv_outputs_on_current_stream(*tensors: Any, streams: Optional[dict] = None) -> None:

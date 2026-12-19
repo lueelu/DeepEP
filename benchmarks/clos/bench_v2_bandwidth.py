@@ -669,6 +669,14 @@ def worker(args):
                 raise AssertionError("payload-only cached dispatch returned weights")
             for name, value, wanted in [
                 ("rank prefix", handle._dispatch_layout[0], ref["rank_prefix"]),
+                ("public rank prefix", handle.psum_num_recv_tokens_per_scaleup_rank, ref["rank_prefix"][:, rank]),
+                # This benchmark uses expert_alignment=1 for both expansion modes.
+                ("raw expert counts", handle.num_unaligned_recv_tokens_per_expert, ref["expert_counts"]),
+                (
+                    "public expert prefix",
+                    handle.psum_num_recv_tokens_per_expert,
+                    ref["expert_counts"].cumsum(0, dtype=torch.int32),
+                ),
                 ("local prefix", handle._dispatch_layout[1], ref["local_channel_prefix"]),
                 ("src_idx", handle._dispatch_layout[3], ref["recv_src_idx"]),
                 ("send_head", handle._dispatch_layout[5], ref["send_head"]),
@@ -689,6 +697,8 @@ def worker(args):
         expert_ref = check_dispatch(fresh)
         recv_weights, handle = fresh[2:4]
         golden._assert_dispatch_route_storage(handle, args)
+        if expanded:
+            golden._assert_permute_route_storage(handle._permute_layout[:3], handle.num_recv_tokens, args)
         owned = golden._dequantize_x(fresh[0], torch.bfloat16).clone()
         golden._assert_equal("expert input", owned, expert_ref)
         # The validated receive indices need not stay live through sampling.

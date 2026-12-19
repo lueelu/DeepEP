@@ -18,13 +18,13 @@ from .buffer import (
     _bootstrap_all_gather,
     _cached_metadata_args,
     _compact_extra_tensors,
-    _dispatch_route_tensors,
     get_global_comm_stream,
     _get_allocation_stream_id,
     _normalize_transport,
     _prepare_shmem_bootstrap,
     _record_recv_outputs_on_current_stream,
     _resolve_group_or_comm,
+    _storage_representatives,
     _try_record_event,
     _use_comm_stream,
     _validate_udma_peer_order,
@@ -122,12 +122,14 @@ class EPHandle:
         return self.num_sms
 
     def _routing_tensors(self):
-        return (
+        return _storage_representatives(
             self.topk_idx,
+            *self._dispatch_layout,
+            self._dispatch_plan,
+            self._combine_plan,
             self.psum_num_recv_tokens_per_scaleup_rank,
             self.psum_num_recv_tokens_per_expert,
             self.num_unaligned_recv_tokens_per_expert,
-            *_dispatch_route_tensors(self._dispatch_layout, self._dispatch_plan, self._combine_plan),
             *(self._permute_layout[:3] if self._permute_layout is not None else ()),
         )
 
@@ -945,12 +947,14 @@ class ElasticBuffer(BufferLifecycle):
                             )
                         else:
                             with _use_comm_stream(allocation_stream):
-                                num_tokens_per_rank = torch.empty(
-                                    (self.num_ranks,), device=x_tensor.device, dtype=torch.int32
+                                # Match the native Layout count block when Python prepares fused Notify.
+                                rank_stride = (self.num_ranks + 7) // 8 * 8
+                                expert_stride = (resolved_num_experts + 7) // 8 * 8
+                                counts = torch.empty(
+                                    (rank_stride + expert_stride,), device=x_tensor.device, dtype=torch.int32
                                 )
-                                num_tokens_per_expert = torch.empty(
-                                    (resolved_num_experts,), device=x_tensor.device, dtype=torch.int32
-                                )
+                                num_tokens_per_rank = counts[: self.num_ranks]
+                                num_tokens_per_expert = counts[rank_stride : rank_stride + resolved_num_experts]
                                 is_token_in_rank = torch.empty(
                                     (x_tensor.shape[0], self.num_ranks), device=x_tensor.device, dtype=torch.bool
                                 )
@@ -1221,9 +1225,16 @@ class ElasticBuffer(BufferLifecycle):
                 x_scales,
                 topk_weights,
             ),
-            # The consumer list holds the public tensors and one view per
-            # shared storage. Keep the other views without retaining the Buffer.
-            retain_only=(handle._dispatch_layout, handle._dispatch_plan, handle._combine_plan),
+            # Keep non-representative views alive without retaining the Buffer.
+            retain_only=(
+                handle._dispatch_layout,
+                handle._dispatch_plan,
+                handle._combine_plan,
+                handle._permute_layout,
+                handle.psum_num_recv_tokens_per_scaleup_rank,
+                handle.psum_num_recv_tokens_per_expert,
+                handle.num_unaligned_recv_tokens_per_expert,
+            ),
             consumer_tensors=consumer_tensors,
             # Native input Record() and StreamAllocator.Empty() already protect
             # communication use, including cached and cross-stream allocations.

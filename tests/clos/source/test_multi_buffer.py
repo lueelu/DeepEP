@@ -55,6 +55,7 @@ def submit_dispatch(buffer, args, rank, delta, handle=None, reuse_bytes=0):
             async_finish=True,
             allocate_on_comm_stream=args.allocate_on_comm_stream,
         )
+        golden._assert_layout_count_storage((counts, None, per_expert, membership), args)
         if reuse_bytes:
             # This caller-stream work is newer than the explicit layout event.
             overwrite_blocks(reuse_bytes)
@@ -309,12 +310,18 @@ def run_rank(local_rank, args):
         if cycle == 0:
             first_outputs = outputs
             # Two fresh handles per Buffer are live before replaying the first cycle.
-            bases = {
-                golden._assert_dispatch_route_storage(pending[3], small),
-                golden._assert_dispatch_route_storage(newer[3], args),
-            }
-            bases.update(golden._assert_dispatch_route_storage(out[3], owner[2]) for out, owner in zip(outputs, owners))
-            assert len(bases) == 4, "fresh dispatches must not share routing storage"
+            live = [(pending, small), (newer, args)]
+            live.extend((out, owner[2]) for out, owner in zip(outputs, owners))
+            bases = {golden._assert_dispatch_route_storage(out[3], shape) for out, shape in live}
+            assert len(bases) == len(live), "fresh dispatches must not share routing storage"
+            if args.expand:
+                for out, shape in live:
+                    handle = out[3]
+                    permute_base = golden._assert_permute_route_storage(
+                        handle._permute_layout[:3], handle.num_recv_tokens, shape
+                    )
+                    assert permute_base not in bases, "live Permute handles must own separate storage"
+                    bases.add(permute_base)
         for i, ((name, owner, shape, offset), stream) in enumerate(zip(owners, compute_streams)):
             with torch.npu.stream(stream):
                 check_dispatch(outputs[i], shape, rank, offset + cycle, cached=cycle != 0)

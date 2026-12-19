@@ -65,6 +65,7 @@ struct DispatchRouteLayout {
     int64_t head_offset;
     int64_t plan_offset;
     int64_t combine_plan_offset;
+    int64_t notify_offset;
     int64_t elements;
 };
 
@@ -101,7 +102,7 @@ int64_t AppendWorkspaceRegion(int64_t cursor, int64_t bytes, const char* name)
 }
 
 DispatchRouteLayout MakeDispatchRouteLayout(int64_t ranks, int64_t channels, int64_t tokens, int64_t plan_elements,
-                                            int64_t combine_elements)
+                                            int64_t combine_elements, int64_t notify_elements)
 {
     const auto next = [](int64_t offset, int64_t count) {
         return AlignUpInt64(CheckedAddInt64(offset, count, "dispatch routes"), kDispatchLayoutAlignElems);
@@ -113,7 +114,8 @@ DispatchRouteLayout MakeDispatchRouteLayout(int64_t ranks, int64_t channels, int
     layout.head_offset = next(layout.recv_channel_prefix_offset, prefix_elements);
     layout.plan_offset = next(layout.head_offset, CheckedMulInt64(tokens, ranks, "send head"));
     layout.combine_plan_offset = next(layout.plan_offset, plan_elements);
-    layout.elements = CheckedAddInt64(layout.combine_plan_offset, combine_elements, "dispatch routes");
+    layout.notify_offset = next(layout.combine_plan_offset, combine_elements);
+    layout.elements = CheckedAddInt64(layout.notify_offset, notify_elements, "dispatch routes");
     (void)CheckedMulInt64(layout.elements, sizeof(int32_t), "dispatch route bytes");
     return layout;
 }
@@ -340,25 +342,17 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Te
     auto int_options = topk_idx.options().dtype(torch::kInt32);
     auto bool_options = topk_idx.options().dtype(torch::kBool);
 
-    // Layout overwrites every route row. Only fused preparation shares the two count vectors.
-    torch::Tensor num_tokens_per_rank_storage, num_tokens_per_expert_storage, is_token_in_rank, scratch_buffer;
-    if (allocate_only) {
-        torch::Tensor count_storage;
-        allocator.EmptyBatch({{&count_storage, {rank_stride + expert_stride}, int_options},
-                              {&is_token_in_rank, {num_tokens, world_size}, bool_options}});
-        num_tokens_per_rank_storage = count_storage.narrow(0, 0, rank_stride);
-        num_tokens_per_expert_storage = count_storage.narrow(0, rank_stride, expert_stride);
-    } else {
-        const int64_t scratch_size = static_cast<int64_t>(block_dim) * (rank_stride + expert_stride);
-        allocator.EmptyBatch({{&num_tokens_per_rank_storage, {rank_stride}, int_options},
-                              {&num_tokens_per_expert_storage, {expert_stride}, int_options},
-                              {&is_token_in_rank, {num_tokens, world_size}, bool_options}});
-        scratch_buffer = allocator.EmptyOnExecutionStream({scratch_size}, int_options);
-    }
-    auto num_tokens_per_rank = num_tokens_per_rank_storage.narrow(0, 0, world_size);
-    auto num_tokens_per_expert = num_tokens_per_expert_storage.narrow(0, 0, num_experts);
+    // Both Layout entry points overwrite the padded counts. Keep the returned
+    // vectors dense, and keep the membership mask independent of their lifetime.
+    torch::Tensor count_storage, is_token_in_rank;
+    const auto count_elements = rank_stride + expert_stride;
+    allocator.EmptyBatch(
+        {{&count_storage, {count_elements}, int_options}, {&is_token_in_rank, {num_tokens, world_size}, bool_options}});
+    auto num_tokens_per_rank = count_storage.narrow(0, 0, world_size);
+    auto num_tokens_per_expert = count_storage.narrow(0, rank_stride, num_experts);
     if (allocate_only) return {num_tokens_per_rank, c10::nullopt, num_tokens_per_expert, is_token_in_rank};
 
+    auto scratch_buffer = allocator.EmptyOnExecutionStream({block_dim * count_elements}, int_options);
     ascend_deepep::DispatchLayoutTilingData tiling{};
     tiling.topk_snapshot = SnapshotAddress(topk_idx, topk_snapshot);
     tiling.rank = static_cast<uint32_t>(rank);
@@ -664,9 +658,13 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         build_combine_plan ? CheckedAddInt64(rank_stride, CheckedMulInt64(world_size, num_channels, "combine channels"),
                                              "combine plan")
                            : 0;
-    const auto routes =
-        fresh_udma ? MakeDispatchRouteLayout(world_size, num_channels, num_tokens, plan_elements, combine_elements)
-                   : DispatchRouteLayout{};
+    // The first two count regions must stay adjacent for the Host fallback.
+    // Append the V2 prefixes after them, leaving the final vector unpadded.
+    const auto count_elements = kNotifyExpertCountsOffset + local_expert_stride;
+    const auto notify_elements = count_elements + (public_handle ? rank_stride + num_local_experts : 0);
+    const auto routes = fresh_udma ? MakeDispatchRouteLayout(world_size, num_channels, num_tokens, plan_elements,
+                                                             combine_elements, notify_elements)
+                                   : DispatchRouteLayout{};
 
     if (public_handle != nullptr) {
         TORCH_CHECK(!cached_mode && topk_idx.has_value(), "public handle is fresh-dispatch only");
@@ -758,7 +756,8 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     const bool fresh_mte = !use_udma && !cached_mode;
     const bool empty_head = cached_mode && !(use_udma && topk_idx.has_value());
     allocator.EmptyBatch({
-        {fresh_udma ? &route_storage : nullptr, {routes.elements}, int_options},
+        // MTE keeps its original matrices and shares only the small Notify block.
+        {cached_mode ? nullptr : &route_storage, {fresh_udma ? routes.elements : notify_elements}, int_options},
         {fresh_mte ? &rank_prefix_matrix : nullptr, {world_size, world_size}, int_options},
         {fresh_mte ? &channel_prefix_matrix : nullptr, {world_size, num_channels}, int_options},
         {fresh_udma ? nullptr : &recv_channel_prefix_matrix,
@@ -768,9 +767,6 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         {rebuild_cached_plan ? &dispatch_plan.emplace() : nullptr,
          {world_size, num_channels, plan_stride},
          int_options},
-        {cached_mode ? nullptr : &notify_counts, {kNotifyExpertCountsOffset + local_expert_stride}, int_options},
-        {public_handle ? &(*public_handle)[0] : nullptr, {world_size}, int_options},
-        {public_handle ? &(*public_handle)[1] : nullptr, {num_local_experts}, int_options},
     });
     if (fresh_channel_metadata) {
         // Notify produces these send sources and Dispatch drains them on the same stream.
@@ -803,11 +799,16 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     TORCH_CHECK(channel_prefix_matrix.scalar_type() == torch::kInt32, "channel_prefix_matrix must be int32");
 
     if (!cached_mode) {
-        // Notify overwrites both outputs, including expert stride padding.
-        // Views retain storage for V2 handles and share its stream record.
+        // Keep notify_counts.cpu() limited to counts, including stride padding.
+        notify_counts = route_storage.narrow(0, routes.notify_offset, count_elements);
         notify_num_recv_tokens = notify_counts.narrow(0, 0, 1);
         notify_num_recv_tokens_per_expert = notify_counts.narrow(0, kNotifyExpertCountsOffset, local_expert_stride);
-        if (public_handle) (*public_handle)[2] = notify_num_recv_tokens_per_expert.narrow(0, 0, num_local_experts);
+        if (public_handle) {
+            const auto prefix_offset = routes.notify_offset + count_elements;
+            (*public_handle)[0] = route_storage.narrow(0, prefix_offset, world_size);
+            (*public_handle)[1] = route_storage.narrow(0, prefix_offset + rank_stride, num_local_experts);
+            (*public_handle)[2] = notify_num_recv_tokens_per_expert.narrow(0, 0, num_local_experts);
+        }
     }
     if (fresh_channel_metadata) {
         tiling.packed_channel_indices = reinterpret_cast<uint64_t>(packed_storage.data_ptr());

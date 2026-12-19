@@ -336,12 +336,48 @@ def _assert_equal(name: str, actual: Any, expected: Any) -> None:
         )
 
 
+def _aligned_i32(elements):
+    return (elements + 7) // 8 * 8
+
+
+def _assert_route_view(storage, offset, name, field, shape):
+    if field is None or field.shape != shape or field.dtype != torch.int32 or not field.is_contiguous():
+        raise AssertionError(f"unexpected {name} layout, expected contiguous int32 {shape}")
+    if field.untyped_storage().data_ptr() != storage.data_ptr() or field.storage_offset() != offset:
+        raise AssertionError(f"{name} must use its aligned region in the shared routing storage")
+    return offset + field.numel()
+
+
+def _assert_layout_count_storage(layout, args):
+    rank_counts, _, expert_counts, membership = layout[:4]
+    storage = rank_counts.untyped_storage()
+    ranks, experts = args.ep_size, args.ep_size * args.experts_per_rank
+    _assert_route_view(storage, 0, "layout rank counts", rank_counts, (ranks,))
+    _assert_route_view(storage, _aligned_i32(ranks), "layout expert counts", expert_counts, (experts,))
+    if storage.nbytes() != 4 * (_aligned_i32(ranks) + _aligned_i32(experts)):
+        raise AssertionError("unexpected Layout count storage size")
+    if membership.untyped_storage().data_ptr() == storage.data_ptr():
+        raise AssertionError("Layout membership must have separate storage")
+
+
+def _assert_permute_route_storage(views, rows, args):
+    offsets, actual, mapping = views
+    experts = args.experts_per_rank
+    storage = offsets.untyped_storage()
+    end = _assert_route_view(storage, 0, "expert offsets", offsets, (experts + 1,))
+    end = _assert_route_view(storage, _aligned_i32(end), "actual expert counts", actual, (experts,))
+    end = _assert_route_view(storage, _aligned_i32(end), "expand mapping", mapping, (rows, args.num_topk))
+    if storage.nbytes() != 4 * end:
+        raise AssertionError("unexpected Permute routing storage size")
+    return storage.data_ptr()
+
+
 def _assert_dispatch_route_storage(handle, args) -> int:
     """Check a fresh peer UDMA handle before timing. Return the base for cross-handle checks."""
     layout = getattr(handle, "_dispatch_layout", handle)
     ranks, channels, tokens = args.ep_size, args.num_channels, args.num_tokens
     stride = (tokens + 8 * channels - 1) // (8 * channels) * 8
-    rank_stride = (ranks + 7) // 8 * 8
+    rank_stride = _aligned_i32(ranks)
     fields = (
         ("rank prefix", layout[0], (ranks, ranks)),
         ("channel prefix", layout[1], (ranks, channels)),
@@ -353,12 +389,22 @@ def _assert_dispatch_route_storage(handle, args) -> int:
     storage = layout[0].untyped_storage()
     end = 0
     for name, field, shape in fields:
-        if field is None or field.shape != shape or field.dtype != torch.int32 or not field.is_contiguous():
-            raise AssertionError(f"unexpected {name} layout, expected contiguous int32 {shape}")
-        if field.untyped_storage().data_ptr() != storage.data_ptr() or field.storage_offset() != (end + 7) // 8 * 8:
-            raise AssertionError(f"{name} must use its aligned region in the shared routing storage")
-        end = field.storage_offset() + field.numel()
-    if end * layout[0].element_size() != storage.nbytes():
+        end = _assert_route_view(storage, _aligned_i32(end), name, field, shape)
+    # Both APIs reserve a 32-byte total and a padded expert vector for Notify.
+    raw_offset = _aligned_i32(end) + 8
+    experts = args.experts_per_rank
+    end = raw_offset + _aligned_i32(experts)
+    if hasattr(handle, "_dispatch_layout"):
+        _assert_route_view(
+            storage, raw_offset, "raw expert counts", handle.num_unaligned_recv_tokens_per_expert, (experts,)
+        )
+        end = _assert_route_view(
+            storage, end, "public rank prefix", handle.psum_num_recv_tokens_per_scaleup_rank, (ranks,)
+        )
+        end = _assert_route_view(
+            storage, _aligned_i32(end), "public expert prefix", handle.psum_num_recv_tokens_per_expert, (experts,)
+        )
+    if end * 4 != storage.nbytes():
         raise AssertionError("unexpected routing storage size")
     for independent in (layout[3], layout[4]):
         if independent.untyped_storage().data_ptr() == storage.data_ptr():

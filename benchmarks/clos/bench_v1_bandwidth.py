@@ -284,7 +284,13 @@ def worker(args):
         fresh = wait(operations.dispatch(x))
         expert_ref = check_dispatch(fresh)
         dispatched, expansion = fresh[:2]
+        golden._assert_layout_count_storage(fresh[2], args)
         golden._assert_dispatch_route_storage(dispatched[4], args)
+        if expanded:
+            eh = expansion[2]
+            golden._assert_permute_route_storage(
+                (eh.expert_offsets, eh.actual_expert_counts, eh.recv_to_expanded_idx), dispatched[4][3].numel(), args
+            )
         handles = (dispatched[4], expansion[2] if expanded else None)
         recv = expansion[0] if expanded else dispatched[0]
         recv_weights = expansion[1] if expanded else dispatched[2]

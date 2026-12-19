@@ -154,9 +154,17 @@ V1 路由 handle 和 V2 `EPHandle` 都会保留所属 Buffer 的引用。handle 
 
 Direct V1/V2 的异步 Dispatch 和 Combine 事件只保留所需的 Tensor。调用方应保留 Buffer 直到相关通信完成，再按各 rank 一致的顺序销毁。调用 `event.current_stream_wait(release_handle=True)` 只释放事件内部引用，调用方持有的路由 handle 仍绑定原 Buffer。
 
-Global Clos 每次 fresh UDMA dispatch 都有独立的路由存储。三张前缀表、`send_head`、Dispatch 计划以及可用时的紧凑 Combine 计划共享这块存储。各字段按 32 字节对齐，数据区互不重叠，行内没有额外填充。`recv_src_idx` 和 `is_token_in_rank` 仍各自独立。请勿原地修改路由字段。保留任一共享字段会保留整块存储，若只需长期保存其中一个小字段，可在通信完成后对它调用 `clone()`。
+Global Clos 的 V1 和 V2 在以下阶段共享路由存储。每次 fresh 调用都会创建新存储，缓存重放继续使用原有映射。
 
-`allocate_on_comm_stream` 仍控制输出和路由的分配流。Layout 临时工作区、融合 Notify 的临时计数和 fresh 按通道打包的发送数据仅在通信流上使用和分配。打包的索引和权重使用同一块临时存储，路由 handle 不持有它。带权 cached dispatch 继续复用 SHMEM 尾部。
+| 阶段 | 同一块存储内的字段 |
+| --- | --- |
+| Layout | `num_tokens_per_rank` 和 `num_tokens_per_expert` |
+| UDMA Dispatch | 三张前缀矩阵、`send_head`、Dispatch 计划、可用时的紧凑 Combine 计划、Notify 总数和各本地专家的未对齐计数。V2 还在同一块存储内保留公开的 Rank 和专家前缀表 |
+| Permute | `expert_offsets`、`actual_expert_counts`、`recv_to_expanded_idx` |
+
+各字段的起点按 32 字节对齐，数据区互不重叠，行内没有额外填充。`recv_src_idx`、`is_token_in_rank` 和返回的数据张量仍各自独立。请勿原地修改路由字段。保留任一共享字段会保留该阶段的整块存储，若只需长期保存一个小字段，可在通信完成后对它调用 `clone()`。独立调用 `deep_ep.permute` 时也适用上述 Permute 存储规则。
+
+`allocate_on_comm_stream` 仍控制输出和路由的分配流。Layout 和 Permute 的临时工作区、融合 Notify 的临时计数和 fresh 按通道打包的发送数据仅在通信流上使用和分配。打包的索引和权重使用同一块临时存储，路由 handle 不持有它。带权 cached dispatch 继续复用 SHMEM 尾部。
 
 Direct V1 允许同时传入 `previous_event` 和 `allocate_on_comm_stream=False`。当调用流和通信流不同时，通信流还会等待调用流在本次调用前提交的工作，避免过早写入刚被复用的显存。Direct V2 传入 `previous_event` 时仍须使用 `allocate_on_comm_stream=True`。
 

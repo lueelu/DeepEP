@@ -26,6 +26,9 @@ def test_cached_pack_requires_sufficient_workspace(tmp_path, index_bits):
         "MakePackedChannelLayout",
         "MakeDispatchWorkspaceLayout",
     )
+    permute = (Path(__file__).resolve().parents[2] / "csrc/direct/ops/permute.cpp").read_text()
+    begin = permute.index("struct PermuteRouteLayout {")
+    permute_layout = permute[begin : permute.index("};", begin) + 2]
     path = tmp_path / "cached_workspace.cpp"
     path.write_text(
         r"""
@@ -37,18 +40,27 @@ namespace ascend_deepep { using topk_idx_t = INDEX_TYPE; }
 constexpr int64_t kDispatchLayoutAlignElems = 8, kDispatchWorkspaceAlignment = 32;
 """
         + layout
+        + permute_layout
+        + "\nconstexpr "
+        + cpp_functions(permute, "MakePermuteRouteLayout")
         + "".join("constexpr " + cpp_functions(source, name) for name in functions)
         + r"""
 // Odd EP and T, ten logical channels. Padding separates matrices, never rows.
-constexpr auto routes = MakeDispatchRouteLayout(3, 10, 13, 3*10*8, 8+3*10);
+constexpr auto routes = MakeDispatchRouteLayout(3, 10, 13, 3*10*8, 8+3*10, 8+8+8+5);
 static_assert(routes.channel_prefix_offset == 16 && routes.recv_channel_prefix_offset == 48);
 static_assert(routes.head_offset == 80 && routes.plan_offset == 120 && routes.combine_plan_offset == 360);
-static_assert(routes.elements == 398);
-constexpr auto large = MakeDispatchRouteLayout(512, 32, 16384, 512*32*512, 512*33);
+static_assert(routes.notify_offset == 400 && routes.elements == 429);
+constexpr auto large = MakeDispatchRouteLayout(512, 32, 16384, 512*32*512, 512*33, 8+8+512+1);
 static_assert(large.combine_plan_offset == 512*(512+2*32+2*16384));
-static_assert(large.elements == large.combine_plan_offset + 512*33);
-constexpr auto empty = MakeDispatchRouteLayout(2, 8, 0, 0, 0);
-static_assert(empty.head_offset == 40 && empty.plan_offset == 40 && empty.elements == 40);
+static_assert(large.notify_offset == large.combine_plan_offset + 512*33);
+static_assert(large.elements == large.notify_offset + 8+8+512+1);
+constexpr auto empty = MakeDispatchRouteLayout(2, 8, 0, 0, 0, 8+8);
+static_assert(empty.head_offset == 40 && empty.plan_offset == 40 && empty.notify_offset == 40 && empty.elements == 56);
+constexpr auto perm = MakePermuteRouteLayout(8, 19, 3);
+static_assert(perm.counts_offset == 16 && perm.mapping_offset == 24 && perm.elements == 81);
+constexpr auto zero = MakePermuteRouteLayout(7, 0, 8);
+static_assert(zero.counts_offset == 8 && zero.mapping_offset == 16 && zero.elements == 16);
+static_assert(MakePermuteRouteLayout(1024, 0xffffffffLL, 128).elements == 2056 + 0xffffffffLL*128);
 constexpr auto idx_bytes = 3*10*8*7*sizeof(INDEX_TYPE);
 constexpr auto packed = MakePackedChannelLayout(3*10*8, 7, true);
 static_assert(packed.weights_offset == idx_bytes && packed.bytes == idx_bytes + 3*10*8*7*4);

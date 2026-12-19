@@ -354,9 +354,15 @@ def test_direct_v1_layout_dispatch_streams(event_backend, monkeypatch, comm_allo
     buf.num_device_aiv = 64
     buf._udma_dispatch_peer_order = buf._udma_combine_peer_order = "rank"
     buf._communication_stream = comm
+    count_storage = object()
     buf._native = SimpleNamespace(
         get_dispatch_layout=lambda *args: (Tensor("rank"), None, Tensor("expert"), Tensor("mask")),
-        get_dispatch_layout_v2_simt=lambda *args: (Tensor("rank"), None, Tensor("expert"), Tensor("mask")),
+        get_dispatch_layout_v2_simt=lambda *args: (
+            Tensor("rank", count_storage),
+            None,
+            Tensor("expert", count_storage),
+            Tensor("mask"),
+        ),
         intranode_dispatch_with_plan=dispatch,
     )
     config = buffer.Config(32, udma_peers_per_worker=4, udma_wqes_per_visit=8)
@@ -378,22 +384,50 @@ def test_direct_v1_layout_dispatch_streams(event_backend, monkeypatch, comm_allo
     event.current_stream_wait()
     data = ("x", "idx", "w")
     fields = ("rp", "cp", "rcp", "src", "mask", "head")
+    counts = ("rank", "mask") if shared else ("rank", "expert", "mask")
     routes = ("rp", "src", "mask") if shared else fields
     assert [(name, s) for name, s in log if name not in ("record", "wait")] == [
-        (name, caller) for name in ("rank", "expert", "mask") + data + routes
+        (name, caller) for name in counts + data + routes
     ]
     assert [s for name, s in log if name == "record"] == [caller, comm] + ([] if comm_allocation else [caller]) + [comm]
     assert [s for name, s in log if name == "wait"] == [comm] * (2 if comm_allocation else 3) + [caller]
+
+    def permute(*args):
+        assert current is comm
+        if args[7] is None:
+            owner = object() if shared else None
+            metadata = tuple(Tensor(name, owner) for name in ("offsets", "actual", "mapping"))
+        else:
+            metadata = args[7:10]
+        return Tensor("expanded"), None, Tensor("weights"), *metadata
+
+    buf._native.permute = permute
+    registered = ("expanded", "weights", "offsets") + (() if shared else ("actual", "mapping"))
+    ph = None
+    for _ in range(2):
+        log.clear()
+        options = dict(recv_topk_idx=result[1], num_tokens_per_expert=[4, 4]) if ph is None else dict(handle=ph)
+        _, _, next_handle, done = buf.permute(result[0], topk_weights=result[2], **options, **flags)
+        assert ph is None or ph is next_handle
+        ph = next_handle
+        assert [(name, s) for name, s in log if name not in ("record", "wait")] == [
+            (name, caller) for name in registered
+        ]
+        log.clear()
+        with switch(third):
+            done.current_stream_wait(release_handle=True)
+        assert log == [("wait", third)] + [(name, third) for name in registered]
+
     log.clear()
     with switch(third):
         layout.current_stream_wait(release_handle=True)
-        assert log == [("wait", third)] + [(name, third) for name in ("rank", "expert", "mask")]
+        assert log == [("wait", third)] + [(name, third) for name in counts]
         for cached_handle in (handle, tuple(handle)):
             cached = buf.dispatch(Tensor("input"), handle=cached_handle, config=config, **flags)[-1]
             log.clear()
             with switch(caller):
                 cached.current_stream_wait(release_handle=True)
-            expected = fields + ("rebuilt",) if shared and type(cached_handle) is tuple else routes
+            expected = routes + ("rebuilt",) if shared and type(cached_handle) is tuple else routes
             assert log == [("wait", caller)] + [(name, caller) for name in ("cached",) + expected]
         buffer_ref = weakref.ref(buf)
         head_ref = weakref.ref(handle[5])
@@ -420,7 +454,7 @@ def test_direct_dispatch_handle_consumer_lifetime(event_backend, monkeypatch, co
 
     log, npu = event_backend
     device_queries = []
-    route_storage = object()
+    route_storage, permute_storage = object(), object()
     failure_field = "rp" if shared else "head"
 
     class Device(NamedTuple):
@@ -437,8 +471,10 @@ def test_direct_dispatch_handle_consumer_lifetime(event_backend, monkeypatch, co
             self.name = name
 
         def untyped_storage(self):
-            if shared and self.name in ("rp", "cp", "rcp", "head", "plan", "combine"):
+            if shared and self.name in ("rp", "cp", "rcp", "head", "plan", "combine", "ranks", "experts", "counts"):
                 return route_storage
+            if shared and self.name in ("offsets", "actual", "mapping"):
+                return permute_storage
             return self
 
         def record_stream(self, stream):
@@ -453,7 +489,7 @@ def test_direct_dispatch_handle_consumer_lifetime(event_backend, monkeypatch, co
     layout = ("rp", "cp", "rcp", "recv", "membership", "head")
     permute = ("offsets", "actual", "mapping") if expanded else ()
     routes = ("rp", "recv", "membership") if shared else layout + ("plan", "combine")
-    fields = public + routes + permute
+    fields = ("idx",) + routes + (permute[:1] if shared else public[1:] + permute)
     handle = elastic.EPHandle(expanded, 8, 1, 16, 32, Tensor("idx"), 8, 0, [], *map(Tensor, public[1:]), None, None)
     handle._buffer_owner = instance
     handle._dispatch_layout = tuple(map(Tensor, layout))

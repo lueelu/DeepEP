@@ -13,6 +13,25 @@ namespace {
 constexpr int64_t kMaxPermuteTopk = 128;
 constexpr int64_t kMaxLocalExperts = 1024;
 
+struct PermuteRouteLayout {
+    int64_t counts_offset;
+    int64_t mapping_offset;
+    int64_t elements;
+};
+
+// Called after the uint32 row, 128-way top-k and 1024-expert bounds checks.
+// Offsets are in int32 elements. Only the starts of the tensors need padding.
+PermuteRouteLayout MakePermuteRouteLayout(int64_t experts, int64_t rows, int64_t topk)
+{
+    const auto align = [](int64_t n) {
+        constexpr int64_t elements = 32 / sizeof(int32_t);
+        return (n + elements - 1) / elements * elements;
+    };
+    const auto counts = align(experts + 1);
+    const auto mapping = counts + align(experts);
+    return {counts, mapping, mapping + rows * topk};
+}
+
 void CheckNpuContiguous(const torch::Tensor& tensor, const char* name)
 {
     TORCH_CHECK(tensor.device().type() == c10::DeviceType::PrivateUse1, name, " must be an NPU tensor");
@@ -123,9 +142,6 @@ Permute(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<to
             TORCH_CHECK(count % expert_alignment == 0, "expert token counts must be aligned to expert_alignment");
             num_expanded_tokens = CheckedAdd(num_expanded_tokens, count, "num_expanded_tokens");
         }
-        expert_offsets = allocator.Empty({num_local_experts + 1}, int_options);
-        actual_expert_counts = allocator.Empty({num_local_experts}, int_options);
-        recv_to_expanded_idx = allocator.Empty({x.size(0), num_topk}, int_options);
     }
 
     TORCH_CHECK(num_topk > 0, "num_topk must be positive");
@@ -154,19 +170,6 @@ Permute(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<to
         TORCH_CHECK(num_scales <= std::numeric_limits<uint32_t>::max(), "num_scales must fit uint32");
     }
 
-    auto expanded_x = allocator.Empty({num_expanded_tokens, x.size(1)}, x.options());
-    c10::optional<torch::Tensor> expanded_x_scales = c10::nullopt;
-    if (x_scales.has_value()) {
-        expanded_x_scales = allocator.Empty({num_expanded_tokens, num_scales}, x_scales->options());
-    }
-    c10::optional<torch::Tensor> expanded_topk_weights = c10::nullopt;
-    if (topk_weights.has_value()) {
-        expanded_topk_weights = allocator.Empty({num_expanded_tokens}, topk_weights->options());
-    }
-
-    torch::Tensor scratch_buffer =
-        cached_mode ? recv_to_expanded_idx : allocator.Empty({2 * resolved_num_aiv * num_local_experts}, int_options);
-
     if (public_expert_prefix.has_value()) {
         TORCH_CHECK(!cached_mode, "cached permute reuses public metadata");
         CheckOptionalNpuContiguous(public_expert_prefix, "public_expert_prefix");
@@ -184,6 +187,30 @@ Permute(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<to
         TORCH_CHECK(num_expanded_tokens <= std::numeric_limits<int32_t>::max(),
                     "single-source expanded row index must fit int32");
     }
+    // A cached call reuses all three route views. The outputs have independent
+    // lifetimes but can share the same allocation-stream guard.
+    const auto routes =
+        cached_mode ? PermuteRouteLayout{} : MakePermuteRouteLayout(num_local_experts, x.size(0), num_topk);
+    torch::Tensor route_storage, expanded_x;
+    c10::optional<torch::Tensor> expanded_x_scales, expanded_topk_weights;
+    const auto scale_options = x_scales ? x_scales->options() : torch::TensorOptions{};
+    const auto weight_options = topk_weights ? topk_weights->options() : torch::TensorOptions{};
+    allocator.EmptyBatch({
+        {cached_mode ? nullptr : &route_storage, {routes.elements}, int_options},
+        {&expanded_x, {num_expanded_tokens, x.size(1)}, x.options()},
+        {x_scales ? &expanded_x_scales.emplace() : nullptr, {num_expanded_tokens, num_scales}, scale_options},
+        {topk_weights ? &expanded_topk_weights.emplace() : nullptr, {num_expanded_tokens}, weight_options},
+    });
+    if (!cached_mode) {
+        expert_offsets = route_storage.narrow(0, 0, num_local_experts + 1);
+        actual_expert_counts = route_storage.narrow(0, routes.counts_offset, num_local_experts);
+        recv_to_expanded_idx = route_storage.as_strided({x.size(0), num_topk}, {num_topk, 1}, routes.mapping_offset);
+    }
+    // The cached kernel never reads the scratch argument.
+    auto scratch_buffer =
+        cached_mode ? recv_to_expanded_idx
+                    : allocator.EmptyOnExecutionStream({2 * resolved_num_aiv * num_local_experts}, int_options);
+
     ascend_deepep::PermuteTilingData tiling{};
     if (single_source_slots.has_value())
         tiling.single_source_slots = reinterpret_cast<uint64_t>(single_source_slots->data_ptr());
