@@ -14,10 +14,16 @@ namespace py = pybind11;
 PYBIND11_MODULE(_C, module)
 {
     using deepep::megamoe::Plan;
-    module.attr("api_protocol") = 28;  // Native EP32 row layout and JIT geometry
+    module.attr("api_protocol") = 19;
+    module.attr("ep32_protocol") = deepep::megamoe_ep32::kProtocol;
     module.def("_ep32_native_bytes", &deepep::megamoe_ep32::native_bytes);
     module.def("_ep32_fixed_batch", &deepep::megamoe_ep32::FixedBatch);
-    module.def("_ep32_layout", &deepep::megamoe_ep32::layout);
+    // Older Python calls this with four arguments. Reject it before creating the SHMEM runtime.
+    module.def("_ep32_layout", [](int64_t experts, int64_t tokens, int64_t topk, int64_t hidden, uint32_t protocol) {
+        TORCH_CHECK(protocol == deepep::megamoe_ep32::kProtocol,
+                    "MegaMoE EP32 protocol mismatch; reinstall the complete wheel");
+        return deepep::megamoe_ep32::layout(experts, tokens, topk, hidden);
+    }, py::arg("experts"), py::arg("tokens"), py::arg("topk"), py::arg("hidden"), py::arg("protocol") = 0);
     module.attr("combine_reduce_version") = deepep::megamoe_config::PROTOCOL;
     module.attr("combine_qps") = deepep::megamoe_config::COMBINE_QPS;
     module.attr("dispatch_qps") = deepep::megamoe_config::DISPATCH_QPS;

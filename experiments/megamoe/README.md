@@ -157,7 +157,9 @@ dist.destroy_process_group()
 
 每机 16 个连续 rank，HNS_1825，两端安装相同的 wheel 和 SHMEM SDK。仅 UBX 双机 2×16、EP32 且 `num_max_tokens_per_rank <= 256` 时使用分层 MTE + RoCE。rank 须按主机连续排列。`ranks_per_node=0` 时自动核对布局，显式 16 时也核对。其他配置沿用上游选择，UBX EP4/8/16 走 URMA。
 
-原生计划可用时，BF16 输入在同一 kernel 内完成 MX 量化、打包和同步，再由路由和共享投影读取。入口名以 `mega_moe_ep32_bf16_mx` 开头。S0 跳过共享输入写入，有共享时原生计划要求 FP8 权重。共享 FP4 走普通 EP32，BF16 共享权重仅 URMA 支持。扩展协议 28 更新了原生传输布局。两机需要使用相同版本重新编译、重建 SymmBuffer 和重新捕图。
+原生计划可用时，BF16 输入在同一 kernel 内完成 MX 量化、打包和同步，再由路由和共享投影读取。入口名以 `mega_moe_ep32_bf16_mx` 开头。S0 跳过共享输入写入，有共享时原生计划要求 FP8 权重。共享 FP4 走普通 EP32，BF16 共享权重仅 URMA 支持。
+
+公共 `api_protocol` 保持 19，只有 EP32 在创建 SymmBuffer 时额外校验 `ep32_protocol=1`。升级 EP32 时，两机需要使用相同版本重新编译、重建 SymmBuffer 和重新捕图。
 
 ```bash
 CATLASS_ROOT="$PWD/third-party/catlass" DEEPEP_MEGAMOE_TIMER=OFF bash experiments/megamoe/scripts/build.sh --rdma-backend HNS_1825

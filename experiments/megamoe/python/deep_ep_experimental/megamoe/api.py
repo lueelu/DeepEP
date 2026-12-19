@@ -35,7 +35,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 28:
+    if getattr(extension, "api_protocol", None) != 19:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     # Device code is compiled on demand from the sources bundled in the core
     # wheel, so bind the runtime compiler to that installation exactly once.
@@ -74,6 +74,7 @@ def _check_fp4_weight_format(weight, name):
 
 
 _DEFAULT_TIMEOUT = 120
+_EP32_PROTOCOL = 1
 
 
 class SymmBuffer:
@@ -154,7 +155,9 @@ class SymmBuffer:
                     raise ValueError("base buffer must share the same group and backend")
                 if urma and getattr(base, "_urma_clos", False) != self._urma_clos:
                     raise ValueError("base buffer must share the same DEEPEP_MEGAMOE_URMA_CLOS mode")
-        except (TypeError, ValueError, RuntimeError) as failure:
+            if self._backend_name == "ep32" and getattr(_extension(), "ep32_protocol", None) != _EP32_PROTOCOL:
+                raise RuntimeError("MegaMoE EP32 protocol mismatch; reinstall the complete wheel")
+        except (TypeError, ValueError, RuntimeError, ImportError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
         config = (
@@ -217,7 +220,8 @@ class SymmBuffer:
                 if base is None:
                     alignment = 2 << 20
                     capacity = (capacity + self._native_reserved + alignment - 1) // alignment * alignment
-                _, controls, payload = ext._ep32_layout(num_experts // size, num_max_tokens_per_rank, num_topk, hidden)
+                _, controls, payload = ext._ep32_layout(
+                    num_experts // size, num_max_tokens_per_rank, num_topk, hidden, _EP32_PROTOCOL)
                 # All views launch serially on the runtime stream. Each gets its own control records.
                 self._arena = base._arena if base is not None else {}
                 used = sorted((start, start + n) for start, n, _ in self._arena.values())
@@ -240,8 +244,10 @@ class SymmBuffer:
         except Exception as failure:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
-        collective_check(group, "input allocation", error, (tuple(self._plan_options.items()),
-                         getattr(self, "_native_reserved", 0), getattr(self, "_capture_on_caller", False)))
+        signature = tuple(self._plan_options.items())
+        if self._backend_name == "ep32" and error is None:
+            signature = (_EP32_PROTOCOL, signature, self._native_reserved, self._capture_on_caller)
+        collective_check(group, "input allocation", error, signature)
         if base is None:
             self._runtime = _MegaRuntime(group, capacity, _DEFAULT_TIMEOUT, backend=self._backend_name)
         else:
@@ -254,8 +260,7 @@ class SymmBuffer:
             except Exception as failure:
                 error = str(failure)
             try:
-                collective_check(group, "EP32 plan", error,
-                                 None if error else (ext.api_protocol, self._plan.native_enabled))
+                collective_check(group, "EP32 plan", error, None if error else self._plan.native_enabled)
             except BaseException:
                 self._plan = None
                 if base is None:

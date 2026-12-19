@@ -7,6 +7,8 @@ struct Ep32TilingData;
 using Direct96Tiling = Ep32TilingData;
 
 namespace deepep::megamoe_ep32 {
+inline constexpr uint32_t kProtocol = 1;
+
 // BF16 activations use the in-kernel MX quantizer. BF16 shared weights
 // require the ordinary shared GEMM. Only prequantized input can bypass staging.
 inline constexpr bool UseNativePlan(bool reserved, uint32_t shared, bool sharedFp8)

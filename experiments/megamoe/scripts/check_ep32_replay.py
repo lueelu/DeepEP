@@ -236,7 +236,9 @@ def run(args, config, group, torch):
         schedule = "bf16_decode_active" if multi_batch else "bf16_bs96_active"
         batches = BF16_DECODE_BATCHES if multi_batch else (96,)
         variant = getattr(buf._plan, "ep32_variant", "")
-        native_mx = (getattr(ext, "api_protocol", 0) >= 26 and buf._plan.native_enabled and kind == "bf16")
+        # Older baseline wheels first shipped native BF16 MX in shared protocol 26.
+        supports_mx = getattr(ext, "ep32_protocol", 0) >= 1 or getattr(ext, "api_protocol", 0) >= 26
+        native_mx = kind == "bf16" and supports_mx and buf._plan.native_enabled
         if native_mx != variant.startswith("mega_moe_ep32_bf16_mx"):
             raise ValueError(f"Unexpected BF16 entry {variant}")
         dsv = (args.hidden, args.intermediate, args.topk) == (5120, 2304, 6)
