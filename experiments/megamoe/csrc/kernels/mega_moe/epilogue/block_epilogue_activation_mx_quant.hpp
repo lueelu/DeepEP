@@ -39,6 +39,8 @@ namespace ActivationQuantMsg {
 using ActMode = MegaMoeImpl::MegaMoeActMode;
 using ActSubMode = MegaMoeImpl::MegaMoeActSubMode;
 
+
+
 constexpr uint32_t Y_IDX = 0;
 constexpr uint32_t Y_SCALE_IDX = 1;
 }  // namespace ActivationQuantMsg
@@ -47,6 +49,31 @@ namespace MegaMoeImpl {
 
 using namespace AscendC;
 using namespace ActivationQuantMsg;
+
+#ifdef DEEPEP_EP32_N256
+// One packed E8M0 word per K128 row. Load both groups before plane 1 overwrites group 2.
+__simd_vf__ inline void SplitRoutedScalePairs(__ubuf__ uint16_t* dst, uint32_t rows)
+{
+    using namespace AscendC::Reg;
+    const uint32_t pitch = rows > 64U ? 128U : 64U;
+    RegTensor<uint32_t> a, b, high;
+    auto* src = reinterpret_cast<__ubuf__ uint32_t*>(dst);
+    LoadAlign(a, src);
+    if (pitch == 128U) LoadAlign(b, src + 64U);
+    uint32_t n = rows;
+    auto first = UpdateMask<uint32_t>(n);
+    StoreAlign<uint16_t, StoreDist::DIST_PACK_B32>(dst, reinterpret_cast<RegTensor<uint16_t>&>(a), first);
+    ShiftRights(high, a, static_cast<int16_t>(16), first);
+    StoreAlign<uint16_t, StoreDist::DIST_PACK_B32>(dst + pitch, reinterpret_cast<RegTensor<uint16_t>&>(high), first);
+    if (pitch == 128U) {
+        n = rows - 64U;
+        auto last = UpdateMask<uint32_t>(n);
+        StoreAlign<uint16_t, StoreDist::DIST_PACK_B32>(dst + 64U, reinterpret_cast<RegTensor<uint16_t>&>(b), last);
+        ShiftRights(high, b, static_cast<int16_t>(16), last);
+        StoreAlign<uint16_t, StoreDist::DIST_PACK_B32>(dst + 192U, reinterpret_cast<RegTensor<uint16_t>&>(high), last);
+    }
+}
+#endif
 
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM = 256, uint32_t TileN = 256,
           bool TopkWeightsPrefetch = false, bool IsInterleaved_ = false>
@@ -84,7 +111,8 @@ public:
     // 计算并写回一个激活/量化 tile，不包含流水通知。
 #ifdef DEEPEP_MEGAMOE_ROCE
     __aicore__ inline void operator()(const BlockShape& blockShape, const BlockCoord& blockCoord,
-                                      uint16_t pingpongIdx = 0, bool packedGateUp = false, bool direct = false);
+                                      uint16_t pingpongIdx = 0, bool packedGateUp = false, bool direct = false,
+                                      bool panelActivation = false);
 #else
     __aicore__ inline void operator()(const BlockShape& blockShape, const BlockCoord& blockCoord,
                                       uint16_t pingpongIdx = 0);
@@ -389,7 +417,8 @@ template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t 
 __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeightsPrefetch,
                                                       IsInterleaved_>::operator()(const BlockShape& blockShape,
                                                                                   const BlockCoord& blockCoord,
-                                                                                  uint16_t pingpongIdx, bool packedGateUp, bool direct)
+                                                                                  uint16_t pingpongIdx, bool packedGateUp,
+                                                                                  bool direct, bool panelActivation)
 {
 #else
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
@@ -399,6 +428,7 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
                                                                                   const BlockCoord& blockCoord,
                                                                                   uint16_t pingpongIdx)
 {
+    constexpr bool panelActivation = false;
 #endif
     uint32_t tileRowCount = Get<M_VALUE>(blockShape);     // 128
     uint32_t tileColumnCount = Get<N_VALUE>(blockShape);  // 256
@@ -428,8 +458,36 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
                            static_cast<uint16_t>(tileRowCount), static_cast<uint16_t>(tileColumnCount),
                            outputRowStrideElements);
     RunMxQuantTile(ubPointers, static_cast<uint16_t>(tileRowCount), outputRowStrideElements);
+#ifdef DEEPEP_EP32_N256
+    if constexpr (!IsInterleaved_ && !TopkWeightsPrefetch) {
+        if (panelActivation) {
+            static_assert(MAX_SINGLE_MN / ONE_BLK_SIZE >= 512U);
+            PipeBarrier<PIPE_V>();
+            asc_vf_call<SplitRoutedScalePairs>(ubPointers.quantScale, tileRowCount);
+        }
+    }
+#endif
     SetFlag<HardEvent::V_MTE3>(0);
     WaitFlag<HardEvent::V_MTE3>(0);
+#ifdef DEEPEP_EP32_N256
+    if (panelActivation) {
+#ifdef DEEPEP_EP32_VEC3510
+        Direct96::StorePanel(quantOutputGlobal_.GetPhyAddr(yOffset * tileRowCount),
+                             quantScaleGlobal_.GetPhyAddr(yScaleOffset * tileRowCount),
+                             (__ubuf__ int8_t*)quantOutput_.GetPhyAddr(),
+                             (__ubuf__ int8_t*)quantScaleOutput_.GetPhyAddr(), tileRowCount);
+#else
+        // GMM2 reads both planes locally. Keep W4 streaming and transport stores independent.
+        quantOutputGlobal_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+        quantScaleGlobal_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+        // Workspace bases already include the expert prefix. GM planes use the real M, with no UB padding.
+        DataCopy(quantOutputGlobal_[yOffset * tileRowCount], quantOutput_, tileRowCount * 128U);
+        const uint32_t plane = tileRowCount * 2U, pitch = tileRowCount > 64U ? 256U : 128U;
+        DataCopyPad(quantScaleGlobal_[yScaleOffset * tileRowCount], quantScaleOutput_,
+                    {2U, plane, pitch / 32U - (plane + 31U) / 32U, 0U, 0U});
+#endif
+    } else
+#endif
     // scale已按compact布局生成，直接copy到GM，省掉原先TransMxScaleLayout重排scale。
     if constexpr (IsInterleaved_) {
         if (pingpongIdx == 1U) {
@@ -455,6 +513,9 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
     WaitFlag<HardEvent::MTE3_V>(0);
     SetFlag<HardEvent::MTE3_S>(0);
     WaitFlag<HardEvent::MTE3_S>(0);
+#ifdef DEEPEP_EP32_N256
+    if (panelActivation) DataSyncBarrier<MemDsbT::DDR>();
+#endif
 }
 
 }  // namespace MegaMoeImpl

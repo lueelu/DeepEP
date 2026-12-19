@@ -4,6 +4,17 @@
 #include "kernel_operator.h"
 
 namespace MegaMoeImpl {
+#ifdef DEEPEP_EP32_NATIVE
+// Only the fixed plan borrows the idle route ring. All rolling batches fit in quant scratch.
+#ifdef DEEPEP_EP32_DIRECT96
+constexpr uint32_t NATIVE_LANE_ROWS = 6U;
+#else
+constexpr uint32_t NATIVE_LANE_ROWS = (2048U + 2U * NATIVE_DATA + 4U * NATIVE_H) / NATIVE_ROW;
+#endif
+constexpr uint32_t NATIVE_LANE_BYTES = NATIVE_LANE_ROWS * NATIVE_ROW;
+static_assert(NATIVE_LANE_ROWS > 0);
+#endif
+
 // Emit complete aligned packets from the same UB row as the local contiguous copy.
 __simd_vf__ inline void PackDispatchVF(__ubuf__ uint32_t* src, __ubuf__ uint32_t* dst, uint32_t words, uint32_t packets,
                                        uint32_t sequence)

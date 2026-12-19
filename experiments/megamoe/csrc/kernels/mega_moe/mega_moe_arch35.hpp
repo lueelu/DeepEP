@@ -87,6 +87,7 @@ private:
     using SendMaskBufferConfig = MegaMoeSendMaskBufferConfig;
     using UnpermuteBufferConfig = MegaMoeUnpermuteBufferConfig;
 
+    __aicore__ inline void InitRouted();
     __aicore__ inline void InitInputPrepareConfigs();
     __aicore__ inline void InitSyncWorkspaceConfigs(int32_t dispatchFlagSlotsPerExpert,
                                                     int32_t activationFlagSlotsPerExpert);
@@ -147,18 +148,113 @@ protected:
     GmmExecutionConfig gmmExecutionConfig_{};
     BlockWorkspaceContext countWorkspace_{};
 #ifdef DEEPEP_MEGAMOE_ROCE
+#ifdef DEEPEP_EP32_NATIVE
+    static constexpr uint32_t COUNT_JOB = 2U * 20U + 1U;
+#else
+    static constexpr uint32_t COUNT_JOB = 0U;
+#endif
     HostClosureCursor hostClosure_{};
     uint32_t confirmedPayloadLanes_ = 0U;
+#if defined(DEEPEP_EP32_NATIVE) && defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
+    bool ackPosted_ = false;
+#ifdef DEEPEP_EP32_DIRECT96
+    bool readerSent_ = false;
+    bool partialSent_ = false;
+    __aicore__ inline bool ReleaseReaderPeer(bool finish = false)
+    {
+        if (readerSent_ || blockIdx_ >= Direct96::lanes || GetSubBlockIdx() != 1U) return true;
+        RoceWaitState wait{};
+        while (true) {
+            const uint32_t observed = ReadGmByPassDCache(ReaderCounter(params_));
+            if (observed == Direct96::queues) break;
+            if (!finish) return false;
+            RoceCheckWait(wait, rankId_, nullptr, RoceWaitKind::LocalReaders, Direct96::queues, observed,
+                          nullptr, 0U, params_.tilingData->hierarchicalSequence);
+        }
+        const auto& mem = params_.peermemInfo;
+        const uint64_t offset = mem.closurePtr - mem.rankSyncInWorldPtr +
+                                (64U + rankId_ % 16U) * HIERARCHICAL_FLAG_BYTES;
+        DataSyncBarrier<MemDsbT::DDR>();
+        WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(g_winRankAddr_[rankId_ / 16U * 16U + blockIdx_] + offset),
+                            static_cast<int32_t>(params_.tilingData->hierarchicalSequence));
+        readerSent_ = true;
+        return true;
+    }
+
+    // Called only by AIV1. Each owner releases one local peer, only QP1 can post the ACK.
+    __aicore__ inline void ProgressReaderRelease()
+    {
+        if (ReleaseReaderPeer() && blockIdx_ == 0U && !ackPosted_) TryPostReaderAck();
+    }
+
+    __aicore__ inline void FinishReaderRelease()
+    {
+        ReleaseReaderPeer(true);
+        if (blockIdx_ == 0U) FinishReaderAck();
+    }
+#endif
+    __aicore__ inline void FinishReaderAck()
+    {
+        if (ackPosted_) return;
+        RoceWaitState wait{};
+        while (!TryPostReaderAck())
+            RoceCheckWait(wait, HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_),
+                          RoceWaitKind::Commit, 0xffffU, confirmedPayloadLanes_, nullptr, 1U);
+    }
+
+    // QP1 owner only. Acquire even the empty-lane fences before releasing the peer's
+    // input rows. This gives each 4 B fence a reader, including lanes with no routes.
+    __aicore__ inline bool TryPostReaderAck()
+    {
+        if (ackPosted_) return true;
+        if (confirmedPayloadLanes_ != 0xffffU) {
+            // Either G26/G27 helper checks ALL lane tails before broadcasting to its eight
+            // ranks. Our own gateway slot proves destination arrival, never SQ source reuse.
+            auto* ready = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.gatewayPayloadReadyPtr +
+                                                          (rankId_ % 16U) * HIERARCHICAL_FLAG_BYTES);
+            confirmedPayloadLanes_ = static_cast<uint32_t>(ReadGmByPassDCache(ready)) == params_.tilingData->hierarchicalSequence ?
+                0xffffU : ProbePayloadLanes(commonConfig_, params_, confirmedPayloadLanes_);
+        }
+        if (!ProgressHostClosure(params_, rankId_, false, hostClosure_)) return false;
+        if (confirmedPayloadLanes_ != 0xffffU) return false;
+#if defined(DEEPEP_EP32_DIRECT96)
+        // Reader closure includes the paired count prefix, hence the peer's next invocation.
+        // It could only have started after consuming our previous ACK. QP1 alone posts it.
+        auto* source = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.combinePartialSendPtr -
+                                                        HIERARCHICAL_FLAG_BYTES);
+        // The independent ACK does not restart this invocation's idle CQ polling.
+#else
+        // HNS does not use NetPayloadCommit. The next write to this word (or any
+        // partial source) follows paired metadata proving consumption of the old ACK and outputs.
+        auto* source = HierarchicalPayloadCommit(params_, 0U);
+#endif
+        WriteGmByPassDCache(source, static_cast<int32_t>(params_.tilingData->hierarchicalSequence));
+        DataSyncBarrier<MemDsbT::DDR>();
+        RocePublishCommit(params_.peermemInfo.combineReduceCommitPtr, reinterpret_cast<GM_ADDR>(source),
+                          HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_), 1U);
+        ackPosted_ = true;
+        return true;
+    }
+#endif
     __aicore__ inline void ProgressGatewayHint(bool readersDone = false)
     {
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
         if constexpr (g_coreType == AIC) return;
+#ifndef DEEPEP_EP32_DIRECT96
         if (readersDone && aivJob_.jobIndex == 1U &&
             UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr))
+#ifdef DEEPEP_EP32_NATIVE
+            TryPostReaderAck();
+#else
             ProgressHostClosure(params_, rankId_, false, hostClosure_);
+#endif
+#endif
+        bool* partial = nullptr;
+#ifdef DEEPEP_EP32_DIRECT96
+        if (tokenDispatchScratch_.laneHints) partial = &partialSent_;
+#endif
         if (UseHierarchicalRoce(params_.tilingData))
-            FinishHierarchicalDispatch(aivJob_, commonConfig_, params_,
-                                       &confirmedPayloadLanes_);
+            FinishHierarchicalDispatch(aivJob_, commonConfig_, params_, &confirmedPayloadLanes_, partial);
 #endif
     }
 #endif
@@ -168,6 +264,9 @@ protected:
     // 输入准备各 stage（quant/mask/reset/shared-prepare/unpermute）共用的逐 AIV 任务分工。
     AivJobContext aivJob_{};
     TokenDispatchConfig tokenDispatchConfig_;
+#ifdef DEEPEP_EP32_NATIVE
+    uint32_t forwardBase_ = 0;
+#endif
     SendMaskConfig sendMaskConfig_;
     QuantProcessConfig quantProcessConfig_;
     QuantTokenBufferConfig quantTokenBufferConfig_;
@@ -306,26 +405,24 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
     worldSize_ = tilingData->epWorldSize;
     moeExpertPerRank_ = tilingData->moeExpertPerRank;
     sharedExpertNum_ = tilingData->sharedExpertNum;
+#ifdef DEEPEP_MEGAMOE_ROCE
+    sharedPolicy_ = SelectSharedExpertPolicy(ENABLE_A8W4, sharedExpertNum_, tilingData->bs, tilingData->sharedFp8);
+#else
     sharedPolicy_ = SelectSharedExpertPolicy(ENABLE_A8W4, sharedExpertNum_, tilingData->bs);
+#endif
     decodeInputReady_ = UseDecodeInputReady(ENABLE_A8W4, tilingData->bs);
     mGroupsPerWave_ = tilingData->mGroupsPerWave;
     gmm2PingPongIdx_ = 0;
     mc2Context_ = reinterpret_cast<__gm__ Mc2MoeContext*>(context);
     rankId_ = mc2Context_->epRankId;
     GM_ADDR dumpBase = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[rankId_]);
-    for (int i = 0; i < worldSize_; i++) {
-#ifdef DEEPEP_MEGAMOE_ROCE
-        GM_ADDR peerBase = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[i]);
-        g_winRankAddr_[i] = peerBase == nullptr ? nullptr : peerBase + EXCEPTION_DUMP_REGION_SIZE;
-#else
-        g_winRankAddr_[i] = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[i]) + EXCEPTION_DUMP_REGION_SIZE;
-#endif
-    }
+    GM_ADDR localBase = dumpBase + EXCEPTION_DUMP_REGION_SIZE;
     params_.aGmAddr = x;
     params_.inputScaleGmAddr = scales;
     params_.expertIdxGmAddr = topkIds;
     moeWeightTensorListAddrs_ = {
         .weight1 = weight1, .weightScales1 = weightScales1, .weight2 = weight2, .weightScales2 = weightScales2};
+
     if (sharedExpertNum_ > 0U) {
         sharedWeightTensorListAddrs_ = {.weight1 = sharedWeight1,
                                         .weightScales1 = sharedWeightScales1,
@@ -336,7 +433,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
     params_.expertTokenNumsOutGmAddr = expertTokenNumsOut;
     params_.probsGmAddr = topkWeights;
     params_.workspaceInfo = WorkspaceInfo(workspaceGM, tilingData);
-    params_.peermemInfo = PeermemInfo(g_winRankAddr_[rankId_], tilingData, A_ELEMS_PER_BYTE);
+    params_.peermemInfo = PeermemInfo(localBase, tilingData, A_ELEMS_PER_BYTE);
     params_.tilingData = tilingData;
 #ifdef DEEPEP_MEGAMOE_ROCE
     if constexpr (g_coreType == AIV) {
@@ -351,13 +448,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
         }
     }
 #endif
-    epilogueOp_.Init({.yGmAddr = params_.workspaceInfo.activationQuantDataPtr,
-                      .yScaleGmAddr = params_.workspaceInfo.activationQuantScalePtr,
-                      .clampLimit = tilingData->clampLimit,
-                      .actMode = tilingData->actMode,
-                      .actSubMode = tilingData->actSubMode,
-                      .activationAlpha = tilingData->activationAlpha,
-                      .activationBeta = tilingData->activationBeta});
+
     commonConfig_ = {.rankId = rankId_,
                      .worldSize = worldSize_,
                      .moeExpertPerRank = moeExpertPerRank_,
@@ -366,17 +457,13 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
                      .topK = tilingData->topK,
                      .tokenHiddenDim = k_,
                      .gmm1OutputDim = tilingData->hiddenDim};
-    const int64_t maxOutput = static_cast<int64_t>(tilingData->maxOutputSize);
-    const int64_t tileM = static_cast<int64_t>(GMM1_TILE_M);
-    int32_t dispatchFlagSlotsPerExpert = static_cast<int32_t>(Ops::Base::CeilDiv(maxOutput, tileM)) * INT_CACHELINE;
-    int32_t activationFlagSlotsPerExpert =
-        static_cast<int32_t>(Ops::Base::CeilDiv(maxOutput, static_cast<int64_t>(L1_TILE_M_256))) * INT_CACHELINE;
     InitInputPrepareConfigs();
-    tokenDispatchConfig_ = CreateTokenDispatchConfig(params_, quantProcessConfig_);
-    InitSyncWorkspaceConfigs(dispatchFlagSlotsPerExpert, activationFlagSlotsPerExpert);
-    InitGmmConfigs();
-    InitQuantTokenBufferConfig();
+#ifndef DEEPEP_EP32_NATIVE
+    InitRouted();
+#endif
+#ifndef DEEPEP_EP32_DIRECT96
     InitTokenUnpermuteConfig();
+#endif
 
 #if !defined(ASCEND_DEEPEP_DISABLE_MEGA_MOE_EXCEPTION_DUMP)
     gmmLoopCount_ =
@@ -389,12 +476,55 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
 #endif
 }
 
+template <TemplateMegaMoeTypeClass>
+__aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::InitRouted()
+{
+    auto* tilingData = params_.tilingData;
+#ifdef DEEPEP_EP32_NATIVE
+    if constexpr (g_coreType == AIV)
+#endif
+    {
+        for (int i = 0; i < worldSize_; i++) {
+#ifdef DEEPEP_MEGAMOE_ROCE
+            GM_ADDR peerBase = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[i]);
+            g_winRankAddr_[i] = peerBase == nullptr ? nullptr : peerBase + EXCEPTION_DUMP_REGION_SIZE;
+#else
+            g_winRankAddr_[i] = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[i]) + EXCEPTION_DUMP_REGION_SIZE;
+#endif
+        }
+    }
+#ifdef DEEPEP_EP32_N256
+    constexpr uint32_t scaleTag = 2U;  // N256 weights start at row 4, the layout tag is row 6.
+    moeWeightTensorListAddrs_.inlineScales = tilingData->weightLayout == 2U &&
+        reinterpret_cast<__gm__ uint64_t*>(moeWeightTensorListAddrs_.weight1)[scaleTag * tilingData->moeExpertPerRank] == 1U;
+#endif
+    epilogueOp_.Init({.yGmAddr = params_.workspaceInfo.activationQuantDataPtr,
+                      .yScaleGmAddr = params_.workspaceInfo.activationQuantScalePtr,
+                      .clampLimit = tilingData->clampLimit,
+                      .actMode = tilingData->actMode,
+                      .actSubMode = tilingData->actSubMode,
+                      .activationAlpha = tilingData->activationAlpha,
+                      .activationBeta = tilingData->activationBeta});
+    const int64_t maxOutput = static_cast<int64_t>(tilingData->maxOutputSize);
+    const int64_t tileM = static_cast<int64_t>(GMM1_TILE_M);
+    int32_t dispatchFlagSlotsPerExpert = static_cast<int32_t>(Ops::Base::CeilDiv(maxOutput, tileM)) * INT_CACHELINE;
+    int32_t activationFlagSlotsPerExpert =
+        static_cast<int32_t>(Ops::Base::CeilDiv(maxOutput, static_cast<int64_t>(L1_TILE_M_256))) * INT_CACHELINE;
+    tokenDispatchConfig_ = CreateTokenDispatchConfig(params_, quantProcessConfig_);
+    InitSyncWorkspaceConfigs(dispatchFlagSlotsPerExpert, activationFlagSlotsPerExpert);
+    InitGmmConfigs();
+    InitQuantTokenBufferConfig();
+}
+
 // 普通模板 Token Dispatch 使用的 UB/GM 视图。
 template <TemplateMegaMoeTypeClass>
 __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::DispatchBuffInit()
 {
     const TokenDispatchConfig& context = tokenDispatchConfig_;
     TokenDispatchScratch<ActivationType>& scratch = tokenDispatchScratch_;
+#ifdef DEEPEP_EP32_DIRECT96
+    scratch.laneHints = params_.tilingData->hierarchicalSequence && NativeSplitFirstWave(params_.tilingData);
+#endif
     scratch.expertRevNumsGlobalTensor.SetGlobalBuffer(
         reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.expertRevTokenNumsPtr));
     if constexpr (g_coreType == AIC) {
@@ -447,12 +577,22 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::DispatchBuffInit()
     uint32_t expertTokenNumsOutTensorAddr = scratch.copyTmpBaseAddr + copyTmpTotalSize;
     uint32_t expertTokenNumsOutTensorSize = Ops::Base::CeilAlign(
         static_cast<int64_t>(commonConfig_.moeExpertPerRank * sizeof(int32_t)), static_cast<int64_t>(ALIGN_32));
-    scratch.expertTokenNumsOutTensor = LocalTensor<int32_t>(TPosition::VECCALC, expertTokenNumsOutTensorAddr,
-                                                            expertTokenNumsOutTensorSize / sizeof(int32_t));
+    uint32_t countWords = expertTokenNumsOutTensorSize / sizeof(int32_t);
+#ifdef DEEPEP_EP32_DIRECT96
+    // The first metadata word is the summary until G20's single totals DMA retires.
+    countWords = Direct96::summaryWord + 1U;
+#endif
+    scratch.expertTokenNumsOutTensor = LocalTensor<int32_t>(TPosition::VECCALC, expertTokenNumsOutTensorAddr, countWords);
     uint32_t metaInfoTensorAddr = expertTokenNumsOutTensorAddr + expertTokenNumsOutTensorSize;
     uint32_t metaInfoTensorSize = static_cast<uint32_t>(bufferConfig.bufferCount) * INT32_PER_256B * sizeof(int32_t);
     scratch.metaInfoTensor =
         LocalTensor<int32_t>(TPosition::VECCALC, metaInfoTensorAddr, metaInfoTensorSize / sizeof(int32_t));
+#ifdef DEEPEP_EP32_NATIVE
+    // No retained MTE3 source may alias the reload, either receive slot or routed FIX.
+    const uint32_t base = (metaInfoTensorAddr + metaInfoTensorSize + 511U) & ~511U;
+    const uint32_t end = base + 512U + FORWARD_SLOTS * NATIVE_ROW;
+    if (end <= ROUTED_UB_BASE && end <= params_.tilingData->roceScratchUbOffset) forwardBase_ = base;
+#endif
 }
 
 template <TemplateMegaMoeTypeClass>
@@ -470,6 +610,7 @@ __aicore__ inline uint32_t MegaMoe<TemplateMegaMoeTypeFunc>::InitRailIdsScratch(
 {
     const uint32_t items = static_cast<uint32_t>(sendMaskConfig_.bufferConfig.routeItemsPerBatch);
     sendMaskScratch_.topkIdsTensor = LocalTensor<int32_t>(TPosition::VECCALC, 0, items);
+    sendMaskScratch_.topkIndexTensor = LocalTensor<int32_t>(TPosition::VECCALC, items * sizeof(int32_t), items);
     return items * sizeof(int32_t);
 }
 #else
@@ -510,8 +651,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::SendAndQuantBuffInit()
         Ops::Base::CeilAlign(static_cast<int64_t>(expertPerCoreMax * sizeof(int32_t)), static_cast<int64_t>(ALIGN_32));
 
 #ifdef DEEPEP_MEGAMOE_ROCE
-    const uint32_t topkIdsTensorSize = InitRailIdsScratch();
-    const uint32_t topkIndexTensorAddr = topkIdsTensorSize;
+    uint32_t resetAddrActual = 2U * InitRailIdsScratch();
 #else
     // Prefill retains quotient/remainder assignment; decode reserves the maximum
     // relay expert range. Host SetSendMaskConfigs uses the same capacity helper.
@@ -525,13 +665,15 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::SendAndQuantBuffInit()
         LocalTensor<int32_t>(TPosition::VECCALC, topkIdsTensorAddr, topkIdsTensorSize / sizeof(int32_t));
 
     uint32_t topkIndexTensorAddr = topkIdsTensorAddr + topkIdsTensorSize;
-#endif
     sendMaskScratch_.topkIndexTensor =
         LocalTensor<int32_t>(TPosition::VECCALC, topkIndexTensorAddr, topkIdsTensorSize / sizeof(int32_t));
-
     uint32_t resetAddrActual = topkIndexTensorAddr + topkIdsTensorSize;
+#endif
     resetTensor_ = LocalTensor<int32_t>(TPosition::VECCALC, resetAddrActual, resetTensorSize / sizeof(int32_t));
-    Duplicate<int32_t>(resetTensor_, 0, (resetTensorSize / sizeof(int32_t)));
+#ifdef DEEPEP_EP32_DIRECT96
+    if (DirectRouteSource(aivJob_.jobIndex) < 32U)
+#endif
+        Duplicate<int32_t>(resetTensor_, 0, (resetTensorSize / sizeof(int32_t)));
     resetBatchElementCount_ = resetBatchElementCount;
 
     uint32_t mxTempTensorAddr = resetAddrActual + resetTensorSize;
@@ -557,6 +699,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::SendAndQuantBuffInit()
         LocalTensor<bfloat16_t>(TPosition::VECCALC, xInAlignAddr2, xInAlignSize / sizeof(bfloat16_t));
 
     uint32_t routeRingAddr = xInAlignAddr2 + xInAlignSize;
+#ifdef DEEPEP_EP32_DIRECT_INPUT
+    quantScratch_.laneBuffer = mxTempTensorAddr;
+#else
+    const uint32_t clearBytes = routeRingAddr - mxTempTensorAddr;
     /*
      * h%64==32（scale 组数为奇数）时，量化链路存在三处"计算不覆盖、却进入定长通信记录或参与
      * 计算"的跨 launch UB 残留：xIn 尾部（进 ComputeMaxExp 尾块 mask 内 lane）、xOut 记录的
@@ -568,9 +714,9 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::SendAndQuantBuffInit()
      * 中间插入新 buffer 时范围自动跟随；有效区随后每 token 均被完整覆写，残留位恒为良性 0。
      * h%64==0 时不存在上述缝隙，本清零不改变任何可观测行为。
      */
-    LocalTensor<int16_t> quantScratchSpan(TPosition::VECCALC, mxTempTensorAddr,
-                                          (routeRingAddr - mxTempTensorAddr) / sizeof(int16_t));
-    Duplicate<int16_t>(quantScratchSpan, 0, static_cast<int32_t>((routeRingAddr - mxTempTensorAddr) / sizeof(int16_t)));
+    LocalTensor<int16_t> quantScratchSpan(TPosition::VECCALC, mxTempTensorAddr, clearBytes / sizeof(int16_t));
+    Duplicate<int16_t>(quantScratchSpan, 0, static_cast<int32_t>(clearBytes / sizeof(int16_t)));
+#endif
     SyncFuncStatic<AscendC::HardEvent::V_MTE2, SYNC_EVENT_ID2>();
 #ifdef DEEPEP_MEGAMOE_ROCE
     const auto& bufferConfig = sendMaskConfig_.bufferConfig;
@@ -604,7 +750,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::SharedFp8Projection(boo
         const uint32_t h = commonConfig_.tokenHiddenDim, n1 = commonConfig_.gmm1OutputDim;
         const uint32_t n = first ? n1 : h, k = first ? h : n1 / 2;
         const uint32_t scaleK = Ops::Base::CeilDiv(k, 64U) * 2U;
+#ifdef DEEPEP_EP32_NATIVE
+        const uint32_t tileN = first ? 192U : sharedPolicy_.gmm2TileN;
+#else
         const uint32_t tileN = first ? 256U : sharedPolicy_.gmm2TileN;
+#endif
         const uint32_t columns = Ops::Base::CeilDiv(n, tileN);
         typename Kernel::BlockMmad mm;
         ProblemShape shape{};
@@ -898,7 +1048,20 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail
         }
         if constexpr (g_coreType == AIC || CombineQuantMode != COMBINE_NO_QUANT) {
             // Only AIC consumes shared activation, whose K tiles may come from any AIV1.
+#ifdef DEEPEP_EP32_NATIVE
+            // Every contributing AIV0 publishes after all shared experts and M tiles it owns.
+            const uint32_t tiles = Ops::Base::CeilDiv(commonConfig_.gmm1OutputDim, 256U);
+#ifdef DEEPEP_EP32_BS96
+            // A complete single-group E0 proves the same G00..17 prologues have already run.
+            const auto rows = GetExpertTokenCountFromWorkspace(workspace.expertRevTokenNumsPtr, countWorkspace_,
+                                                                commonConfig_.moeExpertPerRank, 0U);
+            auto* e0 = reinterpret_cast<__gm__ int32_t*>(workspace.flagActivationToGmm2Ptr);
+            if (!rows || rows > GMM1_TILE_M || ReadGmByPassDCache(e0) != 18)
+#endif
+                WaitForAllCoreFlags(workspace.flagSharedActivationDonePtr, tiles < blockNum_ ? tiles : blockNum_);
+#else
             WaitForAllCoreFlags(workspace.flagSharedActivationDonePtr, blockNum_);
+#endif
         }
         // Non-quantized AIV0 enters the weight prologue directly after the previous
         // prologue drains. Existing AIC/AIV0 credits protect L1 reuse without a GM gate.
@@ -959,6 +1122,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::RunGmm2CombineForExpert
         UpdateMoeExpertGmm2GlobalBuffer<Weight1Type, ActivationQuantOutType, QuantScaleOutType>(
             gmmExecutionConfig_, syncWorkspaceLayout_, params_.workspaceInfo, moeWeightTensorListAddrs_, gmmAddrInfo,
             state, tokenStartIndexInExpert);
+#ifdef DEEPEP_EP32_N256
+        gmmAddrInfo.BindActivationLayout(tokenStartIndexInExpert, sliceTokenCount,
+                                         commonConfig_.gmm1OutputDim, commonConfig_.tokenHiddenDim);
+#endif
         if constexpr (pairwiseCombine) {
             // 非量化 Combine 按 GMM2 tile 配对消费，需要为每个 AIC 配置独立完成标记。
             gmmAddrInfo.gmmToEpilogueFlag =
@@ -1074,7 +1241,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::PrepareGmmExpertState(E
 {
     if constexpr (WaitForTokenCountReady) {
         if (GetSubBlockIdx() == 0U && !state.expertCountTableReady) {
+#ifdef DEEPEP_EP32_NATIVE
+            WaitUntilGmFlagEquals(ClosureSlot(params_, PLAN_FLAG_SLOTS), params_.tilingData->hierarchicalSequence);
+#else
             WaitForMoeExpertTokenCountReady(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_, 0U);
+#endif
             state.expertCountTableReady = true;
         }
     }
@@ -1096,9 +1267,15 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::PackOrPostRailMetadata(
                                     HierarchicalHost(rankId_), aivJob_.jobIndex);
         }
         PublishHierarchicalLocalSignal(params_, HierarchicalSignal::LocalRailPacked);
+#ifdef DEEPEP_EP32_DIRECT96
+        SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID3>();
+        SyncFuncStatic<HardEvent::S_V, SYNC_EVENT_ID3>();
+    }
+#else
     } else if (aivJob_.jobIndex == HierarchicalSendJob()) {
         PostHierarchicalDispatch(commonConfig_, params_, sendMaskConfig_);
     }
+#endif
 }
 
 template <TemplateMegaMoeTypeClass>
@@ -1114,11 +1291,23 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
     }
 #ifdef DEEPEP_MEGAMOE_ROCE
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
+#ifdef DEEPEP_EP32_NATIVE
+    constexpr bool earlyMetadata = true;
+#else
     const bool earlyMetadata = UseHierarchicalRoce(params_.tilingData) && params_.inputScaleGmAddr == nullptr;
+#endif
 #else
     constexpr bool earlyMetadata = false;
 #endif
     if constexpr (g_coreType == AIV) {
+#if defined(DEEPEP_EP32_NATIVE) && !defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
+        if (GetSubBlockIdx() == 1U)
+            RoceFinishOutstanding(HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_), blockIdx_ + 1U);
+#endif
+#ifdef DEEPEP_EP32_DIRECT96
+        if (NativeNoticeOwner(aivJob_.jobIndex, params_, rankId_))
+            PostDirectNotice(commonConfig_, params_, sendMaskConfig_, aivJob_.jobIndex / 2U);
+#endif
         if (earlyMetadata) {
             if (aivJob_.jobIndex == HierarchicalPackJob()) {
                 InitRailIdsScratch();
@@ -1126,7 +1315,22 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
             }
             PackOrPostRailMetadata();
         }
+#ifdef DEEPEP_EP32_DIRECT96
+        const uint32_t lane = HierarchicalDispatchLane(aivJob_.jobIndex);
+        if (lane < Direct96::lanes) {
+            // G00 has finished the rail DMA. Bind both ID views before the first lane DMA.
+            InitRailIdsScratch();
+            LoadLaneIds(params_, sendMaskScratch_, lane);
+            asc_vf_call<ClassifyLaneVF>(reinterpret_cast<__ubuf__ uint32_t*>(sendMaskScratch_.topkIdsTensor.GetPhyAddr()),
+                                        (1U - rankId_ / 16U) * 208U);
+            if (lane == rankId_ % 16U) PostHierarchicalDispatch(commonConfig_, params_, sendMaskConfig_);
+        }
+#endif
     }
+#endif
+#ifdef DEEPEP_EP32_NATIVE
+    InitRouted();  // No writes to the live rail, ID or payload buffers.
+    DispatchBuffInit();
 #endif
     SendAndQuantBuffInit();
 #ifdef DEEPEP_MEGAMOE_ROCE
@@ -1146,7 +1350,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
 #ifdef DEEPEP_MEGAMOE_ROCE
     if constexpr (g_coreType == AIV) {
         if (!earlyMetadata && UseHierarchicalRoce(params_.tilingData)) PackOrPostRailMetadata();
-        if (earlyMetadata && params_.tilingData->bf16Decode && aivJob_.totalJobs > 2U) {
+        if (earlyMetadata && params_.tilingData->bf16Decode && aivJob_.totalJobs > 2U
+#ifdef DEEPEP_EP32_NATIVE
+            && !quantScratch_.laneBuffer  // Independent posts require the sender to pack its own rows.
+#endif
+        ) {
             const uint32_t sender = HierarchicalSendJob(), spare = aivJob_.totalJobs - 2U;
             if ((aivJob_.jobIndex == sender || aivJob_.jobIndex == spare) &&
                 TilingByJobContext(commonConfig_.tokenNum, spare, aivJob_.totalJobs, 1U).count == 0U) {
@@ -1155,9 +1363,90 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
         }
     }
 #endif
+#ifdef DEEPEP_EP32_DIRECT96
+    if constexpr (g_coreType == AIV) {
+        const uint32_t lane = HierarchicalDispatchLane(quantJob.jobIndex);
+        if (lane < Direct96::lanes)
+            PackSenderLane(params_, lane, quantScratch_.laneBuffer, sendMaskScratch_.topkIdsTensor, rankId_);
+    }
+#else
     QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
         quantJob, commonConfig_, params_, quantProcessConfig_, quantScratch_);
+#endif
 #ifdef DEEPEP_MEGAMOE_ROCE
+#ifdef DEEPEP_EP32_NATIVE
+#ifdef DEEPEP_EP32_BF16_INPUT
+    // The MX quantizer wrote dense rows, packets and optional shared input.
+    // Shared Cube readers and route owners differ from the AIVs that produced those rows.
+    if constexpr (g_coreType == AIV) PipeBarrier<PIPE_ALL>();
+    SyncAll<false>();
+    if (sharedExpertNum_) SharedFp8Projection(true, false);
+#endif
+    if constexpr (g_coreType == AIV) {
+#ifndef DEEPEP_EP32_DIRECT96
+        // The packer has already released LocalRailPacked. Do not wait for payload or workspace resets.
+        if (NativeNoticeOwner(aivJob_.jobIndex, params_, rankId_)) {
+            WaitHierarchicalLocalSignal(params_, HierarchicalSignal::LocalRailPacked);
+            auto* full = LoadNativeRail(commonConfig_, params_, sendMaskConfig_, sendMaskScratch_);
+            PostNativeNotice(commonConfig_, params_, sendMaskScratch_, full, aivJob_.jobIndex / 2U);
+        }
+#endif
+        if (quantScratch_.laneBuffer) {
+            const uint32_t lane = HierarchicalDispatchLane(aivJob_.jobIndex);
+            auto* sync = params_.peermemInfo.rankSyncInWorldPtr;
+#ifdef DEEPEP_EP32_DIRECT96
+            const uint32_t source = DirectRouteSource(aivJob_.jobIndex);
+            if (lane < Direct96::lanes) {
+                // MTE3_S in PackSenderLane certifies all six rows, independently of SQ completion.
+                WriteGmByPassDCache(ClosureSlot(params_, LANE_STAGED_SLOT + lane),
+                                    static_cast<int32_t>(params_.tilingData->hierarchicalSequence));
+            } else if (source < 32U) {
+                ResetSyncStatus<TopkWeightsPrefetch>({source, 32U}, params_, resetBatchElementCount_, resetTensor_);
+                SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
+            }
+            AdvanceInputEpochLocally(sync, aivJob_);
+#else
+            if (lane < 16U) {
+                ResetSyncStatus<TopkWeightsPrefetch>({lane, 16U}, params_, resetBatchElementCount_, resetTensor_);
+                SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
+            }
+            AdvanceInputEpochLocally(sync, aivJob_);
+            if (lane < 16U) {
+                // Metadata and this lane suffice for sparse notices, payload posts and local priority pushes.
+                WaitHierarchicalLocalSignal(params_, HierarchicalSignal::LocalRailPacked);
+            } else if (aivJob_.jobIndex == HierarchicalPackJob()) {
+                // Local peers may pull any dense row as soon as the route broadcast is visible.
+                const auto* t = params_.tilingData;
+                for (uint32_t job = 1U; job < 32U; job += 2U) {
+                    auto* counter = sync + RANK_SYNC_COUNTER_OFFSET_BYTES + job * RANK_SYNC_COUNTER_SLOT_BYTES;
+                    RoceWaitFlagEquals(reinterpret_cast<__gm__ int32_t*>(counter),
+                                       t->hierarchicalSequence >> t->arena.domainBits, rankId_, nullptr,
+                                       RoceWaitKind::LocalReadiness);
+                }
+                PublishHierarchicalLocalSignal(params_, HierarchicalSignal::MetaReady);
+                SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID2>();
+            } else if (GetSubBlockIdx() == 0U || aivJob_.jobIndex == COUNT_JOB) {
+                // Gate all local broadcasters and writers of reset workspace flags.
+                WaitHierarchicalLocalSignal(params_, HierarchicalSignal::MetaReady);
+            }
+#endif
+        } else {
+            ResetSyncStatus<TopkWeightsPrefetch>(aivJob_, params_, resetBatchElementCount_, resetTensor_);
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<true>();
+        }
+    } else {
+        // Each AIC owns its signal across graph replays. AIV counters advance twice per launch.
+        auto* ready = ClosureSlot(params_, BF16_GMM1_READY_SLOT + blockIdx_);
+        const auto& arena = params_.tilingData->arena;
+        const uint32_t prev = ReadGmByPassDCache(ready);
+        const uint32_t seq = NextDomainSequence(prev ? (prev >> arena.domainBits) + 1U : 0U,
+                                                arena.domain, arena.domainBits);
+        params_.tilingData->hierarchicalSequence = seq;
+        SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
+        WriteGmByPassDCache(ready, static_cast<int32_t>(seq));
+    }
+#else
     if (params_.tilingData->bf16Decode) {
         // Only quant/packet stores precede this mixed barrier. Routing and count work can overlap GMM1.
         if constexpr (g_coreType == AIV) PipeBarrier<PIPE_ALL>();
@@ -1171,9 +1460,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
             WriteGmByPassDCache(ClosureSlot(params_, BF16_GMM1_READY_SLOT + blockIdx_), sequence);
         }
     } else if constexpr (g_coreType == AIV) {
+#endif
 #else
     if constexpr (g_coreType == AIV) {
 #endif
+#ifndef DEEPEP_EP32_NATIVE
         if (decodeInputReady_) {
             // Route/count owners differ from quant owners. Count readiness must
             // certify every local token/scale before any remote reader proceeds.
@@ -1181,6 +1472,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
             SyncAll<true>();
         }
     }
+#endif
     if constexpr (g_coreType == AIV) {
         timer_.End(AscendTimer::AIV_QUANT);
     }
@@ -1204,6 +1496,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
             timer_.End(AscendTimer::AIV_ROUTE_MASK);
         }
     }
+#ifndef DEEPEP_EP32_NATIVE
     if constexpr (g_coreType == AIV) {
         timer_.Start(AscendTimer::AIV_RESET);
     }
@@ -1211,12 +1504,22 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
     if constexpr (g_coreType == AIV) {
         timer_.End(AscendTimer::AIV_RESET);
     }
+#endif
 #ifdef DEEPEP_MEGAMOE_ROCE
     if constexpr (g_coreType == AIV) {
-        if (countWorkspace_.shared && aivJob_.jobIndex == 0U) {
+        if (countWorkspace_.shared && aivJob_.jobIndex == COUNT_JOB) {
+#if defined(DEEPEP_EP32_NATIVE) && !defined(DEEPEP_EP32_DIRECT96)
+            for (uint32_t i = 0; i < 4; ++i) WriteGmByPassDCache(ProducerCounter(params_, i), 0);
+            DataSyncBarrier<MemDsbT::DDR>();
+#endif
             PipeBarrier<PIPE_ALL>();
+#ifndef DEEPEP_EP32_NATIVE
             DispatchBuffInit();
+#endif
             PrepareMoeExpertTokenCountTable<true>(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+#ifdef DEEPEP_EP32_NATIVE
+            static_assert(GMM1_TILE_M == 256U);
+#endif
         }
     }
     if (sharedExpertNum_ > 0 && !params_.tilingData->bf16Decode &&
@@ -1228,9 +1531,12 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
         PrepareSharedExpertInput<ActivationType, QuantScaleOutType, A_ELEMS_PER_BYTE>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, sharedExpertPrepareScratch_);
     }
+#ifdef DEEPEP_EP32_NATIVE
+    if (decodeInputReady_ && !quantScratch_.laneBuffer) {
+#else
     if (decodeInputReady_) {
-        // Route published old+1. The public barrier below makes slot 0's
-        // matching epoch visible to every local count consumer.
+#endif
+        // Route records carry the first of the two local increments per invocation.
         AdvanceInputEpochLocally(params_.peermemInfo.rankSyncInWorldPtr, aivJob_);
     }
 }
@@ -1243,6 +1549,8 @@ template <typename Derived>
 __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& derived)
 {
     timer_.Start(AscendTimer::KERNEL_TIMING);
+    // Local to this invocation and core. Shared activation and StartE0 acquire the same count epoch.
+    bool countEpochReady = false;
     // 保存入口时的溢出模式，计算期间关闭溢出检查。
     int64_t oriOverflowMode = GetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>();
     SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(0);
@@ -1250,8 +1558,14 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
     // Decode: dual-AIV Quant/Route/reset; prefill shared: Route follows the public barrier.
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::INPUT_PREPARE);
 #ifdef DEEPEP_MEGAMOE_ROCE
+#ifdef DEEPEP_EP32_BF16_INPUT
+    constexpr bool earlyShared = false;
+#elif defined(DEEPEP_EP32_NATIVE)
+    const bool earlyShared = sharedExpertNum_ != 0U;
+#else
     const bool earlyShared = params_.tilingData->sharedFp8 && params_.inputScaleGmAddr != nullptr &&
                              commonConfig_.tokenNum <= 128U && CombineQuantMode == COMBINE_NO_QUANT;
+#endif
     if (earlyShared) SharedFp8Projection(true, true);
 #endif
     ProcessInputPreparationStage();
@@ -1260,31 +1574,70 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
     } else {
         timer_.Start(AscendTimer::AIC_WAIT_INPUT_PREP);
     }
+#ifndef DEEPEP_EP32_NATIVE
     SyncAll<false>();  // AIC 等待 AIV 完成输入准备后再进入 GMM。
+#endif
     if constexpr (g_coreType == AIC) {
         timer_.End(AscendTimer::AIC_WAIT_INPUT_PREP);
     }
 #ifdef DEEPEP_MEGAMOE_ROCE
     if constexpr (g_coreType == AIV) {
         const auto& workspace = params_.workspaceInfo;
-        if (countWorkspace_.shared && aivJob_.jobIndex == 0U)
+#ifndef DEEPEP_EP32_NATIVE
+        if (countWorkspace_.shared && aivJob_.jobIndex == COUNT_JOB)
             WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(workspace.flagSendCntCalToUpdParamsPtr), 1);
+#endif
         if constexpr (ENABLE_A8W4) {
+#ifdef DEEPEP_EP32_NATIVE
+            const auto tiles = Ops::Base::CeilDiv(commonConfig_.gmm1OutputDim, 256U);
+            if (sharedExpertNum_ && GetSubBlockIdx() == 0U && blockIdx_ < tiles) {
+                // Intersect this worker's fused N256 ranges with actual N192 producers.
+                for (uint32_t tile = blockIdx_; tile < tiles; tile += blockNum_) {
+                    const uint32_t first = tile * 256U / 192U;
+                    const uint32_t last = (tile * 256U + 255U) / 192U;
+                    for (uint32_t i = first; i <= last; ++i)
+                        WaitUntilGmFlagEquals(ClosureSlot(params_, BF16_GMM1_READY_SLOT + i % blockNum_),
+                                              params_.tilingData->hierarchicalSequence);
+                }
+#else
             if (params_.tilingData->bf16Decode && GetSubBlockIdx() == 0U) {
-                // AIV1 can dispatch while AIV0 consumes its own GMM1 tiles for this invocation.
                 WaitUntilGmFlagEquals(ClosureSlot(params_, BF16_GMM1_READY_SLOT + blockIdx_),
                                       params_.tilingData->hierarchicalSequence);
+#endif
                 PipeBarrier<PIPE_ALL>();
                 ProcessSharedExpertActivation();
                 // Retire activation and scale stores before releasing GMM2, even for an empty tile range.
                 PipeBarrier<PIPE_ALL>();
                 SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
+#ifdef DEEPEP_EP32_NATIVE
+                // All 32 count releases include their reset shard. Only the flag needs this acquire.
+                WaitUntilGmFlagEquals(ClosureSlot(params_, PLAN_FLAG_SLOTS), params_.tilingData->hierarchicalSequence);
+                countEpochReady = true;
+#endif
                 WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(workspace.flagSharedActivationDonePtr) +
                                         blockIdx_ * INT_CACHELINE, 1);
             }
         }
     }
 
+#ifdef DEEPEP_EP32_NATIVE
+    if constexpr (g_coreType == AIV) {
+        if (GetSubBlockIdx() == 1U) {
+            if constexpr (ENABLE_A8W4 && CombineQuantMode == COMBINE_NO_QUANT) {
+                const bool direct = derived.CanStartE0();
+                uint32_t pending = ForwardPriority(commonConfig_, params_, g_winRankAddr_, blockIdx_,
+                                                   direct ? forwardBase_ : 0U);
+                if (direct) {
+                    derived.StartE0(pending);
+                    countEpochReady = true;
+                }
+                // Forwarding uses MTE3->MTE2 events 3..5. E0 owns only events 0 and 1.
+                ReleaseForwardRows(pending);
+            } else
+                ForwardPriority(commonConfig_, params_, g_winRankAddr_, blockIdx_);
+        }
+    }
+#endif
     if (UseHierarchicalRoce(params_.tilingData)) {
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
         ProgressGatewayHint();
@@ -1350,10 +1703,14 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
     }
     // 阶段 3：由派生类编排 MoE 专家的 Dispatch、GMM1/Activation 和 GMM2/Combine。
     if constexpr (ENABLE_A8W4) {
-        derived.ProcessMoeExpertStages(gmm1TileReadySequence);
+        derived.ProcessMoeExpertStages(gmm1TileReadySequence, countEpochReady);
     } else {
         derived.ProcessMoeExpertStages();
     }
+#ifdef DEEPEP_EP32_DIRECT96
+    // Both AIV roles have drained routed writes, including E12 on AIV0. Shared FP8 runs on AIC.
+    if constexpr (g_coreType == AIV) PublishCoreClosure(params_, blockIdx_, true);
+#endif
     if (ENABLE_A8W4 && sharedExpertNum_ > 0U) {
         // AIC/AIV0 enter the shared tail without waiting for AIV1's final Combine.
         ProcessSharedExpertTail();
@@ -1362,11 +1719,32 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
 #ifdef DEEPEP_MEGAMOE_ROCE
         const bool early = UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr);
         if (early) {
+#ifndef DEEPEP_EP32_DIRECT96
+#ifdef DEEPEP_EP32_NATIVE
+            PublishCoreClosure(params_, aivJob_.jobIndex, true);
+#else
             if (GetSubBlockIdx() == 1U) PublishCoreClosure(params_, blockIdx_, true);
-            if (aivJob_.jobIndex == 1U) CloseHost(params_, rankId_, false, hostClosure_);
+#endif
+            if (aivJob_.jobIndex == 1U) {
+#if defined(DEEPEP_EP32_NATIVE) && defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
+                FinishReaderAck();
+#else
+                CloseHost(params_, rankId_, false, hostClosure_);
+#endif
+            }
+#endif
+#ifdef DEEPEP_EP32_NATIVE
+            const uint32_t producerCoordinator = SeparateOutputOwner(params_.tilingData) ? 54U : 32U;
+#else
             const uint32_t producerCoordinator =
                 params_.tilingData->aicNum > 16U ? 32U : (UseAiv0CombineOwners(params_.tilingData) ? 3U : 0U);
-            if (aivJob_.jobIndex == producerCoordinator) CloseHost(params_, rankId_, true, hostClosure_);
+#endif
+            if (aivJob_.jobIndex == producerCoordinator) {
+                CloseHost(params_, rankId_, true, hostClosure_);
+#ifdef DEEPEP_EP32_DIRECT96
+                CommitHostOutputEpoch(params_);
+#endif
+            }
         }
         if (IsHierarchicalCombineOwner(params_.tilingData, aivJob_.jobIndex)) {
             // Routed and shared producers have released their local L1/UB resources.
@@ -1375,6 +1753,16 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             DrainHierarchicalReducedCombine(commonConfig_, params_, hierarchicalCombine_,
                                             HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex),
                                             HierarchicalRoceScratch(params_));
+#ifdef DEEPEP_EP32_DIRECT96
+            // Idempotent fallback for owners that did not close in the priority loop.
+            FinishReaderRelease();
+            // Every notice owner's count release precedes PLAN_FLAG_SLOTS. Only the paired
+            // AIV1 now touches this non-gateway CQ, after draining its own gateway queue.
+            if (NativeNoticeOwner(2U * blockIdx_, params_, rankId_))
+                RoceFinishOutstanding((1U - rankId_ / 16U) * 16U + blockIdx_,
+                                      HierarchicalRoceScratch(params_), blockIdx_ + 1U);
+#endif
+#ifndef DEEPEP_EP32_NATIVE
             if (early) {
                 const uint32_t lane = HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex);
                 WaitUntilGmFlagEquals(ClosureSlot(params_, 96U), params_.tilingData->hierarchicalSequence);
@@ -1383,6 +1771,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
                                       HierarchicalSignalAddress(params_.peermemInfo, HierarchicalSignal::Sequence)),
                                   HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_), lane + 1U);
             }
+#endif
         }
 #endif
         timer_.Start(AscendTimer::AIV_EXPORT_SYNC);
@@ -1412,12 +1801,15 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             // commits then close the two-host buffer lifetime before reuse.
             const bool owner = IsHierarchicalCombineOwner(params_.tilingData, aivJob_.jobIndex);
             if (UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr)) {
+#ifndef DEEPEP_EP32_NATIVE
                 if (!owner)
                     WaitUntilGmFlagEquals(ClosureSlot(params_, 97U), params_.tilingData->hierarchicalSequence);
                 AdvanceInputEpochLocally(params_.peermemInfo.rankSyncInWorldPtr, aivJob_);
+#endif
             } else {
                 CrossRankSyncInHierarchicalHost(aivJob_, commonConfig_, params_);
             }
+#ifndef DEEPEP_EP32_NATIVE
             if (owner) {
                 auto* scratch = HierarchicalRoceScratch(params_);
                 const uint32_t lane = HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex);
@@ -1435,6 +1827,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
                 RoceWaitCommit(commit, params_.tilingData->hierarchicalSequence, HierarchicalGateway(rankId_),
                                scratch, lane + 1U);
             }
+#endif
             PipeBarrier<PIPE_ALL>();
             if (!(UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr) && params_.tilingData->aicNum == 28))
                 SyncAll<true>();
@@ -1447,6 +1840,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
         timer_.End(AscendTimer::AIV_FINAL_CROSS_RANK_WAIT);
         exceptionDump_.UpdateStage(MegaMoeImpl::Stage::UNPERMUTE);
 #ifdef DEEPEP_MEGAMOE_ROCE
+#ifndef DEEPEP_EP32_NATIVE
         if (IsHierarchicalCombineOwner(params_.tilingData, aivJob_.jobIndex)) {
             // The existing output barrier has released every consumer. Retire
             // outgoing sources while the other AIVs unpermute disjoint output
@@ -1454,13 +1848,37 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             RoceFinishOutstanding(HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_),
                                   HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex) + 1U);
 
-        } else {
+        }
+        else
+#endif
+        {
+#ifdef DEEPEP_EP32_DIRECT96
+            InitTokenUnpermuteConfig();
+#endif
             MegaMoeUnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
             timer_.Start(AscendTimer::AIV_UNPERMUTE);
             UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
                 tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
             timer_.End(AscendTimer::AIV_UNPERMUTE);
         }
+#ifdef DEEPEP_EP32_NATIVE
+#ifndef DEEPEP_EP32_DIRECT96
+        // Local completion protects the next launch's payload, rail, ACK and partial source slots.
+        if (GetSubBlockIdx() == 1U)
+            NativeSqTicket(HierarchicalGateway(rankId_), blockIdx_ + 1U, HierarchicalRoceScratch(params_), 1U);
+#endif
+#ifndef DEEPEP_EP32_DIRECT96
+        // Unpermute acquired only its row producers. Close the rank before source reuse.
+        WaitUntilGmFlagEquals(ClosureSlot(params_, 97U), params_.tilingData->hierarchicalSequence);
+        AdvanceInputEpochLocally(params_.peermemInfo.rankSyncInWorldPtr, aivJob_);
+#endif
+        // Direct96's coordinator closes the host and writes all slots before kernel exit.
+        // No output worker reads a persistent counter again until the next launch.
+        // AIV0 observes the paired reader ACK, AIV1 remains the sole QP1 poster and CQ owner.
+        if (aivJob_.jobIndex == 0U)
+            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.combineReduceCommitPtr),
+                           params_.tilingData->hierarchicalSequence, HierarchicalGateway(rankId_));
+#endif
 #else
         MegaMoeUnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
         timer_.Start(AscendTimer::AIV_UNPERMUTE);

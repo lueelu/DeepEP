@@ -37,10 +37,10 @@ def input_at(folder, config, kind, rank, step, bs):
     ids = (ids + step) % config["model"]["num_experts"]
     if kind == "bf16":
         return (x.view(np.uint32) >> 16).astype(np.uint16), ids, coeff
-    return *quantize_input(x), ids, coeff
+    return (*quantize_input(x), ids, coeff)
 
 
-def weights(folder, config, rank, role, torch):
+def weights(folder, config, rank, role, torch, *, tiled=False):
     model = config["model"]
     shared = role == "shared"
     n = model["num_shared_experts"] if shared else model["num_experts"] // WORLD
@@ -58,7 +58,8 @@ def weights(folder, config, rank, role, torch):
         dtype = torch.float8_e4m3fn if shared else torch.uint8
         groups.append(([torch.from_numpy(wi).npu().view(dtype) for wi in w],
                        [torch.from_numpy(si).npu().view(torch.float8_e8m0fnu) for si in sf]))
-    owner = prepare_weights_for_mega_moe(*groups, shared=shared)
+    options = {"use_routed_n256": True} if tiled else {}
+    owner = prepare_weights_for_mega_moe(*groups, shared=shared, **options)
     return owner, hashes
 
 
@@ -112,7 +113,7 @@ class DeviceCase:
                          cumulative_local_expert_recv_stats=self.counts if stats else None)
 
     def expected_counts(self, ids):
-        hist = np.bincount(ids.ravel(), minlength=self.buf.num_experts)
+        hist = np.bincount(ids[ids >= 0], minlength=self.buf.num_experts)
         total = np.sum(self.group.all_gather(hist.tolist(), "physical routes"), axis=0)
         return np.split(total, WORLD)[self.group.rank()]
 
@@ -211,7 +212,7 @@ def run(args, config, group, torch):
         raise ValueError("Bank identity or model mismatch")
     dest = args.out / f"rank_{rank}"
     dest.mkdir(parents=True, exist_ok=False)
-    routed, rh = weights(folder, config, rank, "routed", torch)
+    routed, rh = weights(folder, config, rank, "routed", torch, tiled=args.n256)
     shared, sh = weights(folder, config, rank, "shared", torch)
     weight_hashes = dict(routed=rh, shared=sh)
     if meta and weight_hashes != meta["weights"]:
@@ -234,17 +235,27 @@ def run(args, config, group, torch):
         multi_batch = hasattr(buf._plan, "bf16_decode_active")
         schedule = "bf16_decode_active" if multi_batch else "bf16_bs96_active"
         batches = BF16_DECODE_BATCHES if multi_batch else (96,)
-        expected_active = kind == "bf16" and bs in batches and (args.experts == 416 or not args.baseline_b78fd2c)
+        variant = getattr(buf._plan, "ep32_variant", "")
+        # Older baseline wheels first shipped native BF16 MX in shared protocol 26.
+        supports_mx = getattr(ext, "ep32_protocol", 0) >= 1 or getattr(ext, "api_protocol", 0) >= 26
+        native_mx = kind == "bf16" and supports_mx and buf._plan.native_enabled
+        if native_mx != variant.startswith("mega_moe_ep32_bf16_mx"):
+            raise ValueError(f"Unexpected BF16 entry {variant}")
+        dsv = (args.hidden, args.intermediate, args.topk) == (5120, 2304, 6)
+        expected_active = native_mx or (kind == "bf16" and bs in batches and dsv
+                                        and (args.experts == 416 or (args.experts == 384 and not args.baseline_b78fd2c)))
+        tiles = args.intermediate // 128
         plan = dict(protocol=ext.combine_reduce_version, dispatch_qps=ext.dispatch_qps, combine_qps=ext.combine_qps,
-                    wave=buf._plan.effective_wave, bf16_decode_active=getattr(buf._plan, schedule), extension=ext.__file__)
+                    wave=buf._plan.effective_wave, bf16_decode_active=getattr(buf._plan, schedule), extension=ext.__file__,
+                    variant=variant)
         (dest / "plan.json").write_text(json.dumps(plan))
         if (plan["protocol"], plan["dispatch_qps"], plan["combine_qps"], plan["wave"], plan["bf16_decode_active"]) != (
-            5, 8, 24, 5, expected_active
+            5, 8, 24, (84 + tiles - 1) // tiles, expected_active
         ):
             raise ValueError(f"Unexpected schedule: {plan}")
         if args.mode == "perf":
-            if buf.timer_enabled or kind != "bf16":
-                raise ValueError("Performance comparison requires a BF16 bank and timer-off wheel")
+            if buf.timer_enabled:
+                raise ValueError("Performance comparison requires a timer-off wheel")
             profile(torch, case, dest, bs)
         else:
             if folder:
@@ -275,6 +286,7 @@ def run(args, config, group, torch):
                     raise ValueError("Same-plan BF16 re-entry changed the schedule or result")
             replay = args.mode == "replay"
             if replay:
+                case.forward(bs)  # Warm the statistics variant on this view before capture.
                 graph = torch.npu.NPUGraph()
                 with torch.npu.graph(graph, stream=stream):
                     case.forward(bs)
@@ -319,8 +331,12 @@ def run(args, config, group, torch):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("golden", "fixed", "eager", "replay", "perf", "small", "stress", "graph"))
-    parser.add_argument("--experts", type=int, choices=(384, 416), default=416)
-    parser.add_argument("--bs", type=int, choices=(*BF16_DECODE_BATCHES, 128), default=96)
+    parser.add_argument("--experts", type=int, default=416)
+    parser.add_argument("--bs", type=int, default=96)
+    parser.add_argument("--hidden", type=int, default=5120)
+    parser.add_argument("--intermediate", type=int, default=2304)
+    parser.add_argument("--topk", type=int, default=6)
+    parser.add_argument("--n256", action="store_true", help="Pack both routed projections in N256 layout")
     parser.add_argument("--baseline-b78fd2c", action="store_true", help="Expect the E384 fallback on the original wheel")
     parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
     parser.add_argument("--bank", type=Path, help="Existing fixed input bank, overrides generated inputs")
@@ -328,13 +344,19 @@ def main():
         parser.add_argument("--" + key, type=Path)
     args = parser.parse_args()
     config = dict(load_config("ep32_bs96", str(args.bs)), shared_fixture="native-fp8")
-    config["model"]["num_experts"] = args.experts
+    if not (1 <= args.bs <= 256 and 1 <= args.topk <= 32 and 32 <= args.experts <= 4096 and args.experts % WORLD == 0
+            and 1024 <= args.hidden <= 8192 and args.hidden % (256 if args.n256 else 64) == 0
+            and 256 <= args.intermediate <= 4096 and args.intermediate % 128 == 0):
+        parser.error("Invalid EP32 decode geometry")
+    config["model"].update(num_experts=args.experts, num_topk=args.topk, hidden=args.hidden,
+                           intermediate_hidden=args.intermediate)
     if args.mode == "golden":
         if not args.golden:
             parser.error("golden requires --golden")
         golden.prepare(config, WORLD, args.bs, list(range(WORLD)), args.golden, input_kind=args.input)
         return
-    if args.mode in ("small", "stress", "graph") and (args.input != "bf16" or args.bs != 96 or args.experts != 416 or args.bank):
+    default = (args.bs, args.experts, args.hidden, args.intermediate, args.topk) == (96, 416, 5120, 2304, 6)
+    if args.mode in ("small", "stress", "graph") and (args.input != "bf16" or not default or args.bank or args.n256):
         parser.error("Workspace modes use the fixed 416/384-expert BF16 fixture")
     needs_golden = args.mode in ("eager", "fixed", "replay") and not (args.bank or args.golden)
     if not args.out or needs_golden or (args.mode == "replay" and not args.reference):

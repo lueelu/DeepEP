@@ -199,6 +199,9 @@ struct MegaMoeTilingData {
     int64_t combineQuantMode;
     float clampLimit;
     uint8_t groupedMatmulMode;
+#ifdef DEEPEP_MEGAMOE_ROCE
+    uint8_t weightLayout;  // 0: NZ, 2: N256 with self-describing scale slots
+#endif
     int64_t topoType;
     uint32_t sharedExpertNum;  // 独立 dense 路径的共享专家数，不进入 topK/SendMask expert id 空间
 

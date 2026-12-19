@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 from functools import lru_cache
 import importlib
+import os
 import threading
 from typing import TYPE_CHECKING
 
@@ -38,7 +39,6 @@ def _extension():
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     # Device code is compiled on demand from the sources bundled in the core
     # wheel, so bind the runtime compiler to that installation exactly once.
-    import os
     from pathlib import Path
 
     import deep_ep
@@ -47,6 +47,10 @@ def _extension():
         str(Path(deep_ep.__file__).resolve().parent), os.environ.get("ASCEND_HOME_PATH", "")
     )
     return extension
+
+
+def _capture_on_caller(base):
+    return base._capture_on_caller if base is not None else os.getenv("DEEPEP_EP32_CAPTURE_ON_CALLER", "1") == "1"
 
 
 def _pair(value, name):
@@ -70,6 +74,7 @@ def _check_fp4_weight_format(weight, name):
 
 
 _DEFAULT_TIMEOUT = 120
+_EP32_PROTOCOL = 1
 
 
 class SymmBuffer:
@@ -150,7 +155,9 @@ class SymmBuffer:
                     raise ValueError("base buffer must share the same group and backend")
                 if urma and getattr(base, "_urma_clos", False) != self._urma_clos:
                     raise ValueError("base buffer must share the same DEEPEP_MEGAMOE_URMA_CLOS mode")
-        except (TypeError, ValueError, RuntimeError) as failure:
+            if self._backend_name == "ep32" and getattr(_extension(), "ep32_protocol", None) != _EP32_PROTOCOL:
+                raise RuntimeError("MegaMoE EP32 protocol mismatch; reinstall the complete wheel")
+        except (TypeError, ValueError, RuntimeError, ImportError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
         config = (
@@ -202,7 +209,19 @@ class SymmBuffer:
                 for field in ("combine_reduce_version", "combine_qps", "dispatch_qps", "dispatch_workers"):
                     if getattr(ext, field) != getattr(core, "megamoe_" + field):
                         raise RuntimeError("Incompatible EP32 transport protocol; reinstall the complete wheel")
-                _, controls, payload = ext._ep32_layout(num_experts // size, num_max_tokens_per_rank, num_topk, hidden)
+                self._capture_on_caller = _capture_on_caller(base)
+                self._warmed = set()
+                self._captured = {}
+                self._fixed_batch = ext._ep32_fixed_batch(
+                    num_experts // size, num_topk, hidden, intermediate_hidden, num_shared_experts)
+                self._native_reserved = (base._native_reserved if base is not None else ext._ep32_native_bytes(
+                    num_max_tokens_per_rank, num_experts // size, num_topk, hidden, intermediate_hidden, num_shared_experts))
+                # SHMEM aligns the entire root. Views share the same padded payload boundary.
+                if base is None:
+                    alignment = 2 << 20
+                    capacity = (capacity + self._native_reserved + alignment - 1) // alignment * alignment
+                _, controls, payload = ext._ep32_layout(
+                    num_experts // size, num_max_tokens_per_rank, num_topk, hidden, _EP32_PROTOCOL)
                 # All views launch serially on the runtime stream. Each gets its own control records.
                 self._arena = base._arena if base is not None else {}
                 used = sorted((start, start + n) for start, n, _ in self._arena.values())
@@ -211,7 +230,7 @@ class SymmBuffer:
                     if offset + controls <= start:
                         break
                     offset = end
-                budget = base.num_bytes if base is not None else capacity
+                budget = (base.num_bytes if base is not None else capacity) - self._native_reserved
                 reserved = max([payload] + [v[2] for v in self._arena.values()])
                 if max(offset + controls, used[-1][1] if used else 0) + reserved > budget:
                     raise ValueError("EP32 private controls and shared payload exceed the base buffer capacity")
@@ -220,12 +239,15 @@ class SymmBuffer:
                     raise ValueError("EP32 control domains exhausted")
                 self._plan_options = dict(private_offset=offset, domain=domain)
                 if base is not None:
-                    base._runtime.stream.synchronize()
+                    base._sync_ep32()
             self._allocate_inputs()
         except Exception as failure:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
-        collective_check(group, "input allocation", error, tuple(self._plan_options.items()))
+        signature = tuple(self._plan_options.items())
+        if self._backend_name == "ep32" and error is None:
+            signature = (_EP32_PROTOCOL, signature, self._native_reserved, self._capture_on_caller)
+        collective_check(group, "input allocation", error, signature)
         if base is None:
             self._runtime = _MegaRuntime(group, capacity, _DEFAULT_TIMEOUT, backend=self._backend_name)
         else:
@@ -238,7 +260,7 @@ class SymmBuffer:
             except Exception as failure:
                 error = str(failure)
             try:
-                collective_check(group, "EP32 plan", error)
+                collective_check(group, "EP32 plan", error, None if error else self._plan.native_enabled)
             except BaseException:
                 self._plan = None
                 if base is None:
@@ -318,13 +340,26 @@ class SymmBuffer:
             raise RuntimeError("W4A8 timer requires DEEPEP_MEGAMOE_TIMER=ON")
         return _extension().allocate_timer(self.x, backend=self._backend_name)
 
+    def _sync_ep32(self, drain=False):
+        npu = npu_api()
+        with npu.device(self._device):
+            if npu.is_current_stream_capturing():
+                raise RuntimeError("EP32 lifecycle operations must run outside capture")
+            if self._capture_on_caller or drain:
+                npu.synchronize()
+            if drain:
+                with npu.stream(self._runtime.stream):
+                    self._plan.ep32_drain()
+            self._runtime.stream.synchronize()
+
     def destroy(self):
         with self._lock:
             if self._destroyed:
                 return
             close = self._owns_runtime
             if self._backend_name == "ep32":
-                self._runtime.stream.synchronize()
+                self._sync_ep32(drain=len(self._arena) == 1 or (not close and self._plan.native_enabled))
+                self._captured.clear()
                 del self._arena[self._plan_options["domain"]]
                 self._runtime._ep32_views -= 1
                 close = self._runtime._ep32_views == 0
@@ -340,6 +375,45 @@ class SymmBuffer:
     def __del__(self):
         if getattr(self, "_owns_runtime", False):
             warn_unclosed(self)
+
+
+def renew_ep32_epoch(root, *live_views):
+    """Collectively retire all in-flight EP32 traffic and reset epochs without moving graph addresses."""
+    if not isinstance(root, SymmBuffer) or root._backend_name != "ep32" or root._base is not None:
+        raise ValueError("renewal requires an EP32 root")
+    with root._lock:
+        root._ensure_alive()
+        with npu_api().device(root._device):
+            if npu_api().is_current_stream_capturing():
+                raise RuntimeError("EP32 renewal must run outside capture")
+        buffers = (root, *live_views)
+        error = None
+        try:
+            if (any(not isinstance(b, SymmBuffer) or b._runtime is not root._runtime or b._failure
+                        or b._device != root._device or b.group is not root.group for b in buffers)
+                    or sorted(b._plan_options["domain"] for b in buffers) != sorted(root._arena)):
+                raise ValueError("supply each live view of this runtime exactly once")
+        except Exception as failure:
+            error = str(failure)
+        collective_check(root.group, "EP32 renewal views", error, sorted(root._arena))
+        for stage in ("drain", "clear"):
+            error = None
+            try:
+                if stage == "drain":
+                    root._sync_ep32(drain=True)
+                else:
+                    with npu_api().device(root._device):
+                        root._plan.ep32_clear()
+            except Exception as failure:
+                error = str(failure)
+            try:
+                collective_check(root.group, "EP32 renewal " + stage, error)
+            except BaseException as failure:
+                for b in buffers:
+                    b._failure = str(failure)
+                raise
+        for b in buffers:
+            b._generation = 0
 
 
 def _interleave_gate_up_128(tensor):
@@ -436,7 +510,7 @@ def transform_weights_for_mega_moe(
     return first, unbatch(second, w2)
 
 
-def _transform_nd_pairs(l1_weights, l2_weights, *, shared, single_expert):
+def _transform_nd_pairs(l1_weights, l2_weights, *, shared, single_expert, fused_only=False):
     import torch
     import torch_npu
 
@@ -488,11 +562,16 @@ def _transform_nd_pairs(l1_weights, l2_weights, *, shared, single_expert):
                     raise ValueError("Routed FP4 GMM1 requires gate/up widths divisible by 128")
                 # 两种布局一次准备；独立存储并启用版本计数，禁止原地修改后两份权重失配。
                 with torch.inference_mode(False):
-                    planar_weight = packed_nz(weight)
-                    planar_scale = scale.view(torch.uint8).clone().view(torch.float8_e8m0fnu)
+                    if not fused_only:
+                        planar_weight = packed_nz(weight)
+                        planar_scale = scale.view(torch.uint8).clone().view(torch.float8_e8m0fnu)
                     weight = _interleave_gate_up_128(weight)
                     scale = _interleave_gate_up_128(scale.view(torch.uint8)).view(torch.float8_e8m0fnu)
                     weight = packed_nz(weight)
+                    if fused_only:
+                        _check_fp4_weight_format(weight, name)
+                        transformed.append((weight, scale))
+                        continue
                     _check_fp4_weight_format(planar_weight, name)
                     _check_fp4_weight_format(weight, name)
                     transformed.append(_RoutedWeightPair((weight, scale), (planar_weight, planar_scale)))
@@ -634,6 +713,8 @@ def _run_locked(
 
         sw1, ss1 = _shared_pair(shared_l1_weights, "shared_l1_weights")
         sw2, ss2 = _shared_pair(shared_l2_weights, "shared_l2_weights")
+        if sym_buffer._backend_name == "ep32" and torch.bfloat16 in (sw1.dtype, sw2.dtype):
+            raise ValueError("EP32 shared projections require FP8 or FP4 weights with scales")
         if sw2.ndim == 2 and sw1.ndim == 3:
             sw2 = sw2.reshape((1, *sw2.shape))
             if ss2 is not None:
@@ -656,6 +737,14 @@ def _run_locked(
     clamp = normalize_clamp(activation_clamp)
     b = sym_buffer
     urma = b._backend_name == "urma"
+    ep32 = b._backend_name == "ep32"
+    tiled = managed_routed and owners[0].use_routed_n256
+    if ep32 and b._plan is None:
+        raise RuntimeError("EP32 plan must be prepared before launch or capture")
+    native = (ep32 and b._plan.native_enabled
+              and (not b.num_shared_experts or (shared[0] is not None and shared[0].dtype == torch.float8_e4m3fn)))
+    if tiled and (not ep32 or b.hidden % 256 or b.num_max_tokens_per_rank > 256):
+        raise ValueError("N256 requires EP32 decode with H aligned to 256 and capacity <= 256")
     if scales is not None and scales.dtype == torch.int16 and tuple(scales.shape) == (data.shape[0], b.hidden // 64):
         scales = scales.contiguous().view(torch.uint8).view(torch.float8_e8m0fnu).reshape((data.shape[0], b.hidden // 32))
     if data.ndim != 2 or not 0 < data.shape[0] <= b.num_max_tokens_per_rank or data.shape[1] != b.hidden:
@@ -726,7 +815,7 @@ def _run_locked(
                         shared_nz_flags.append(is_nz)
                     else:
                         raise ValueError("URMA shared weights require FP8 E4M3 or BF16")
-                elif weight.dtype == torch.uint8:
+                elif weight.dtype == torch.uint8 and not (tiled and (weight is w1 or weight is w2)):
                     _check_fp4_weight_format(weight, name)
         if shared_nz_flags:
             if len(set(shared_nz_flags)) != 1:
@@ -755,23 +844,47 @@ def _run_locked(
         if b._failure is not None:
             raise RuntimeError(f"MegaMoE buffer failed; restart the distributed job: {b._failure}")
         caller = npu_api().current_stream(runtime.device)
-        if caller != runtime.stream:
-            runtime.stream.wait_stream(caller)
+        capture = ep32 and npu_api().is_current_stream_capturing()
+        stream = caller if capture and b._capture_on_caller else runtime.stream
+        fused_stats = ep32 and cumulative_stats is not None
+        if ep32:
+            fixed = native and scales is not None and data.shape[0] == b._fixed_batch
+            # Geometry and domain are immutable per buffer. Rolling B shares code within a layout.
+            variant = (native, fixed, tiled, data.dtype, topk_idx.dtype, fused_stats, timer is not None,
+                       shared[0].dtype if shared[0] is not None else None,
+                       tuple(t.size(0) if t is not None else 0 for t in tables),
+                       w1.dtype == torch.uint8 and fused)
+            if capture:
+                if variant not in b._warmed:
+                    raise RuntimeError("warm up this EP32 kernel variant before graph capture")
+                if getattr(runtime, "_capture_stream", stream) != stream:
+                    raise RuntimeError("capture graphs sharing an EP32 root on one stream")
+        if caller != stream:
+            stream.wait_stream(caller)
         # 同一 owner 的调用串行进入专属流，禁止不同流覆盖仍在使用的对称空间。
-        with npu_api().stream(runtime.stream):
+        with npu_api().stream(stream):
             try:
                 b._prepare(data.shape[0])
-                b._generation += 1
-                b._owners.update(owners)
-                extra_args = (
-                    (*tables, True)
-                    if shared_is_nz
-                    else (tuple(tables) if any(table is not None for table in tables) else ())
+                generation = b._generation + 1
+                extra_args = (*tables, False, cumulative_stats) if fused_stats else (
+                    (*tables, True) if shared_is_nz else tuple(tables) if any(t is not None for t in tables) else ()
                 )
                 result = b._plan.forward(
-                    data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out, b._generation, clamp,
+                    data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out, generation, clamp,
                     *extra_args,
                 )
+                b._owners.update(owners)
+                if capture:
+                    runtime._capture_stream = stream
+                    # Replay bypasses Python. Retain each referenced address until the view is drained.
+                    for tensor in (data, scales, topk_idx, topk_weights, w1, w2, s1, s2, *shared,
+                                   *tables, out, timer, cumulative_stats, *result):
+                        if tensor is not None:
+                            b._captured[id(tensor)] = tensor
+                else:
+                    b._generation = generation
+                    if ep32:
+                        b._warmed.add(variant)
             except Exception as error:
                 if urma:
                     b._failure = str(error)
@@ -779,10 +892,11 @@ def _run_locked(
                         b.group.abort(b._failure)
                 raise
             if cumulative_stats is not None:
-                cumulative_stats.add_(result[1])
-                cumulative_stats.record_stream(runtime.stream)
-        if caller != runtime.stream:
-            caller.wait_stream(runtime.stream)
+                if not fused_stats:
+                    cumulative_stats.add_(result[1])
+                cumulative_stats.record_stream(stream)
+        if caller != stream:
+            caller.wait_stream(stream)
         for tensor in result:
             tensor.record_stream(caller)
         return result

@@ -122,7 +122,11 @@ __simd_callee__ inline void InclusivePrefixSumInt32(__ubuf__ int32_t* values, ui
  */
 __simd_vf__ inline void ComputeExpertCountTablesVF(__ubuf__ int32_t* count, __ubuf__ int32_t* expertCounts,
                                                    uint32_t elementCount, uint32_t expertCount, uint32_t worldSize,
-                                                   uint32_t maxOutputSize)
+                                                   uint32_t maxOutputSize
+#ifdef DEEPEP_EP32_NATIVE
+                                                   , __ubuf__ int32_t* summary
+#endif
+                                                   )
 {
     InclusivePrefixSumInt32(count, elementCount);
 
@@ -145,6 +149,12 @@ __simd_vf__ inline void ComputeExpertCountTablesVF(__ubuf__ int32_t* count, __ub
     AscendC::Reg::Arange(laneIndexReg, 0);
     AscendC::Reg::Duplicate(previousVectorEndReg, 0, fullMask);
     AscendC::Reg::Duplicate(maxOutputSizeReg, maxOutputSizeInt32, fullMask);
+#ifdef DEEPEP_EP32_NATIVE
+    AscendC::Reg::RegTensor<int32_t> groups, last, zero;
+    AscendC::Reg::Duplicate(groups, 0, fullMask);
+    AscendC::Reg::Duplicate(last, 0, fullMask);
+    AscendC::Reg::Duplicate(zero, 0, fullMask);
+#endif
     for (uint32_t expertOffset = 0U; expertOffset < expertCount; expertOffset += ELEMENTS_PER_VECTOR) {
         uint32_t validCount = expertCount - expertOffset;
         validCount = validCount < ELEMENTS_PER_VECTOR ? validCount : ELEMENTS_PER_VECTOR;
@@ -170,22 +180,55 @@ __simd_vf__ inline void ComputeExpertCountTablesVF(__ubuf__ int32_t* count, __ub
                                                               activeMask);
         AscendC::Reg::Select(previousEndPrefixReg, maxOutputSizeReg, previousEndPrefixReg, overflowMask);
         AscendC::Reg::Sub(expertCountReg, expertCountReg, previousEndPrefixReg, activeMask);
+#ifdef DEEPEP_EP32_NATIVE
+        // Accumulate across vectors. A short final vector must preserve earlier lanes.
+        AscendC::Reg::Select(expertCountReg, expertCountReg, zero, activeMask);
+#endif
+#ifdef DEEPEP_EP32_DIRECT96
+        uint32_t padded = (validCount + 7U) & ~7U;
+        auto storeMask = AscendC::Reg::UpdateMask<int32_t>(padded);
+        AscendC::Reg::StoreAlign(expertCounts + expertOffset, expertCountReg, storeMask);
+#else
         AscendC::Reg::StoreAlign(expertCounts + expertOffset, expertCountReg, activeMask);
+#endif
+#ifdef DEEPEP_EP32_NATIVE
+        AscendC::Reg::Compares<int32_t, AscendC::CMPMODE::GE>(overflowMask, expertCountReg, 1, fullMask);
+        AscendC::Reg::Adds(previousLaneIndexReg, laneIndexReg, static_cast<int32_t>(expertOffset + 1U), fullMask);
+        AscendC::Reg::Select(last, previousLaneIndexReg, last, overflowMask);
+        AscendC::Reg::Adds(expertCountReg, expertCountReg, 255, fullMask);
+        AscendC::Reg::ShiftRights(expertCountReg, expertCountReg, static_cast<int16_t>(8), fullMask);
+        AscendC::Reg::Add(groups, groups, expertCountReg, fullMask);
+#endif
 
         AscendC::Reg::Duplicate(previousLaneIndexReg, static_cast<int32_t>(validCount - 1U), fullMask);
         AscendC::Reg::Gather(previousVectorEndReg, expertEndPrefixReg,
                              reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(previousLaneIndexReg));
     }
+#ifdef DEEPEP_EP32_NATIVE
+    AscendC::Reg::Reduce<AscendC::Reg::ReduceType::SUM>(expertCountReg, groups, fullMask);
+    AscendC::Reg::Reduce<AscendC::Reg::ReduceType::MAX>(previousEndPrefixReg, last, fullMask);
+    AscendC::Reg::Muls(expertCountReg, expertCountReg, 256, firstLaneMask);
+    AscendC::Reg::Add(expertCountReg, expertCountReg, previousEndPrefixReg, firstLaneMask);
+    AscendC::Reg::StoreAlign(summary, expertCountReg, firstLaneMask);
+#endif
 }
 
 __aicore__ inline void ComputeExpertCountTables(LocalTensor<int32_t> countTensor,
                                                 LocalTensor<int32_t> expertCountTensor, uint32_t expertCount,
-                                                uint32_t worldSize, uint32_t maxOutputSize)
+                                                uint32_t worldSize, uint32_t maxOutputSize
+#ifdef DEEPEP_EP32_NATIVE
+                                                , LocalTensor<int32_t> summary
+#endif
+                                                )
 {
     __ubuf__ int32_t* count = reinterpret_cast<__ubuf__ int32_t*>(countTensor.GetPhyAddr());
     __ubuf__ int32_t* expertCounts = reinterpret_cast<__ubuf__ int32_t*>(expertCountTensor.GetPhyAddr());
     asc_vf_call<ComputeExpertCountTablesVF>(count, expertCounts, expertCount * worldSize, expertCount, worldSize,
-                                            maxOutputSize);
+                                            maxOutputSize
+#ifdef DEEPEP_EP32_NATIVE
+                                            , reinterpret_cast<__ubuf__ int32_t*>(summary.GetPhyAddr())
+#endif
+                                            );
 }
 
 __aicore__ inline WorkRange TilingByJobContext(uint32_t totalLen, uint32_t jobIndex, uint32_t totalJobs,

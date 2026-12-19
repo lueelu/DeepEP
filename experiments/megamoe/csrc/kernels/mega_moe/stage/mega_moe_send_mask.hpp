@@ -40,25 +40,64 @@ __aicore__ inline void AcquireRoutePackets(GM_ADDR record, uint32_t packets, uin
 __aicore__ inline void StoreCompactPlan(const MoeStageCommonConfig& common, const Params& params,
                                         LocalTensor<int32_t>& compactIds)
 {
+#ifdef DEEPEP_EP32_NATIVE
+    const uint32_t stride = (common.tokenNum + 63U) & ~63U;
+    const uint32_t words = ReturnPlanWords(common.tokenNum);
+    // The final table reuses the IDs after V_S. Keep the VF result outside both views.
+    const uint32_t addr = ReturnMaskOffset(common.tokenNum, common.topK);
+    const uint32_t tempWords = common.topK <= 8U ? stride : 2U * stride;
+#else
     const uint32_t stride = (common.tokenNum + 7U) / 8U * 8U;
     // Route-index output DMA has drained. The first UB slot still holds the
     // compact IDs; the following space is free up to the RoCE reservation.
     const uint32_t addr = (common.tokenNum * common.topK * 4U + 255U) / 256U * 256U;
-    LocalTensor<int32_t> result(TPosition::VECCALC, addr, 2U * stride + 8U);
+    const uint32_t tempWords = 2U * stride + 8U;
+#endif
+    LocalTensor<int32_t> result(TPosition::VECCALC, addr, tempWords);
     auto* masks = reinterpret_cast<__ubuf__ uint32_t*>(result.GetPhyAddr());
     auto* list = reinterpret_cast<__ubuf__ int32_t*>(masks + stride);
+#ifdef DEEPEP_EP32_NATIVE
+    __ubuf__ int32_t* count = nullptr;
+#else
     auto* count = list + stride;
+#endif
+#ifdef DEEPEP_EP32_DIRECT96
+    constexpr uint32_t shift = 10U, multiplier = 79U;  // Exact over host-relative 0..207.
+#else
+    const uint32_t e = common.moeExpertPerRank;
+    const uint32_t shift = HostExpertShift(e), multiplier = HostExpertMultiplier(e);
+#endif
     asc_vf_call<RouteHostMasksVF<true>>(
         reinterpret_cast<__ubuf__ uint32_t*>(compactIds.GetPhyAddr()), masks, list, count, common.tokenNum, common.topK,
-        HierarchicalHost(common.rankId) * 16U * common.moeExpertPerRank, 16U * common.moeExpertPerRank);
+        HierarchicalHost(common.rankId) * 16U * common.moeExpertPerRank, 16U * common.moeExpertPerRank, multiplier, shift);
     SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
-    uint32_t n = result.GetValue(2U * stride);
+#ifdef DEEPEP_EP32_NATIVE
+    LocalTensor<uint32_t> packed(TPosition::VECCALC, 0U, words);
+    const bool narrow = common.topK <= 8U;
+    uint32_t n = 0;
+    for (uint32_t t = 0; t < common.tokenNum; ++t) {
+        const uint32_t bits = result.GetValue(t);
+        if (!(narrow ? bits & 255U : bits)) continue;
+        const uint32_t id = narrow ? t : t | (static_cast<uint32_t>(result.GetValue(stride + t)) << 8U);
+        packed.SetValue(1U + 2U * n, id);
+        packed.SetValue(2U + 2U * n, bits);
+        ++n;
+    }
+    packed.SetValue(0U, n);
+    for (uint32_t i = 1U + 2U * n; i < words; ++i) packed.SetValue(i, 0U);
+    GlobalTensor<uint32_t> plan;
+    plan.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(params.peermemInfo.compactPtr));
+    SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID2>();
+    DataCopy(plan, packed, words);
+#else
+    const uint32_t n = result.GetValue(2U * stride);
     SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID2>();
     GlobalTensor<int32_t> plan;
     plan.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.compactPtr));
     DataCopyPad(plan[1], result, {1U, common.tokenNum * 4U, 0U, 0U, 0U});
     if (n) DataCopyPad(plan[1 + common.tokenNum], result[stride], {1U, n * 4U, 0U, 0U, 0U});
     DataCopyPad(plan[0], result[2U * stride], {1U, 4U, 0U, 0U, 0U});
+#endif
     SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
 }
 #endif
@@ -112,6 +151,10 @@ __aicore__ inline SendMaskConfig CreateSendMaskConfig(const Params& params, uint
             .bufferConfig = bufferConfig};
 #endif
 }
+
+#ifdef DEEPEP_EP32_DIRECT96
+__aicore__ inline void WaitHierarchicalLocalSignal(const Params&, HierarchicalSignal, uint32_t, __ubuf__ uint8_t*);
+#endif
 
 struct SendMaskScratch {
     LocalTensor<int32_t> topkIdsTensor;
@@ -351,14 +394,91 @@ __aicore__ inline void LoadRailTopkIdsBatch(const SendMaskConfig& config, SendMa
 }
 
 #ifdef DEEPEP_MEGAMOE_ROCE
+#ifdef DEEPEP_EP32_NATIVE
+// One vector lane per sender. Wide stripes may cross several 127-word payloads.
+__simd_vf__ inline void RailHintsVF(__ubuf__ uint32_t* packets, uint32_t words, uint32_t rows,
+                                    uint32_t topK, uint32_t experts, uint32_t first, bool rotate, uint32_t pushed,
+                                    uint32_t multiplier, uint32_t shift)
+{
+    using namespace AscendC::Reg;
+    auto all = CreateMask<uint32_t, MaskPattern::ALL>();
+    RegTensor<int32_t> lanes;
+    Arange(lanes, 0);
+    RegTensor<uint32_t> hints, one, draftMask;
+    Duplicate(hints, 0U, all);
+    Duplicate(one, 1U, all);
+    Duplicate(draftMask, ~60U, all);  // Keep the expert remainder and all out-of-host bits.
+    for (uint32_t base = 0; base < rows; base += 16U) {
+        uint32_t n = rows - base < 16U ? rows - base : 16U;
+        auto active = UpdateMask<uint32_t>(n);
+        RegTensor<uint32_t> offsets, hit, bit;
+        // Aggregate by forwarding owner, keeping the original SQ lane in the row index.
+        if (rotate) {
+            RegTensor<uint32_t> low;
+            Duplicate(low, 15U, all);
+            Adds(offsets, reinterpret_cast<RegTensor<uint32_t>&>(lanes), 0U - 6U * (base / 16U), active);
+            And(offsets, offsets, low, active);
+            Muls(offsets, offsets, topK, active);
+        } else Muls(offsets, reinterpret_cast<RegTensor<uint32_t>&>(lanes), topK, active);
+        Adds(offsets, offsets, base * topK, active);
+        Duplicate(hit, 0U, all);
+        Duplicate(bit, 1U << (base / 16U), all);
+        const uint32_t packet = base * topK / 127U;
+        for (uint32_t k = 0; k < topK; ++k) {
+            RegTensor<uint32_t> index, value;
+            Adds(index, offsets, k, active);
+            MaskReg crosses, selected;
+            if (topK <= 8U) {
+                Compares<uint32_t, AscendC::CMPMODE::GE>(crosses, index, (packet + 1U) * 127U, active);
+                Add<uint32_t, MaskMergeMode::MERGING>(index, index, one, crosses);
+                Gather(value, packets + packet, index, active);
+            } else {
+                // floor(slot / 127) for every slot through 8191.
+                RegTensor<int32_t> right;
+                Duplicate(right, 20, all);
+                Muls(value, index, 8257U, active);
+                ShiftRight(value, value, right, active);
+                Add(index, index, value, active);
+                Gather(value, packets, index, active);
+            }
+            Adds(value, value, 0U - first, active);
+            if (experts == 13U || experts == 4U) {
+                if (experts == 13U) Muls(value, value, 0xc4ec4ec5U, active);
+                else And(value, value, draftMask, active);
+                Compares<uint32_t, AscendC::CMPMODE::LT>(selected, value, experts == 13U ? 16U : pushed, active);
+            } else {
+                RegTensor<uint32_t> rank, bad;
+                RegTensor<int32_t> right;
+                Duplicate(right, static_cast<int32_t>(shift), all);
+                Duplicate(bad, pushed, all);
+                Muls(rank, value, multiplier, active);
+                ShiftRight(rank, rank, right, active);
+                Muls(rank, rank, experts, active);
+                Compares<uint32_t, AscendC::CMPMODE::LT>(selected, value, 16U * experts, active);
+                Sub(rank, value, rank, active);
+                Select(rank, rank, bad, selected);
+                Compares<uint32_t, AscendC::CMPMODE::LT>(selected, rank, pushed, active);
+            }
+            Select(hit, bit, hit, selected);
+            if (experts == 13U && pushed == 2U) {
+                Adds(value, value, 0U - 0xc4ec4ec5U, active);
+                Compares<uint32_t, AscendC::CMPMODE::LT>(selected, value, 16U, active);
+                Select(hit, bit, hit, selected);
+            }
+        }
+        Add(hints, hints, hit, all);
+    }
+    uint32_t count = 31U;
+    auto tail = UpdateMask<uint32_t>(count);
+    StoreAlign(packets + words - 32U, hints, tail);
+}
+#endif
 // The BF16 decode packer owns its stage UB until LocalRailPacked. The RoCE reservation is untouched.
 __aicore__ inline void PackBf16DecodeRailMetadata(const MoeStageCommonConfig& common, const Params& params)
 {
     const uint32_t items = common.tokenNum * common.topK;
-    const uint16_t full = static_cast<uint16_t>(items / RAIL_PACKET_DATA_WORDS);
-    const uint32_t tail = items % RAIL_PACKET_DATA_WORDS;
-    const uint32_t packetCount = full + (tail != 0U);
-    const uint32_t bytes = packetCount * RAIL_PACKET_BYTES;
+    const uint32_t bytes = CalcRailTopkIdsSlotDataBytes(common.tokenNum, common.topK);
+    const uint32_t packetCount = bytes / RAIL_PACKET_BYTES;
     LocalTensor<int32_t> packets(TPosition::VECCALC, 0, bytes / sizeof(int32_t));
     LocalTensor<float> weights(TPosition::VECCALC, bytes, items);
     GlobalTensor<int32_t> rail;
@@ -368,14 +488,16 @@ __aicore__ inline void PackBf16DecodeRailMetadata(const MoeStageCommonConfig& co
                    HierarchicalHost(common.rankId) * CalcRailTopkIdsSlotBytes(params.tilingData);
     rail.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(record));
     prefix.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(record - HierarchicalMetadataPrefixBytes(params.tilingData)));
-    DataCopy(weights, coefficients, items);
+    DataCopyPad(weights, coefficients, {1U, items * 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
 #ifdef DEEPEP_EP32_INT64_IDS
-    LocalTensor<int32_t> wide(TPosition::VECCALC, bytes + items * sizeof(float), 2U * items);
+    LocalTensor<int32_t> wide(TPosition::VECCALC, bytes + Ops::Base::CeilAlign(items, 8U) * 4U, 2U * items);
     LoadWideRouteIds<true>(packets, wide, params.expertIdxGmAddr, 0, items);
 #else
     GlobalTensor<int32_t> ids;
     ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
     DataCopyPadExtParams<int32_t> pad{true, 0U, 0U, 0U};
+    const uint16_t full = static_cast<uint16_t>(items / RAIL_PACKET_DATA_WORDS);
+    const uint32_t tail = items % RAIL_PACKET_DATA_WORDS;
     if (full != 0U) {
         DataCopyPad(packets, ids, {full, RAIL_PACKET_DATA_WORDS * sizeof(int32_t), 0U, 0U, 0U}, pad);
     }
@@ -385,11 +507,21 @@ __aicore__ inline void PackBf16DecodeRailMetadata(const MoeStageCommonConfig& co
     }
 #endif
     SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID0>();
-    for (uint32_t p = 0; p < packetCount; ++p) {
-        packets.SetValue(p * RAIL_PACKET_WORDS + RAIL_PACKET_DATA_WORDS, params.tilingData->hierarchicalSequence);
-    }
+    for (uint32_t p = 0; p < packetCount; ++p)
+        packets.SetValue(p * RAIL_PACKET_WORDS + RAIL_PACKET_DATA_WORDS,
+                         static_cast<int32_t>(params.tilingData->hierarchicalSequence));
     SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID3>();
-    DataCopy(prefix, weights, items);
+#ifdef DEEPEP_EP32_NATIVE
+    // Narrowing (if needed) has finished. The 31-word hint store excludes every packet marker.
+    SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID1>();
+    asc_vf_call<RailHintsVF>(reinterpret_cast<__ubuf__ uint32_t*>(packets.GetPhyAddr()), bytes / 4U,
+                             common.tokenNum, common.topK, common.moeExpertPerRank,
+                             (1U - common.rankId / 16U) * 16U * common.moeExpertPerRank, NativeMain96(params.tilingData),
+                             NativePushedExperts(common.moeExpertPerRank),
+                             HostExpertMultiplier(common.moeExpertPerRank), HostExpertShift(common.moeExpertPerRank));
+    SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID2>();
+#endif
+    DataCopyPad(prefix, weights, {1U, items * 4U, 0U, 0U, 0U});
     DataCopy(rail, packets, bytes / sizeof(int32_t));
     SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID3>();
 }
@@ -695,11 +827,13 @@ __aicore__ inline void CalcRailRelayExpertRange(uint32_t serverExpertNum, uint32
 
 // 单批且 UB 足够时，一次 VF 生成本核所有专家的 route/count，再连续提交 route DMA。
 // 复用现有 ring 或 topkIndex 区，不增加 UB/tiling 空间；其余规格保持分批 ring 路径。
+template <bool JoinWithCount = false>
 __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common, GM_ADDR* winRankAddr,
                                              const SendMaskConfig& config, SendMaskScratch& scratch,
                                              GlobalTensor<int32_t>& topkIdsGm, int32_t ownedExpertBegin,
                                              int32_t ownedExpertNum, int32_t sourceRank, int32_t srcTokenNum,
-                                             int32_t realSendTotalNum)
+                                             int32_t realSendTotalNum, bool loaded = false, int32_t sparseHits = -1,
+                                             uint32_t arrivalEpoch = 0U)
 {
     const MegaMoeSendMaskBufferConfig& bufferConfig = config.bufferConfig;
     if (realSendTotalNum <= 0 || realSendTotalNum > RailItemsPerBatch(bufferConfig)) {
@@ -720,17 +854,58 @@ __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common,
         }
         routeTensor = scratch.topkIndexTensor;
     }
-    LoadRailTopkIdsBatch(config, scratch, topkIdsGm, 0, realSendTotalNum);
-    RelayCompactRoutesVF(reinterpret_cast<__ubuf__ int32_t*>(scratch.topkIdsTensor.GetPhyAddr()),
-                         reinterpret_cast<__ubuf__ int32_t*>(routeTensor.GetPhyAddr()),
-                         reinterpret_cast<__ubuf__ int32_t*>(scratch.sendCntAccTensor.GetPhyAddr()),
-                         static_cast<uint32_t>(realSendTotalNum), common.topK, ownedExpertBegin,
-                         static_cast<uint32_t>(ownedExpertNum), routeStrideItems);
-    SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
-    SyncFuncStatic<AscendC::HardEvent::V_MTE3, SYNC_EVENT_ID3>();
+#ifdef DEEPEP_EP32_NATIVE
+    constexpr uint32_t localExperts = DEEPEP_EP32_NATIVE_E;
+    uint32_t counts[localExperts];
+    if (sparseHits >= 0) {
+        // Ordered sparse entries already carry the original top-k position, including holes.
+        if (routeBytes > ringBytes || sparseHits > 126 || ownedExpertNum != localExperts) return false;
+        for (auto& count : counts) count = 0;
+        uint32_t next = 0;
+        for (int32_t i = 0; i < sparseHits; ++i) {
+            const uint32_t entry = scratch.topkIndexTensor.GetValue(i);
+#ifdef DEEPEP_EP32_DIRECT96
+            const uint32_t slot = entry & Direct96::positionMask, e = entry >> Direct96::positionBits;
+#else
+            const uint32_t bits = SparsePositionBits(common.topK);
+            const uint32_t slot = entry & ((1U << bits) - 1U), e = entry >> bits;
+#endif
+            if (slot < next || slot >= static_cast<uint32_t>(realSendTotalNum) ||
+                e >= localExperts || counts[e] >= static_cast<uint32_t>(srcTokenNum)) return false;
+            routeTensor.SetValue(e * routeStrideItems + counts[e]++, slot);
+            next = slot + 1U;
+        }
+        if constexpr (!JoinWithCount)
+            for (uint32_t e = 0; e < localExperts; ++e) scratch.sendCntAccTensor.SetValue(e, counts[e]);
+        SyncFuncStatic<AscendC::HardEvent::S_MTE3, SYNC_EVENT_ID3>();
+    } else
+#endif
+    {
+        if (!loaded) LoadRailTopkIdsBatch(config, scratch, topkIdsGm, 0, realSendTotalNum);
+        RelayCompactRoutesVF(reinterpret_cast<__ubuf__ int32_t*>(scratch.topkIdsTensor.GetPhyAddr()),
+                             reinterpret_cast<__ubuf__ int32_t*>(routeTensor.GetPhyAddr()),
+                             reinterpret_cast<__ubuf__ int32_t*>(scratch.sendCntAccTensor.GetPhyAddr()),
+                             static_cast<uint32_t>(realSendTotalNum), common.topK, ownedExpertBegin,
+                             static_cast<uint32_t>(ownedExpertNum), routeStrideItems);
+        SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
+        SyncFuncStatic<AscendC::HardEvent::V_MTE3, SYNC_EVENT_ID3>();
+    }
     GlobalTensor<int32_t> dstRouteGm;
     for (int32_t ownedIdx = 0; ownedIdx < ownedExpertNum; ++ownedIdx) {
-        const int32_t routeCount = scratch.sendCntAccTensor.GetValue(ownedIdx);
+        int32_t routeCount;
+#ifdef DEEPEP_EP32_NATIVE
+        if (JoinWithCount && sparseHits >= 0) {
+            routeCount = counts[ownedIdx];
+            scratch.sendCntAccTensor.SetValue(ownedIdx, routeCount);
+        } else
+#endif
+        {
+            routeCount = scratch.sendCntAccTensor.GetValue(ownedIdx);
+#ifdef DEEPEP_EP32_DIRECT96
+            if (arrivalEpoch) scratch.sendCntAccTensor.SetValue(
+                ownedIdx, static_cast<int32_t>((arrivalEpoch << 24U) | static_cast<uint32_t>(routeCount)));
+#endif
+        }
         if (routeCount == 0) {
             continue;
         }
@@ -744,8 +919,9 @@ __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common,
         DataCopyPad(dstRouteGm, routeTensor[static_cast<uint32_t>(ownedIdx) * routeStrideItems],
                     {1U, static_cast<uint32_t>(routeCount * sizeof(int32_t)), 0U, 0U, 0U});
     }
-    // count 发布可能复用 topkIndex，必须等 route DMA 完成后才能改写它。
-    SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID3>();
+    // Only NativeDispatch joins the disjoint ring and count sources on this core's final MTE3.
+    if (!JoinWithCount || routeBytes > ringBytes)
+        SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID3>();
     return true;
 }
 

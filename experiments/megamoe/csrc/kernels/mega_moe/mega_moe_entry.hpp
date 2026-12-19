@@ -11,6 +11,10 @@
 #include <cstdint>
 
 #include "basic_api/kernel_basic_intf.h"
+#if defined(DEEPEP_EP32_CUBE3510) || defined(DEEPEP_EP32_FIX3510) || \
+    defined(DEEPEP_EP32_VEC3510) || defined(DEEPEP_EP32_MX3510)
+#include "kernels/mega_moe_ep32/direct96/compact_3510.hpp"
+#endif
 #include "kernels/mega_moe_common/mega_moe_tiling.hpp"
 #include "kernels/mega_moe_common/common/mega_moe_constants.hpp"
 
@@ -26,6 +30,7 @@ namespace MegaMoeEntry {
 // launch share one ABI.
 #ifdef DEEPEP_MEGAMOE_ROCE
 static_assert(sizeof(MegaMoeTilingData) == 368U);
+static_assert(offsetof(MegaMoeTilingData, weightLayout) == 53U && offsetof(MegaMoeTilingData, arena) == 232U);
 #else
 static_assert(sizeof(MegaMoeTilingData) == 224U);
 #endif
@@ -47,7 +52,11 @@ struct MegaMoeArgs {
     __gm__ uint8_t* expertTokenNums;
     __gm__ uint8_t* workspace;
     __gm__ uint8_t* timer;
+#ifdef DEEPEP_EP32_DIRECT96
+    Direct96Tiling tiling;
+#else
     MegaMoeTilingData tiling;
+#endif
     uint64_t ffts;
 };
 static_assert(sizeof(MegaMoeArgs) == 144U + sizeof(MegaMoeTilingData), "MegaMoE SuperKernel argument view must match the global ABI");
@@ -66,6 +75,23 @@ __aicore__ inline void MegaMoeBody(const MegaMoeArgs* args)
     // The wave keeps its own tiling copy: Init takes a mutable pointer while the
     // SuperKernel argument block is read-only.
     MegaMoeTilingData tiling = args->tiling;
+#ifdef DEEPEP_EP32_NATIVE
+    static_assert(IsA8W4 && FuseGateUp && !EarlyWeights);
+    // The host supplies the full layout. Specialize arithmetic without changing B or arena strides.
+    tiling.h = DEEPEP_EP32_NATIVE_H;
+    tiling.hiddenDim = DEEPEP_EP32_NATIVE_I * 2U;
+    tiling.moeExpertPerRank = DEEPEP_EP32_NATIVE_E;
+    tiling.topK = DEEPEP_EP32_NATIVE_T;
+    tiling.sharedExpertNum = DEEPEP_EP32_NATIVE_S;
+    tiling.epWorldSize = 32U;
+    tiling.dispatchRanksPerNode = 16U;
+    tiling.aicNum = 28U;
+    tiling.blockAivNum = 56U;
+    tiling.sharedFp8 = tiling.bf16Decode = true;
+#ifdef DEEPEP_EP32_BS96
+    tiling.bs = 96U;
+#endif
+#endif
     if constexpr (IsA8W4) {
         MegaMoeImpl::MegaMoeA8W4Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t, kDispatchE4M3,
                                      MegaMoeImpl::COMBINE_NO_QUANT, EarlyWeights, FuseGateUp>

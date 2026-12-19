@@ -7,16 +7,19 @@ import math
 from deep_ep._store import StoreGroup
 
 
-def check_routing(indices, weights, num_experts, num_topk):
+def check_routing(indices, weights, num_experts, num_topk, *, allow_mask=False):
     """Validate CPU lists obtained from the actual input tensors."""
     if len(indices) != len(weights):
         raise ValueError("Routing IDs and weights have different BS")
     for token, (ids, probs) in enumerate(zip(indices, weights)):
         if len(ids) != num_topk or len(probs) != num_topk:
             raise ValueError(f"token={token}: routing width must equal top-k={num_topk}")
+        if allow_mask:
+            probs = [v for i, v in zip(ids, probs) if i != -1]
+            ids = [i for i in ids if type(i) is not int or i != -1]
         if any(type(expert) is not int or not 0 <= expert < num_experts for expert in ids):
             raise ValueError(f"token={token}: expert IDs must be in [0,{num_experts}); -1 masking is unsupported")
-        if len(set(ids)) != num_topk:
+        if len(set(ids)) != len(ids):
             raise ValueError(f"token={token}: duplicate expert IDs are unsupported")
         if any(not math.isfinite(value) for value in probs):
             raise ValueError(f"token={token}: route weights must be finite")

@@ -71,12 +71,22 @@ __aicore__ inline void PostHierarchicalDispatch(const MoeStageCommonConfig& comm
     // Put metadata first on the single owned QP. Its last packet carries a
     // full sequence: HNS can release Relay while the following payload is
     // still in flight, without a separate metadata commit WQE.
+#ifdef DEEPEP_EP32_DIRECT96
+    // A local wait must never poll another lane's QP1 on timeout.
+    if (HierarchicalDispatchLane(HierarchicalPackJob()) != common.rankId % 16U)
+        WaitHierarchicalLocalSignal(params, HierarchicalSignal::LocalRailPacked, gateway, nullptr);
+#else
     WaitHierarchicalLocalSignal(params, HierarchicalSignal::LocalRailPacked, gateway, roceScratch);
+#endif
     const auto prefixBytes = HierarchicalMetadataPrefixBytes(params.tilingData);
     GM_ADDR packedRail = params.peermemInfo.railTopkIdsRecvPtr + myHost * config.railTopkIdsSlotBytes - prefixBytes;
     const uint32_t railBytes =
         static_cast<uint32_t>(prefixBytes + CalcRailTopkIdsSlotDataBytes(common.tokenNum, common.topK));
+#ifdef DEEPEP_EP32_DIRECT96
+    RocePutBytes(packedRail, packedRail, railBytes, gateway, roceScratch, common.rankId % 16U + 1U);
+#else
     RocePutBytes(packedRail, packedRail, railBytes, gateway, roceScratch);
+#endif
 #if !defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
     // XSCALE has no established packet/SO contract. Preserve its explicit
     // quiet/commit/quiet protocol before posting the independent payload.
@@ -121,14 +131,14 @@ __aicore__ inline void PostHierarchicalPayloadLane(const MoeStageCommonConfig& c
 // The per-core stripe and Dispatch probe staging have disjoint lifetimes.
 // Keep the pre-zeroed reset buffer and rail count accumulators intact.
 __aicore__ inline void BroadcastRouteBlock(GM_ADDR* peers, uint64_t offset, GM_ADDR source, uint32_t bytes,
-                                           uint32_t first, uint32_t stride, uint32_t skip, const Params& params)
+                                           uint32_t first, uint32_t stride, uint32_t skip, const Params& params, uint32_t count = 4U)
 {
     GlobalTensor<uint8_t> src, dst;
     src.SetGlobalBuffer(source);
     LocalTensor<uint8_t> block(TPosition::VECCALC, params.tilingData->routeStripeUbOffset, bytes);
     DataCopy(block, src[0], bytes);
     SyncFuncStatic<HardEvent::MTE2_MTE3, MEGAMOE_ROCE_EVENT_ID>();
-    for (uint32_t i = 0; i < 4U; ++i) {
+    for (uint32_t i = 0; i < count; ++i) {
         if (i == skip) continue;
         dst.SetGlobalBuffer(peers[first + i * stride] + offset);
         DataCopy(dst[0], block, bytes);
@@ -147,17 +157,32 @@ __aicore__ inline void BuildCompactPlan(const MoeStageCommonConfig& common, cons
     auto* plan = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.compactPtr);
     uint32_t count = 0;
     for (uint32_t t = 0; t < common.tokenNum; ++t) {
-        uint32_t mask = 0;
+        uint32_t mask = 0, last = 0;
         for (uint32_t slot = 0; slot < common.topK; ++slot) {
             const uint32_t i = t * common.topK + slot;
             const int32_t id = ReadGmByPassDCache(ids + i + i / RAIL_PACKET_DATA_WORDS);
             if (id >= 0 &&
-                static_cast<uint32_t>(id) / (16U * common.moeExpertPerRank) == HierarchicalHost(common.rankId))
+                static_cast<uint32_t>(id) / (16U * common.moeExpertPerRank) == HierarchicalHost(common.rankId)) {
                 mask |= 1U << slot;
+                const uint32_t local = static_cast<uint32_t>(id) % common.moeExpertPerRank;
+                if (local > last) last = local;
+            }
         }
+#ifdef DEEPEP_EP32_NATIVE
+        if (!mask) continue;
+        const auto record = PackReturnRecord(t, mask, last, common.topK);
+        WriteGmByPassDCache(plan + 1 + 2 * count, static_cast<int32_t>(record.token));
+        WriteGmByPassDCache(plan + 2 + 2 * count, static_cast<int32_t>(record.mask));
+        ++count;
+#else
         WriteGmByPassDCache(plan + 1 + t, static_cast<int32_t>(mask));
-        if (mask) WriteGmByPassDCache(plan + 1 + common.tokenNum + count++, static_cast<int32_t>(t));
+        if (mask) WriteGmByPassDCache(plan + 1 + common.tokenNum + count++, static_cast<int32_t>(t | (last << 16U)));
+#endif
     }
+#ifdef DEEPEP_EP32_NATIVE
+    for (uint32_t i = 1U + 2U * count; i < ReturnPlanWords(common.tokenNum); ++i)
+        WriteGmByPassDCache(plan + i, 0);
+#endif
     WriteGmByPassDCache(plan, static_cast<int32_t>(count));
 }
 
@@ -231,6 +256,10 @@ __aicore__ inline void GatherRouteStripes(const AivJobContext& job, const MoeSta
     }
 }
 
+#ifdef DEEPEP_EP32_NATIVE
+#include "mega_moe_native_dispatch.hpp"
+#endif
+
 __aicore__ inline void GatherAndPostHierarchicalDispatch(const AivJobContext& job, const MoeStageCommonConfig& common,
                                                          const Params& params, GM_ADDR* winRankAddr,
                                                          const SendMaskConfig& config, SendMaskScratch& scratch)
@@ -243,6 +272,10 @@ __aicore__ inline void GatherAndPostHierarchicalDispatch(const AivJobContext& jo
     }
     const uint32_t myHost = HierarchicalHost(common.rankId);
     const uint32_t otherHost = 1U - myHost;
+#ifdef DEEPEP_EP32_NATIVE
+    NativeDispatch(job.jobIndex, common, params, winRankAddr, config, scratch);
+    return;
+#endif
     const uint32_t lane = HierarchicalDispatchLane(job.jobIndex);
     if (lane < HIERARCHICAL_DISPATCH_QPS) PostHierarchicalPayloadLane(common, params, lane);
     if (UseRouteAllGather(params.tilingData)) {
@@ -300,11 +333,16 @@ __aicore__ inline uint32_t ProbePayloadLanes(const MoeStageCommonConfig& common,
                                    params.tilingData->roceScratchUbOffset + HIERARCHICAL_ROCE_UB_BYTES,
                                    HIERARCHICAL_DISPATCH_QPS * words);
     uint32_t submitted = 0;
-    for (uint32_t lane = 0; lane < HIERARCHICAL_DISPATCH_QPS; ++lane) {
-        const uint32_t bit = 1U << lane;
-        if (ready & bit) continue;
+    constexpr uint32_t all = (1U << HIERARCHICAL_DISPATCH_QPS) - 1U;
+    for (uint32_t missing = all & ~ready; missing; missing &= missing - 1U) {
+        const uint32_t lane = __builtin_ctz(missing), bit = 1U << lane;
+#ifdef DEEPEP_EP32_NATIVE
+        const uint32_t begin = lane;
+        const uint32_t end = lane < common.tokenNum ? lane + (common.tokenNum - lane - 1U) / 16U * 16U + 1U : lane;
+#else
         const uint32_t begin = HierarchicalPayloadTokenBegin(common.tokenNum, lane);
         const uint32_t end = HierarchicalPayloadTokenBegin(common.tokenNum, lane + 1U);
+#endif
         if (begin == end) {
             ready |= bit;
             continue;
@@ -317,10 +355,11 @@ __aicore__ inline uint32_t ProbePayloadLanes(const MoeStageCommonConfig& common,
     }
     if (submitted) {
         SyncFuncStatic<HardEvent::MTE2_S, MEGAMOE_ROCE_EVENT_ID>();
-        for (uint32_t lane = 0; lane < HIERARCHICAL_DISPATCH_QPS; ++lane)
-            if ((submitted & (1U << lane)) &&
-                snapshot.GetValue((lane + 1U) * words - 1U) == params.tilingData->hierarchicalSequence)
+        for (; submitted; submitted &= submitted - 1U) {
+            const uint32_t lane = __builtin_ctz(submitted);
+            if (snapshot.GetValue((lane + 1U) * words - 1U) == params.tilingData->hierarchicalSequence)
                 ready |= 1U << lane;
+        }
         SyncFuncStatic<HardEvent::S_MTE2, MEGAMOE_ROCE_EVENT_ID>();
     }
 #else
@@ -333,9 +372,46 @@ __aicore__ inline uint32_t ProbePayloadLanes(const MoeStageCommonConfig& common,
     return ready;
 }
 
+#if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
+#ifdef DEEPEP_EP32_DIRECT96
+__aicore__ inline bool PayloadHalfReady(uint32_t tokens, uint32_t ready)
+{
+    const uint32_t lanes = tokens < HIERARCHICAL_DISPATCH_QPS ? tokens : HIERARCHICAL_DISPATCH_QPS;
+    return lanes && 2U * __builtin_popcount(ready & ((1U << lanes) - 1U)) >= lanes;
+}
+#endif
+
+template <bool Partial>
+__aicore__ inline void PublishGatewayNotice(const Params& params, uint32_t firstRank, uint32_t slot, uint32_t half,
+                                           uint64_t offset, uint32_t ready)
+{
+    // Partial borrows the retired tail snapshot. Full keeps its dedicated following line.
+    constexpr uint32_t words = Partial ? HIERARCHICAL_DISPATCH_QPS : 8U;
+    constexpr uint32_t start = Partial ? 0U : HIERARCHICAL_DISPATCH_QPS * 32U;
+    LocalTensor<int32_t> notice(TPosition::VECCALC,
+        params.tilingData->roceScratchUbOffset + HIERARCHICAL_ROCE_UB_BYTES + start, words);
+    const int32_t epoch = static_cast<int32_t>(params.tilingData->hierarchicalSequence);
+    for (uint32_t i = 0; i < words; ++i)
+        notice.SetValue(i, (!Partial || (ready & (1U << i))) ? epoch : 0);
+    SyncFuncStatic<HardEvent::S_MTE3, MEGAMOE_ROCE_EVENT_ID>();
+    for (uint32_t i = 0; i < 8U; ++i) {
+#ifdef DEEPEP_EP32_DIRECT96
+        const uint32_t local = 2U * i + half;  // G26 even, G27 odd. Both check all SQ tails.
+#else
+        const uint32_t local = half * 8U + i;
+#endif
+        GlobalTensor<int32_t> dst;
+        auto* base = local == slot ? params.peermemInfo.rankSyncInWorldPtr : g_winRankAddr_[firstRank + local];
+        dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(base + offset));
+        DataCopy(dst[0], notice, words);
+    }
+    SyncFuncStatic<HardEvent::MTE3_S, MEGAMOE_ROCE_EVENT_ID>();
+}
+#endif
+
 __aicore__ inline void FinishHierarchicalDispatch(const AivJobContext& job, const MoeStageCommonConfig& common,
                                                   const Params& params,
-                                                  uint32_t* remembered = nullptr)
+                                                  uint32_t* remembered = nullptr, bool* partialSent = nullptr)
 {
     if constexpr (g_coreType == AIC) {
         return;
@@ -351,11 +427,21 @@ __aicore__ inline void FinishHierarchicalDispatch(const AivJobContext& job, cons
     constexpr uint32_t fullMask = (1U << HIERARCHICAL_DISPATCH_QPS) - 1U;
     uint32_t readyMask = remembered ? *remembered : 0U;
     if (readyMask == fullMask) return;
+    const uint32_t firstRank = HierarchicalHost(common.rankId) * HIERARCHICAL_RANKS_PER_HOST;
+    const uint32_t slot = common.rankId - firstRank;
+    const uint64_t offset = params.peermemInfo.gatewayPayloadReadyPtr - params.peermemInfo.rankSyncInWorldPtr +
+                            static_cast<uint64_t>(slot) * HIERARCHICAL_FLAG_BYTES;
     RoceWaitState state;
     do {
         readyMask = ProbePayloadLanes(common, params, readyMask);
         if (remembered && readyMask != fullMask) {
             *remembered = readyMask;
+#ifdef DEEPEP_EP32_DIRECT96
+            if (partialSent && !*partialSent && PayloadHalfReady(common.tokenNum, readyMask)) {
+                PublishGatewayNotice<true>(params, firstRank, slot, half, offset + GATEWAY_LANE_OFFSET, readyMask);
+                *partialSent = true;
+            }
+#endif
             return;
         }
         if (readyMask != fullMask) {
@@ -364,30 +450,9 @@ __aicore__ inline void FinishHierarchicalDispatch(const AivJobContext& job, cons
         }
     } while (readyMask != fullMask);
     SyncFuncStatic<HardEvent::S_MTE2, MEGAMOE_ROCE_EVENT_ID>();
-    const uint32_t firstRank = HierarchicalHost(common.rankId) * HIERARCHICAL_RANKS_PER_HOST;
-    const uint32_t slot = common.rankId - firstRank;
-    const uint64_t offset = params.peermemInfo.gatewayPayloadReadyPtr - params.peermemInfo.rankSyncInWorldPtr +
-                            static_cast<uint64_t>(slot) * HIERARCHICAL_FLAG_BYTES;
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
     if (UseRouteAllGather(params.tilingData)) {
-        // The eight lane snapshots have retired. The following aligned line belongs to this helper
-        // until all eight MTE3 writes retire. Receivers acquire word zero of their gateway slot.
-        constexpr uint32_t words = 32U / sizeof(uint32_t);
-        LocalTensor<int32_t> notice(
-            TPosition::VECCALC,
-            params.tilingData->roceScratchUbOffset + HIERARCHICAL_ROCE_UB_BYTES + HIERARCHICAL_DISPATCH_QPS * 32U,
-            words);
-        for (uint32_t i = 0; i < words; ++i)
-            notice.SetValue(i, static_cast<int32_t>(params.tilingData->hierarchicalSequence));
-        SyncFuncStatic<HardEvent::S_MTE3, MEGAMOE_ROCE_EVENT_ID>();
-        for (uint32_t localRank = half * 8U; localRank < (half + 1U) * 8U; ++localRank) {
-            GlobalTensor<int32_t> dst;
-            dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(
-                (localRank == slot ? params.peermemInfo.rankSyncInWorldPtr : g_winRankAddr_[firstRank + localRank]) +
-                offset));
-            DataCopy(dst[0], notice, words);
-        }
-        SyncFuncStatic<HardEvent::MTE3_S, MEGAMOE_ROCE_EVENT_ID>();
+        PublishGatewayNotice<false>(params, firstRank, slot, half, offset, readyMask);
     } else
 #endif
     {
@@ -404,14 +469,46 @@ __aicore__ inline void FinishHierarchicalDispatch(const AivJobContext& job, cons
 }
 
 // [0,32) reader flags, [32,64) producer flags, [64,96) per-rank
-// broadcasts and [96,98) host closure flags. Every line has one writer.
+// broadcasts and [96,98) host closure flags. Native uses four atomic counters for all 56 producers.
 __aicore__ inline __gm__ int32_t* ClosureSlot(const Params& params, uint32_t slot)
 {
     return reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.closurePtr + slot * HIERARCHICAL_FLAG_BYTES);
 }
 
+#ifdef DEEPEP_EP32_NATIVE
+__aicore__ inline __gm__ int32_t* ProducerCounter(const Params& params, uint32_t job)
+{
+#ifdef DEEPEP_EP32_DIRECT96
+    // Non-quantized routed output leaves these 28 cache lines unused. The prefix acquires their reset.
+    return reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagRoutedFfnDonePtr) + (job & 3U) * INT_CACHELINE;
+#else
+    return ClosureSlot(params, 32U) + (job & 3U) * 16U;
+#endif
+}
+#endif
+#ifdef DEEPEP_EP32_DIRECT96
+// Fifth reset cache line, outside the four routed producer counters. Only AIV1 contributes.
+__aicore__ inline __gm__ int32_t* ReaderCounter(const Params& params)
+{
+    return ProducerCounter(params, 0U) + 4U * INT_CACHELINE;
+}
+#endif
 __aicore__ inline void PublishCoreClosure(const Params& params, uint32_t block, bool producers)
 {
+#ifdef DEEPEP_EP32_NATIVE
+    if (producers) {
+        SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
+        DataSyncBarrier<MemDsbT::DDR>();
+        AtomicAdd(ProducerCounter(params, block), 1);
+        return;
+    }
+#ifdef DEEPEP_EP32_DIRECT96
+    SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID0>();
+    DataSyncBarrier<MemDsbT::DDR>();
+    AtomicAdd(ReaderCounter(params), 1);
+    return;
+#endif
+#endif
     PipeBarrier<PIPE_ALL>();
     DataSyncBarrier<MemDsbT::DDR>();
     WriteGmByPassDCache(ClosureSlot(params, block + (producers ? 32U : 0U)),
@@ -432,11 +529,26 @@ __aicore__ inline bool ProgressHostClosure(const Params& params, uint32_t rank, 
 {
     if (cursor.closed) return true;
     const uint32_t seq = params.tilingData->hierarchicalSequence;
+#ifdef DEEPEP_EP32_NATIVE
+    if (producers) {
+        while (cursor.core < 4U) {
+            if (ReadGmByPassDCache(ProducerCounter(params, cursor.core)) != 14) return false;
+            ++cursor.core;
+        }
+    }
+#ifdef DEEPEP_EP32_DIRECT96
+    if (!producers) cursor.broadcast = true;  // The first 16 AIV1 workers each own one peer.
+#else
+    else
+#endif
+#endif
+#ifndef DEEPEP_EP32_DIRECT96
     while (cursor.core < params.tilingData->aicNum) {
         if (static_cast<uint32_t>(ReadGmByPassDCache(ClosureSlot(params, cursor.core + (producers ? 32U : 0U)))) != seq)
             return false;
         ++cursor.core;
     }
+#endif
     const uint32_t host = HierarchicalHost(rank) * 16U;
     const uint32_t first = producers ? 80U : 64U;
     if (!cursor.broadcast) {
@@ -465,6 +577,29 @@ __aicore__ inline void CloseHost(const Params& params, uint32_t rank, bool produ
         }
     }
 }
+
+#ifdef DEEPEP_EP32_DIRECT96
+// G27/AIV0 owns neither a return SQ nor output rows. CloseHost has acquired all
+// four producer shards, hence every input increment. Readers keep the encoded epoch.
+__aicore__ inline void CommitHostOutputEpoch(const Params& params)
+{
+    constexpr uint32_t jobs = 2U * Direct96::queues;
+    static_assert(jobs == 56U && RANK_SYNC_COUNTER_SLOT_BYTES == 64U);
+    const auto* t = params.tilingData;
+    const int32_t next = (t->hierarchicalSequence >> t->arena.domainBits) + 1U;
+    // Reuse the retired prologue's low UB. Each 4-byte block consumes one padded 32-byte slot.
+    PipeBarrier<PIPE_ALL>();
+    LocalTensor<int32_t> epoch(TPosition::VECCALC, 0U, jobs * 8U);
+    GlobalTensor<int32_t> counters;
+    counters.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr +
+                                                              RANK_SYNC_COUNTER_OFFSET_BYTES));
+    Duplicate(epoch, next, jobs * 8U);
+    SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID0>();
+    DataCopyPad(counters, epoch, DataCopyExtParams{jobs, 4U, 0U, RANK_SYNC_COUNTER_SLOT_BYTES - 4U, 0U});
+    SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
+    DataSyncBarrier<MemDsbT::DDR>();
+}
+#endif
 
 // Output barrier closes every local reader before the next invocation reuses GM.
 __aicore__ inline void CrossRankSyncInHierarchicalHost(const AivJobContext& job, const MoeStageCommonConfig& common,

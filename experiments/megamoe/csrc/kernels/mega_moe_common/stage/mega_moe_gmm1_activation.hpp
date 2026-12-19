@@ -278,6 +278,18 @@ __aicore__ inline void Gmm1AicMmadA8W4(BlockMmad& blockMmad, WorkSet& workSet, c
 #else
         blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
 #endif
+#ifdef DEEPEP_EP32_DIRECT96
+        if constexpr (!IsShared && Config::FUSED_GATE_UP && !TopkWeightsPrefetch) {
+            if (direct && gmmAddrInfo.routedConsumed && gmmAddrInfo.gmmToEpilogueFlag) {
+                // The snapshot selects UB. AIV1 still acquires both FIX stores on ROUTED_FIX_READY.
+                static_assert(INT_CACHELINE * sizeof(int32_t) == 64);
+                uint64_t seq = ++gmm1TileReadySequence;
+                AscendC::WriteGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(gmmAddrInfo.gmmToEpilogueFlag),
+                                             (seq << 32) | seq);
+                continue;
+            }
+        }
+#endif
         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
 #ifdef DEEPEP_MEGAMOE_ROCE
@@ -588,10 +600,29 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
         0,
         0};
     AscendC::SetCtrlSpr<60, 60>(0);
-#ifdef DEEPEP_MEGAMOE_ROCE
+#ifdef DEEPEP_EP32_N256
+    activationQuantOp(epilogueShape, epilogueOffset, 0U, packed, direct,
+                      gmmAddrInfo.panelActivation && gmmAddrInfo.activationToGmm2Flag && Config::FUSED_GATE_UP);
+#elif defined(DEEPEP_MEGAMOE_ROCE)
     activationQuantOp(epilogueShape, epilogueOffset, 0U, packed, direct);
 #else
     activationQuantOp(epilogueShape, epilogueOffset);
+#endif
+#ifdef DEEPEP_EP32_FLEX
+    if (Config::FUSED_GATE_UP && gmmAddrInfo.panelActivation && gmmAddrInfo.activationToGmm2Flag) {
+        if (DEEPEP_EP32_DOWN_K > 1024U && nLoc < 1024U) AscendC::AtomicAdd(gmmAddrInfo.activationToGmm2Flag + 1, 1);
+        if (DEEPEP_EP32_DOWN_K > 512U && nLoc < 512U &&
+            (DEEPEP_EP32_DOWN_K <= 1024U || gmmAddrInfo.shortPrefix))
+            AscendC::AtomicAdd(gmmAddrInfo.activationToGmm2Flag + 2, 1);
+    }
+#elif defined(DEEPEP_EP32_NATIVE)
+    if (DEEPEP_EP32_NATIVE_I > 1024U && gmmAddrInfo.activationToGmm2Flag && mLoc == 0U && nLoc < 1024U) {
+#ifdef DEEPEP_EP32_DIRECT96
+        if (nLoc < 512U && Config::FUSED_GATE_UP && gmmAddrInfo.UseLateDownHalfPrefix())
+            AscendC::AtomicAdd(gmmAddrInfo.activationToGmm2Flag + 2, 1);
+#endif
+        AscendC::AtomicAdd(gmmAddrInfo.activationToGmm2Flag + 1, 1);
+    }
 #endif
     NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, mLoc / L1_TILE_M_256);
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
@@ -830,6 +861,18 @@ __aicore__ inline void Gmm1ExecA8W4(Scheduler& scheduler, const Params& params, 
                                     int32_t& gmm1TileReadySequence, ActivationQuantOp& activationQuantOp,
                                     uint32_t expertBeforeCnt, uint32_t expertIdx, CatlassGmm1<Config>* persistentKernel)
 {
+#ifdef DEEPEP_EP32_DIRECT96
+    if constexpr (!IsShared && Config::FUSED_GATE_UP && !TopkWeightsPrefetch) {
+        if (persistentKernel && (g_coreType == AscendC::AIC || GetSubBlockIdx() == 0U)) {
+            // Only AIV1 consumes the epilogue tensors. The routed pair binds operands in UpdateProblem.
+            struct RoutedTiles { Scheduler& scheduler; };
+            RoutedTiles tiles{scheduler};
+            RunGmm1CatlassTiles<false, false>(*persistentKernel, tiles, params, gmmAddrInfo, config,
+                                               startLoopIdx, tileNum, gmm1TileReadySequence, expertIdx);
+            return;
+        }
+    }
+#endif
     using KernelConfig = typename Config::KernelConfig;
     using ElementA = typename KernelConfig::ElementAType;
     using ElementB = typename KernelConfig::ElementBType;
@@ -1098,6 +1141,9 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     constexpr uint32_t outputElementsPerByte = PackedElementTraits<ActivationOutType>::ELEMENTS_PER_BYTE;
     int64_t n = Get<N_VALUE>(state.problemShape);
     int64_t k = Get<K_VALUE>(state.problemShape);
+#ifdef DEEPEP_EP32_NATIVE
+    gmmAddrInfo.expert = state.expertIdx;
+#endif
     int64_t expertOffset = state.expertIdx;
     int64_t globalTokenStartIndex = state.globalTokenStartIndex + rowOffsetInExpert;
     uint32_t expertMGroupOffset = rowOffsetInExpert / L1_TILE_M_256;
@@ -1125,6 +1171,13 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     gmmAddrInfo.bScaleGlobal =
         GetExpertWeightAddr<QuantScaleType>(weights.weightScales1, gmmConfig.isPerExpertWeightTensor, state.expertIdx,
                                             static_cast<uint64_t>(state.expertIdx) * n * scaleK);
+#if defined(DEEPEP_EP32_NATIVE) || defined(DEEPEP_EP32_N256)
+    gmmAddrInfo.upProjection = true;
+#endif
+#ifdef DEEPEP_EP32_N256
+    gmmAddrInfo.panel = weights.inlineScales ? gmmAddrInfo.bScaleGlobal : nullptr;
+    gmmAddrInfo.BindActivationLayout(rowOffsetInExpert, Get<M_VALUE>(state.problemShape), n, k);
+#endif
     if constexpr (g_coreType == AIV) {
         bool runsActivation = true;
         if constexpr (EnableA8W4) {

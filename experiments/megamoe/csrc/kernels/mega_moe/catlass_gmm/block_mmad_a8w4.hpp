@@ -15,6 +15,9 @@
 
 #include "kernels/mega_moe_common/catlass_gmm/resource.hpp"
 #include "a8w4_k_plan.hpp"
+#if defined(DEEPEP_EP32_NATIVE) || defined(DEEPEP_EP32_N256)
+#include "kernels/mega_moe_common/common/mega_moe_utils.hpp"
+#endif
 #include "kernels/mega_moe_common/common/mega_moe_constants.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/coord.hpp"
@@ -31,6 +34,7 @@ namespace Catlass::Gemm::Block {
 #ifdef DEEPEP_MEGAMOE_ROCE
 constexpr AscendC::FixpipeConfig ROUTED_ROW_MAJOR_UB{AscendC::CO2Layout::ROW_MAJOR, true};
 #endif
+
 
 // Based on CATLASS example 74. Only AIV0 produces the complete L1 B tile.
 template <class DispatchPolicy_, class L1TileShape_, class L0TileShape_, class ElementA_, class ElementB_,
@@ -190,11 +194,50 @@ public:
         l1MxScaleBListId = 0;
     }
 
+#if defined(DEEPEP_EP32_NATIVE) || defined(DEEPEP_EP32_N256)
+    __gm__ int32_t* prefix = nullptr;
+    bool early512 = false;
+#endif
+#ifdef DEEPEP_EP32_N256
+    using CompactL1 = MegaMoeImpl::GmmKernel::CompactL1;
+    bool compact = false;
+    bool primeB0 = true;
+    uint32_t aPhase = 0;
+    template <uint32_t Depth>
+    CATLASS_DEVICE void BindCompact(MegaMoeResource& resource)
+    {
+        using Layout = CompactL1::Layout<Depth>;
+        for (uint32_t i = 0; i < Depth; ++i) {
+            compactA[i] = resource.l1Buf.template GetBufferByByte<ElementA>(i * Layout::stride);
+            compactB[i] = resource.l1Buf.template GetBufferByByte<ElementB>(Layout::weights + i * 65536U);
+        }
+    }
+#ifdef DEEPEP_EP32_DIRECT96
+    bool panelActivation = false;
+#endif
+    bool panelScale = false;
+    AscendC::LocalTensor<ElementA> compactA[6];
+    AscendC::LocalTensor<ElementB> compactB[6];
+    AscendC::LocalTensor<ElementMxScaleA> compactSA[2];
+    AscendC::LocalTensor<ElementMxScaleB> compactSB[2];
+#else
+    static constexpr bool panelScale = false;
+#endif
     /// Construct
     CATLASS_DEVICE
     MegaMoeBlockMmadA8W4(MegaMoeResource& resource, uint32_t l1BufAddrStart = 0, bool activate = true)
     {
         // L1 map: B=0/384KiB, A=128/256KiB, SA=64/448KiB, SB=96/480KiB.
+#ifdef DEEPEP_EP32_N256
+        for (uint32_t i = 0; i < 6; ++i) {
+            compactB[i] = resource.l1Buf.template GetBufferByByte<ElementB>(CompactL1::b + i * 65536U);
+            compactA[i] = resource.l1Buf.template GetBufferByByte<ElementA>(CompactL1::a + i * 12288U);
+        }
+        for (uint32_t i = 0; i < 2; ++i) {
+            compactSA[i] = resource.l1Buf.template GetBufferByByte<ElementMxScaleA>(CompactL1::sa + i * 8192U);
+            compactSB[i] = resource.l1Buf.template GetBufferByByte<ElementMxScaleB>(CompactL1::sb + i * 20480U);
+        }
+#endif
         uint32_t l1Offset = l1BufAddrStart;
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
             // Assign L1/L0A/L0B space for each stages
@@ -291,6 +334,11 @@ public:
         for (uint32_t i = 0; i < L1B_STAGES; ++i) {
             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[i]);
         }
+#ifdef DEEPEP_EP32_N256
+        if (compact) {
+            for (uint32_t i = 4; i < 8; ++i) AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(i);
+        }
+#endif
         for (uint32_t i = 0; i < L0A_STAGES; ++i) {
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[i]);
         }
@@ -321,6 +369,11 @@ public:
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[i]);
         }
+#ifdef DEEPEP_EP32_N256
+        if (compact) {
+            for (uint32_t i = 4; i < 8; ++i) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(i);
+        }
+#endif
         for (uint32_t i = 0; i < L0A_STAGES; i++) {
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[i]);
         }
@@ -341,6 +394,269 @@ public:
     {
         Deactivate();
     }
+
+#ifdef DEEPEP_MEGAMOE_ROCE
+    template <class Copy, class Acc>
+    CATLASS_DEVICE void StoreRoutedUb(Copy& copy, Acc& acc, uint32_t stride, uint32_t column)
+    {
+        AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> fix{};
+        fix.mSize = tla::get<0>(acc.originShape());
+        fix.nSize = tla::get<1>(acc.originShape());
+        fix.dstStride = stride;
+        fix.srcStride = tla::get<1, 1>(acc.stride()) / tla::get<0, 0>(acc.stride());
+        fix.unitFlag = ENABLE_UNIT_FLAG ? 3U : 0U;
+        fix.dualDstCtl = 0U;
+        fix.subBlockId = 1U;
+        fix.reluEn = Copy::reluEn;
+        fix.quantPre = Copy::quantPre;
+        fix.deqScalar = static_cast<uint64_t>(*reinterpret_cast<int32_t*>(&copy.params.scale));
+        AscendC::LocalTensor<ElementC> dst(AscendC::TPosition::VECCALC, MegaMoeImpl::ROUTED_UB_BASE, fix.mSize * stride);
+        AscendC::Fixpipe<ElementC, ElementAccumulator, ROUTED_ROW_MAJOR_UB>(dst[column], acc.data(), fix);
+    }
+#endif
+
+#ifdef DEEPEP_EP32_N256
+
+    // Only NZ and MMAD are padded. GM descriptors keep the actual row count.
+    template <uint32_t Steps, uint32_t Depth, bool up, bool Short = false, class TensorC>
+    __aicore__ __attribute__((noinline)) bool DirectMmad(AscendC::GlobalTensor<ElementA>& a,
+        AscendC::GlobalTensor<ElementMxScaleA>& scales, uint32_t m, TensorC& output,
+        __gm__ int32_t* credit, int32_t sequence)
+    {
+        using namespace AscendC;
+        static_assert(ENABLE_UNIT_FLAG && L0C_STAGES == 1);
+        // The 48-row physical pitch belongs to the six-slot ring, independent of batch and K.
+        constexpr bool fixed = Depth == 6U;
+        constexpr uint32_t window = CompactL1::Window<Steps>();
+        typename TileCopy::template CopyL0CToDst<TensorC> store;
+        store.params.scale = 64;
+        const auto layoutC = tla::MakeLayoutL0C(m, 128U);
+        auto c0 = tla::MakeTensor(l0CTensorList[0], layoutC, Arch::PositionL0C{});
+        auto c1 = tla::MakeTensor(l0CTensorList[0][16384U], layoutC, Arch::PositionL0C{});
+        const uint32_t aligned = (m + 15U) & ~15U;
+        const uint32_t pitch = fixed ? CompactL1::Layout<Depth>::stride / 256U : aligned;
+        const auto layoutA = tla::MakeLayout<ElementL0A, LayoutTagL0A>(aligned, 256U);
+        auto a0 = tla::MakeTensor(l0ATensorList[0], layoutA, Arch::PositionL0A{});
+        auto a1 = tla::MakeTensor(l0ATensorList[1], layoutA, Arch::PositionL0A{});
+        const auto layoutB = tla::MakeLayout<ElementB, LayoutTagL0B>(256U, 128U);
+        auto b0 = tla::MakeTensor(l0BTensorList[0], layoutB, Arch::PositionL0B{});
+        auto b1 = tla::MakeTensor(l0BTensorList[1], layoutB, Arch::PositionL0B{});
+        Nd2NzParams data{};
+        data.ndNum = up ? 1U : 2U;
+        data.nValue = m;
+        data.dValue = up ? 256U : 128U;
+        data.srcDValue = up ? Steps * 256U : 128U;
+        data.dstNzC0Stride = pitch;
+        data.dstNzNStride = 1;
+        if constexpr (!up) {
+            data.srcNdMatrixStride = 128U * m;
+            data.dstNzMatrixStride = 128U * pitch;
+        }
+        // NZ K32 fractals. Each MX block is 16 rows by one K64 pair.
+        LoadData2DParamsV2 la{}, lb{};
+        la.ifTranspose = lb.ifTranspose = false;
+        la.mStep = la.dstStride = aligned / 16U;
+        la.srcStride = pitch / 16U;
+        lb.mStep = lb.dstStride = 8;
+        lb.srcStride = 16;
+        la.kStep = lb.kStep = 8;
+        LoadData2DMxParams sa{}, sb{};
+        sa.xStep = aligned / 16U;
+        sa.srcStride = 16;  // Fixed K64-pair pitch even for half windows and the K256 tail.
+        sb.xStep = 8;
+        sa.yStep = sb.yStep = sa.dstStride = sb.dstStride = 4;
+        MmadParams mm{};
+        if constexpr (fixed) {
+            mm.m = aligned;
+            mm.n = 128U;
+            mm.k = 256U;
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+            mm.disableGemv = true;
+#endif
+        }
+        bool direct = false;
+        // A scale windows span four steps (two for the first K512 prefixes).
+        // W scale windows, L1 slots and L0 phases advance independently.
+#ifdef DEEPEP_EP32_DIRECT96
+        constexpr bool prewait = fixed;
+#else
+        constexpr bool prewait = false;
+#endif
+        const bool halfWindows = !up && Steps > 2U && (prewait ? Short : early512);
+        const uint32_t aStep = up ? 256U : 256U * m;
+#ifdef DEEPEP_EP32_CUBE3510
+        using namespace MegaMoeImpl::Direct96;
+        constexpr uintptr_t aStride = CompactL1::Layout<6>::stride;
+        auto* input = (__gm__ uint8_t*)a.GetPhyAddr(0);
+        auto* pairs = (__gm__ uint16_t*)scales.GetPhyAddr(0);
+        auto* left0 = (__ca__ F8*)l0ATensorList[0].GetPhyAddr();
+        auto* left1 = (__ca__ F8*)l0ATensorList[1].GetPhyAddr();
+        const auto mx0 = reinterpret_cast<uintptr_t>(left0) / 16U;
+        const auto mx1 = reinterpret_cast<uintptr_t>(left1) / 16U;
+#endif
+        for (uint32_t step = 0; step < Steps; ++step) {
+            const bool split = halfWindows && step < 4U;
+            const uint32_t width = split ? 2U : 4U;
+            const uint32_t j = step & (width - 1U);
+            if constexpr (!up) {
+                if ((!prewait && !step) || (split && step == 2U) || step == 4U) {
+                    const uint32_t flag = split && !step ? 2U : Steps <= 4U || step == 4U ? 0U : 1U;
+                    const int32_t target = !flag ? Steps * 2U : flag == 1U ? 8U : 4U;
+                    if constexpr (prewait) {
+                        // Only the next exact prefix. No clock polling on the K512/K1024 boundaries.
+                        while (ReadGmByPassDCache(prefix + flag) != target) {}
+                    } else {
+                        MegaMoeImpl::WaitUntilGmFlagEquals(prefix + flag, target);
+                    }
+                    SetFlag<HardEvent::S_MTE2>(0);
+                    WaitFlag<HardEvent::S_MTE2>(0);
+                }
+            }
+            const uint32_t bank = l1MxScaleAListId, slot = l1BListId;
+            if (!j) WaitFlag<HardEvent::MTE1_MTE2>(6U + bank);
+            WaitFlag<HardEvent::MTE1_MTE2>(slot);
+#ifdef DEEPEP_EP32_CUBE3510
+            if constexpr (fixed) LoadA((__cbuf__ uint8_t*)(slot * aStride), input + step * aStep, m, up, Steps * 256U);
+            else
+#endif
+                DataCopy(compactA[slot], a[step * aStep], data);
+            SetFlag<HardEvent::MTE2_MTE1>(slot);
+            if (!j) {
+                const uint32_t count = Steps - step < width ? Steps - step : width;
+#ifdef DEEPEP_EP32_CUBE3510
+                if constexpr (fixed) {
+                    LoadPairs((__cbuf__ uint16_t*)(CompactL1::sa + uintptr_t(bank) * 8192U),
+                              pairs + step * (up ? 4U : 4U * m), m, count * 4U, up, Steps * 256U);
+                } else
+#endif
+                {
+                    auto dst = compactSA[bank].template ReinterpretCast<half>();
+                    if constexpr (up) {
+                        Dn2NzParams p{};
+                        p.dnNum = 1;
+                        p.dValue = m;
+                        p.srcDValue = Steps * 4U;
+                        p.nValue = count * 4U;
+                        p.dstNzC0Stride = 16;
+                        p.dstNzNStride = 1;
+                        DataCopy(dst, scales[step * 8U].template ReinterpretCast<half>(), p);
+                    } else {
+                        Nd2NzParams p{};
+                        p.ndNum = 1;
+                        p.dValue = p.srcDValue = m;
+                        p.nValue = count * 4U;
+                        p.dstNzC0Stride = 16;
+                        p.dstNzNStride = 1;
+                        DataCopy(dst, scales[step * 8U * m].template ReinterpretCast<half>(), p);
+                    }
+                }
+                SetFlag<HardEvent::MTE2_MTE1>(6U + bank);
+            }
+            const bool last = step == Steps - 1U;
+            const uint32_t sub = Steps == 20U ? (step < 10U ? step : step - 10U) : step % window;
+            const auto sbank = l1MxScaleBListId;
+            const auto pairOffset = (sub >> 1U) * 4096U;
+            sb.srcStride = (Steps & 1U) && last ? 4U : 8U;
+            sb.yStartPosition = (sub & 1U) * 4U;
+            sa.yStartPosition = j * 4U;
+            auto& l0a = (Depth == 5 ? aPhase : slot & 1U) ? a1 : a0;
+            // Step k-1 acquired B1 after MMAD(k-2,1), the last reader of A[k%2].
+            // The first two steps use fresh banks. Phase continues across expert boundaries.
+            WaitFlag<HardEvent::MTE2_MTE1>(slot);
+            CrossCoreWaitFlag<4, PIPE_MTE1>(CompactL1::ready + slot);
+            const bool priming = primeB0;
+            if (priming) {
+                WaitFlag<HardEvent::M_MTE1>(0);
+                primeB0 = false;
+            }
+#ifdef DEEPEP_EP32_CUBE3510
+            auto* left = slot & 1U ? left1 : left0;
+            if constexpr (fixed) LoadLeft(left, (__cbuf__ F8*)(slot * aStride), aligned / 16U);
+            else
+#endif
+                LoadData(l0a.data().template ReinterpretCast<ElementA>(), compactA[slot], la);
+            if (!j) WaitFlag<HardEvent::MTE2_MTE1>(6U + bank);
+            // Ascend950 CATLASS addresses L0 MX storage in units of 16 data bytes.
+#ifdef DEEPEP_EP32_CUBE3510
+            if constexpr (fixed) {
+                load_cbuf_to_ca_mx(slot & 1U ? mx1 : mx0, (__cbuf__ void*)(CompactL1::sa + uintptr_t(bank) * 8192U),
+                                   0, j * 4U, aligned / 16U, 4, 16, 4);
+            } else
+#endif
+            {
+                const uint64_t mx = reinterpret_cast<uintptr_t>((__ca__ ElementL0A*)l0a.data().GetPhyAddr()) / 16U;
+                load_cbuf_to_ca_mx(mx, (__cbuf__ void*)compactSA[bank].GetPhyAddr(), sa.xStartPosition,
+                                   sa.yStartPosition, sa.xStep, sa.yStep, sa.srcStride, sa.dstStride);
+            }
+            if constexpr (up) {
+                if (last && credit) direct = ReadGmByPassDCache(credit) == sequence;
+            }
+            if constexpr (fixed) {
+                mm.cmatrixInitVal = !step;
+                mm.unitFlag = last ? 3U : 2U;
+            }
+#pragma unroll 2
+            for (uint32_t part = 0; part < 2; ++part) {
+                auto& b = part ? b1 : b0;
+                auto& acc = part ? c1 : c0;
+                lb.mStartPosition = sb.xStartPosition = part * 8U;
+                if (part || !priming) WaitFlag<HardEvent::M_MTE1>(part);
+#ifdef DEEPEP_EP32_CUBE3510
+                auto* right = (__cb__ F8*)b.data().GetPhyAddr();
+                if constexpr (fixed) {
+                    LoadRight(right, (__cbuf__ F8*)(CompactL1::b + uintptr_t(slot) * 65536U),
+                              (__cbuf__ void*)(CompactL1::sb + uintptr_t(sbank) * 20480U + pairOffset),
+                              part * 8U, sb.yStartPosition, sb.srcStride);
+                } else
+#endif
+                    LoadData(b.data(), compactB[slot], compactSB[sbank][pairOffset], lb, sb);
+                SetFlag<HardEvent::MTE1_M>(part);
+                WaitFlag<HardEvent::MTE1_M>(part);
+                if constexpr (fixed) {
+#ifdef DEEPEP_EP32_CUBE3510
+                    Multiply((__cc__ float*)acc.data().GetPhyAddr(), left, right, aligned, !step, last);
+#else
+                    AscendC::Mmad(acc.data(), l0a.data(), b.data(), mm);
+#endif
+                    if (aligned == 16U) PipeBarrier<PIPE_M>();
+                } else {
+                    tileMmad(acc, l0a, b, aligned, 128U, 256U, !step, last ? 3 : 2);
+                }
+                SetFlag<HardEvent::M_MTE1>(part);
+                if (last) {
+#ifdef DEEPEP_EP32_FIX3510
+                    if constexpr (fixed) {
+                        MegaMoeImpl::Direct96::StoreHalf((__cc__ float*)acc.data().GetPhyAddr(),
+                            (__gm__ bfloat16_t*)output.data().GetPhyAddr(0),
+                            (__ubuf__ bfloat16_t*)MegaMoeImpl::ROUTED_UB_BASE, m, aligned,
+                            up ? 2U * DEEPEP_EP32_DOWN_K : DEEPEP_EP32_UP_K, part * 128U, direct);
+                    } else
+#endif
+                    {
+                        // GM DataCopy with QF322BF16_PRE may emit no store on 3510.
+                        if (direct) StoreRoutedUb(store, acc, 256U, part * 128U);
+                        else store(GetTile(output, tla::MakeCoord(0, part * 128U), tla::MakeShape(m, 128U)), acc, 3);
+                    }
+                }
+            }
+            // Both N halves have issued. Return only the credits expiring at this K step.
+            SetFlag<HardEvent::MTE1_MTE2>(slot);
+            if (last || j + 1U == width) {
+                SetFlag<HardEvent::MTE1_MTE2>(6U + bank);
+                l1MxScaleAListId ^= 1U;
+            }
+            CrossCoreSetFlag<4, PIPE_MTE1>(CompactL1::free + slot);
+            if (last || sub + 1U == window) {
+                CrossCoreSetFlag<4, PIPE_MTE1>(CompactL1::scaleFree + sbank);
+                l1MxScaleBListId ^= 1U;
+            }
+            if constexpr (Depth == 5) aPhase ^= 1U;
+            l1BListId = slot + 1U == Depth ? 0U : slot + 1U;
+        }
+        if (direct) CrossCoreSetFlag<4, PIPE_FIX>(16U + MegaMoeImpl::ROUTED_FIX_READY);
+        return direct;
+    }
+#endif
 
     /// Perform a block-scoped matrix multiply-accumulate
     template <class TensorA, class TensorC, class TensorMxScaleA = EmptyClass, class TensorMxScaleB = EmptyClass,
@@ -393,40 +709,56 @@ public:
         }
 
         const auto kPlan = MegaMoeImpl::GmmKernel::MakeA8W4KPlan(mBlockActual, nBlockActual, allowDynamicB);
-        const uint32_t ka = kPlan.ka;
-        const uint32_t kb = kPlan.kb;
+        uint32_t ka = kPlan.ka, kb = kPlan.kb, stages = 2U, ready = AIV_SYNC_AIC_FLAG;
+#ifdef DEEPEP_EP32_NATIVE
+        if (prefix) {
+            ka = kb;
+            l1ScaleTileK = 512U;
+        }
+#endif
         const uint32_t kL1Loop = CeilDiv(kBlockActual, kb);
         for (uint32_t kL1Idx = 0; kL1Idx < kL1Loop; ++kL1Idx) {
             const uint32_t kOffset = kL1Idx * kb;
+#ifdef DEEPEP_EP32_NATIVE
+            if (prefix && (kOffset == 0U || kOffset == 1024U || (early512 && kOffset == 512U))) {
+                const uint32_t slot = kOffset == 1024U ? 0U : early512 && !kOffset ? 2U : 1U;
+                const int32_t target = slot == 0 ? DEEPEP_EP32_NATIVE_I / 128U : slot == 1 ? 8U : 4U;
+                MegaMoeImpl::WaitUntilGmFlagEquals(prefix + slot, target);
+                AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+            }
+#endif
+            auto aBuffer = l1ATensorList[l1AListId];
+            auto bBuffer = l1BTensorList[l1BListId];
+            auto saBuffer = l1MxScaleATensorList[l1MxScaleAListId];
+            auto sbBuffer = l1MxScaleBTensorList[panelScale ? l1BListId : l1MxScaleBListId];
             const uint32_t kL1Actual = Min(kb, kBlockActual - kOffset);
             const uint32_t aStart = kOffset / ka * ka;
             const uint32_t aActual = Min(ka, kBlockActual - aStart);
-            // Scale buffers have their own lifetime: neither A nor B window release
-            // permits overwriting scales that are still used by this 4096-K window.
+            // Activation and raw weight scales retain their independent, possibly longer K window.
             const uint32_t scaleStart = kOffset / l1ScaleTileK * l1ScaleTileK;
             const uint32_t scaleActual = Min(l1ScaleTileK, kBlockActual - scaleStart);
             const uint32_t scaleCount = CeilDiv<MX_BASEK_FACTOR>(scaleActual) * 2U;
             auto scaleLayoutA =
                 tla::MakeMxScaleLayout<ElementMxScaleA, LayoutTagL1MxScaleA, false>(mL1Actual, scaleCount);
-            auto scaleLayoutB =
-                tla::MakeMxScaleLayout<ElementMxScaleB, LayoutTagL1MxScaleB, true>(scaleCount, nL1Actual);
+            const uint32_t bCount = panelScale ? kL1Actual / MX_SCALE_GROUP_NUM : scaleCount;
+            auto scaleLayoutB = tla::MakeMxScaleLayout<ElementMxScaleB, LayoutTagL1MxScaleB, true>(bCount, nL1Actual);
             if (kOffset == scaleStart) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1MxScaleAListId]);
                 auto tensorL1MxScaleA =
-                    tla::MakeTensor(l1MxScaleATensorList[l1MxScaleAListId], scaleLayoutA, Arch::PositionL1{});
-                auto tensorL1MxScaleB =
-                    tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleBListId], scaleLayoutB, Arch::PositionL1{});
+                    tla::MakeTensor(saBuffer, scaleLayoutA, Arch::PositionL1{});
                 auto tileScaleA = GetTile(tensorMxScaleA, tla::MakeCoord(0, scaleStart / MX_SCALE_GROUP_NUM),
                                           tla::MakeShape(mBlockActual, scaleCount));
-                auto tileScaleB = GetTile(tensorMxScaleB, tla::MakeCoord(scaleStart / MX_SCALE_GROUP_NUM, 0),
-                                          tla::MakeShape(scaleCount, nBlockActual));
                 copyGmToL1MxScaleA(tensorL1MxScaleA, tileScaleA);
-                copyGmToL1MxScaleB(tensorL1MxScaleB, tileScaleB);
+                if (!panelScale) {
+                    auto sb = tla::MakeTensor(sbBuffer, scaleLayoutB, Arch::PositionL1{});
+                    auto tile = GetTile(tensorMxScaleB, tla::MakeCoord(scaleStart / MX_SCALE_GROUP_NUM, 0),
+                                        tla::MakeShape(scaleCount, nBlockActual));
+                    copyGmToL1MxScaleB(sb, tile);
+                }
             }
-
-            // Compact runtime shape uses the enlarged A slot without padding M to 256.
             auto tensorL1A =
-                tla::MakeTensor(l1ATensorList[l1AListId],
+                tla::MakeTensor(aBuffer,
                                 tla::MakeLayout<ElementA, LayoutTagL1A>(mL1Actual, RoundUp<MX_BASEK_FACTOR>(aActual)),
                                 Arch::PositionL1{});
             if (kOffset == aStart) {
@@ -437,24 +769,24 @@ public:
             }
 
             auto tensorL1B = tla::MakeTensor(
-                l1BTensorList[l1BListId], tla::MakeLayout<ElementB, LayoutTagL1B>(kb, nL1Actual), Arch::PositionL1{});
+                bBuffer, tla::MakeLayout<ElementB, LayoutTagL1B>(kb, nL1Actual), Arch::PositionL1{});
             // Only an incomplete 64-K MX group needs MTE2 padding after AIV0's store.
             // Aligned blocks wait on MTE1, leaving MTE2 free to prefetch A/scales.
             if (kL1Actual % MX_BASEK_FACTOR != 0U) {
-                AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE2>(AIV_SYNC_AIC_FLAG + l1BListId);
+                AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE2>(ready + l1BListId);
                 InitZeroInL1B(tensorL1B, tla::MakeShape(kL1Actual, nL1Actual));
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(L1A_STAGES + L1B_STAGES);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(L1A_STAGES + L1B_STAGES);
             } else {
-                AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIV_SYNC_AIC_FLAG + l1BListId);
+                AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(ready + l1BListId);
             }
             // One fence covers scale and A transfers at each K-window boundary.
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(0);
             auto tensorL1MxScaleA =
-                tla::MakeTensor(l1MxScaleATensorList[l1MxScaleAListId], scaleLayoutA, Arch::PositionL1{});
+                tla::MakeTensor(saBuffer, scaleLayoutA, Arch::PositionL1{});
             auto tensorL1MxScaleB =
-                tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleBListId], scaleLayoutB, Arch::PositionL1{});
+                tla::MakeTensor(sbBuffer, scaleLayoutB, Arch::PositionL1{});
             const uint32_t l0kOffset = kOffset - scaleStart;
             const uint32_t kL0Loop = CeilDiv<L0_TILE_K>(kL1Actual);
 
@@ -491,8 +823,9 @@ public:
                     GetTile(tensorL1B, tla::MakeCoord(kL0Idx * L0_TILE_K, 0), tla::MakeShape(kL0Actual, nL1Actual));
 
                 // Locate the current tile of matrix mxScaleB on L1
+                const uint32_t bOffset = (panelScale ? 0U : l0kOffset) + kL0Idx * L0_TILE_K;
                 auto tensorTileL1MxScaleB =
-                    GetTile(tensorL1MxScaleB, tla::MakeCoord((l0kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM, 0),
+                    GetTile(tensorL1MxScaleB, tla::MakeCoord(bOffset / MX_SCALE_GROUP_NUM, 0),
                             tla::MakeShape(CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual), nL1Actual));
 
                 // Wait for mmad finished
@@ -554,7 +887,7 @@ public:
                 l1AListId = (l1AListId + 1) % L1A_STAGES;
             }
             AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG + l1BListId);
-            l1BListId = (l1BListId + 1) % L1B_STAGES;
+            l1BListId = (l1BListId + 1) % stages;
             if (nextK == kBlockActual || nextK % l1ScaleTileK == 0U) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1MxScaleAListId]);
                 l1MxScaleAListId = (l1MxScaleAListId + 1) % L1A_STAGES;
@@ -573,20 +906,7 @@ public:
         // AIV1 may have released its slot while this projection was computing.
         toAiv1 = credit && AscendC::ReadGmByPassDCache(credit) == sequence;
         if (toAiv1) {
-            // Store the packed [gate128, up128] rows with the same scaled BF16 conversion as GM.
-            AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> fix{};
-            fix.mSize = mL1Actual;
-            fix.nSize = fix.dstStride = nL1Actual;
-            fix.srcStride = tla::get<1, 1>(tensorL0C.stride()) / tla::get<0, 0>(tensorL0C.stride());
-            fix.unitFlag = unitFlag;
-            fix.dualDstCtl = 0U;
-            fix.subBlockId = 1U;
-            fix.reluEn = CopyL0CToDst::reluEn;
-            fix.quantPre = CopyL0CToDst::quantPre;
-            fix.deqScalar = static_cast<uint64_t>(*reinterpret_cast<int32_t*>(&copyL0CToDst.params.scale));
-            AscendC::LocalTensor<ElementC> dst(AscendC::TPosition::VECCALC, MegaMoeImpl::ROUTED_UB_BASE,
-                                               mL1Actual * nL1Actual);
-            AscendC::Fixpipe<ElementC, ElementAccumulator, ROUTED_ROW_MAJOR_UB>(dst, l0CTensorList[l0CListId], fix);
+            StoreRoutedUb(copyL0CToDst, tensorL0C, nL1Actual, 0U);
             AscendC::CrossCoreSetFlag<4, PIPE_FIX>(16U + MegaMoeImpl::ROUTED_FIX_READY);
         } else
 #endif

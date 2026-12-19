@@ -269,6 +269,57 @@ def backend(monkeypatch):
     buffer.destroy()
 
 
+@pytest.mark.parametrize("product,world", [("mte", 2), ("urma", 8)])
+def test_non_ep32_keeps_upstream_allocation_signature(backend, monkeypatch, product, world):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", product)
+    signatures = {}
+
+    def check(group, stage, error, signature):
+        assert error is None
+        signatures[stage] = signature
+
+    monkeypatch.setattr(api, "collective_check", check)
+    buf = api.SymmBuffer(backend.group_type(world), 16, 512, 2, 1024, 256)
+    assert signatures["input allocation"] == ()
+    buf.destroy()
+
+
+@pytest.mark.parametrize("protocol", [None, 2])
+def test_ep32_requires_matching_extension_before_allocation(backend, monkeypatch, protocol):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "ep32")
+    if protocol is not None:
+        backend.ext.ep32_protocol = protocol
+    backend.events.clear()
+    with pytest.raises(ValueError, match="configuration failed: rank=0: MegaMoE EP32 protocol mismatch"):
+        api.SymmBuffer(backend.group_type(32), 416, 96, 6, 5120, 2304)
+    assert not backend.events
+
+
+def test_ep32_rejects_different_peer_protocol_before_shmem(backend, monkeypatch):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "ep32")
+    ext, core = backend.ext, api.require_native("MegaMoE")
+    for field in ("combine_reduce_version", "combine_qps", "dispatch_qps", "dispatch_workers"):
+        setattr(ext, field, 1)
+        setattr(core, "megamoe_" + field, 1)
+    monkeypatch.setattr(api, "require_native", lambda _: core)
+    ext.ep32_protocol = 1
+    ext._ep32_fixed_batch = lambda *args: 96
+    ext._ep32_native_bytes = lambda *args: 0
+    ext._ep32_layout = lambda e, b, k, h, protocol: (2048, 128, 1024) if protocol == 1 else None
+
+    def gather(peers, value, **kwargs):
+        error, signature = value
+        peers[:] = [value] * len(peers)
+        if isinstance(signature, tuple) and len(signature) == 4:
+            assert signature[0] == 1
+            peers[-1] = (error, (2, *signature[1:]))
+
+    monkeypatch.setattr(backend.dist, "all_gather_object", gather)
+    monkeypatch.setattr(api, "_MegaRuntime", lambda *a, **kw: pytest.fail("unexpected SHMEM initialization"))
+    with pytest.raises(ValueError, match="input allocation: ranks disagree"):
+        api.SymmBuffer(backend.group_type(32), 416, 96, 6, 5120, 2304)
+
+
 def weights():
     prepared = (
         (Tensor(np.zeros((2, 512, 512)), "uint8"), Tensor(np.full((2, 512, 16, 2), 127), "float8_e8m0fnu")),
