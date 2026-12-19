@@ -7,6 +7,8 @@ MTE/UDMA、fresh/cached、FP8/BF16、permute/unpermute 以及资源接口。
 各实现继续使用自己的 kernel、工作区、QP 调度和 handle，功能范围不互相推导。
 Mesh+PCIe（`mesh_pcie`，当前适配 board `0x6c`）使用 Direct 的 MTE kernel，
 Global Clos（`global_clos`）使用 Direct 的 UDMA kernel，不复制公共实现或 SHMEM。
+Global Clos 自动 rank 调度按需建立 QP0。各 EP 规模的 XOR 映射、通道数和日志核对方法
+见[通道复用设计](global_clos_qp_reuse.md)。
 
 V1 的统一入口为 `deep_ep/buffer.py`，V2 的统一入口为
 `deep_ep/buffers/elastic.py`。拓扑入口和公共实现目录如下：
@@ -186,8 +188,12 @@ V2 通信带宽分母仅为通信 kernel 耗时，notify/reduce 单列；V1 的 
 | EP512 通信 AIV | 每核最多负责的远端 rank | 最后一个发送核负责的远端 rank | 发送 QP 数 |
 | --- | --- | --- | --- |
 | 8 | 64 | 63 | 8 |
-| 16 | 32 | 31 | 16 |
+| 16 | 64 | 63 | 8 |
 | 32 | 16 | 15 | 32 |
+
+8～30 个通信 AIV 共用 8 个发送核，32～64 个通信 AIV 使用 32 个发送核。
+16 核调用仍启动 16 个 AIV，其余 8 个可承担元数据或本地拷贝工作。
+初始化仅预留 P64 与 P16 的并集，每 rank 共 894 条逻辑通道，其中 64 条使用 QP0。
 
 V2 的 `do_expand=False/True` 共享上述调度。Dispatch 的载荷仍直接写入接收张量。
 紧凑 Combine 的回传行数按 `token_capacity × min(EP, 预留 topk)` 计算，未指定 topk 时预留 32。

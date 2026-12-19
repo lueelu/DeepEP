@@ -20,6 +20,7 @@ public:
         if (!world || world > kMaxSharedJettyRanks || rank >= world || !group || group > world || world % group)
             throw std::invalid_argument("QP reservation requires a valid world and fixed group size");
         masks_.resize(world, 0);
+        const auto order = DeviceOrder();
         std::size_t begin = 0;
         while (begin < spec.size()) {
             const auto end = spec.find(';', begin);
@@ -27,7 +28,6 @@ public:
             const auto colon = item.find(':');
             if (item.substr(0, colon) != "rank")
                 throw std::invalid_argument("QP reservation supports only rank peer order");
-            constexpr uint32_t order = kRankOrder;
             uint32_t values[3]{};
             std::size_t offset = colon == std::string::npos ? item.size() : colon + 1;
             for (unsigned i = 0; i < 3; ++i) {
@@ -55,7 +55,7 @@ public:
                 if (!Valid(world, p, lanes)) continue;
                 bool covered = true;
                 for (uint32_t peer = 0; peer < world; ++peer)
-                    covered &= (Mask(rank, peer, world, group, kRankOrder, p, lanes) & ~masks_[peer]) == 0;
+                    covered &= (Mask(rank, peer, world, group, order, p, lanes) & ~masks_[peer]) == 0;
                 if (covered) allowed_ |= Bit(p, lanes);
             }
     }
@@ -63,6 +63,16 @@ public:
     const std::vector<uint64_t>& Masks() const
     {
         return masks_;
+    }
+    // Only automatic rank plans have an exact reservation. Manual, token and
+    // tuning sessions keep their cyclic traversal and SDK control QP.
+    bool ExplicitQps() const
+    {
+        return !masks_.empty();
+    }
+    uint32_t DeviceOrder() const
+    {
+        return ExplicitQps() ? kXorRankOrder : kRankOrder;
     }
     bool Allows(uint32_t order, uint32_t p, uint32_t w, uint32_t q) const
     {
@@ -88,11 +98,11 @@ public:
                                    uint32_t p, uint32_t lanes)
     {
         if (rank == peer) return 0;
-        // QP 0 is also used by SDK control traffic. Both endpoints must create
-        // the union of their outgoing mappings, not just the local sender's QP.
+        // XOR owners coincide. Cyclic fallback still needs the union of both
+        // directions. In either case only actual senders require QP0.
         const auto bits = (uint64_t{1} << lanes) - 1;
-        return 1 | (bits << (Owner(rank, peer, world, p, order, group) * lanes)) |
-               (bits << (Owner(peer, rank, world, p, order, group) * lanes));
+        return (bits << (Owner(rank, peer, world, p, order, group, lanes) * lanes)) |
+               (bits << (Owner(peer, rank, world, p, order, group, lanes) * lanes));
     }
 
 private:

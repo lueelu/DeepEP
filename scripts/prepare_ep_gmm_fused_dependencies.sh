@@ -10,7 +10,7 @@ PYTHON=${PYTHON:-python3}
 CATCCOS_REPOSITORY=https://gitcode.com/cann/catccos.git
 CATCCOS_COMMIT=878c2e0a504be8c49c03b5e1157a7c714a628e29
 CATCCOS_DIR=${CATCCOS_SOURCE_PATH:-"${REPO_ROOT}/third-party/catccos"}
-SHMEM_REPOSITORY=https://gitcode.com/cann/shmem.git
+SHMEM_REPOSITORY=$("${PYTHON}" -c 'import json, sys; print(json.load(open(sys.argv[1]))["shmem"]["repository"])' "${REPO_ROOT}/dependencies.lock.json")
 SHMEM_COMMIT=$("${PYTHON}" -c 'import json, sys; print(json.load(open(sys.argv[1]))["shmem"]["revision"])' "${REPO_ROOT}/dependencies.lock.json")
 SHMEM_DIR=${SHMEM_SOURCE_PATH:-"${REPO_ROOT}/third-party/shmem"}
 

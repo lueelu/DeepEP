@@ -75,7 +75,7 @@ class UdmaPolicy:
     workers_per_peer: int
     qps_per_worker: int
     wqes_per_visit: int
-    version: str = "clos-v10"
+    version: str = "clos-v11"
     ranks_per_group: int = field(init=False)
     peer_order: int = 0
     self_copy: int = 2  # 1: spare AIVs; 2: after submit; legacy 0 aliases 2.
@@ -151,10 +151,11 @@ class UdmaPolicy:
             raise ValueError(f"num_aiv/num_sms must be zero or an even communication count from 8 to {_MAX_NUM_AIV}")
         budget = min(32 // self.qps_per_worker, 32 if num_aiv == 0 else num_aiv)
         policy = self
-        if self.world_size in (128, 256) and 8 <= num_aiv < 16 and self.workers_per_peer == self.qps_per_worker == 1:
+        # EP512 splits each P64 group directly into four P16 groups. Keep
+        # intermediate launch sizes on eight senders so P32 needs no reservation.
+        eight_senders = (self.world_size in (128, 256) and budget < 16) or (self.world_size == 512 and budget < 32)
+        if eight_senders and self.workers_per_peer == self.qps_per_worker == 1:
             policy = replace(self, peer_order=0, peers_per_worker=self.world_size // 8, wqes_per_visit=32)
-        # At EP512 an eight-AIV launch owns 64 peers per sender (63 on
-        # the last one). Each sender still has a single, exclusive QP.
         max_peers = 64 if self.world_size > 256 and self.workers_per_peer == self.qps_per_worker == 1 else 32
         while policy.send_workers > budget and policy.peers_per_worker < max_peers:
             policy = replace(policy, peers_per_worker=policy.peers_per_worker * 2)

@@ -96,6 +96,10 @@ public:
     {
         return token_schedule_;
     }
+    uint32_t DevicePeerOrder() const
+    {
+        return qp_reservation_.DeviceOrder();
+    }
     uint32_t DispatchPeerOrder() const
     {
         return dispatch_peer_order_;

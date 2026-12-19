@@ -443,8 +443,8 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
 
     // Default packing is limited to the supported peer-UDMA path. Legacy
     // handles without a saved plan/head can still rebuild their cached plan.
-    const bool can_pack_channels = use_udma && !shmem.TokenSchedule() &&
-                                   ascend_deepep::SupportsChannelMetadata(world_size, num_topk);
+    const bool can_pack_channels =
+        use_udma && !shmem.TokenSchedule() && ascend_deepep::SupportsChannelMetadata(world_size, num_topk);
     const bool cached_weight_pack =
         cached_mode && topk_weights.has_value() &&
         enabled_option("DEEPEP_CLOS_CACHED_WEIGHT_PACK",
@@ -672,13 +672,13 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
             requested_tile = static_cast<uint32_t>(std::atoi(tile_option));
         }
         const uint32_t peer_capacity = ascend_deepep::udma::RankPeerCapacity(udma_launch.peers);
-        const auto scratch_offset = ascend_deepep::udma::DispatchMetadataScratchOffset(
-            peer_capacity, udma_launch.qps, world_size, num_channels);
+        const auto scratch_offset = ascend_deepep::udma::DispatchMetadataScratchOffset(peer_capacity, udma_launch.qps,
+                                                                                       world_size, num_channels);
         const auto budget = ascend_deepep::ChannelMetadataTileBudget(
             ascend_deepep::platform::kKernelUbBytes, scratch_offset, peer_capacity, metadata_double_buffer);
-        const auto metadata_tile = ascend_deepep::SelectChannelMetadataTile(
-            requested_tile, peer_capacity, num_topk, sizeof(ascend_deepep::topk_idx_t),
-            topk_weights.has_value(), budget);
+        const auto metadata_tile = ascend_deepep::SelectChannelMetadataTile(requested_tile, peer_capacity, num_topk,
+                                                                            sizeof(ascend_deepep::topk_idx_t),
+                                                                            topk_weights.has_value(), budget);
         tiling.channel_metadata_double_buffer = metadata_double_buffer;
         TORCH_CHECK(metadata_tile.tokens, "requested channel metadata tile exceeds private sender UB");
         tiling.channel_metadata_tile_tokens = metadata_tile.tokens;
@@ -778,13 +778,13 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     tiling.has_x_scales = x_scales.has_value() ? 1U : 0U;
     tiling.cached_mode = cached_mode ? 1U : 0U;
     tiling.num_channels = static_cast<uint32_t>(num_channels);
-    tiling.udma_peer_order = udma_launch.order;
+    tiling.udma_peer_order = shmem.DevicePeerOrder();
     tiling.udma_ranks_per_group = udma_launch.group;
     tiling.udma_workers_per_peer = udma_launch.workers;
     tiling.udma_qps_per_worker = udma_launch.qps;
     tiling.udma_peers_per_worker = static_cast<uint32_t>(udma_peers_per_worker);
     tiling.udma_wqes_per_visit = static_cast<uint32_t>(udma_wqes_per_visit);
-    LastDispatchLaunch() = {tiling.udma_peer_order,     tiling.udma_peers_per_worker, tiling.udma_workers_per_peer,
+    LastDispatchLaunch() = {udma_launch.order,          tiling.udma_peers_per_worker, tiling.udma_workers_per_peer,
                             tiling.udma_qps_per_worker, tiling.udma_wqes_per_visit,   tiling.block_dim,
                             tiling.cached_channel};
     tiling.udma_token_schedule = use_udma && shmem.TokenSchedule();

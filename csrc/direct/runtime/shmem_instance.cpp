@@ -234,8 +234,8 @@ ShmemInstance::LaunchPlan ShmemInstance::ResolveLaunch(const std::vector<int64_t
     if ((cores != 0 && cores < 8) || cores > 64 || cores % 2)
         throw std::invalid_argument("communication AIV count must be zero or even in [8, 64]");
     if (values.empty()) {
-        if (peers < 1 || peers > MaxRankPeers(world_size_, workers_per_peer_ * qps_per_worker_) ||
-            !ValidPeers(peers) || visit < 4 || visit > 128 || !ValidVisit(visit))
+        if (peers < 1 || peers > MaxRankPeers(world_size_, workers_per_peer_ * qps_per_worker_) || !ValidPeers(peers) ||
+            visit < 4 || visit > 128 || !ValidVisit(visit))
             throw std::invalid_argument("invalid rank P or visit in manual UDMA launch");
         const auto order = combine ? combine_peer_order_ : dispatch_peer_order_;
         const auto p = uint32_t(peers);
@@ -476,8 +476,12 @@ void ShmemInstance::InitRuntime()
             const auto qp_count = shared_jetty_ ? ascend_deepep::udma::kQpCount : kUdmaQpCount;
             ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, qp_count));
             const auto masks = shared_jetty_ ? PeerQpMasks() : std::vector<uint64_t>{};
-            ASCEND_DEEPEP_CHECK_SHMEM(
-                aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
+            if (qp_reservation_.ExplicitQps()) {
+                ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_udma_explicit_qp_masks(masks.data(), masks.size()));
+            } else {
+                ASCEND_DEEPEP_CHECK_SHMEM(
+                    aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
+            }
         }
         if (udma) {
             attributes.runtime_config.udma_shared_jetty =

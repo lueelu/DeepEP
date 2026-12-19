@@ -964,18 +964,21 @@ def test_core_tiers_preserve_actual_budgets_and_capacity():
     """)
 
 
-def test_ep512_uses_one_reserved_qp_per_sender_for_all_core_tiers():
+def test_ep512_reserves_only_eight_and_thirty_two_sender_plans():
     run_host("""
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
         base = resolve_udma_policy(True,512,'udma',None,None,None,None,None)
         before = base.signature()
-        assert base.reservation_spec() == 'rank:16:1:1;rank:32:1:1;rank:64:1:1'
-        for cores, senders, peers in ((8,8,64),(16,16,32),(32,32,16),(0,32,16),(8,8,64)):
+        assert base.reservation_spec() == 'rank:16:1:1;rank:64:1:1'
+        for cores in (8, 16, 32, 24, 30, 0, 64, 8):
+            senders, peers = (8, 64) if 0 < cores < 32 else (32, 16)
             assert base.config(cores).udma_peers_per_worker == peers
             for op in ('dispatch', 'combine', 'weighted'):
-                plan = base.for_launch(cores, 14336, op)
-                assert plan.native_plan() == [1,0,16,peers,1,1,32,2,int(op == 'weighted')]
-                assert plan.send_workers == senders
+                copy = 1 if op == 'combine' and 16 <= cores < 32 else 2
+                for v2, expanded in ((False, False), (True, False), (True, True)):
+                    plan = base.for_launch(cores, 14336, op, v2=v2, expanded=expanded)
+                    assert plan.native_plan() == [1,0,16,peers,1,1,32,copy,int(v2 and op == 'weighted')]
+                    assert plan.send_workers == senders
         assert base.signature() == before
         try: resolve_udma_policy(True,513,'udma',None,None,None,None,None)
         except ValueError: pass

@@ -135,7 +135,7 @@ public:
             const uint32_t qp = qp_base_ + lane;
             for (uint32_t i = 0; i < count; ++i) {
                 const uint32_t peer = peer_start == UINT32_MAX
-                    ? WorkerPeer(rank, world, peer_owner, group, i, peer_order, ranks_per_group)
+                    ? WorkerPeer(rank, world, peer_owner, group, i, peer_order, ranks_per_group, workers_per_peer * Qps)
                     : Peer(rank, world, (first + i + rotation) % (world - 1));
                 const uint32_t slot = aclshmemi_udma_compute_slot(peer, static_cast<uint32_t>(-1));
                 auto* ctx = aclshmemi_udma_get_qp_ctx(info, slot, qp);

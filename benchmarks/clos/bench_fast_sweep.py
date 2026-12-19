@@ -39,7 +39,7 @@ def candidates(ep, aiv, group_size, visits=(4, 8, 16, 32, 64, 128)):
         item["id"] = f"rank_p{peers}_w{workers}_q{qps}_v{visit}"
         item["payload_aivs"] = owners * workers
         result.append(item)
-    # Put the production automatic configuration first, as a measured baseline.
+    # Match the automatic P/W/Q/visit baseline. Tuning keeps its cyclic peer order.
     workers = 2 if ep <= 8 else 1
     peers, visit = (1, 8) if ep <= 16 else (4, 32)
     while math.ceil((ep - 1) / peers) * workers > min(aiv, 32) and peers < peer_counts[-1]:
@@ -48,6 +48,8 @@ def candidates(ep, aiv, group_size, visits=(4, 8, 16, 32, 64, 128)):
         peers = 16
     if ep == 256:
         peers, visit = (32, 32) if aiv < 16 else (16, 16)
+    if ep == 512 and aiv < 32:
+        peers = 64
     baseline = f"rank_p{peers}_w{workers}_q1_v{visit}"
     result.sort(key=lambda c: c["id"] != baseline)
     return result
@@ -541,8 +543,7 @@ def main():
     group.agree(identity)
     capacity = max(s["tokens"] for s in shapes)
     workspace = max(
-        ElasticBuffer.get_buffer_size_hint(group, capacity, s["hidden"], s["topk"], transport="udma")
-        for s in shapes
+        ElasticBuffer.get_buffer_size_hint(group, capacity, s["hidden"], s["topk"], transport="udma") for s in shapes
     )
     out = args.output / f"rank{rank}"
     out.mkdir(parents=True, exist_ok=False)
