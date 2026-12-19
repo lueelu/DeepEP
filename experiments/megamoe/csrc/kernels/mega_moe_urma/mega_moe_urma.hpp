@@ -135,7 +135,7 @@ __aicore__ inline void ProcessRouted(Arguments& args)
             // The legacy pipeline only exists for the H3584/TopK8 geometry; other
             // specializations never instantiate its fixed UB contract.
             if constexpr (S::kHidden == 3584U && S::kTopK == 8U) {
-                if (UseLegacyReduce<S>(args.config))
+                if (UseLegacyReduce<S>(args.config) && !ZeroReorderActive(args))
                     Reduce<S>(args, worker, timer);
                 else
                     ReduceGeneric<S>(args, worker, ReduceWorkers<S>(), timer);

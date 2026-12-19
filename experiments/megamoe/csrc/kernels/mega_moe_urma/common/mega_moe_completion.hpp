@@ -71,6 +71,10 @@ template <class Plan, uint32_t CubeCores = kAic, uint32_t CommCores = 0U>
 class OwnedTileSequence {
 public:
     URMA_CURSOR_INLINE OwnedTileSequence(const Plan& p, uint32_t core) : plan_(p), core_(core) {}
+    URMA_CURSOR_INLINE void SetSkipGmm2(bool skip)
+    {
+        skipGmm2_ = skip;
+    }
     URMA_CURSOR_INLINE bool Next(RoutedCompletionItem& item)
     {
         while (step_ < plan_.TaskCount()) {
@@ -78,6 +82,10 @@ public:
                 const auto task = plan_.Task(step_);
                 const auto batch = plan_.Batch(task.batchIndex);
                 gmm1_ = task.stage == ComputeBatchStage::Gmm1;
+                if (skipGmm2_ && !gmm1_) {
+                    ++step_;
+                    continue;
+                }
                 begin_ = batch.fragmentBegin;
                 end_ = begin_ + batch.fragmentCount;
                 tiles_ = plan_.Tiles(gmm1_);
@@ -117,7 +125,7 @@ private:
     const Plan& plan_;
     uint32_t core_, step_ = 0U, begin_ = 0U, end_ = 0U, group_ = 0U, tile_ = 0U, tiles_ = 0U;
     uint64_t base_ = 0U;
-    bool active_ = false, gmm1_ = false;
+    bool active_ = false, gmm1_ = false, skipGmm2_ = false;
 };
 }  // namespace MegaMoeUrma
 #undef URMA_CURSOR_INLINE
@@ -248,6 +256,10 @@ template <class S>
 class OwnedRouteTileCursor {
 public:
     __aicore__ OwnedRouteTileCursor(const Arguments& a, uint32_t core) : plan_{a}, sequence_(plan_, core) {}
+    __aicore__ inline void SetSkipGmm2(bool skip)
+    {
+        sequence_.SetSkipGmm2(skip);
+    }
     __aicore__ inline bool Next(RoutedCompletionItem& item)
     {
         return sequence_.Next(item);
@@ -261,6 +273,26 @@ __aicore__ inline __gm__ int32_t* RoutedIssued(const Arguments& a, uint32_t core
 {
     return reinterpret_cast<__gm__ int32_t*>(a.gmmIssued + uint64_t(core) * kFlagBytes);
 }
+
+// AIC-side deferred FIX_S(EVENT_ID1) completion backend for Zero-Reorder GMM2
+// direct-GM Unit-Flag writes. Publishes gmm2Done[group] without touching AIV1 UB.
+template <class TimerT>
+struct RoutedGmm2OutputBackend {
+    const Arguments& a;
+    TimerT& timer;
+    __aicore__ inline void Arm()
+    {
+        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
+    }
+    __aicore__ inline void Complete(bool, uint64_t group, const TraceMeta& m)
+    {
+        const auto start = timer.TraceBegin();
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
+        auto* done = reinterpret_cast<__gm__ int32_t*>(a.gmm2Done + group * kFlagBytes);
+        AscendC::AtomicAdd(done, 1);
+        timer.TraceEnd(TraceEvent::Gmm2Drain, start, m);
+    }
+};
 
 class RoutedCompletionProducer {
 public:
@@ -294,6 +326,10 @@ template <class S>
 class RoutedCompletionConsumer {
 public:
     __aicore__ RoutedCompletionConsumer(const Arguments& a, uint32_t core) : a_(a), core_(core), cursor_(a, core) {}
+    __aicore__ inline void SetSkipGmm2(bool skip)
+    {
+        cursor_.SetSkipGmm2(skip);
+    }
     __aicore__ inline void Init()
     {
         RoutedFixChannel::InitConsumer();

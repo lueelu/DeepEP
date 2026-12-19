@@ -77,6 +77,21 @@ uint32_t ResolveZeroPackMode(int64_t bs, bool use_direct_urma)
     return (multi_sge == AutoToggle::On) ? 2U : 1U;
 }
 
+uint32_t ResolveZeroReorderMode(int64_t bs, bool use_direct_urma)
+{
+    if (!use_direct_urma) return 0U;
+    const AutoToggle toggle = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER", AutoToggle::Auto);
+    const int64_t max_bs = ParsePositiveIntEnv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER_MAX_BS", 1024);
+    const bool enable = (toggle == AutoToggle::On) || (toggle == AutoToggle::Auto && bs <= max_bs);
+    return enable ? 1U : 0U;
+}
+
+bool ZeroReorderPossible(bool use_direct_urma)
+{
+    if (!use_direct_urma) return false;
+    return ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER", AutoToggle::Auto) != AutoToggle::Off;
+}
+
 uint32_t ResolveZeroPackFlags()
 {
     const char* raw = std::getenv("DEEPEP_MEGAMOE_URMA_ZERO_PACK_FLAGS");
@@ -174,8 +189,15 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
     const uint64_t act_rows = use_act_ring ? (static_cast<uint64_t>(kActRingGroups) * MegaMoeUrma::kComputeTileM)
                                            : static_cast<uint64_t>(max_recv_rows);
     const uint64_t chunks = static_cast<uint64_t>(world) * layout.maxPeerChunks;
-    // When linear gmm2Output is used (e.g. small BS or SHMEM fallback), sub-allocate inside its untouched self-hole.
-    const uint64_t hole_bytes = !use_gmm2_ring ? (expanded_rows * static_cast<uint64_t>(hidden) * 2ULL) : 0ULL;
+    // Zero-Reorder writes expert-major contiguous rows into gmm2Output[0..receiveRows),
+    // so never alias metadata inside gmm2Output's self-hole when Zero-Reorder is possible.
+    const bool zero_reorder_possible = ZeroReorderPossible(use_direct_urma);
+    const uint64_t hole_bytes =
+        (!use_gmm2_ring && !zero_reorder_possible) ? (expanded_rows * static_cast<uint64_t>(hidden) * 2ULL) : 0ULL;
+    const uint64_t gmm2_capacity_rows =
+        use_gmm2_ring ? (static_cast<uint64_t>(world - 1) * kGmm2RingCvs * 256ULL)
+                      : static_cast<uint64_t>(max_recv_rows);
+    args.gmm2CapacityRows = zero_reorder_possible ? static_cast<uint32_t>(gmm2_capacity_rows) : 0U;
     uint64_t hole_used = 0;
     uint64_t offset = 0;
     std::vector<std::pair<uint64_t*, uint64_t>> regions;
@@ -478,8 +500,7 @@ void UrmaPlan::bind_workspace_regions(int64_t shared_intermediate)
     base_args_.ffts = ffts_;
     base_args_.directUrmaChannels = direct_urma_channels_;
     base_args_.zeroPackMode = ResolveZeroPackMode(bs_, direct_urma_channels_ != 0U);
-    base_args_.zeroReorderMode = 0U;
-    base_args_.gmm2CapacityRows = 0U;
+    base_args_.zeroReorderMode = ResolveZeroReorderMode(bs_, direct_urma_channels_ != 0U);
     base_args_.zeroPackFlags = ResolveZeroPackFlags();
 }
 

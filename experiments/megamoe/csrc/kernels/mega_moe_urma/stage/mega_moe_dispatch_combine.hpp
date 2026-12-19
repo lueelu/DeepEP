@@ -139,7 +139,10 @@ public:
           peerOrd_(active_ ? (core % CommunicationWorkers<S>()) : 0U),
           peer_(active_ ? PeerForOwner(a.config.rank, peerOrd_) : 0U),
           submitted_(TPosition::VECCALC, CooperativeUb::submitted, kMaxPeerChunks),
-          selfCounts_(TPosition::VECCALC, CooperativeUb::selfCounts, kMaxPeerChunks)
+          selfCounts_(TPosition::VECCALC, CooperativeUb::selfCounts, kMaxPeerChunks),
+          combineCurRow_(TPosition::VECCALC, CooperativeUb::commCombineCurRow, kMaxPeerChunks),
+          combineCurEnd_(TPosition::VECCALC, CooperativeUb::commCombineCurEnd, kMaxPeerChunks),
+          combineCurExp_(TPosition::VECCALC, CooperativeUb::commCombineCurExp, kMaxPeerChunks)
     {
         dispatchCount_ = active_ ? RuntimeSendCvCount<S>(a, peer_) : 0U;
         useDirectUrma_ = active_ && a.directUrmaChannels != 0U;
@@ -478,8 +481,8 @@ public:
         PollSlotCompletions();
         if (!packDone || !DispatchDone() || !TryStart()) return false;
         if (!initialized_) InitReceive();
-        bool progress = TryRemote();
-        progress = TrySelf() || progress;
+        bool progress = zeroReorder_ ? TryRemoteZeroReorder() : TryRemote();
+        if (!zeroReorder_) progress = TrySelf() || progress;
         if (remaining_ == 0U && !finished_) {
             if (secondary_) {
                 while (lane_.PollOne()) {
@@ -570,13 +573,14 @@ private:
     __aicore__ inline void InitReceive()
     {
         const auto* r = RouteInfo(a_);
+        zeroReorder_ = ZeroReorderActive(a_);
         begin_ = r->recvCvBase[peer_];
         receives_ = r->recvCvBase[peer_ + 1U] - begin_;
         remaining_ = 0U;
         for (uint32_t i = 0; i < receives_; ++i) {
+            const Chunk c = RuntimeReceiveChunkByIndex<S>(a_, begin_ + i);
             bool owned = true;
             if (multiQp_) {
-                const Chunk c = RuntimeReceiveChunkByIndex<S>(a_, begin_ + i);
                 if (hybrid2to1_) {
                     owned = secondary_ ? ((c.cv % 3U) == 2U) : ((c.cv % 3U) != 2U);
                 } else {
@@ -585,6 +589,12 @@ private:
             }
             if (owned) {
                 submitted_.SetValue(i, 0U);
+                if (zeroReorder_) {
+                    const uint32_t startRow = c.cv * a_.config.cvRows;
+                    combineCurRow_.SetValue(i, startRow);
+                    combineCurEnd_.SetValue(i, startRow + c.rows);
+                    combineCurExp_.SetValue(i, RuntimePeerRowExpert<S>(a_, peer_, startRow));
+                }
                 ++remaining_;
             } else {
                 submitted_.SetValue(i, kReorderCvSubmitted);
@@ -592,12 +602,21 @@ private:
         }
         if (!secondary_) {
             dispatchObserver_.template Arm<S>(a_, peer_, r->incoming[peer_][S::kLocalExperts]);
-            selfBegin_ = r->recvCvBase[a_.config.rank];
-            selfCount_ = r->recvCvBase[a_.config.rank + 1U] - selfBegin_;
-            selfRemaining_ = 0U;
-            nextSelf_ = core_;
-            for (uint32_t i = 0; i < selfCount_; ++i) selfCounts_.SetValue(i, 0U);
-            for (uint32_t i = core_; i < selfCount_; i += CommunicationWorkers<S>()) ++selfRemaining_;
+            if (zeroReorder_) {
+                // Zero-Reorder self rows are read directly by Reduce from gmm2Output
+                // (gated by gmm2Done[selfGroup] and kLocalFlagAicDone). Keep selfFinished_=false
+                // so TryCombine publishes MarkReorderComplete(a_) once cleanly.
+                selfBegin_ = 0U;
+                selfCount_ = 0U;
+                selfRemaining_ = 0U;
+            } else {
+                selfBegin_ = r->recvCvBase[a_.config.rank];
+                selfCount_ = r->recvCvBase[a_.config.rank + 1U] - selfBegin_;
+                selfRemaining_ = 0U;
+                nextSelf_ = core_;
+                for (uint32_t i = 0; i < selfCount_; ++i) selfCounts_.SetValue(i, 0U);
+                for (uint32_t i = core_; i < selfCount_; i += CommunicationWorkers<S>()) ++selfRemaining_;
+            }
         } else {
             selfBegin_ = 0U;
             selfCount_ = 0U;
@@ -605,6 +624,95 @@ private:
             selfFinished_ = true;
         }
         initialized_ = true;
+    }
+
+    // Zero-Reorder Combine: O(1) stateful per-CV cursor polls only the next unfinished
+    // M-group's gmm2Done flag, stages ready (localExpert, peer) contiguous spans from
+    // expert-major gmm2Output directly to peer.returnY, and fires 1 merged SQ doorbell.
+    __aicore__ inline bool TryRemoteZeroReorder()
+    {
+        if (!remaining_) return false;
+        constexpr uint32_t kCombineMaxBatchSpans = 16U;
+        constexpr uint64_t kCombineMaxBatchBytes = 512ULL * 1024ULL;
+        const auto* info = RouteInfo(a_);
+        const int32_t required = static_cast<int32_t>(S::kHidden / kComputeTileN);
+        const uint64_t rowBytes = static_cast<uint64_t>(S::kHidden) * sizeof(bfloat16_t);
+        LocalTensor<uint8_t> wqeBytes(TPosition::VECCALC, CooperativeUb::commWqe, 8U * 1024U);
+        auto* wqeUb = reinterpret_cast<__ubuf__ uint64_t*>(wqeBytes.GetPhyAddr());
+
+        for (uint32_t skipped = 0U; skipped < receives_; ++skipped) {
+            const uint32_t j = nextRemote_;
+            nextRemote_ = (nextRemote_ + 1U) % receives_;
+            if (submitted_.GetValue(j) == kReorderCvSubmitted) continue;
+
+            uint32_t row = combineCurRow_.GetValue(j);
+            const uint32_t end = combineCurEnd_.GetValue(j);
+            uint32_t expert = combineCurExp_.GetValue(j);
+            const Chunk c = RuntimeReceiveChunkByIndex<S>(a_, begin_ + j);
+            const uint32_t baseHead = lane_.head;
+            const uint32_t firstOffsetInCv = row - c.cv * a_.config.cvRows;
+            uint32_t batchCount = 0U;
+            uint32_t batchRows = 0U;
+            uint64_t batchBytes = 0ULL;
+
+            while (row < end && batchCount < kCombineMaxBatchSpans && batchBytes < kCombineMaxBatchBytes) {
+                while (info->incoming[peer_][expert + 1U] <= row) ++expert;
+                const uint32_t expertRow = info->sources[expert][peer_] + row - info->incoming[peer_][expert];
+                const uint32_t group = info->groupBase[expert] + expertRow / kComputeTileM;
+                if (ReadGmByPassDCache(ComputeFlag(a_.gmm2Done, group)) < required) break;
+                uint32_t n = RouteMin(end - row, info->incoming[peer_][expert + 1U] - row);
+                n = RouteMin(n, kComputeTileM - expertRow % kComputeTileM);
+                const uint64_t srcRow = static_cast<uint64_t>(info->compactBase[expert]) + expertRow;
+                const uint64_t dstRow = info->returnBase[peer_] + row;
+                const uint32_t spanBytes = static_cast<uint32_t>(static_cast<uint64_t>(n) * rowBytes);
+                lane_.StageSingleWqeUb(wqeUb + static_cast<uint64_t>(batchCount) * 8U, baseHead + batchCount,
+                                       a_.config.returnYOffset + dstRow * rowBytes, a_.gmm2Output + srcRow * rowBytes,
+                                       spanBytes, false, false);
+                row += n;
+                batchRows += n;
+                batchBytes += spanBytes;
+                ++batchCount;
+            }
+            if (batchCount == 0U) continue;
+
+            combineCurRow_.SetValue(j, row);
+            combineCurExp_.SetValue(j, expert);
+            const bool lastOfCv = (row == end);
+            const bool needMidCqe = !lastOfCv && (lane_.sinceCqe + batchCount >= lane_.CqeInterval());
+            uint32_t totalBbs = batchCount;
+            uint32_t cqeCount = 0U;
+
+            timer_.CoarseBegin(CoarsePhase::Combine);
+            timer_.Begin(Phase::Combine);
+            auto m = CooperativeChunkMeta(c, firstOffsetInCv, batchRows);
+            m.bytes = batchBytes;
+            auto start = timer_.TraceBegin();
+            if (lastOfCv) {
+                timer_.TraceEnd(TraceEvent::CombinePut, start, m);
+                start = timer_.TraceBegin();
+                m.bytes = 0U;
+                lane_.StageSingleWqeUb(wqeUb + static_cast<uint64_t>(batchCount) * 8U, baseHead + batchCount,
+                                       a_.config.combineReadyOffset +
+                                           (uint64_t(a_.config.rank) * a_.config.maxPeerChunks + c.cv) * kFlagBytes,
+                                       epochSlot_, sizeof(uint64_t), true, true);
+                ++totalBbs;
+                cqeCount = 1U;
+                lane_.SubmitUbWqes(CooperativeUb::commWqe, totalBbs, cqeCount);
+                timer_.TraceEnd(TraceEvent::CombinePublish, start, m);
+                submitted_.SetValue(j, kReorderCvSubmitted);
+                --remaining_;
+            } else {
+                if (needMidCqe) {
+                    wqeUb[static_cast<uint64_t>(batchCount - 1U) * 8U] |= DirectUrmaLane::kFlagCqe;
+                    cqeCount = 1U;
+                }
+                lane_.SubmitUbWqes(CooperativeUb::commWqe, totalBbs, cqeCount);
+                timer_.TraceEnd(TraceEvent::CombinePut, start, m);
+            }
+            timer_.End(Phase::Combine, batchBytes, true);
+            return true;
+        }
+        return false;
     }
     __aicore__ inline bool TryRemote()
     {
@@ -722,9 +830,11 @@ private:
              selfCount_ = 0U;
     uint32_t remaining_ = 0U, selfRemaining_ = 0U, nextRemote_ = 0U, nextSelf_ = 0U;
     LocalTensor<uint32_t> submitted_, selfCounts_;
+    LocalTensor<uint32_t> combineCurRow_, combineCurEnd_, combineCurExp_;
     bool useDirectUrma_ = false;
     bool zeroPack_ = false;
     bool zeroPackMultiSge_ = false;
+    bool zeroReorder_ = false;
     uint32_t dispInCvSent_ = 0U;
     uint32_t dispExpert_ = 0U;
     uint64_t epochSlot_ = 0U;
@@ -760,6 +870,7 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
         bool progress = false;
         if (!ready && RouteSummaryReady(a)) {
             AcquireRouteSummary(a, S::kExperts <= 1984U);
+            completion.SetSkipGmm2(ZeroReorderActive(a));
             ready = true;
             progress = true;
         }

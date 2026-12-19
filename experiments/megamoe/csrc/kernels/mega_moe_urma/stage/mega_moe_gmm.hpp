@@ -140,9 +140,10 @@ __aicore__ inline UrmaMegaMoeImpl::GMMAddrInfo Gmm2Addresses(const Arguments& ar
     addr.aScaleGlobal = reinterpret_cast<GM_ADDR>(args.activationScale + ringRow * scaleI);
     addr.bGlobal = ResolveExpertAddress(args.weight2, isTable, expert, expert * i * h / 2U);
     addr.bScaleGlobal = ResolveExpertAddress(args.weightScale2, isTable, expert, expert * scaleI * h);
-    // The peer's communication AIV1 copies full rows after all group N tiles finish.
+    // In Zero-Reorder mode, AIC writes expert-major contiguous rows directly at fragment.rowBegin.
+    const bool useRingOffset = (args.gmm2RingCvs != 0U) && !ZeroReorderActive(args);
     addr.gmm2OutGlobal = reinterpret_cast<GM_ADDR>(
-        args.gmm2Output + (args.gmm2RingCvs != 0U ? 0ULL : fragment.rowBegin) * h * sizeof(bfloat16_t));
+        args.gmm2Output + (useRingOffset ? 0ULL : fragment.rowBegin) * h * sizeof(bfloat16_t));
     return addr;
 }
 
@@ -241,7 +242,9 @@ using UrmaContinuousGmm = ContinuousMatmul<UrmaProblemConfig>;
 template <class S, class TimerT>
 __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block, uint32_t fragmentIndex,
                                           uint32_t firstTile, bool gmm1, UrmaContinuousGmm& pipeline,
-                                          RoutedCompletionProducer& completion, TimerT& timer)
+                                          RoutedCompletionProducer& completion,
+                                          DeferredOutput<RoutedGmm2OutputBackend<TimerT>>& deferredGmm2,
+                                          bool zeroReorder, TimerT& timer)
 {
     const UrmaMegaMoeImpl::BlockJobContext job{block, S::kCubeCores};
     const Fragment fragment = LoadFragment<S>(args, fragmentIndex);
@@ -257,12 +260,14 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block,
         const uint64_t flags = gmm1 ? args.inputScaleDone : args.activationDone;
         const uint32_t expected = gmm1 ? 1U : FragmentGmm1Tiles<S>(args, fragment);
         const bool ready = ReadGmByPassDCache(ComputeFlag(flags, fragmentIndex)) >= static_cast<int32_t>(expected);
+        // Never retain a pending direct-GM GMM2 completion across a blocking wait.
+        if (zeroReorder) deferredGmm2.BeforeDependency(ready);
         // In particular, never retain the last GMM1 flag while blocking on
         // its activation: that would prevent the helper from making progress.
         // Earlier ready publications are progressed independently by paired AIV1.
         const uint64_t wait = 0U;
         if (!ready) WaitComputeFlag(flags, fragmentIndex, expected);
-        if (!gmm1 && args.gmm2RingCvs != 0U) {
+        if (!gmm1 && !zeroReorder && args.gmm2RingCvs != 0U) {
             WaitGmm2RingSlots<S>(args, fragment);
         }
     }
@@ -274,7 +279,7 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block,
     ContinuousComputeRows rowIO;
     static_cast<UrmaInputRows&>(rowIO) = FragmentRowIO<S, UrmaInputRows>(args, fragment);
     rowIO.gather = gmm1;
-    rowIO.storeToUb = true;
+    rowIO.storeToUb = gmm1 || !zeroReorder;
     if (!gmm1) {
         rowIO.inputX = addresses.aGlobal;
         rowIO.inputStride = S::kIntermediate;
@@ -292,12 +297,20 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block,
         const auto tileMeta = ComputeTileTraceMeta(fragmentMeta, m, n, rows, columns);
         if constexpr (g_coreType == AIC) {
             const uint64_t start = timer.TraceBegin();
-            completion.Acquire();
-            pipeline.Compute(m, n, rows, columns);
-            timer.TraceEnd(gmm1 ? TraceEvent::Gmm1Tile : TraceEvent::Gmm2Tile, start, tileMeta);
-            // Enqueue actual FIX completion, then announce issue. Scalar does
-            // not wait for the output and cannot publish compute-ready here.
-            completion.Commit();
+            if (gmm1 || !zeroReorder) {
+                completion.Acquire();
+                pipeline.Compute(m, n, rows, columns);
+                timer.TraceEnd(gmm1 ? TraceEvent::Gmm1Tile : TraceEvent::Gmm2Tile, start, tileMeta);
+                // Enqueue actual FIX completion, then announce issue. Scalar does
+                // not wait for the output and cannot publish compute-ready here.
+                completion.Commit();
+            } else {
+                // Zero-Reorder GMM2: direct hardware Unit-Flag FIXPIPE to expert-major GM.
+                // Publish gmm2Done[fragmentIndex] asynchronously via 1-deep deferred FIX_S1.
+                pipeline.Compute(m, n, rows, columns);
+                timer.TraceEnd(TraceEvent::Gmm2Tile, start, tileMeta);
+                deferredGmm2.AfterSubmit(false, fragmentIndex, tileMeta);
+            }
         } else {
             const uint64_t start = timer.TraceBegin();
             pipeline.Dequantize(n, rows, columns);
@@ -328,6 +341,9 @@ __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block,
 {
     UrmaContinuousGmm pipeline;
     RoutedCompletionProducer completion(args, block);
+    RoutedGmm2OutputBackend<TimerT> gmm2Backend{args, timer};
+    DeferredOutput<RoutedGmm2OutputBackend<TimerT>> deferredGmm2(gmm2Backend);
+    const bool zeroReorder = ZeroReorderActive(args);
     bool hasWork = false;
     for (uint32_t step = 0U; step < args.config.computeTaskCount; ++step) {
         const auto task = LoadComputeTask(args, step);
@@ -344,11 +360,15 @@ __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block,
             const uint32_t firstTile = FirstOwnedGroupTile(groupTileBegin, group, isGmm1, block, S::kCubeCores,
                                                            CommunicationWorkers<S>(), tilesPerGroup);
             if (firstTile >= tilesPerGroup) continue;
-            RunComputeFragment<S>(args, block, group, firstTile, isGmm1, pipeline, completion, timer);
+            RunComputeFragment<S>(args, block, group, firstTile, isGmm1, pipeline, completion, deferredGmm2,
+                                  zeroReorder, timer);
             hasWork = true;
         }
     }
-    if constexpr (g_coreType == AIC) completion.Finish(timer);
+    if constexpr (g_coreType == AIC) {
+        deferredGmm2.Flush();
+        completion.Finish(timer);
+    }
     if (hasWork) {
         pipeline.End(g_coreType == AIC);
         CompleteComputeContext();

@@ -666,6 +666,8 @@ public:
         stride_ = S::kHidden;
         returned_.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(args.symmetric + args.config.returnYOffset));
         returned_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        gmm2Out_.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(args.gmm2Output));
+        gmm2Out_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         output_.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(args.output));
         if constexpr (FuseShared) {
             sharedOut_.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(args.sharedOutput));
@@ -682,6 +684,10 @@ public:
     static constexpr uint32_t kModeFull = 0U;
     static constexpr uint32_t kModeRoutedOnly = 1U;
     static constexpr uint32_t kModeAddShared = 2U;
+    // Bit 62 tags self rows read directly from expert-major args.gmm2Output (Zero-Reorder).
+    // Bit 63 remains 0 so rawRow >= 0 still distinguishes valid routes from -1 masked routes.
+    static constexpr int64_t kSelfGmm2TagBit = int64_t{1} << 62U;
+    static constexpr int64_t kSelfGmm2RowMask = kSelfGmm2TagBit - 1;
 
     __aicore__ inline bool HasPending() const
     {
@@ -731,7 +737,13 @@ public:
                 const int64_t rawRow = inverse_.GetValue(route);
                 if (rawRow >= 0) {
                     activeMask |= (uint32_t{1} << topk);
-                    DataCopy(buf[topk * kChunkCols], returned_[static_cast<uint64_t>(rawRow) * stride_ + col], cols);
+                    if ((rawRow & kSelfGmm2TagBit) != 0) {
+                        const uint64_t gmm2Row = static_cast<uint64_t>(rawRow & kSelfGmm2RowMask);
+                        DataCopy(buf[topk * kChunkCols], gmm2Out_[gmm2Row * stride_ + col], cols);
+                    } else {
+                        DataCopy(buf[topk * kChunkCols], returned_[static_cast<uint64_t>(rawRow) * stride_ + col],
+                                 cols);
+                    }
                 }
             }
             if constexpr (FuseShared) {
@@ -827,6 +839,7 @@ private:
     uint32_t pendingMode_ = 0U;
     bool hasUnfencedPreReduceWrite_ = false;
     AscendC::GlobalTensor<Element> returned_;
+    AscendC::GlobalTensor<Element> gmm2Out_;
     AscendC::GlobalTensor<Element> output_;
     AscendC::GlobalTensor<Element> sharedOut_;
     AscendC::LocalTensor<Element> stage0_, stage1_;
@@ -929,11 +942,14 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
                 ++cvShift;
             }
         }
+        const bool zeroReorder = ZeroReorderActive(args);
         uint32_t peerOutgoingBase[S::kEp];
         if (!allInputsReady) {
             for (uint32_t p = 0U; p < S::kEp; ++p) {
                 peerOutgoingBase[p] = info->outgoing[p * S::kLocalExperts];
             }
+        } else if (zeroReorder) {
+            peerOutgoingBase[args.config.rank] = info->outgoing[args.config.rank * S::kLocalExperts];
         }
         for (uint32_t i = 0U; i < totalRoutes; ++i) {
             const uint32_t expert = words.GetValue(i * wordStride);
@@ -942,8 +958,19 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
                 if (!allInputsReady) dependenciesUb.SetValue(i, kReduceMaskedDependency);
                 continue;
             }
-            if (!allInputsReady) {
-                const uint32_t peer = expert / S::kLocalExperts;
+            const uint32_t peer = expert / S::kLocalExperts;
+            if (zeroReorder && peer == args.config.rank) {
+                const uint32_t le = expert - peer * S::kLocalExperts;
+                const uint32_t row = static_cast<uint32_t>(inverseUb.GetValue(i));
+                const uint32_t selfPeerRow = row - peerOutgoingBase[peer];
+                const uint32_t expertRow = info->sources[le][peer] + (selfPeerRow - info->incoming[peer][le]);
+                const uint64_t gmm2Row = static_cast<uint64_t>(info->compactBase[le]) + expertRow;
+                inverseUb.SetValue(i, static_cast<int64_t>(gmm2Row) | PipelineT::kSelfGmm2TagBit);
+                if (!allInputsReady) {
+                    const uint32_t selfGroup = info->groupBase[le] + expertRow / kComputeTileM;
+                    dependenciesUb.SetValue(i, kReduceSelfDependency | static_cast<uint64_t>(selfGroup));
+                }
+            } else if (!allInputsReady) {
                 const uint32_t row = static_cast<uint32_t>(inverseUb.GetValue(i));
                 const uint32_t peerRow = row - peerOutgoingBase[peer];
                 const uint32_t cvIdx = cvPow2 ? (peerRow >> cvShift) : (peerRow / cvRows);
