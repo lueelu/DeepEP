@@ -53,10 +53,8 @@ def expert_forward(x, w1, w2, expert_counts, clamp_limit=0):
 
 
 def weight_expert_rows(x, gates):
-    if x.dtype == torch.bfloat16:
-        # FP32 gates promote the product without a separate cast of all expert rows.
-        return (x * gates.float()[:, None]).to(x.dtype)
-    return x * gates[:, None]
+    # Apply the gate in FP32 and return BF16 rows for the next operation.
+    return (x * gates.float()[:, None]).to(x.dtype)
 
 
 def expert_dgrad(dy, gates, w1t, w2t, expert_counts, expert_ctx):
@@ -86,10 +84,10 @@ def shared_forward(x, w1, w2, clamp_limit=0):
 def shared_backward(dy, w1, w2, shared_ctx):
     x, activation_output, activation_ctx = shared_ctx
     dpre_activation = swiglu_backward(dy @ w2.t(), activation_ctx)
-    dx, dw1, dw2 = dpre_activation @ w1.t(), x.t() @ dpre_activation, activation_output.t() @ dy
-    if dy.dtype == torch.bfloat16:
-        dw1, dw2 = dw1.float(), dw2.float()
-    return dx, dw1, dw2
+    dx = dpre_activation @ w1.t()
+    dw1 = x.t() @ dpre_activation
+    dw2 = activation_output.t() @ dy
+    return dx, dw1.float(), dw2.float()
 
 
 def attention_replay(x, qkv_weight, out_weight, heads):

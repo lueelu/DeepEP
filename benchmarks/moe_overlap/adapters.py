@@ -8,10 +8,7 @@ import torch
 @dataclass
 class Context:
     handle: object
-    expert_counts: object = None
     token_rows: object = None
-    topk_slots: object = None
-    expert_gates: object = None
     received_rows: int = 0
     recv_topk_idx: object = None
     recv_topk_weights: object = None
@@ -73,20 +70,18 @@ class DeepEPAdapter:
                     allocate_on_comm_stream=True,
                 )
             )
-            recv_tokens, recv_topk_idx, recv_topk_weights, expert_counts, handle, completion_event = (
-                self.buffer.dispatch(
-                    x,
-                    topk_idx=routes,
-                    topk_weights=gates,
-                    num_tokens_per_rank=num_tokens_per_rank,
-                    num_tokens_per_rdma_rank=num_tokens_per_rdma_rank,
-                    num_tokens_per_expert=num_tokens_per_expert,
-                    is_token_in_rank=is_token_in_rank,
-                    config=self.dispatch_config,
-                    previous_event=layout_event,
-                    async_finish=True,
-                    allocate_on_comm_stream=True,
-                )
+            recv_tokens, recv_topk_idx, recv_topk_weights, _, handle, completion_event = self.buffer.dispatch(
+                x,
+                topk_idx=routes,
+                topk_weights=gates,
+                num_tokens_per_rank=num_tokens_per_rank,
+                num_tokens_per_rdma_rank=num_tokens_per_rdma_rank,
+                num_tokens_per_expert=num_tokens_per_expert,
+                is_token_in_rank=is_token_in_rank,
+                config=self.dispatch_config,
+                previous_event=layout_event,
+                async_finish=True,
+                allocate_on_comm_stream=True,
             )
             return (
                 recv_tokens,
@@ -128,17 +123,17 @@ class DeepEPAdapter:
                 expert_ids = recv_topk_idx[token_rows, topk_slots].long()
                 order = torch.argsort(expert_ids, stable=True)
                 token_rows, topk_slots, expert_ids = token_rows[order], topk_slots[order], expert_ids[order]
-                dispatch_ctx.token_rows, dispatch_ctx.topk_slots = token_rows, topk_slots
-                dispatch_ctx.expert_gates = recv_topk_weights[token_rows, topk_slots]
+                dispatch_ctx.token_rows = token_rows
                 dispatch_ctx.received_rows = recv_tokens.shape[0]
-                dispatch_ctx.expert_counts = torch.bincount(expert_ids, minlength=self.config.experts // self.config.ep)
-                return recv_tokens[token_rows], dispatch_ctx.expert_gates, dispatch_ctx.expert_counts
-        dispatch_ctx.expert_gates = dispatch_ctx.recv_topk_weights
-        expert_counts = dispatch_ctx.handle.num_recv_tokens_per_expert_list
-        dispatch_ctx.expert_counts = torch.tensor(expert_counts, dtype=torch.int64, device=recv_tokens.device)
-        if sum(expert_counts) != recv_tokens.shape[0]:
+                expert_gates = recv_topk_weights[token_rows, topk_slots]
+                expert_counts = torch.bincount(expert_ids, minlength=self.config.experts // self.config.ep)
+                return recv_tokens[token_rows], expert_gates, expert_counts
+
+        counts = dispatch_ctx.handle.num_recv_tokens_per_expert_list
+        expert_counts = torch.tensor(counts, dtype=torch.int64, device=recv_tokens.device)
+        if sum(counts) != recv_tokens.shape[0]:
             raise RuntimeError("Unexpected expanded expert layout")
-        return recv_tokens, dispatch_ctx.expert_gates, dispatch_ctx.expert_counts
+        return recv_tokens, dispatch_ctx.recv_topk_weights, expert_counts
 
     def cached_dispatch(self, dy, dispatch_ctx):
         previous_event = self.buffer.capture()

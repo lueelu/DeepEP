@@ -17,16 +17,18 @@ The performance configuration uses BF16, ordinary GMM with gradient accumulation
 
 ## Running the benchmark
 
-Run commands from the repository root. Use `--preset` with a file name without its `.json` suffix, or `--config` with a JSON file path. The following commands print the same plan without loading PyTorch or initializing devices.
+Run commands from the repository root. Use `--preset` with a file name without its `.json` suffix, or `--config` with a JSON file path. Both commands below print the same plan. Preview works even on a host without PyTorch or torch_npu. Each selected workload lists its modes, timing metrics and outputs to check.
 
 ```bash
 python -m benchmarks.moe_overlap --preset v2_ep16_compact_perf
 python -m benchmarks.moe_overlap --config benchmarks/moe_overlap/configs/v2_ep16_compact_perf.json
 ```
 
+Use `--case layer` (default) for full forward and backward passes, `--case recompute_dispatch` for an isolated dispatch experiment or `--case all` to run them in that order. Add `--execute` and `--out` to collect measurements.
+
 ## NPU execution
 
-For an NPU run, load a compatible CANN environment, install matching DeepEP and torch_npu builds, and make the configured number of NPUs visible. The examples below each run one process per device on a single node. Choose a new `--out` name for each launch.
+For an NPU run, load a compatible CANN environment, install matching DeepEP and torch_npu builds, and make the configured number of NPUs visible. The examples below each run one process per device on a single node. Choose a new `--out` name for each launch. Set any site-specific cache paths and thread environment variables before launching. The benchmark sets PyTorch CPU threads to one per rank.
 
 ```bash
 python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=16 \
@@ -64,7 +66,9 @@ The default `--case layer` runs the full forward and backward passes under both 
 | `backward_cached_dispatch` | Shared expert backward and, when enabled, routed expert forward recomputation |
 | `backward_combine` | Deferred weight gradients for both routed expert projections |
 
-Both schedules wait for `forward_combine` to finish before adding the shared expert output. Each window timing covers its communication, computation and waits. Profiler ranges use `moe/<window name>/<paired computation>`.
+Both schedules wait for `forward_combine` to finish before adding the shared expert output. This dependency contributes to `total_us` without a separate window timer. Each of the three timed windows above covers its communication, computation and waits. `parallel` changes all three pairs together. To attribute an end-to-end improvement to a single pair, isolate that change in a separate experiment.
+
+Each round alternates which layer schedule runs first. Each mode gets its own `warmup` iterations followed by `iterations` recorded samples. Rank synchronization and gradient resets happen before the NPU timer starts. Profiler ranges use `moe/<window name>/<paired computation>`.
 
 ### Recompute dispatch
 
@@ -76,7 +80,9 @@ The `recompute_experts` setting controls a separate operation within the layer. 
 
 ## Reading results
 
-The default output directory is `benchmark-runs/moe-overlap/<out>/`. Each rank writes `rank<N>/report.json` with its configuration, correctness checks, environment and timings. Rank zero writes `summary.json` after all rank reports pass correctness and resource-release checks.
+The default output directory is `benchmark-runs/moe-overlap/<out>/`. Each rank writes `rank<N>/report.json` with its configuration, correctness checks, environment and timings. Rank zero gathers the reports and writes `summary.json` after checking rank coverage, configuration, schedule results and resource cleanup.
+
+Each rank records its PyTorch and torch_npu versions, local device model and DeepEP path. The summary includes rank zero's environment. Version checks across ranks cover PyTorch and torch_npu. Use the same DeepEP build and benchmark checkout on every rank, as the benchmark does not hash source or binary files.
 
 Before warmup, each rank checks only the selected workloads. A mismatch stops the run. This checks schedule consistency only. Errors shared by both schedules can go undetected.
 
@@ -86,7 +92,7 @@ Before warmup, each rank checks only the selected workloads. A mismatch stops th
 The check uses the RMS of each serial output matrix as its scale, separately for each routed expert. The error RMS must be at most `precision_rtol` times that scale. Each element must also satisfy `abs(error) <= precision_rtol * abs(serial) + precision_atol * scale`. The defaults are 0.02 and 0.002 respectively. A zero matrix must stay zero. Nonfinite values fail the check.
 
 - For layer latency, use `modes.serial.total_us.mean` and the corresponding `modes.parallel.total_us.mean`. Both EP sizes also report `forward_dispatch_window_us`, `backward_cached_dispatch_window_us` and `backward_combine_window_us` for each schedule. Times are in microseconds. Every rank must supply a finite, positive time for each iteration. The slowest rank determines that iteration's sample.
-- For the effect of changing the schedule, read `overlap_benefit.parallel.total_us` and the three window entries alongside it. For each repeat, compute `100 * (serial_mean - parallel_mean) / serial_mean`. `benefit_percent` averages those paired reductions. `repeat_benefit_percent` and `stdev_percentage_points` show how much the result varies between repeats.
+- For the effect of changing the schedule, read `overlap_benefit.parallel.total_us` and the three window entries alongside it. For each repeat, compute `100 * (serial_mean - parallel_mean) / serial_mean`. `benefit_percent` averages those paired reductions. `repeat_benefit_percent` and `stdev_percentage_points` show how much the result varies across the `repeats` rounds.
 - For the independent diagnostic, use `window_summary.recompute_dispatch.controls` and `window_summary.recompute_dispatch.overlap_benefit`. The latter compares the serial and overlap controls. A positive value indicates a shorter runtime. Measuring temporal overlap requires a device trace.
 
 Use unprofiled runs for latency comparisons. To capture device traces, set `profile_iterations` to a positive integer in a separate run. The profiler writes to `rank<N>/profile_<case>_<mode>/`.

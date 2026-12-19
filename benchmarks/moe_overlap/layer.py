@@ -2,7 +2,7 @@
 
 import torch
 
-from .config import CONTROLS, LAYER_OUTPUTS
+from .config import LAYER_OUTPUTS, LAYER_WINDOWS, REPLAY_MODES
 from .model import (
     initialize_moe_data,
     expert_forward,
@@ -15,7 +15,7 @@ from .model import (
 )
 
 
-def check_schedule_outputs(serial, parallel, config, names=LAYER_OUTPUTS):
+def compare_outputs(serial, parallel, config, names=LAYER_OUTPUTS):
     """Compare each output matrix separately, including each routed expert's gradients."""
     for name in names:
         expected, actual = serial[name], parallel[name]
@@ -35,17 +35,25 @@ def check_schedule_outputs(serial, parallel, config, names=LAYER_OUTPUTS):
 
 
 class NPUEventTimer:
-    def __init__(self):
+    """Record NPU events only for timed runs. Read all durations after the last event."""
+
+    def __init__(self, enabled):
+        self.enabled = enabled
         self.events = {}
 
     def mark(self, name):
-        event = torch.npu.Event(enable_timing=True)
-        event.record()
-        self.events[name] = event
+        if self.enabled:
+            event = torch.npu.Event(enable_timing=True)
+            event.record()
+            self.events[name] = event
 
-    def results(self, pairs):
-        self.events["end"].synchronize()
-        return {key: self.events[start].elapsed_time(self.events[end]) * 1000 for key, start, end in pairs}
+    def finish(self):
+        if self.enabled:
+            self.mark("end")
+            self.events["end"].synchronize()
+
+    def elapsed_us(self, start="start", end="end"):
+        return self.events[start].elapsed_time(self.events[end]) * 1000
 
 
 class MoELayer:
@@ -63,14 +71,10 @@ class MoELayer:
         data = self.data
         config = self.config
         adapter = self.adapter
-        timer = NPUEventTimer() if timed else None
+        timer = NPUEventTimer(timed)
 
-        def mark(name):
-            if timer:
-                timer.mark(name)
-
-        mark("start")
-        mark("forward_dispatch_start")
+        timer.mark("start")
+        timer.mark("forward_dispatch_start")
         with torch.profiler.record_function("moe/forward_dispatch/shared_expert_forward"):
             recv_tokens, dispatch_ctx, completion_event = adapter.dispatch(data["x"], data["routes"], data["gates"])
             if not parallel:
@@ -78,7 +82,7 @@ class MoELayer:
             shared_output, shared_ctx = shared_forward(data["x"], data["sw1"], data["sw2"], config.clamp)
             if parallel:
                 adapter.wait(completion_event)
-        mark("forward_dispatch_end")
+        timer.mark("forward_dispatch_end")
         x, gates, expert_counts = adapter.unpack_expert_inputs(recv_tokens, dispatch_ctx)
         with torch.profiler.record_function("moe/experts_forward"):
             expert_output, expert_ctx = expert_forward(x, data["w1"], data["w2"], expert_counts, config.clamp)
@@ -87,7 +91,7 @@ class MoELayer:
         routed_output, completion_event = adapter.combine(combine_input, dispatch_ctx)
         adapter.wait(completion_event)
         y = routed_output + shared_output
-        mark("backward_cached_dispatch_start")
+        timer.mark("backward_cached_dispatch_start")
         with torch.profiler.record_function("moe/backward_cached_dispatch/shared_backward_optional_expert_recompute"):
             dy, completion_event = adapter.cached_dispatch(data["dy"], dispatch_ctx)
             if not parallel:
@@ -97,14 +101,14 @@ class MoELayer:
                 _, expert_ctx = expert_forward(x, data["w1"], data["w2"], expert_counts, config.clamp)
             if parallel:
                 adapter.wait(completion_event)
-        mark("backward_cached_dispatch_end")
+        timer.mark("backward_cached_dispatch_end")
         with torch.profiler.record_function("moe/pack_cached_gradient"):
             dy = adapter.pack_gradient(dy, dispatch_ctx)
         with torch.profiler.record_function("moe/experts_dgrad"):
             packed_expert_dx, wgrad_ctx = expert_dgrad(dy, gates, data["w1t"], data["w2t"], expert_counts, expert_ctx)
             combine_input = adapter.prepare_combine(packed_expert_dx, dispatch_ctx)
         # Capture only after aggregate/casts have produced the final communication input.
-        mark("backward_combine_start")
+        timer.mark("backward_combine_start")
         with torch.profiler.record_function("moe/backward_combine/expert_wgrad"):
             dx, completion_event = adapter.combine(combine_input, dispatch_ctx)
             if not parallel:
@@ -112,9 +116,9 @@ class MoELayer:
             expert_wgrad(wgrad_ctx, expert_counts, self.expert_dw1, self.expert_dw2)
             if parallel:
                 adapter.wait(completion_event)
-        mark("backward_combine_end")
+        timer.mark("backward_combine_end")
         dx = dx + shared_dx
-        mark("end")
+        timer.finish()
         outputs = dict(
             Y=y,
             dX=dx,
@@ -123,22 +127,11 @@ class MoELayer:
             shared_dW1=shared_dw1,
             shared_dW2=shared_dw2,
         )
-        times = (
-            timer.results(
-                [
-                    ("total_us", "start", "end"),
-                    ("forward_dispatch_window_us", "forward_dispatch_start", "forward_dispatch_end"),
-                    (
-                        "backward_cached_dispatch_window_us",
-                        "backward_cached_dispatch_start",
-                        "backward_cached_dispatch_end",
-                    ),
-                    ("backward_combine_window_us", "backward_combine_start", "backward_combine_end"),
-                ]
-            )
-            if timer
-            else {}
-        )
+        times = {}
+        if timed:
+            times["total_us"] = timer.elapsed_us()
+            for name in LAYER_WINDOWS:
+                times[f"{name}_window_us"] = timer.elapsed_us(f"{name}_start", f"{name}_end")
         return outputs, times
 
 
@@ -155,23 +148,16 @@ class RecomputeDispatch:
         generator = torch.Generator().manual_seed(config.seed + 50000)
         width = config.attention_heads * config.attention_head_dim
 
-        def rand(shape):
-            return (torch.randn(shape, generator=generator) * 0.1).to(device=tokens.device, dtype=tokens.dtype)
-
-        self.attention_fixture = (
-            tokens,
-            rand((config.hidden, 3 * width)),
-            rand((width, config.hidden)),
-            config.attention_heads,
-        )
+        qkv_weight = torch.randn((config.hidden, 3 * width), generator=generator) * 0.1
+        out_weight = torch.randn((width, config.hidden), generator=generator) * 0.1
+        self.attention_fixture = (tokens, qkv_weight.to(tokens), out_weight.to(tokens), config.attention_heads)
 
     def run(self, control, *, timed=True):
-        if control not in CONTROLS:
+        if control not in REPLAY_MODES:
             raise ValueError("Unknown recompute dispatch control")
         adapter = self.adapter
-        timer = NPUEventTimer() if timed else None
-        if timer:
-            timer.mark("start")
+        timer = NPUEventTimer(timed)
+        timer.mark("start")
         comm = control != "compute_only"
         compute = control != "comm_only"
         completion_event = None
@@ -184,9 +170,9 @@ class RecomputeDispatch:
             compute_output = attention_replay(*self.attention_fixture)
         if completion_event is not None and control != "serial":
             adapter.wait(completion_event)
-        if timer:
-            timer.mark("end")
-            return timer.results([("window_us", "start", "end")])["window_us"]
+        if timed:
+            timer.finish()
+            return timer.elapsed_us()
         if comm:
             # Compare schedules in source-token order after an untimed round trip.
             packed, gates, _ = adapter.unpack_expert_inputs(communication_output, dispatch_ctx)
