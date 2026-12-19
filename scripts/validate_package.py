@@ -373,7 +373,7 @@ def main():
         probe_beta = (
             "import pathlib,sys; from deep_ep_experimental.megamoe.api import _extension; "
             "m=_extension(); assert pathlib.Path(m.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()); "
-            "assert callable(m.buffer_size) and callable(m.init_megamoe_jit) and m.api_protocol == 19; "
+            "assert callable(m.buffer_size) and callable(m.init_megamoe_jit) and m.api_protocol == 28; "
             "assert pathlib.Path(m.__file__).parent.parent.parent.joinpath('deep_ep/_kernel_src/megamoe').is_dir(); "
             "print('Installed MegaMoE extension loaded; no device call')"
         )

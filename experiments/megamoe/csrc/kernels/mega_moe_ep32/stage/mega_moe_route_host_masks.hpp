@@ -24,6 +24,12 @@ __simd_vf__ inline void NarrowRouteIdsVF(__ubuf__ uint32_t* dst, __ubuf__ uint32
             RegTensor<uint32_t> offsets, ids;
             Adds(offsets, reinterpret_cast<RegTensor<uint32_t>&>(index), 2U * (base + i), active);
             Gather(ids, raw, offsets, active);
+            RegTensor<uint32_t> high, invalid;
+            Gather(high, raw + 1, offsets, active);
+            MaskReg valid;
+            Compares<uint32_t, AscendC::CMPMODE::EQ>(valid, high, 0U, active);
+            Duplicate(invalid, 0xffffffffU, full);
+            Select(ids, ids, invalid, valid);
             StoreAlign(dst + out + i, ids, active);
         }
     }
@@ -51,16 +57,18 @@ __aicore__ inline void LoadWideRouteIds(AscendC::LocalTensor<int32_t> dst, Ascen
 template <bool Compact>
 __simd_vf__ inline void RouteHostMasksVF(__ubuf__ uint32_t* ids, __ubuf__ uint32_t* masks, __ubuf__ int32_t* tokens,
                                          __ubuf__ int32_t* count, uint32_t rows, uint32_t topK, uint32_t first,
-                                         uint32_t width)
+                                         uint32_t width, uint32_t multiplier, uint32_t shiftBits)
 {
     using namespace AscendC::Reg;
     constexpr uint32_t lanes = AscendC::GetVecLen() / sizeof(uint32_t);
     auto full = CreateMask<uint32_t, MaskPattern::ALL>();
+#ifndef DEEPEP_EP32_NATIVE
     RegTensor<int32_t> totals, one;
     Duplicate(totals, 0, full);
     Duplicate(one, 1, full);
     UnalignRegForStore stream;
     if constexpr (Compact) ClearSpr<SpecialPurposeReg::AR>();
+#endif
     for (uint32_t base = 0; base < rows; base += lanes) {
         uint32_t left = rows - base;
         auto active = UpdateMask<uint32_t>(left);
@@ -68,6 +76,12 @@ __simd_vf__ inline void RouteHostMasksVF(__ubuf__ uint32_t* ids, __ubuf__ uint32
         Arange(index, static_cast<int32_t>(base));
         Muls(offsets, index, static_cast<int32_t>(topK), full);
         RegTensor<uint32_t> mask, localMask, value, bit;
+        RegTensor<uint32_t> latest, zero, shift;
+        if constexpr (Compact) {
+            Duplicate(latest, 0U, full);
+            Duplicate(zero, 0U, full);
+            Duplicate(shift, shiftBits, full);
+        }
         Duplicate(mask, 0U, full);
         if constexpr (!Compact) Duplicate(localMask, 0U, full);
         for (uint32_t k = 0; k < topK; ++k) {
@@ -84,18 +98,42 @@ __simd_vf__ inline void RouteHostMasksVF(__ubuf__ uint32_t* ids, __ubuf__ uint32
             MaskReg match;
             Compares<uint32_t, AscendC::CMPMODE::LT>(match, value, width, active);
             Add<uint32_t, MaskMergeMode::MERGING>(mask, mask, bit, match);
+            if constexpr (Compact) {
+                // Filter masked and foreign IDs before reciprocal division. Keep all 32 TopK bits.
+                RegTensor<uint32_t> q;
+                Select(value, value, zero, match);
+                Muls(q, value, multiplier, active);
+                ShiftRight(q, q, reinterpret_cast<RegTensor<int32_t>&>(shift), active);
+                Muls(q, q, width / 16U, active);
+                Sub(value, value, q, active);
+                AscendC::Reg::Max(latest, latest, value, active);
+            }
         }
-        StoreAlign(masks + base, mask, active);
-        if constexpr (!Compact) StoreAlign(masks + (rows + 7U) / 8U * 8U + base, localMask, active);
         if constexpr (Compact) {
+#ifdef DEEPEP_EP32_NATIVE
+            // Scalar compaction reads one word per token for narrow TopK.
+            if (topK <= 8U) {
+                Muls(latest, latest, 256U, active);
+                Add(mask, mask, latest, active);
+            } else {
+                StoreAlign(reinterpret_cast<__ubuf__ uint32_t*>(tokens) + base, latest, active);
+            }
+#else
             MaskReg selected;
             Compares<uint32_t, AscendC::CMPMODE::NE>(selected, mask, 0U, active);
+            Muls(latest, latest, 65536U, active);
+            Add(index, index, reinterpret_cast<RegTensor<int32_t>&>(latest), active);
             RegTensor<int32_t> packed;
             GatherMask<int32_t, AscendC::Reg::GatherMaskMode::STORE_REG>(packed, index, selected);
             StoreUnAlign(tokens, packed, stream);
             Add<int32_t, MaskMergeMode::MERGING>(totals, totals, one, selected);
+#endif
+        } else {
+            StoreAlign(masks + (rows + 7U) / 8U * 8U + base, localMask, active);
         }
+        StoreAlign(masks + base, mask, active);
     }
+#ifndef DEEPEP_EP32_NATIVE
     if constexpr (Compact) {
         StoreUnAlignPost(tokens, stream);
         RegTensor<int32_t> sum;
@@ -104,6 +142,7 @@ __simd_vf__ inline void RouteHostMasksVF(__ubuf__ uint32_t* ids, __ubuf__ uint32
         StoreUnAlign<int32_t, PostLiteral::POST_MODE_UPDATE>(count, sum, out, 1U);
         StoreUnAlignPost(count, out, 0);
     }
+#endif
 }
 
 }  // namespace MegaMoeImpl

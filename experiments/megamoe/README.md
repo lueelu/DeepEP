@@ -30,7 +30,7 @@ def fp8_fp4_mega_moe(
 | `y` | 调用方预分配的 BF16 `[B,H]` 输出，不能与输入重叠 |
 | `sym_buffer.x / x_sf` | 默认输入：FP8 E4M3 `[B,H]` + packed int16 `[B,H/64]`（每个 int16 包含两个 E8M0），调用前填入 buffer 的前 B 行 |
 | `x` | 可选 BF16 `[B,H]`，覆盖 buffer 中的 FP8 输入；内部量化为 FP8，**不是 BF16 GEMM** |
-| `sym_buffer.topk_idx` | 默认 int64 `[B,K]`，也接受 int32，全局专家 ID，同 token 不重复且不能为 -1 |
+| `sym_buffer.topk_idx` | 默认 int64 `[B,K]`，也接受 int32，同一 token 的有效全局专家 ID 不重复。下述原生 FP8 EP32 允许用多个 `-1` 屏蔽槽位 |
 | `sym_buffer.topk_weights` | FP32 `[B,K]` 路由权重；BF16/FP8 输入均从 buffer 读取路由 |
 | `l1_weights / l2_weights` | 两对 `(weight, scale)`，当前测试使用 FP4 E2M1 权重 + E8M0 scale |
 | `shared_l1_weights / shared_l2_weights` | 共享专家的两对权重，必须同时传入，数量与 buffer 的 S 一致；默认不使用 |
@@ -99,7 +99,7 @@ EP32 使用 `SymmBuffer(group, ..., base=root)` 为主模型和草稿模型分�
 | 输入 | 双 AIV Quant → AIV 同步 → Route → reset → 共享输入准备 | 双 AIV Quant → reset → 共享输入准备 |
 | 本卡全核屏障后 | AIC/AIV0 共享 GMM1，AIV1 count/prefix/Dispatch | AIC/AIV0 共享 GMM1，AIV1 Route/子组及跨卡同步/count/Dispatch |
 | 共享 GMM1 | 完整 gate/up 输出 N192 独立任务 | N256 gate/up 配对任务 |
-| 共享 GMM2 | N224 | N256 |
+| 共享 GMM2 | EP32 共享 FP8 用 N256，其他配置用 N224 | N256 |
 
 两条路径均使用 CATLASS 后端、M256 和 N256 共享 SwiGLU。路由专家在 B≤256 使用逻辑 N128/物理 N256 融合；B>256 使用 gate256/up256 配对任务。
 Token Combine 按实际单卡 B 选择：B≤256 使用六槽，B>256 使用两槽，与是否开启共享专家无关。
@@ -111,7 +111,7 @@ S=0 的 W4A8 小 BS 也使用上述量化完成/count 就绪协议；W8A8 使用
 CATLASS GMM 的布局和同步机制见 [GMM 说明](csrc/kernels/mega_moe/catlass_gmm/README.md)。
 
 所有 rank 按相同顺序、相同 B 调用算子，在计时前预热相应配置。共享计算五类 timer 保留，
-不添加 count 诊断事件；N192/N224 的 tile 元数据按实际 N 分块记录，JSON 格式不变。
+不添加 count 诊断事件；N192/N224/N256 的 tile 元数据按实际 N 分块记录，JSON 格式不变。
 
 验证边界建议覆盖 B=255/256/257/512、S=0/1/2，以及同一 buffer 下反复切换
 `256 → 257 → 256` 和 epoch 回绕。CPU 协议测试不能替代 CANN 编译和 NPU 精度/性能验证。
@@ -156,7 +156,8 @@ dist.destroy_process_group()
 ### 双机 EP32 decode
 
 每机 16 个连续 rank，HNS_1825，两端安装相同的 wheel 和 SHMEM SDK。仅 UBX 双机 2×16、EP32 且 `num_max_tokens_per_rank <= 256` 时使用分层 MTE + RoCE。rank 须按主机连续排列。`ranks_per_node=0` 时自动核对布局，显式 16 时也核对。其他配置沿用上游选择，UBX EP4/8/16 走 URMA。
-在 28 AIC / 56 AIV 上，实际每 rank 的 BS 为 24、48、96、120 或 144，H5120、I2304、K6、每 rank 12 或 13 个 routed FP4 专家和 1 个原生 FP8 shared 专家的 BF16 输入默认启用优化调度。公共输入屏障后，AIV0 执行 shared SwiGLU，AIV1 优先处理已就绪的 routed activation，再发下一个 Dispatch slice。
+
+原生计划可用时，BF16 输入在同一 kernel 内完成 MX 量化、打包和同步，再由路由和共享投影读取。入口名以 `mega_moe_ep32_bf16_mx` 开头。S0 跳过共享输入写入，有共享时原生计划要求 FP8 权重。共享 FP4 走普通 EP32，BF16 共享权重仅 URMA 支持。扩展协议 28 更新了原生传输布局。两机需要使用相同版本重新编译、重建 SymmBuffer 和重新捕图。
 
 ```bash
 CATLASS_ROOT="$PWD/third-party/catlass" DEEPEP_MEGAMOE_TIMER=OFF bash experiments/megamoe/scripts/build.sh --rdma-backend HNS_1825
@@ -164,7 +165,7 @@ CATLASS_ROOT="$PWD/third-party/catlass" DEEPEP_MEGAMOE_TIMER=OFF bash experiment
 
 若现场 HNS 网络使用 SGID 3，两机在构建前设置 `export DEEPEP_HNS_1825_SGID_INDEX=3`。构建在独立目录复制已校验 SDK 的头文件，只覆盖 EP32 设备门铃的 SGID。默认使用 SDK 的 SGID 1，PI 模式沿用 SDK manifest。
 
-调度对照使用 `d7a9f42` 的 wheel。两版使用同一份验收脚本和输入，均应报告协议 5、8 个 Dispatch QP、24 个 Combine QP、wave 5。每次切换 wheel 后重新启动作业。生成用例使用固定种子，在共享目录准备一次 CPU golden。复测历史数据时，两版均使用 `--bank "$CASE/bank"` 加载同一份 map136 输入。
+两版使用同一份验收脚本和输入，每次切换 wheel 后重新启动作业。生成用例使用固定种子，在共享目录准备一次 CPU golden。
 以下命令中的 `NODE_RANK` 在两机分别为 0 和 1，`MASTER_ADDR` 指向第 0 节点。两机设置相同的 `DEEPEP_SHMEM_ENDPOINT=tcp://<第 0 节点数据网 IPv4>:<空闲端口>`，端口与 torchrun 的主端口分开。
 
 ```bash
@@ -185,6 +186,22 @@ launch=(torchrun --nnodes=2 --nproc-per-node=16 --node-rank="$NODE_RANK" --maste
 EP32 的 timer 使用上游 MTE 格式，包含 kernel 总耗时、各阶段和计算 tile 事件。历史逐包、逐 QP 的 trace 需使用采集该 trace 的版本解析。
 性能作业在 timer-off 的两套 wheel 上按 A/B/B/A 顺序运行 `perf --out 新目录`；
 历史输入对照需在四批作业中传入同一 `--bank`。每批预热 20 次、采集 30 次，`fixed_perf.json` 保存每次的 32 个 rank 耗时和后 15 轮汇总。
+
+#### 原生 EP32 decode
+
+每卡 B 为 1～256，且不超过当前视图容量。路由 FP4、后加权、至少 28 AIC 和 56 AIV 时，按下表及 UB 和通信区预算选择原生计划。其余合法配置保留普通 EP32 路径。
+
+| 参数 | 原生计划 |
+|---|---|
+| H / I | 1024～8192，64 对齐 / 256～4096，128 对齐 |
+| 每卡路由专家数 / TopK | 1～128 / 1～32 |
+| 每卡共享专家数 | 0～8，有共享时用 FP8 权重 |
+
+默认权重布局不变。H 对齐到 256 且 UB 至少 198 KiB 时可用 `prepare_weights_for_mega_moe(l1, l2, use_routed_n256=True)`。每个投影按指数跨度选择 2、4 或 8 位 scale，K 含 128 尾块时保留原码。EPLB 使用 `expert_views(layout="n256")` 时须在旧读者排空后完整复制权重和 scale 物理槽，随后在图外调用 `commit_prepared_update()`。
+
+预量化 FP8 按行传输，按 H 调整分批行数。仅当实际 B=96、H=5120、I=2304、每卡 13 个路由专家、TopK=6、共享专家数 1、预量化 FP8、N256 且关闭 timer 时使用专用通信布局。根缓冲和首个满足容量的子视图各有独立的原生窗口。捕图前分别预热所用的输入类型、布局、索引位宽、统计开关和 BS96 专用实例。
+
+在上述 golden、fixed、eager、replay、perf 命令中使用相同的形状参数。例如用 `--input fp8 --n256 --bs 96` 测专用布局，用 `--input fp8 --n256 --bs 127 --hidden 4096 --intermediate 1664 --experts 256 --topk 4` 测通用布局和尾块。各组使用独立的 golden 和输出目录。
 
 ## 2. 编译安装
 

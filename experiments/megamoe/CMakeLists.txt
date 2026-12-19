@@ -62,8 +62,9 @@ endif()
 string(SHA256 DEEPEP_MEGAMOE_JIT_SIGNATURE "${_mega_jit_identity}")
 message(STATUS "MegaMoE runtime kernel source identity: ${DEEPEP_MEGAMOE_JIT_SIGNATURE}")
 
-pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/forward.cpp csrc/kernel_launch.cpp csrc/jit/mega_moe_jit.cpp csrc_ep32/forward.cpp)
-set_source_files_properties(csrc_ep32/forward.cpp PROPERTIES COMPILE_DEFINITIONS
+set(_mega_ep32 csrc_ep32/forward.cpp csrc_ep32/direct96.cpp)
+pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/forward.cpp csrc/kernel_launch.cpp csrc/jit/mega_moe_jit.cpp ${_mega_ep32})
+set_source_files_properties(${_mega_ep32} PROPERTIES COMPILE_DEFINITIONS
     "DEEPEP_MEGAMOE_ROCE=1;MegaMoeImpl=Ep32MegaMoeImpl;ACLSHMEMI_RDMA_K_BACKEND_HNS_1825=1;ACLSHMEMI_HNS_1825_PI_ON_CHIP=${DEEPEP_SHMEM_HNS_1825_PI_ON_CHIP}")
 set_target_properties(megamoe_ext PROPERTIES OUTPUT_NAME _C CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
     INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
@@ -73,6 +74,34 @@ target_compile_options(megamoe_ext PRIVATE ${torch_flags} -O2 -fstack-protector-
 target_compile_definitions(megamoe_ext PRIVATE CATLASS_ARCH=3510 DEEPEP_EP32_SGID=${DEEPEP_HNS_1825_SGID_INDEX}
     "DEEPEP_MEGAMOE_PI_ON_CHIP=${DEEPEP_SHMEM_HNS_1825_PI_ON_CHIP}"
     "DEEPEP_MEGAMOE_JIT_SIGNATURE=\"${DEEPEP_MEGAMOE_JIT_SIGNATURE}\"")
+# CANN releases expose different 3510 C APIs. Check the exact, non-template
+# helpers before enabling them in the JIT. Keep independent CATLASS fallbacks.
+set(_mega_bisheng "${ASCEND_HOME_PATH}/bin/bisheng")
+if(EXISTS "${_mega_bisheng}" AND NOT DEEPEP_MEGAMOE_TIMER)
+    set(_probe "${CMAKE_CURRENT_BINARY_DIR}/ep32_api.asc")
+    file(WRITE "${_probe}" "#include \"kernels/mega_moe_ep32/direct96/compact_3510.hpp\"\n")
+    foreach(_api IN ITEMS CUBE3510 FIX3510 VEC3510 MX3510 STORE12)
+        set(_extra_flags)
+        if(_api STREQUAL "STORE12")
+            # Test the unnamed mode separately, even if the probe has no vector kernel entry.
+            set(_extra_flags -DDEEPEP_EP32_VEC3510=1 -DDEEPEP_EP32_PROBE_STORE12=1)
+        endif()
+        execute_process(COMMAND "${_mega_bisheng}" --npu-arch=dav-3510 --cce-aicore-only -O2
+            -std=c++17 --cce-auto-infer-kernel-type=false --cce-auto-sync=off
+            "-I${ASCEND_HOME_PATH}/include" "-I${ASCEND_HOME_PATH}/aarch64-linux/asc/include"
+            "-I${CMAKE_CURRENT_SOURCE_DIR}/csrc" "-I${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/asc/include"
+            "-DDEEPEP_EP32_${_api}=1" ${_extra_flags} -c "${_probe}" -o "${_probe}.o"
+            RESULT_VARIABLE _status ERROR_FILE "${_probe}.${_api}.log")
+        if(_status STREQUAL "0")
+            target_compile_definitions(megamoe_ext PRIVATE "DEEPEP_EP32_${_api}=1")
+            message(STATUS "EP32 ${_api} available")
+        else()
+            message(STATUS "EP32 ${_api} fallback (see ${_probe}.${_api}.log)")
+        endif()
+    endforeach()
+elseif(NOT DEEPEP_MEGAMOE_TIMER)
+    message(STATUS "EP32 using CATLASS fallback (no ${_mega_bisheng})")
+endif()
 if(DEEPEP_MEGAMOE_TIMER)
     target_compile_definitions(megamoe_ext PRIVATE DEEPEP_MEGAMOE_TIMER=1)
 endif()

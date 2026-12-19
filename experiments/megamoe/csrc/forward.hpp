@@ -34,7 +34,12 @@ public:
         c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
         c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, int64_t generation = 0,
         float activation_clamp = std::numeric_limits<float>::max(), c10::optional<torch::Tensor> routed_table = {},
-        c10::optional<torch::Tensor> shared_table = {}, bool shared_is_nz = false);
+        c10::optional<torch::Tensor> shared_table = {}, bool shared_is_nz = false,
+        c10::optional<torch::Tensor> cumulative = {});
+    bool native_enabled() const;
+    std::string ep32_variant() const;
+    void ep32_drain();
+    void ep32_clear();
 
     int64_t workspace_bytes() const;
     uint32_t effective_wave() const;

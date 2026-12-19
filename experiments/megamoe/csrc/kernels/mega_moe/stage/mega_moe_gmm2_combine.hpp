@@ -47,6 +47,22 @@ struct CombineTokenRoute {
     uint32_t topkIdx;
 };
 
+#ifdef DEEPEP_EP32_DIRECT96
+struct PackedCombineRoute {
+    uint32_t dstRankId, flat;
+};
+
+__aicore__ inline PackedCombineRoute LoadCombineTokenRoute(uint32_t word, uint32_t)
+{
+    return {word >> 24U, word & 0xffffffU};
+}
+
+__aicore__ inline uint64_t GetCombineDstRowIndex(PackedCombineRoute route, const Params&)
+{
+    return route.flat;
+}
+#endif
+
 __aicore__ inline CombineTokenRoute LoadCombineTokenRoute(const LocalTensor<int32_t>& metaInfoTensor,
                                                           uint32_t recordIdx)
 {
@@ -87,9 +103,9 @@ __aicore__ inline void CombineTokens(uint32_t nLoc, uint32_t n, LocalTensor<int3
 
 // 发送一行完整的 Combine 数据，BF16 与 FP8 记录复用相同的定长搬运流程。
 #ifdef DEEPEP_MEGAMOE_ROCE
-template <typename Element>
+template <typename Element, class Meta>
 __aicore__ inline void SendCombineTokenRow(uint32_t rowElements, uint64_t gmRemoteBaseOffset,
-                                           LocalTensor<int32_t>& metaInfoTensor, LocalTensor<Element>& rowTensor,
+                                           Meta& metaInfoTensor, LocalTensor<Element>& rowTensor,
                                            const Params& params, uint32_t rankId)
 {
 #else
@@ -99,7 +115,7 @@ __aicore__ inline void SendCombineTokenRow(uint32_t rowElements, uint64_t gmRemo
                                            const Params& params)
 {
 #endif
-    CombineTokenRoute route = LoadCombineTokenRoute(metaInfoTensor, 0U);
+    const auto route = LoadCombineTokenRoute(metaInfoTensor, 0U);
 
 #ifdef DEEPEP_MEGAMOE_ROCE
     (void)rankId;
@@ -266,7 +282,12 @@ struct WaveCombineScratch {
 constexpr uint32_t WAVE_COMBINE_MIN_ROW_BUFFER_COUNT = 2U;
 constexpr uint32_t WAVE_COMBINE_STEADY_ROW_BUFFER_COUNT = 1U;
 constexpr uint32_t WAVE_COMBINE_MAX_ROW_BUFFER_COUNT = 6U;
+#ifdef DEEPEP_EP32_NATIVE
+// [128,172) KiB is disjoint from gateway reduction, metadata and the direct Cube slot.
+constexpr uint32_t WAVE_COMBINE_UB_BASE = 128U * 1024U;
+#else
 constexpr uint32_t WAVE_COMBINE_UB_BASE = 64U * 1024U;
+#endif
 // [64 KiB, 184 KiB) is dedicated to the Combine row ring and quant scratch.
 // The ready scan starts at 184 KiB, so adaptive row buffers must stay below it.
 constexpr uint32_t WAVE_COMBINE_UB_LIMIT = 184U * 1024U;
@@ -435,12 +456,12 @@ __aicore__ inline void PreloadWaveCombineMetaInfo(const Params& params, WaveComb
 }
 
 // 搬运并按需量化一个 wave Combine token 后发送；函数内部不包含 GMM2-ready 依赖。
-template <uint8_t CombineMode, bool IsBufferReuse>
+template <uint8_t CombineMode, bool IsBufferReuse, class Meta>
 __aicore__ inline void SendWaveCombineToken(const MoeStageCommonConfig& common,
                                             const WaveCombineBufferConfig& bufferConfig, WaveCombineScratch& scratch,
                                             const Params& params, GlobalTensor<bfloat16_t>& gmm2OutGm,
                                             uint64_t gmRemoteBaseOffset, uint32_t tokenLocal,
-                                            LocalTensor<int32_t>& tokenMetaInfo, uint32_t slot)
+                                            Meta& tokenMetaInfo, uint32_t slot)
 {
     TEventID eventId = static_cast<TEventID>(static_cast<int32_t>(EVENT_ID0) + static_cast<int32_t>(slot));
     if constexpr (IsBufferReuse) {
@@ -552,6 +573,11 @@ __aicore__ inline void WaitForGmm2InputReady(const GMMAddrInfo& gmmAddrInfo, con
     if constexpr (IsShared) {
         return;
     }
+#ifdef DEEPEP_EP32_FLEX
+    if (gmmAddrInfo.panelActivation && gmmAddrInfo.activationToGmm2Flag && config.m <= 128U) return;
+#elif defined(DEEPEP_EP32_NATIVE)
+    if (gmmAddrInfo.StreamDownPrefix(config.m)) return;  // The Cube K loop acquires the activation and scale prefixes.
+#endif
     if constexpr (Config::IS_WAVE_FLAG_GRAINED) {
         uint32_t waveIdx = mLoc / L1_TILE_M_256;
         uint32_t waveStart = waveIdx * L1_TILE_M_256;
@@ -1019,6 +1045,9 @@ __aicore__ inline void UpdateMoeExpertGmm2GlobalBuffer(const GmmExecutionConfig&
     uint64_t tokenHiddenDim = static_cast<uint64_t>(Get<K_VALUE>(state.problemShape));
     uint64_t globalTokenStartIndex = static_cast<uint64_t>(state.globalTokenStartIndex) + rowOffsetInExpert;
     uint32_t expertMGroupOffset = rowOffsetInExpert / L1_TILE_M_256;
+#ifdef DEEPEP_EP32_NATIVE
+    gmmAddrInfo.expert = state.expertIdx;
+#endif
     uint64_t activationOutputWidth = gmm1OutputDim / ACTIVATION_N_HALF;
     uint64_t activationScaleWidth =
         Ops::Base::CeilDiv(activationOutputWidth, static_cast<uint64_t>(MXFP_DIVISOR_SIZE)) * MXFP_MULTI_BASE_SIZE;
@@ -1036,6 +1065,13 @@ __aicore__ inline void UpdateMoeExpertGmm2GlobalBuffer(const GmmExecutionConfig&
     gmmAddrInfo.bScaleGlobal = GetExpertWeightAddr<QuantScaleType>(
         weights.weightScales2, gmmConfig.isPerExpertWeightTensor, state.expertIdx,
         static_cast<uint64_t>(state.expertIdx) * tokenHiddenDim * activationScaleWidth);
+#if defined(DEEPEP_EP32_NATIVE) || defined(DEEPEP_EP32_N256)
+    gmmAddrInfo.upProjection = false;
+#endif
+#ifdef DEEPEP_EP32_N256
+    gmmAddrInfo.panel = weights.inlineScales && !(activationOutputWidth % 256U) ? gmmAddrInfo.bScaleGlobal : nullptr;
+    gmmAddrInfo.BindActivationLayout(rowOffsetInExpert, Get<M_VALUE>(state.problemShape), gmm1OutputDim, tokenHiddenDim);
+#endif
     gmmAddrInfo.activationToGmm2Flag =
         reinterpret_cast<__gm__ int32_t*>(workspace.flagActivationToGmm2Ptr) +
         static_cast<uint64_t>(state.expertIdx) * syncLayout.activationFlagSlotCountPerExpert +

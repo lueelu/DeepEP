@@ -207,27 +207,27 @@ void LaunchMte(const std::shared_ptr<Kernel>& kernel, uint32_t block_dim, uint32
                      args.ffts);
 }
 
-const char* MteParameters()
+std::string MteParameters(bool direct)
 {
-    return "__gm__ uint8_t* context, __gm__ uint8_t* x, __gm__ uint8_t* xScales, "
+    std::string params = "__gm__ uint8_t* context, __gm__ uint8_t* x, __gm__ uint8_t* xScales, "
            "__gm__ uint8_t* topkIds, __gm__ uint8_t* topkWeights, "
            "__gm__ uint8_t* weight1, __gm__ uint8_t* weight2, __gm__ uint8_t* weightScales1,\n"
            "    __gm__ uint8_t* weightScales2, __gm__ uint8_t* sharedWeight1, __gm__ uint8_t* sharedWeight2,\n"
            "    __gm__ uint8_t* sharedWeightScales1, __gm__ uint8_t* sharedWeightScales2, "
            "__gm__ uint8_t* output,\n"
-           "    __gm__ uint8_t* expertTokenNums, __gm__ uint8_t* workspace, __gm__ uint8_t* timer, "
-           "MegaMoeTilingData tiling, uint64_t ffts";
+           "    __gm__ uint8_t* expertTokenNums, __gm__ uint8_t* workspace, __gm__ uint8_t* timer, ";
+    return params + (direct ? "Direct96Tiling" : "MegaMoeTilingData") + " tiling, uint64_t ffts";
 }
 
-std::string MteSource(bool is_a8w4, bool fuse_gate_up, bool early_weights)
+std::string MteSource(bool is_a8w4, bool fuse_gate_up, bool early_weights, bool direct = false)
 {
     const char* w4 = is_a8w4 ? "true" : "false";
     const char* flag = fuse_gate_up ? "true" : "false";
     const char* early = early_weights ? "true" : "false";
-    std::string source =
-        "#include <kernels/mega_moe/mega_moe_entry.hpp>\n\n"
-        "extern \"C\" __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_jit(";
-    source += MteParameters();
+    std::string source = direct ? "#include <kernels/mega_moe_ep32/direct96/entry.hpp>\n\n"
+                                : "#include <kernels/mega_moe/mega_moe_entry.hpp>\n\n";
+    source += "extern \"C\" __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_jit(";
+    source += MteParameters(direct);
     source +=
         ")\n{\n"
         "    MegaMoeEntry::MegaMoeArgs args{context, x, xScales, topkIds, topkWeights, weight1, weight2,\n"
@@ -330,15 +330,95 @@ void launch_mega_moe_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, co
     LaunchMte(kernel, block_dim, ub_bytes, stream, args, tiling);
 }
 
-void launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& args,
-                     bool small_batch, bool int64_ids)
+// Benchmark only. The vector task and the following fused kernel share one stream.
+void drain_ep32_jit(uint32_t ub_bytes, void* stream, uint32_t peer)
+{
+    EnsureMegaJit();
+    auto kernel = CompiledKernel("mega_moe_ep32_drain", R"(
+#include <kernels/mega_moe_ep32/common/mega_moe_roce.hpp>
+extern "C" __global__ __vector__ void mega_moe_ep32_drain(uint32_t peer) {
+    AscendC::InitSocState();
+    AscendC::LocalTensor<uint8_t> scratch(AscendC::TPosition::VECCALC, 0, 256);
+    MegaMoeImpl::RoceFinishOutstanding(peer, reinterpret_cast<__ubuf__ uint8_t*>(scratch.GetPhyAddr()),
+                                       AscendC::GetBlockIdx() + 1U);
+}
+)", false, true);
+    mte_jit->launch(kernel, MegaLaunchOptions(28, ub_bytes, stream), peer);
+}
+
+std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& args,
+                     bool small_batch, bool int64_ids, bool tiled, bool cumulative,
+                     const Ep32Geometry& s)
 {
     EnsureMegaJit();
     // DeepJIT passes the tiling by value. Keep the EP32 ABI out of the ordinary MTE translation unit.
     std::array<uint64_t, 46> tiling;
     std::memcpy(tiling.data(), args.tiling, sizeof(tiling));
-    auto kernel = CompiledKernel("mega_moe_ep32", MteSource(true, small_batch, false), false, true, int64_ids);
+    std::string spec = "// EP32 v28 " + std::to_string(s.experts) + "/" + std::to_string(s.topk) + "/" +
+        std::to_string(s.h) + "/" + std::to_string(s.intermediate) + "/" + std::to_string(s.shared) +
+        (s.fp8 ? " fp8 " : " bf16 ") + std::to_string(block_dim) + "/" + std::to_string(ub_bytes) + "\n";
+    const auto [native, bs96, direct] = s.plan;
+    if (tiled) {
+        spec += "#define DEEPEP_EP32_N256 1\n#define DEEPEP_EP32_UP_K " + std::to_string(s.h) +
+                "U\n#define DEEPEP_EP32_DOWN_K " + std::to_string(s.intermediate) + "U\n";
+        spec += "#define DEEPEP_EP32_UB_BYTES " + std::to_string(ub_bytes) + "U\n";
+        if (!direct) spec += "#define DEEPEP_EP32_FLEX 2\n";
+    }
+    if (native) {
+        std::string name = bs96 ? "mega_moe_ep32_fp8_bs96" : "mega_moe_ep32_fp8_main";
+        std::string prefix = "#define DEEPEP_EP32_NATIVE 1\n#define DEEPEP_EP32_NATIVE_H " + std::to_string(s.h) +
+            "U\n#define DEEPEP_EP32_NATIVE_I " + std::to_string(s.intermediate) +
+            "U\n#define DEEPEP_EP32_NATIVE_E " + std::to_string(s.experts) +
+            "U\n#define DEEPEP_EP32_NATIVE_T " + std::to_string(s.topk) +
+            "U\n#define DEEPEP_EP32_NATIVE_S " + std::to_string(s.shared) + "U\n";
+        if (!s.fp8) {
+            name = "mega_moe_ep32_bf16_mx";
+            prefix += "#define DEEPEP_EP32_BF16_INPUT 1\n";
+        }
+        if (bs96) prefix += "#define DEEPEP_EP32_BS96 1\n";
+        if (tiled) {
+            name += direct ? "_n256_direct" : "_n256";
+#ifdef DEEPEP_EP32_CUBE3510
+            prefix += "#define DEEPEP_EP32_CUBE3510 1\n";
+#endif
+#ifdef DEEPEP_EP32_FIX3510
+            prefix += "#define DEEPEP_EP32_FIX3510 1\n";
+#endif
+#ifdef DEEPEP_EP32_VEC3510
+            prefix += "#define DEEPEP_EP32_VEC3510 1\n";
+#ifdef DEEPEP_EP32_STORE12
+            prefix += "#define DEEPEP_EP32_STORE12 1\n";
+#endif
+#endif
+#ifdef DEEPEP_EP32_MX3510
+            prefix += "#define DEEPEP_EP32_MX3510 1\n";
+#endif
+        }
+        if (int64_ids) name += "_i64";
+        if (cumulative) {
+            name += "_acc";
+            prefix += "#define DEEPEP_EP32_ACCUMULATE 1\n";
+        }
+#ifdef DEEPEP_MEGAMOE_TIMER
+        name += "_timer";
+#endif
+        auto source = MteSource(true, true, false, direct);
+        for (size_t i = 0; (i = source.find("mega_moe_jit", i)) != std::string::npos; i += name.size())
+            source.replace(i, sizeof("mega_moe_jit") - 1, name);
+        auto kernel = CompiledKernel(name, spec + prefix + source, false, true, int64_ids);
+        LaunchMte(kernel, block_dim, ub_bytes, stream, args, tiling);
+        return name;
+    }
+    const std::string name = tiled ? "mega_moe_ep32_n256" : "mega_moe_ep32";
+    if (cumulative) spec += "#define DEEPEP_EP32_ACCUMULATE 1\n";
+    auto source = MteSource(true, small_batch, false);
+    if (tiled) {
+        for (size_t i = 0; (i = source.find("mega_moe_jit", i)) != std::string::npos; i += name.size())
+            source.replace(i, sizeof("mega_moe_jit") - 1, name);
+    }
+    auto kernel = CompiledKernel(name, spec + source, false, true, int64_ids);
     LaunchMte(kernel, block_dim, ub_bytes, stream, args, tiling);
+    return name;
 }
 
 void launch_mega_moe_urma_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,

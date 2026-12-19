@@ -14,7 +14,9 @@ namespace py = pybind11;
 PYBIND11_MODULE(_C, module)
 {
     using deepep::megamoe::Plan;
-    module.attr("api_protocol") = 19;
+    module.attr("api_protocol") = 28;  // Native EP32 row layout and JIT geometry
+    module.def("_ep32_native_bytes", &deepep::megamoe_ep32::native_bytes);
+    module.def("_ep32_fixed_batch", &deepep::megamoe_ep32::FixedBatch);
     module.def("_ep32_layout", &deepep::megamoe_ep32::layout);
     module.attr("combine_reduce_version") = deepep::megamoe_config::PROTOCOL;
     module.attr("combine_qps") = deepep::megamoe_config::COMBINE_QPS;
@@ -40,7 +42,11 @@ PYBIND11_MODULE(_C, module)
              py::arg("timer"), py::arg("shared_weight1"), py::arg("shared_weight2"), py::arg("shared_weight_scales1"),
              py::arg("shared_weight_scales2"), py::arg("out"), py::arg("generation") = 0,
              py::arg("activation_clamp") = std::numeric_limits<float>::max(), py::arg("routed_table") = py::none(),
-             py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false)
+             py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false, py::arg("cumulative") = py::none())
+        .def_property_readonly("native_enabled", &Plan::native_enabled)
+        .def_property_readonly("ep32_variant", &Plan::ep32_variant)
+        .def("ep32_drain", &Plan::ep32_drain)
+        .def("ep32_clear", &Plan::ep32_clear)
         .def_property_readonly("effective_wave", &Plan::effective_wave)
         .def_property_readonly("bf16_decode_active", [](const Plan& plan) { return plan.bf16_decode_active(); })
         .def_property_readonly("bf16_bs96_active", [](const Plan& plan) { return plan.bf16_decode_active(96); })

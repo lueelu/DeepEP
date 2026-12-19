@@ -10,9 +10,10 @@
 
 namespace MegaMoeImpl {
 
-// QP0 belongs to SHMEM's default collectives. g0..g7 AIV1 own Dispatch QP1..8.
-// Combine transfers QP1..8 to g0..g7 AIV0
-// after the input barrier, with reduction deferred until their prologues end.
+// QP0 belongs to SHMEM. For the paired peer, native AIV1 owns QP(group+1) across both phases:
+// groups 0..15 send input and groups 0..27 return partials. Ordinary EP32
+// retains its own dispatch and combine assignment.
+// Non-paired HNS notices use the same index on distinct peers, owned by AIV0.
 // Explicit qpIndex arguments refer to the caller's exclusive owner in this phase.
 constexpr uint32_t MEGAMOE_ROCE_QP_INDEX = 1U;
 constexpr uint32_t MEGAMOE_ROCE_EVENT_ID = 7U;
@@ -26,7 +27,13 @@ constexpr uint64_t MEGAMOE_ROCE_CYCLES_PER_US = 50U;
 constexpr uint64_t MEGAMOE_ROCE_CYCLES_PER_US = 1000U;
 #endif
 constexpr uint64_t MEGAMOE_ROCE_PROGRESS_INTERVAL_CYCLES = 1000U * MEGAMOE_ROCE_CYCLES_PER_US;
-constexpr uint64_t MEGAMOE_ROCE_WAIT_TIMEOUT_CYCLES = 60ULL * 1000U * 1000U * MEGAMOE_ROCE_CYCLES_PER_US;
+#ifdef DEEPEP_EP32_NATIVE
+constexpr uint64_t MEGAMOE_ROCE_WAIT_SECONDS = 300;
+#else
+constexpr uint64_t MEGAMOE_ROCE_WAIT_SECONDS = 60;
+#endif
+constexpr uint64_t MEGAMOE_ROCE_WAIT_TIMEOUT_CYCLES =
+    MEGAMOE_ROCE_WAIT_SECONDS * 1000000U * MEGAMOE_ROCE_CYCLES_PER_US;
 
 __aicore__ inline uint32_t RoceTryProgress(uint32_t peer, __ubuf__ uint8_t* scratch,
                                            uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX)
@@ -47,6 +54,7 @@ enum class RoceWaitKind : uint32_t {
     LocalReadiness = 1U,
     HostProducerBarrier = 2U,
     CombineRows = 3U,
+    LocalReaders = 4U,
 };
 
 // Only failed waits call this helper. Sample the clock once per 64 attempts and
@@ -55,7 +63,7 @@ enum class RoceWaitKind : uint32_t {
 // Callers may reset the state after useful producer progress to bound inactivity.
 __aicore__ inline void RoceCheckWait(RoceWaitState& state, uint32_t peer, __ubuf__ uint8_t* scratch, RoceWaitKind kind,
                                      uint32_t expected, uint32_t observed, __gm__ int32_t* flag = nullptr,
-                                     uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX)
+                                     uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX, uint32_t token = ~0U)
 {
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825) && (defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__))
     if (!state.started) {
@@ -79,7 +87,13 @@ __aicore__ inline void RoceCheckWait(RoceWaitState& state, uint32_t peer, __ubuf
             value.SetGlobalBuffer(flag);
             observed = static_cast<uint32_t>(value.GetValue(0));
         }
-        AscendC::printf("MegaMoE RoCE wait timeout: kind=%u peer=%u qp=%u expected=%u observed=%u\n",
+        if (kind == RoceWaitKind::LocalReaders)
+            AscendC::printf("MegaMoE reader timeout: rank=%u epoch=%u expected=%u observed=%u\n",
+                            peer, token, expected, observed);
+        else if (token != ~0U)
+            AscendC::printf("MegaMoE partial timeout: kind=%u peer=%u qp=unknown token=%u epoch=%u observed=%u\n",
+                            static_cast<uint32_t>(kind), peer, token, expected, observed);
+        else AscendC::printf("MegaMoE RoCE wait timeout: kind=%u peer=%u qp=%u expected=%u observed=%u\n",
                         static_cast<uint32_t>(kind), peer, qpIndex, expected, observed);
         trap();
     }
@@ -95,14 +109,39 @@ __aicore__ inline void RoceCheckWait(RoceWaitState& state, uint32_t peer, __ubuf
 #endif
 }
 
+#ifdef DEEPEP_EP32_DIRECT96
+// Stable until this invocation closes. Each DMA gathers one 32-byte sector per writer.
+template <uint32_t Writers, uint16_t Stride, uint32_t Word>
+__aicore__ inline void WaitDirectRecords(AscendC::LocalTensor<int32_t> snapshot,
+                                         AscendC::GlobalTensor<int32_t> src, uint32_t seq)
+{
+    using namespace AscendC;
+    RoceWaitState wait;
+    for (;;) {
+        DataCopy(snapshot, src, DataCopyParams{Writers, 1U, Stride - 1U, 0U});
+        SetFlag<HardEvent::MTE2_S>(MEGAMOE_ROCE_EVENT_ID);
+        WaitFlag<HardEvent::MTE2_S>(MEGAMOE_ROCE_EVENT_ID);
+        uint32_t i = 0, observed = 0;
+        for (; i < Writers; ++i) {
+            observed = snapshot.GetValue(i * 8U + Word);
+            if (observed != seq) break;
+        }
+        SetFlag<HardEvent::S_MTE2>(MEGAMOE_ROCE_EVENT_ID);
+        WaitFlag<HardEvent::S_MTE2>(MEGAMOE_ROCE_EVENT_ID);
+        if (i == Writers) return;
+        RoceCheckWait(wait, i, nullptr, RoceWaitKind::LocalReadiness, seq, observed);
+    }
+}
+#endif
+
 __aicore__ inline void RoceWaitFlagEquals(__gm__ int32_t* flag, uint32_t sequence, uint32_t peer = 0U,
                                           __ubuf__ uint8_t* scratch = nullptr, RoceWaitKind kind = RoceWaitKind::Commit,
-                                          uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX)
+                                          uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX, uint32_t token = ~0U)
 {
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825) && (defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__))
     RoceWaitState state;
     while (aclshmem_int32_test(flag, ACLSHMEM_CMP_EQ, static_cast<int32_t>(sequence)) == 0) {
-        RoceCheckWait(state, peer, scratch, kind, sequence, 0U, flag, qpIndex);
+        RoceCheckWait(state, peer, scratch, kind, sequence, 0U, flag, qpIndex, token);
     }
 #else
     (void)peer;
@@ -199,6 +238,27 @@ __aicore__ inline void RoceFinishOutstanding(uint32_t peer, __ubuf__ uint8_t* sc
 #endif
 }
 
+#ifdef DEEPEP_EP32_NATIVE
+// SQ tickets wrap modulo 2^32. A single AIV1 owns each paired QP in both phases.
+__aicore__ inline uint32_t NativeSqTicket(uint32_t peer, uint32_t qp, __ubuf__ uint8_t* scratch, uint32_t slots)
+{
+#if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825) && (defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__))
+    auto* info = aclshmemi_qp_info_fetch();
+    const uint64_t index = static_cast<uint64_t>(peer) * info->qp_num + qp;
+    auto* sq = reinterpret_cast<__gm__ aclshmemi_rdma_sq_ctx*>(info->sq_ptr + index * sizeof(aclshmemi_rdma_sq_ctx));
+    const uint32_t head = aclshmemi_hns_1825_read_u32_gm(sq->head_addr);
+    if (head - aclshmemi_hns_1825_read_u32_gm(sq->tail_addr) >= slots) {
+        RoceTryProgress(peer, scratch, qp);
+        if (head - aclshmemi_hns_1825_read_u32_gm(sq->tail_addr) >= slots) RoceQuiet(peer, scratch, qp);
+    }
+    return head;
+#else
+    RoceQuiet(peer, scratch, qp);
+    return 0U;
+#endif
+}
+#endif
+
 // Quiet alone is sender-side completion. Receivers wait for the ordered commit in
 // GM through SHMEM's DCache-invalidating signal APIs, then order subsequent MTE2 loads
 // after that scalar observation. Payload is only read through DMA, not scalar cache.
@@ -209,9 +269,9 @@ __aicore__ inline void RoceFinishOutstanding(uint32_t peer, __ubuf__ uint8_t* sc
 // infer completion from an ordinary MTE packet-tail flag.
 __aicore__ inline void RoceWaitCommit(__gm__ int32_t* localFlag, uint32_t sequence,
                                       uint32_t peer = 0U, __ubuf__ uint8_t* scratch = nullptr,
-                                      uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX)
+                                      uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX, uint32_t token = ~0U)
 {
-    RoceWaitFlagEquals(localFlag, sequence, peer, scratch, RoceWaitKind::Commit, qpIndex);
+    RoceWaitFlagEquals(localFlag, sequence, peer, scratch, RoceWaitKind::Commit, qpIndex, token);
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(static_cast<AscendC::TEventID>(MEGAMOE_ROCE_EVENT_ID));
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(static_cast<AscendC::TEventID>(MEGAMOE_ROCE_EVENT_ID));
 }

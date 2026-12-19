@@ -7,6 +7,7 @@
 // publishes its SuperKernel bind record.
 #pragma once
 
+#include "csrc_ep32/direct96.hpp"
 #include <cstdint>
 #include <string>
 
@@ -24,8 +25,15 @@ struct MteLaunchArgs;
 void init_mega_moe_jit(const std::string& package_root, const std::string& ascend_home);
 
 void launch_mega_moe_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& args);
-void launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& args,
-                     bool small_batch, bool int64_ids);
+void drain_ep32_jit(uint32_t ub_bytes, void* stream, uint32_t peer);
+struct Ep32Geometry {
+    uint32_t experts, topk, h, intermediate, shared;
+    bool fp8;
+    megamoe_ep32::DecodePlan plan;
+};
+std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& args,
+                     bool small_batch, bool int64_ids, bool tiled, bool cumulative,
+                     const Ep32Geometry& geometry);
 void launch_mega_moe_urma_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
                               const MegaMoeUrma::Arguments* args);
 

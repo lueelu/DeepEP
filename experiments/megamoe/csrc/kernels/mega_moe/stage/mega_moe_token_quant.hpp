@@ -50,6 +50,9 @@ struct QuantProcessScratch {
     LocalTensor<ActivationType> xOutTensor0;
     LocalTensor<ActivationType> xOutTensor1;
     LocalTensor<uint16_t> mxTempTensor;
+#ifdef DEEPEP_EP32_NATIVE
+    uint32_t laneBuffer = 0;
+#endif
 };
 
 template <typename TopkWeightsType, typename ActivationType, bool TopkWeightsPrefetch>
@@ -164,6 +167,65 @@ __aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidde
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 }
 
+#ifdef DEEPEP_EP32_NATIVE
+#ifdef DEEPEP_EP32_DIRECT96
+__aicore__ inline void PackSenderLane(const Params& params, uint32_t lane, uint32_t address,
+                                      const LocalTensor<int32_t>& ids, uint32_t rank)
+#else
+__aicore__ inline void PackSenderLane(const Params& params, uint32_t lane, uint32_t address)
+#endif
+{
+    if (lane >= HIERARCHICAL_DISPATCH_QPS || lane >= params.tilingData->bs) return;
+    LocalTensor<uint8_t> rows(TPosition::VECCALC, address, NATIVE_LANE_BYTES);
+    GlobalTensor<uint8_t> x, scale, packets;
+    x.SetGlobalBuffer(params.aGmAddr);
+    scale.SetGlobalBuffer(params.inputScaleGmAddr);
+    packets.SetGlobalBuffer(params.peermemInfo.dispatchPacketPtr);
+    // Strides are gaps in 32 B blocks. Reuse the lane scratch only after each batch retires.
+    constexpr uint16_t row = NATIVE_ROW / 32U, data = NATIVE_H / 32U, sf = (NATIVE_SF + 31U) / 32U;
+    for (uint32_t first = lane; first < params.tilingData->bs; first += 16U * NATIVE_LANE_ROWS) {
+        const uint32_t left = (params.tilingData->bs - first + 15U) / 16U;
+        const uint16_t count = left < NATIVE_LANE_ROWS ? left : NATIVE_LANE_ROWS;
+        DataCopy(rows, x[first * NATIVE_H], DataCopyParams{count, data, 15U * data, row - data});
+        if constexpr (!(NATIVE_SF % 32U)) {
+            DataCopy(rows[NATIVE_X], scale[first * NATIVE_SF], DataCopyParams{count, sf, 15U * sf, row - sf});
+        } else {
+            DataCopyPad(rows[NATIVE_X], scale[first * NATIVE_SF],
+                        {count, NATIVE_SF, 15U * NATIVE_SF, row - sf, 0U}, {true, 0U, 0U, 0U});
+        }
+        // Tail padding is transmitted to a peer. Initialize it on every reuse.
+        auto words = rows.ReinterpretCast<int32_t>();
+        for (uint32_t i = 0; i < count; ++i) {
+            if constexpr (NATIVE_X != NATIVE_H)
+                Duplicate<int32_t>(words[(i * NATIVE_ROW + NATIVE_H) / 4U], 0, (NATIVE_X - NATIVE_H) / 4U);
+            Duplicate<int32_t>(words[(i * NATIVE_ROW + NATIVE_DATA) / 4U], 0, (NATIVE_ROW - NATIVE_DATA) / 4U);
+        }
+        SyncFuncStatic<HardEvent::MTE2_MTE3, SYNC_EVENT_ID5>();
+        SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
+        const uint32_t seq = params.tilingData->hierarchicalSequence;
+#ifdef DEEPEP_EP32_DIRECT96
+        for (uint32_t i = 0; i < 6U; ++i) {
+            const uint32_t targets = ids.GetValue(64U + i);
+            const uint32_t remote = (targets >> ((1U - rank / 16U) * 16U)) & 65535U;
+            const uint32_t end = (i + 1U) * NATIVE_ROW / 4U - (i == 5U ? 8U : 0U);
+            words.SetValue(end - 2U, remote);
+            words.SetValue(end - 1U, seq);
+            if (i == 5U && !remote && ids.GetValue(72U + i)) words.SetValue(end + 7U, seq);
+        }
+#else
+        for (uint32_t i = 0; i < count; ++i) words.SetValue((i + 1U) * NATIVE_ROW / 4U - 1U, seq);
+#endif
+        SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID5>();
+        DataCopy(packets[first * NATIVE_ROW], rows, DataCopyParams{count, row, 0U, 15U * row});
+        SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID5>();
+#ifndef DEEPEP_EP32_DIRECT96
+        SyncFuncStatic<HardEvent::MTE3_MTE2, SYNC_EVENT_ID5>();
+        SyncFuncStatic<HardEvent::MTE3_V, SYNC_EVENT_ID5>();
+#endif
+    }
+}
+#endif
+
 template <int32_t QuantMode, typename QuantOutType, typename ActivationType, typename TopkWeightsType,
           bool TopkWeightsPrefetch>
 __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeStageCommonConfig& common,
@@ -173,6 +235,12 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
     if constexpr (g_coreType == AIC) {
         return;
     }
+#if defined(DEEPEP_EP32_NATIVE) && !defined(DEEPEP_EP32_DIRECT96)
+    if (scratch.laneBuffer) {
+        PackSenderLane(params, HierarchicalDispatchLane(job.jobIndex), scratch.laneBuffer);
+        return;
+    }
+#endif
     WorkRange tokenRange = TilingByJobContext(common.tokenNum, job.jobIndex, job.totalJobs, 1U);
     if (tokenRange.count == 0U) {
         return;
@@ -237,7 +305,7 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
         DataCopyPad(dstGlobalTensor[static_cast<uint64_t>(index) * config.quantTokenScaleAlignBytes], xOutBytesTensor,
                     xCopyOutParams);
 #ifdef DEEPEP_MEGAMOE_ROCE
-        if (params.tilingData->bf16Decode) {
+        if (params.tilingData->bf16Decode && common.sharedExpertNum) {
             const uint32_t row = tokenRange.start + index;
             GlobalTensor<uint8_t> sharedData, sharedScales;
             sharedData.SetGlobalBuffer(params.workspaceInfo.sharedExpertInputDataPtr);

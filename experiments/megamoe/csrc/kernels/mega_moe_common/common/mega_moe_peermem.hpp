@@ -64,8 +64,13 @@ HOST_DEVICE bool UseHierarchicalCombineReduction(const MegaMoeTilingData* t)
     return UseHierarchicalRoce(t);
 }
 
+#ifdef DEEPEP_EP32_NATIVE
+constexpr uint32_t HIERARCHICAL_COMBINE_QPS = 28U;
+constexpr uint32_t HIERARCHICAL_DISPATCH_QPS = 16U;
+#else
 constexpr uint32_t HIERARCHICAL_COMBINE_QPS = deepep::megamoe_config::COMBINE_QPS;
 constexpr uint32_t HIERARCHICAL_DISPATCH_QPS = deepep::megamoe_config::DISPATCH_QPS;
+#endif
 static_assert(HIERARCHICAL_DISPATCH_QPS <= HIERARCHICAL_COMBINE_QPS);
 constexpr uint32_t HIERARCHICAL_DISPATCH_WORKERS = deepep::megamoe_config::DISPATCH_WORKERS;
 constexpr uint32_t HIERARCHICAL_RANKS_PER_HOST = 16U;
@@ -77,9 +82,16 @@ constexpr uint32_t BF16_DECODE_MAX_TOKENS = 144U;
 constexpr uint32_t BF16_DECODE_AICS = 28U;
 constexpr uint32_t DISPATCH_PROBE_ROWS = 8U;  // One delivery bitmap byte per window.
 constexpr uint32_t HIERARCHICAL_FLAG_BYTES = 512U;
+#ifdef DEEPEP_EP32_DIRECT96
+constexpr uint32_t GATEWAY_LANE_OFFSET = 32U;
+static_assert(GATEWAY_LANE_OFFSET + HIERARCHICAL_DISPATCH_QPS * sizeof(uint32_t) <= HIERARCHICAL_FLAG_BYTES);
+#endif
 constexpr uint32_t CLOSURE_SLOT_COUNT = 64U + 2U * HIERARCHICAL_RANKS_PER_HOST + 2U;
 constexpr uint32_t BF16_GMM1_READY_SLOT = CLOSURE_SLOT_COUNT;
 constexpr uint32_t PLAN_FLAG_SLOTS = BF16_GMM1_READY_SLOT + BF16_DECODE_AICS;
+// First unused line after the count prefix and 16 independent SQ tail ticket rings.
+constexpr uint32_t RETURN_PLAN_SLOT = PLAN_FLAG_SLOTS + 1U + HIERARCHICAL_RANKS_PER_HOST;
+constexpr uint64_t RETURN_ROW_BYTES = (5120U + 128U) * sizeof(float);
 // The QP backend uses the first 256B; startup consumers reuse this reservation
 // for a single strided snapshot of sixteen 32B flag heads (512B total).
 constexpr uint32_t HIERARCHICAL_ROCE_UB_BYTES = HIERARCHICAL_RANKS_PER_HOST * 32U;
@@ -99,6 +111,58 @@ enum class HierarchicalSignal : uint32_t {
 };
 
 constexpr uint32_t DISPATCH_PACKET_DATA = 480U;
+#ifdef DEEPEP_EP32_NATIVE
+constexpr uint32_t NATIVE_H = DEEPEP_EP32_NATIVE_H;
+constexpr uint32_t NATIVE_SF = NATIVE_H / 32U;
+constexpr uint32_t NATIVE_X = (NATIVE_H + 255U) / 256U * 256U;
+constexpr uint32_t NATIVE_DATA = NATIVE_X + (NATIVE_SF + 31U) / 32U * 32U;
+constexpr uint32_t NATIVE_PACKETS = (NATIVE_DATA + DISPATCH_PACKET_DATA - 1U) / DISPATCH_PACKET_DATA;
+constexpr uint32_t NATIVE_ROW = NATIVE_PACKETS * 512U;
+#ifndef DEEPEP_EP32_BF16_INPUT
+// FP8 sender and relay use one raw, strided image. Only local fan-out needs packet epochs.
+#define DEEPEP_EP32_DIRECT_INPUT 1
+static_assert(NATIVE_ROW >= NATIVE_DATA + 64U);
+#endif
+// Bound the fallback relay by the four-H input scratch. Events 3..5 are reserved for it.
+constexpr uint32_t FORWARD_SLOTS = 512U + 3U * NATIVE_ROW <= 4U * NATIVE_H ? 3U : 2U;
+static_assert(512U + FORWARD_SLOTS * NATIVE_ROW <= 4U * NATIVE_H);
+HOST_DEVICE uint64_t E0Offset(const MegaMoeTilingData* t, uint32_t source)
+{
+    return static_cast<uint64_t>(source + 1U) * t->numMaxTokensPerRank * NATIVE_ROW;
+}
+#endif
+// All native layouts reserve a shared (source, token) inbox. A second expert reuses
+// the same packet, forwarding slots and retirement events, even for repeated routes.
+HOST_DEVICE uint32_t NativePushedExperts(uint32_t experts)
+{
+    return experts < 2U ? experts : 2U;
+}
+HOST_DEVICE uint32_t NativeReturnSlots(uint32_t stride)
+{
+    return 4U * stride <= 44U * 1024U ? 4U : 2U;
+}
+HOST_DEVICE uint32_t SparsePositionBits(uint32_t topk)
+{
+    return topk <= 8U ? 11U : 13U;
+}
+HOST_DEVICE uint32_t HostExpertShift(uint32_t experts)
+{
+    return experts <= 22U ? 14U : 19U;
+}
+HOST_DEVICE uint32_t HostExpertMultiplier(uint32_t experts)
+{
+    return ((1U << HostExpertShift(experts)) + experts - 1U) / experts;
+}
+HOST_DEVICE uint32_t PartialStride(uint32_t hidden)
+{
+#ifdef DEEPEP_EP32_DIRECT96
+    return RETURN_ROW_BYTES / sizeof(float);
+#elif defined(DEEPEP_EP32_NATIVE)
+    return hidden + 8U;  // one epoch word, keep every GM row 32-byte aligned
+#else
+    return hidden;
+#endif
+}
 HOST_DEVICE uint32_t DispatchPacketCount(uint32_t bytes)
 {
     return (bytes + DISPATCH_PACKET_DATA - 1U) / DISPATCH_PACKET_DATA;
@@ -126,7 +190,7 @@ HOST_DEVICE uint32_t RouteGatherSlot(uint32_t rank)
 HOST_DEVICE bool UseSharedRouteTable(const MegaMoeTilingData* t)
 {
     return UseRouteAllGather(t) && t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 &&
-           t->combineQuantMode == COMBINE_NO_QUANT && (t->sharedExpertNum == 0U || t->h == 5120U);
+           t->combineQuantMode == COMBINE_NO_QUANT && (t->bf16Decode || t->sharedExpertNum == 0U || t->h == 5120U);
 }
 
 HOST_DEVICE uint32_t HierarchicalHost(uint32_t rank)
@@ -142,8 +206,23 @@ HOST_DEVICE uint32_t HierarchicalGateway(uint32_t source)
 // Physical AIV roles are identical on both hosts, independent of host/gateway IDs.
 HOST_DEVICE uint32_t HierarchicalPackJob()
 {
+#ifdef DEEPEP_EP32_DIRECT96
+    return 1U;  // G00/AIV1 packs before it reuses the same UB for input lane 0.
+#else
     return 0U;
+#endif
 }
+
+#ifdef DEEPEP_EP32_DIRECT96
+// Normal SQ tickets use these lines. Direct96 has its own persistent ticket ring.
+constexpr uint32_t LANE_STAGED_SLOT = PLAN_FLAG_SLOTS + 1U;
+static_assert(LANE_STAGED_SLOT + HIERARCHICAL_DISPATCH_QPS == RETURN_PLAN_SLOT && HIERARCHICAL_FLAG_BYTES == 512U);
+HOST_DEVICE uint32_t DirectRouteSource(uint32_t job)
+{
+    if (!(job & 1U)) return job / 2U;
+    return job >= 33U && job < 41U ? 28U + (job - 33U) / 2U : 32U;
+}
+#endif
 
 HOST_DEVICE uint32_t HierarchicalSendJob()
 {
@@ -205,6 +284,22 @@ HOST_DEVICE uint32_t HierarchicalCombineLane(const MegaMoeTilingData* t, uint32_
     return (physicalJob & 1U) == (UseAiv0CombineOwners(t) ? 0U : 1U) && lane < count ? lane : count;
 }
 
+// Native decode has at most 256 tokens. Keep all 32 choice bits for wide TopK.
+HOST_DEVICE uint32_t ReturnPlanWords(uint32_t rows) { return (2U * rows + 8U) & ~7U; }
+
+HOST_DEVICE uint32_t ReturnMaskOffset(uint32_t rows, uint32_t topK)
+{
+    const uint32_t ids = rows * topK, words = ReturnPlanWords(rows);
+    return ((ids > words ? ids : words) + 63U) / 64U * 256U;
+}
+
+struct ReturnRecord { uint32_t token, mask; };
+
+HOST_DEVICE ReturnRecord PackReturnRecord(uint32_t token, uint32_t mask, uint32_t key, uint32_t topK)
+{
+    return topK <= 8U ? ReturnRecord{token, mask | (key << 8U)} : ReturnRecord{token | (key << 8U), mask};
+}
+
 HOST_DEVICE uint32_t CompactOwner(const MegaMoeTilingData* t, uint32_t index, uint32_t count)
 {
     const uint32_t qps = HierarchicalCombineOwnerCount(t);
@@ -224,6 +319,12 @@ HOST_DEVICE bool UseEarlyClosure(const MegaMoeTilingData* t)
 #endif
 }
 
+HOST_DEVICE bool NativeSplitFirstWave(const MegaMoeTilingData* t)
+{
+    return t->bf16Decode && (!t->sharedExpertNum || t->sharedFp8) && t->aicNum == 28U &&
+           t->dispatchRanksPerNode == HIERARCHICAL_RANKS_PER_HOST && t->bs && t->bs <= 256U && UseEarlyClosure(t);
+}
+
 HOST_DEVICE bool UseInputEarlyClosure(const MegaMoeTilingData* t, bool hasInputScales)
 {
     return (hasInputScales || t->bf16Decode) && UseEarlyClosure(t);
@@ -238,9 +339,13 @@ HOST_DEVICE bool IsHierarchicalCombineOwner(const MegaMoeTilingData* t, uint32_t
 // Host buffer sizing and device token partitioning must use the same job count.
 HOST_DEVICE uint32_t UnpermuteJobCount(const MegaMoeTilingData* t)
 {
+#ifdef DEEPEP_EP32_NATIVE
+    return t->blockAivNum;
+#else
     return UseHierarchicalRoce(t) && t->blockAivNum > HierarchicalSendJob()
                ? t->blockAivNum - HierarchicalCombineOwnerCount(t)
                : t->blockAivNum;
+#endif
 }
 
 HOST_DEVICE uint32_t UnpermuteJobIndex(const MegaMoeTilingData* t, uint32_t physicalJob)
@@ -353,9 +458,32 @@ HOST_DEVICE bool UsePacketizedGatewayCombine(const MegaMoeTilingData* t)
     return UseHierarchicalRoce(t);
 }
 
+#ifdef DEEPEP_EP32_NATIVE
+constexpr uint32_t GATEWAY_DATA_BYTES = DISPATCH_PACKET_DATA;
+// Native plans have fixed geometry. Keep the actual batch separate from the root capacity.
+// Reserve G27/AIV0 for producer closure if doing so cannot grow the per-core output buffer.
+HOST_DEVICE bool SeparateOutputOwner(const MegaMoeTilingData* t)
+{
+#ifdef DEEPEP_EP32_BS96
+    return true;
+#else
+    return t->bs <= 55U * ((t->bs + 55U) / 56U);
+#endif
+}
+HOST_DEVICE bool NativeMain96(const MegaMoeTilingData* t)
+{
+#ifdef DEEPEP_EP32_BS96
+    return true;
+#else
+    return false;
+#endif
+}
+#else
+constexpr uint32_t GATEWAY_DATA_BYTES = RAIL_PACKET_DATA_WORDS * sizeof(uint32_t);
+#endif
 HOST_DEVICE int64_t CalcGatewayCombinePacketRowBytes(int64_t hidden)
 {
-    return Ops::Base::CeilDiv(hidden * 2, static_cast<int64_t>(RAIL_PACKET_DATA_WORDS * sizeof(uint32_t))) *
+    return Ops::Base::CeilDiv(hidden * 2, static_cast<int64_t>(GATEWAY_DATA_BYTES)) *
            RAIL_PACKET_BYTES;
 }
 
@@ -382,9 +510,11 @@ HOST_DEVICE int64_t CalcGatewayCombineReadyUbBytes(const MegaMoeTilingData* t)
     return t->topK * (CalcGatewayCombinePacketRowBytes(t->h) / RAIL_PACKET_BYTES) * ALIGN_32 + ALIGN_32;
 }
 
-HOST_DEVICE int64_t CalcGatewayCombineReduceUbBytes(const MegaMoeTilingData* t)
+HOST_DEVICE int64_t CalcGatewayCombineReduceUbBytes(const MegaMoeTilingData* t, bool native = false)
 {
-    const int64_t reduceBytes = CalcGatewayCombineInputUbRowBytes(t) * 2U + CalcGatewayCombineSumUbBytes(t) +
+    const int64_t input = native ? DispatchPacketCount(t->h * 2U) * RAIL_PACKET_BYTES * (t->h > 7168U ? 4U : 6U)
+                                 : CalcGatewayCombineInputUbRowBytes(t) * 2U;
+    const int64_t reduceBytes = input + CalcGatewayCombineSumUbBytes(t) +
                                 Ops::Base::CeilAlign(static_cast<int64_t>(t->topK) * 4, ALIGN_32);
     const int64_t readyBytes = CalcGatewayCombineReadyUbBytes(t);
     // Readiness and reduction run sequentially in the same drained main UB.
@@ -408,9 +538,16 @@ HOST_DEVICE int64_t CalcServerNum(int64_t epWorldSize)
 }
 
 // 每个 512B 包含 127 个 topkId 和 1 个标记，空输入也发送一个带标记的包。
-HOST_DEVICE int64_t CalcRailTopkIdsSlotDataBytes(int64_t numMaxTokensPerRank, int64_t topK)
+#ifdef DEEPEP_EP32_NATIVE
+constexpr bool NATIVE_RAIL = true;
+#else
+constexpr bool NATIVE_RAIL = false;
+#endif
+HOST_DEVICE int64_t CalcRailTopkIdsSlotDataBytes(int64_t numMaxTokensPerRank, int64_t topK, bool native = NATIVE_RAIL)
 {
-    int64_t items = numMaxTokensPerRank * topK;
+    // Last 128 B hold lane masks and the packet's existing publication word.
+    if (native && numMaxTokensPerRank == 96 && topK == 6) return 5 * RAIL_PACKET_BYTES;
+    int64_t items = numMaxTokensPerRank * topK + (native ? 31 : 0);
     int64_t packets =
         Ops::Base::CeilDiv(items > 0 ? items : static_cast<int64_t>(1), static_cast<int64_t>(RAIL_PACKET_DATA_WORDS));
     return packets * RAIL_PACKET_BYTES;

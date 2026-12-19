@@ -18,7 +18,7 @@ SessionOptions options_for(const std::string& backend)
     SessionOptions options;
     options.megamoe = true;
     if (backend == "mte" || backend == "ep32") {
-        if (backend == "ep32") options.roce_qps = 1U + megamoe_config::COMBINE_QPS;
+        if (backend == "ep32") options.roce_qps = 1U + 28U;  // Native decode QP1..28, QP0 for SHMEM
         options.maximum_bytes = 1ULL << 30;
         return options;
     }

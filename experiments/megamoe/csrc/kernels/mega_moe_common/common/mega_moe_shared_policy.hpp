@@ -24,11 +24,11 @@ struct SharedExpertPolicy {
     uint32_t gmm2TileN;
 };
 MEGAMOE_SHARED_POLICY_INLINE constexpr SharedExpertPolicy SelectSharedExpertPolicy(bool isA8W4, uint32_t sharedExperts,
-                                                                                   uint32_t bs)
+                                                                                   uint32_t bs, bool sharedFp8 = false)
 {
     const bool shared = isA8W4 && sharedExperts > 0U;
     const bool decode = shared && bs <= SHARED_DECODE_MAX_BS;
-    return {decode, shared && !decode, decode ? 192U : 256U, decode ? 224U : 256U};
+    return {decode, shared && !decode, decode ? 192U : 256U, decode && !sharedFp8 ? 224U : 256U};
 }
 }  // namespace DEEPEP_MEGAMOE_IMPL_NAMESPACE
 #undef MEGAMOE_SHARED_POLICY_INLINE

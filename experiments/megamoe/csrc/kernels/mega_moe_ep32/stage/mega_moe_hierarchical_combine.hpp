@@ -16,19 +16,52 @@
 
 namespace MegaMoeImpl {
 
-// Private scalar state of one of the eight per-rank QP owners. One uint32 mask covers
+// Private scalar state of one per-rank QP owner. One uint32 mask covers
 // every supported top-k slot of a token. Shared epoch flags are never cleared:
 // only this private pending mask changes as rows are submitted to the NIC.
 struct HierarchicalCombineProgress {
-    uint32_t pendingTopkMasks[HIERARCHICAL_MAX_TOKENS + 1U]{};
+#ifdef DEEPEP_EP32_DIRECT96
+    static constexpr uint32_t capacity = 4;
+#elif defined(DEEPEP_EP32_NATIVE)
+    static constexpr uint32_t capacity = (HIERARCHICAL_MAX_TOKENS + 27U) / 28U;
+#else
+    static constexpr uint32_t capacity = HIERARCHICAL_MAX_TOKENS;
+#endif
+    uint32_t pendingTopkMasks[capacity]{};
     uint32_t expectedRows = 0U;
     uint32_t sentRows = 0U;
     uint32_t nextRow = 0U;
+#ifdef DEEPEP_EP32_NATIVE
+    uint32_t missed = 0U;
+#ifdef DEEPEP_EP32_DIRECT96
+    uint32_t sourceSlots[4]{};
+    bool sourcesReady = false;
+    bool needsProgress = true;  // Direct96 stops idle polling after its first complete batch.
+#else
+    uint64_t lastPoll = 0U;
+#endif
+#endif
     uint32_t owned = 0U;
-    uint32_t tokens[HIERARCHICAL_MAX_TOKENS]{};
+    uint32_t tokens[capacity]{};
     bool initialized = false;
 };
 
+#ifdef DEEPEP_EP32_DIRECT96
+// Only the AIV1 owner advances its paired CQ. Direct96 also has a peer-consumption
+// proof for source reuse, so CQ maintenance there can stay in idle scheduler turns.
+__aicore__ inline bool ProgressNativeCq(HierarchicalCombineProgress& p, uint32_t peer, uint32_t lane,
+                                        __ubuf__ uint8_t* scratch, bool* retired = nullptr)
+{
+    if (p.needsProgress) {
+        const uint32_t n = RoceProgressReady(peer, lane + 1U, scratch, MEGAMOE_ROCE_EVENT_ID, &p.needsProgress);
+        if (retired) *retired = n != 0U;
+        if (!p.needsProgress) p.sourcesReady = true;
+    }
+    return p.sourcesReady;
+}
+#endif
+
+#ifndef DEEPEP_EP32_NATIVE
 // The caller has already acquired the paired source's metadata during Dispatch.
 // Count only experts on this gateway's host. Original (token, top-k) coordinates
 // are retained, including holes and duplicate destination ranks.
@@ -89,6 +122,7 @@ __aicore__ inline void InitializeHierarchicalCombineProgressRange(const MoeStage
     progress.initialized = true;
 }
 
+#endif
 }  // namespace MegaMoeImpl
 
 #endif  // MEGA_MOE_HIERARCHICAL_COMBINE_H

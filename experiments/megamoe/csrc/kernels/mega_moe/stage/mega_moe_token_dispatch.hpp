@@ -51,6 +51,9 @@ template <typename ActivationType>
 struct TokenDispatchScratch {
 #ifdef DEEPEP_MEGAMOE_ROCE
     uint32_t gatewayReady = 0;
+#ifdef DEEPEP_EP32_DIRECT96
+    bool laneHints = false;
+#endif
 #endif
     PeerRowLimitsCache peerRowLimitsCache{};  // 标量对象状态；与可复用的 UB Tensor 内容分离。
     GlobalTensor<int32_t> expertRevNumsGlobalTensor;
@@ -122,6 +125,17 @@ struct DispatchRow {
 
 #endif
 struct DispatchCopyProgress {
+#ifdef DEEPEP_EP32_NATIVE
+    uint32_t pushRank = 32U;
+    DispatchRow rows[2]{};
+#ifdef DEEPEP_EP32_DIRECT96
+    struct Input {
+        GM_ADDR data;
+        uint32_t bytes, token;
+    } inputs[2];
+#endif
+    uint32_t occupied = 0, reading = 0, writing = 0;
+#endif
     uint32_t issuedRows = 0U;
     int32_t pendingRow = -1;
 };
@@ -165,8 +179,12 @@ struct DispatchRouteBatch {
 __aicore__ inline TokenDispatchConfig CreateTokenDispatchConfig(const Params& params,
                                                                 const QuantProcessConfig& quantProcessConfig)
 {
-    uint64_t quantWinOffset =
-        static_cast<uint64_t>(params.peermemInfo.quantTokenScalePtr - params.peermemInfo.rankSyncInWorldPtr);
+#ifdef DEEPEP_EP32_DIRECT_INPUT
+    const auto* input = params.peermemInfo.dispatchPacketPtr;
+#else
+    const auto* input = params.peermemInfo.quantTokenScalePtr;
+#endif
+    uint64_t quantWinOffset = input - params.peermemInfo.rankSyncInWorldPtr;
     return {.maxOutputSize = params.tilingData->maxOutputSize,
             .bufferConfig = params.tilingData->dispatchBufferConfig,
             .routeIndexAlignSize = static_cast<uint64_t>(CalcDispatchRouteIndexAlignSize(params.tilingData)),
@@ -214,22 +232,25 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     TEventID eventId = static_cast<TEventID>(bufferIdx);
     LocalTensor<ActivationType> copyTmpTensor = GetDispatchCopyBuffer(context, scratch, bufferIdx);
     int32_t tokenIndex = topkIndex / static_cast<int32_t>(params.tilingData->topK);
-    uint64_t remoteCopyOffset =
-        static_cast<uint64_t>(tokenIndex) * static_cast<uint64_t>(context.quantTokenScaleAlignBytes);
     if constexpr (IsBufferReuse) {
         WaitFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);
     }
+#ifdef DEEPEP_EP32_DIRECT_INPUT
+    // Local pulls and remote relay share the raw stride. The UB copy excludes the trailer.
+    DataCopy(copyTmpTensor, remoteRankGlobalTensor[tokenIndex * NATIVE_ROW], NATIVE_DATA);
+#else
+    uint64_t remoteCopyOffset = static_cast<uint64_t>(tokenIndex) * context.quantTokenScaleAlignBytes;
 #ifdef DEEPEP_MEGAMOE_ROCE
     if (packetPayload != nullptr) {
         const uint32_t packets = DispatchPacketCount(context.quantTokenScaleAlignBytes);
         const uint32_t rowOffset = tokenIndex * packets * RAIL_PACKET_BYTES;
         DataCopy(copyTmpTensor, remoteRankGlobalTensor[rowOffset],
                  DataCopyParams{static_cast<uint16_t>(packets), 15U, 1U, 0U});
-    } else {
+    } else
+#endif
+    {
         DataCopy(copyTmpTensor, remoteRankGlobalTensor[remoteCopyOffset], context.quantTokenScaleAlignBytes);
     }
-#else
-    DataCopy(copyTmpTensor, remoteRankGlobalTensor[remoteCopyOffset], context.quantTokenScaleAlignBytes);
 #endif
     SetFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
 
@@ -240,11 +261,33 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(TOKEN_ID, tokenIndex);
     scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(
         TOPK_INDEX, topkIndex % static_cast<int32_t>(params.tilingData->topK));
+#ifdef DEEPEP_EP32_DIRECT96
+    scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(
+        Direct96::returnWord, Direct96::PackReturn(remoteRankIdx, topkIndex));
+#endif
     if constexpr (TopkWeightsPrefetch) {
         SetFlag<AscendC::HardEvent::MTE2_S>(eventId);
     } else {
         SetFlag<AscendC::HardEvent::S_MTE3>(eventId);
     }
+}
+
+// Only the final, contiguous pull fields use the panel store. Pushed rows have their own packet layout.
+template <bool Scale, typename T>
+__aicore__ inline void StorePulledField(GlobalTensor<T> dst, LocalTensor<T> src, int64_t elements)
+{
+#ifdef DEEPEP_EP32_VEC3510
+    constexpr uint32_t bytes = Scale ? NATIVE_SF : NATIVE_H;
+    if constexpr (sizeof(T) == 1 && bytes % 32U == 0U) {
+        if (elements == bytes) {
+            Direct96::StoreRow(reinterpret_cast<__gm__ int8_t*>(dst.GetPhyAddr(0)),
+                               reinterpret_cast<__ubuf__ int8_t*>(src.GetPhyAddr()), bytes,
+                               Direct96::localInputCache);
+            return;
+        }
+    }
+#endif
+    DataCopyPad(dst, src, {1, static_cast<uint16_t>(elements * sizeof(T)), 0U, 0U, 0U});
 }
 
 // copyIdx 是 workspace 绝对行号；待写行可能来自上一个 peer，不能再读取已复用的 route-index 缓冲。
@@ -275,16 +318,181 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
         scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(WEIGHT_INDEX, weightBits);
         SetFlag<AscendC::HardEvent::S_MTE3>(eventId);
     }
-    DataCopyPad(tokenRevGlobalTensor[copyIdx * scratch.revTokenElemCnt], tokenScaleBuffer,
-                {1, static_cast<uint16_t>(scratch.revTokenElemCnt * sizeof(ActivationType)), 0U, 0U, 0U});
-    DataCopyPad(scaleRevGlobalTensor[copyIdx * scratch.revScaleElemCnt], scaleBuffer,
-                {1, static_cast<uint16_t>(scratch.revScaleElemCnt * sizeof(QuantScaleType)), 0U, 0U, 0U});
+    StorePulledField<false>(tokenRevGlobalTensor[copyIdx * scratch.revTokenElemCnt], tokenScaleBuffer,
+                            scratch.revTokenElemCnt);
+    StorePulledField<true>(scaleRevGlobalTensor[copyIdx * scratch.revScaleElemCnt], scaleBuffer,
+                           scratch.revScaleElemCnt);
     WaitFlag<AscendC::HardEvent::S_MTE3>(eventId);
     DataCopy(metaInfoGlobalTensor[copyIdx * INT32_PER_256B], scratch.metaInfoTensor[bufferIdx * INT32_PER_256B],
              INT32_PER_256B);
     SetFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);
     SetFlag<AscendC::HardEvent::MTE3_S>(eventId);
 }
+
+#ifdef DEEPEP_EP32_NATIVE
+// Each slot owns a complete row snapshot and its metadata through the final MTE3 credit.
+template <typename ActivationType>
+__aicore__ inline void ProgressPushedRow(const TokenDispatchConfig& context, const Params& p,
+                                        TokenDispatchScratch<ActivationType>& scratch, DispatchCopyProgress& q,
+                                        uint32_t slot, bool submit)
+{
+    const uint32_t bit = 1U << slot;
+    const auto event = static_cast<TEventID>(slot);
+    const auto& row = q.rows[slot];
+#ifdef DEEPEP_EP32_DIRECT96
+    // A failed snapshot retries only this slot. Resolve the source once on admission.
+    auto& input = q.inputs[slot];
+    if (submit) {
+        const uint32_t token = static_cast<uint32_t>(row.route) / 6U;
+        const auto& mem = p.peermemInfo;
+        if (row.source == q.pushRank)
+            input = {mem.dispatchPacketPtr + token * Direct96::row, Direct96::data, token};
+        else if (row.source == HierarchicalGateway(q.pushRank))
+            input = {mem.relayPayloadPtr + token * NATIVE_ROW, NATIVE_ROW - 32U, token};
+        else
+            input = {mem.dispatchPacketPtr + E0Offset(p.tilingData, row.source) + token * NATIVE_ROW, NATIVE_ROW, token};
+    }
+    const uint32_t token = input.token, seq = p.tilingData->hierarchicalSequence;
+    const bool self = input.bytes == NATIVE_DATA, direct = input.bytes == NATIVE_ROW - 32U;
+#else
+    const uint32_t token = row.route / p.tilingData->topK, seq = p.tilingData->hierarchicalSequence;
+    const bool self = row.source == q.pushRank, direct = row.source == HierarchicalGateway(q.pushRank);
+#endif
+    auto buf = GetDispatchCopyBuffer(context, scratch, slot).template ReinterpretCast<uint8_t>();
+    if (!(q.reading & bit)) {
+#ifdef DEEPEP_EP32_DIRECT96
+        auto* src = input.data;
+#else
+        auto* src = p.peermemInfo.dispatchPacketPtr + E0Offset(p.tilingData, row.source) + token * NATIVE_ROW;
+#ifdef DEEPEP_EP32_DIRECT_INPUT
+        if (self) src = p.peermemInfo.dispatchPacketPtr + token * NATIVE_ROW;
+#else
+        if (self) src = p.peermemInfo.quantTokenScalePtr + token * NATIVE_DATA;
+#endif
+        if (direct) src = p.peermemInfo.relayPayloadPtr + token * NATIVE_ROW;
+#endif
+#ifndef DEEPEP_EP32_DIRECT96
+        if (direct) {
+            if (!RoceTestFlagEquals(reinterpret_cast<__gm__ int32_t*>(src + NATIVE_ROW) - 2, seq)) return;
+            SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID2>();
+        }
+#endif
+        if (q.writing & bit) {
+            WaitFlag<HardEvent::MTE3_MTE2>(event);
+            WaitFlag<HardEvent::MTE3_S>(event);
+            q.writing &= ~bit;
+        }
+        GlobalTensor<uint8_t> source;
+        source.SetGlobalBuffer(src);
+        // Direct RoCE rows need only the payload. The last 32 B contain the independent SQ fence.
+#ifdef DEEPEP_EP32_DIRECT96
+        if (direct) {
+            // Admit both candidates before polling. The SQ fence is outside the tail snapshot.
+            const uint32_t offset = Direct96::RowEnd(token) - token * NATIVE_ROW - 32U;
+            DataCopy(buf, source[offset], 32U);
+        } else DataCopy(buf, source, self ? Direct96::data : NATIVE_ROW);
+#else
+        DataCopy(buf, source, self ? NATIVE_DATA : direct ? NATIVE_ROW - 32U : NATIVE_ROW);
+#endif
+        SetFlag<HardEvent::MTE2_S>(event);
+        q.reading |= bit;
+        if (submit) return;
+    }
+    WaitFlag<HardEvent::MTE2_S>(event);
+    q.reading &= ~bit;
+#ifdef DEEPEP_EP32_DIRECT96
+    if (direct) {
+        const bool hit = buf.template ReinterpretCast<uint32_t>().GetValue(7U) == seq;
+        SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID2>();
+        if (!hit) return;
+        GlobalTensor<uint8_t> payload;
+        payload.SetGlobalBuffer(input.data);
+        // Only MTE3 reads the body. Chain it to the stores below without another scalar poll.
+        DataCopy(buf, payload, Direct96::data);
+    }
+#endif
+    if (!self && !direct) {
+        auto snapshot = buf.template ReinterpretCast<uint32_t>();
+        for (uint32_t i = 127U; i < NATIVE_ROW / 4U; i += 128U) {
+            if (snapshot.GetValue(i) == seq) continue;
+            SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID2>();
+            return;
+        }
+    }
+    auto info = scratch.metaInfoTensor[slot * INT32_PER_256B];
+    info.SetValue(RANK_ID, row.source);
+    info.SetValue(TOKEN_ID, token);
+    info.SetValue(TOPK_INDEX, row.route % p.tilingData->topK);
+#ifdef DEEPEP_EP32_DIRECT96
+    info.SetValue(Direct96::returnWord, Direct96::PackReturn(row.source, row.route));
+#endif
+    GlobalTensor<uint8_t> x, scale;
+    GlobalTensor<int32_t> meta;
+    x.SetGlobalBuffer(p.workspaceInfo.dispatchRevDataPtr + row.destination * NATIVE_H);
+    scale.SetGlobalBuffer(p.workspaceInfo.dispatchRevScalePtr + row.destination * NATIVE_SF);
+    meta.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(p.workspaceInfo.metaInfoPtr) + row.destination * INT32_PER_256B);
+    SyncFuncStatic<HardEvent::MTE2_MTE3, SYNC_EVENT_ID2>();
+    SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID2>();
+#ifdef DEEPEP_EP32_DIRECT_INPUT
+    const bool dense = self || direct;
+#else
+    const bool dense = self;
+#endif
+    constexpr uint32_t full = NATIVE_H / DISPATCH_PACKET_DATA, tail = NATIVE_H % DISPATCH_PACKET_DATA;
+    if (dense) DataCopy(x, buf, NATIVE_H);
+    else {
+        DataCopy(x, buf, DataCopyParams{full, 15U, 1U, 0U});
+        if constexpr (tail) DataCopy(x[full * DISPATCH_PACKET_DATA], buf[full * 512U], tail);
+    }
+    // A scale row may straddle one packet marker. Preserve the packed GM scale stride.
+    constexpr uint32_t packet = NATIVE_X / DISPATCH_PACKET_DATA, pos = NATIVE_X % DISPATCH_PACKET_DATA;
+    constexpr uint32_t room = DISPATCH_PACKET_DATA - pos;
+    const uint32_t offset = dense ? NATIVE_X : packet * 512U + pos;
+    if constexpr (NATIVE_SF <= room && NATIVE_SF % 32U == 0U) {
+        DataCopy(scale, buf[offset], NATIVE_SF);
+    } else {
+        const uint32_t first = dense || NATIVE_SF <= room ? NATIVE_SF : room;
+        DataCopyPad(scale, buf[offset], {1U, first, 0U, 0U, 0U});
+        if constexpr (NATIVE_SF > room)
+            if (!dense) DataCopyPad(scale[room], buf[(packet + 1U) * 512U], {1U, NATIVE_SF - room, 0U, 0U, 0U});
+    }
+    DataCopy(meta, info, INT32_PER_256B);
+    SetFlag<HardEvent::MTE3_MTE2>(event);
+    SetFlag<HardEvent::MTE3_S>(event);
+    q.writing |= bit;
+    q.occupied &= ~bit;
+}
+
+template <typename ActivationType>
+__aicore__ inline void PumpPushedRows(const TokenDispatchConfig& context, const Params& p,
+                                     TokenDispatchScratch<ActivationType>& scratch, DispatchCopyProgress& q,
+                                     const DispatchRow* next)
+{
+    const uint32_t slots = context.bufferConfig.bufferCount > 1 ? 2U : 1U;
+    const uint32_t full = (1U << slots) - 1U;
+    RoceWaitState wait;
+    while (next ? q.occupied == full : q.occupied != 0U) {
+        const uint32_t before = q.occupied;
+        for (uint32_t i = 0; i < slots; ++i)
+            if (q.occupied & (1U << i)) ProgressPushedRow(context, p, scratch, q, i, false);
+        if (before == q.occupied)
+            RoceCheckWait(wait, q.rows[q.occupied & 1U ? 0 : 1].source, nullptr, RoceWaitKind::Commit, 0U, before);
+    }
+    if (next) {
+        const uint32_t i = q.occupied & 1U;
+        q.rows[i] = *next;
+        q.occupied |= 1U << i;
+        ProgressPushedRow(context, p, scratch, q, i, true);
+    } else {
+        for (uint32_t i = 0; i < slots; ++i) {
+            if (!(q.writing & (1U << i))) continue;
+            WaitFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(i));
+            WaitFlag<HardEvent::MTE3_S>(static_cast<TEventID>(i));
+        }
+        q.writing = 0;
+    }
+}
+#endif
 
 // 环形槽持续跨 peer 使用：先发起下一行读，再写出上一行，避免每个小 peer 段都排空 MTE。
 #ifdef DEEPEP_MEGAMOE_ROCE
@@ -293,10 +501,13 @@ __aicore__ inline void IssueDispatchRow(const TokenDispatchConfig& context, cons
                                         TokenDispatchScratch<ActivationType>& scratch, DispatchCopyProgress& progress,
                                         const DispatchRow& row)
 {
-    const int32_t bufferCount = context.bufferConfig.bufferCount;
+    int32_t bufferCount = context.bufferConfig.bufferCount;
     GlobalTensor<ActivationType> remoteRankGlobalTensor;
     GM_ADDR payload;
     GM_ADDR packetPayload = nullptr;
+#ifdef DEEPEP_EP32_NATIVE
+    if (progress.pushRank < 32U) return PumpPushedRows(context, params, scratch, progress, &row);
+#endif
     if (UseHierarchicalRoce(params.tilingData) && winRankAddr[row.source] == nullptr) {
         const uint64_t relayOffset = params.peermemInfo.relayPayloadPtr - params.peermemInfo.rankSyncInWorldPtr;
         payload = winRankAddr[HierarchicalGateway(row.source)] + relayOffset;
@@ -393,6 +604,9 @@ __aicore__ inline void DrainDispatchCopyBuffers(const TokenDispatchConfig& conte
 {
 #endif
     uint32_t bufferCount = context.bufferConfig.bufferCount;
+#ifdef DEEPEP_EP32_NATIVE
+    if (progress.pushRank < 32U) return PumpPushedRows(context, params, scratch, progress, nullptr);
+#endif
     if (progress.pendingRow >= 0) {
         StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
             context, params, scratch, (progress.issuedRows - 1U) % bufferCount, progress.pendingRow);
@@ -441,16 +655,47 @@ __aicore__ inline uint32_t ReadyDispatchRows(const TokenDispatchConfig& context,
                                              const DispatchProbeRow* rows, uint32_t n)
 {
     uint32_t acquired = 0U;
+#ifdef DEEPEP_EP32_DIRECT96
+    bool laneHit = false;
+#endif
     for (uint32_t j = 0; j < n; ++j) {
-        const uint32_t source = rows[j].copy.source;
-        // Rows from each source are consecutive. One hint read also covers its following lanes.
-        if (j == 0U || rows[j - 1U].copy.source != source) ObserveDispatchGateway(params, source, scratch);
-        if (scratch.gatewayReady & (1U << (source % HIERARCHICAL_RANKS_PER_HOST))) acquired |= 1U << j;
+        const auto& row = rows[j].copy;
+        const uint32_t source = row.source, slot = source % HIERARCHICAL_RANKS_PER_HOST;
+#ifdef DEEPEP_EP32_DIRECT96
+        if (row.route < 0 || static_cast<uint32_t>(row.route) >= params.tilingData->bs * params.tilingData->topK ||
+            row.destination < 0 || static_cast<uint32_t>(row.destination) >= context.maxOutputSize) trap();
+#endif
+        if (!j || rows[j - 1U].copy.source != source) ObserveDispatchGateway(params, source, scratch);
+        if (scratch.gatewayReady & (1U << slot)) {
+            acquired |= 1U << j;
+        }
+#ifdef DEEPEP_EP32_DIRECT96
+        else if (scratch.laneHints) {
+            const uint32_t token = static_cast<uint32_t>(row.route) / params.tilingData->topK;
+            auto* lanes = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.gatewayPayloadReadyPtr +
+                                                           slot * HIERARCHICAL_FLAG_BYTES + GATEWAY_LANE_OFFSET);
+            if (static_cast<uint32_t>(ReadGmByPassDCache(lanes + token % HIERARCHICAL_DISPATCH_QPS)) ==
+                params.tilingData->hierarchicalSequence) {
+                acquired |= 1U << j;
+                laneHit = true;  // Never promote a lane proof to gatewayReady or a reader ACK.
+            }
+        }
+#endif
     }
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
     const uint32_t pending = ((1U << n) - 1U) & ~acquired;
-    if (!pending) return acquired;
+    if (!pending) {
+#ifdef DEEPEP_EP32_DIRECT96
+        // Mixed probes already acquire at the V -> S -> MTE2 handoff below.
+        if (laneHit) SyncFuncStatic<HardEvent::S_MTE2, MEGAMOE_ROCE_EVENT_ID>();
+#endif
+        return acquired;
+    }
+#ifdef DEEPEP_EP32_DIRECT_INPUT
+    constexpr uint32_t packets = 1U;
+#else
     const uint32_t packets = DispatchPacketCount(context.quantTokenScaleAlignBytes);
+#endif
     const uint64_t offset = params.peermemInfo.relayPayloadPtr - params.peermemInfo.rankSyncInWorldPtr;
     const uint32_t base = params.tilingData->roceScratchUbOffset + HIERARCHICAL_ROCE_UB_BYTES;
     LocalTensor<uint32_t> snapshot(TPosition::VECCALC, base, DISPATCH_PROBE_ROWS * packets * 8U + 8U);
@@ -461,8 +706,14 @@ __aicore__ inline uint32_t ReadyDispatchRows(const TokenDispatchConfig& context,
         auto* payload = peers[HierarchicalGateway(row.source)] + offset;
         const uint32_t token = static_cast<uint32_t>(row.route) / params.tilingData->topK;
         GlobalTensor<uint32_t> tail;
+#ifdef DEEPEP_EP32_DIRECT96
+        tail.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(payload + Direct96::RowEnd(token) - 32U));
+#elif defined(DEEPEP_EP32_DIRECT_INPUT)
+        tail.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(payload + (token + 1U) * NATIVE_ROW - 32U));
+#else
         tail.SetGlobalBuffer(
             reinterpret_cast<__gm__ uint32_t*>(payload + (token * packets + 1U) * RAIL_PACKET_BYTES - 32U));
+#endif
         DataCopy(snapshot[j * packets * 8U], tail, DataCopyParams{static_cast<uint16_t>(packets), 1U, 15U, 0U});
     }
     SyncFuncStatic<HardEvent::MTE2_V, MEGAMOE_ROCE_EVENT_ID>();
@@ -552,7 +803,13 @@ __aicore__ inline int32_t DispatchRankTokens(const TokenDispatchConfig& context,
     int32_t processed = 0;
     const int32_t rowCount = segmentMatchOrdinalEnd - segmentMatchOrdinalBegin;
 #ifdef DEEPEP_MEGAMOE_ROCE
-    if (UseHierarchicalRoce(params.tilingData) && !winRankAddr[remoteRankIdx]) {
+#ifdef DEEPEP_EP32_NATIVE
+    if (localExpertId < NativePushedExperts(common.moeExpertPerRank)) progress.pushRank = common.rankId;
+    const bool pull = progress.pushRank == 32U;
+#else
+    constexpr bool pull = true;
+#endif
+    if (pull && UseHierarchicalRoce(params.tilingData) && !winRankAddr[remoteRankIdx]) {
         ObserveDispatchGateway(params, remoteRankIdx, scratch);
         if (!(scratch.gatewayReady & (1U << (remoteRankIdx % HIERARCHICAL_RANKS_PER_HOST)))) {
             batch.deferred[batch.deferredSources++] = {remoteRankIdx, segmentMatchOrdinalBegin,
@@ -753,6 +1010,98 @@ __aicore__ inline uint32_t FindDispatchSourceRank(const MoeStageCommonConfig& co
     return searchBegin - expertRankBegin;
 }
 
+#ifdef DEEPEP_EP32_NATIVE
+// Two adjacent output rows can straddle empty sources. Only merge within one physical index slot.
+template <typename ActivationType>
+__aicore__ inline void DispatchPushedPair(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
+                                          const Params& params, TokenDispatchScratch<ActivationType>& scratch,
+                                          uint32_t expert, uint32_t first, uint32_t source, uint32_t count)
+{
+    const uint32_t index = expert * common.worldSize + source;
+    const uint32_t base = index ? scratch.cumsumInfoTensor.GetValue(index - 1U) : 0U;
+    const bool split = count == 2U && static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(index)) == first + 1U;
+    LoadDispatchIndices(context, common, params, scratch, expert, source, first - base, split ? 1U : count, 0U);
+    constexpr uint32_t block = ALIGN_32 / sizeof(int32_t);
+    uint32_t second = source;
+    if (split) {
+        second = FindDispatchSourceRank(common, scratch, expert, first + 1U);
+        LoadDispatchIndices(context, common, params, scratch, expert, second, 0U, 1U, block);
+    }
+    DispatchCopyProgress q{};
+    q.pushRank = common.rankId;
+    SyncFuncStatic<AscendC::HardEvent::MTE2_S, MAX_DISPATCH_BUFFER_COUNT>();
+    DispatchRow row{source, scratch.validTopkIndexTensor.GetValue(0U), static_cast<int32_t>(first)};
+    PumpPushedRows(context, params, scratch, q, &row);
+    if (count == 2U) {
+        row = {second, scratch.validTopkIndexTensor.GetValue(split ? block : 1U), static_cast<int32_t>(first + 1U)};
+        PumpPushedRows(context, params, scratch, q, &row);
+    }
+    SyncFuncStatic<HardEvent::S_MTE2, MAX_DISPATCH_BUFFER_COUNT>();
+    PumpPushedRows(context, params, scratch, q, nullptr);
+}
+#endif
+
+#ifdef DEEPEP_EP32_DIRECT_INPUT
+// Pull only. Each ordinal has an aligned slot, even for two rows from one source.
+template <typename ActivationType, typename QuantScaleType>
+__aicore__ inline void DispatchPullPair(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
+                                        const Params& params, GM_ADDR* peers, TokenDispatchScratch<ActivationType>& scratch,
+                                        uint32_t expert, uint32_t first, uint32_t source, uint32_t count)
+{
+    constexpr uint32_t block = ALIGN_32 / sizeof(int32_t);
+    DispatchProbeRow rows[2];
+    uint32_t index = expert * common.worldSize + source;
+    uint32_t base = index ? scratch.cumsumInfoTensor.GetValue(index - 1U) : 0U;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t dst = first + i;
+        while (i && static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(index)) <= dst) {
+            if (++source >= common.worldSize) trap();
+            ++index;
+            base = dst;
+        }
+        if (dst < base || dst - base >= common.tokenNum * common.topK) trap();
+        LoadDispatchIndices(context, common, params, scratch, expert, source, dst - base, 1U, i * block);
+        rows[i].copy = {source, 0, static_cast<int32_t>(dst)};
+    }
+    SyncFuncStatic<HardEvent::MTE2_S, MAX_DISPATCH_BUFFER_COUNT>();
+    DispatchCopyProgress progress{};
+    uint32_t pending = 0;
+    auto issue = [&](const DispatchRow& row) __aicore__ {
+        IssueDispatchRow<ActivationType, QuantScaleType, false>(context, params, peers, scratch, progress, row);
+    };
+    for (uint32_t i = 0; i < count; ++i) {
+        DispatchRow row = rows[i].copy;
+        row.route = scratch.validTopkIndexTensor.GetValue(i * block);
+        if (row.route < 0 || static_cast<uint32_t>(row.route) >= common.tokenNum * common.topK) trap();
+        if (HierarchicalHost(row.source) == HierarchicalHost(common.rankId)) {
+            if (!peers[row.source]) trap();
+            issue(row);
+        } else {
+            if (peers[row.source] || !peers[HierarchicalGateway(row.source)]) trap();
+            rows[pending++].copy = row;
+        }
+    }
+    SyncFuncStatic<HardEvent::S_MTE2, MAX_DISPATCH_BUFFER_COUNT>();
+    RoceWaitState wait{};
+    while (pending) {
+        const uint32_t ready = ReadyDispatchRows(context, params, peers, scratch, rows, pending);
+        if (!ready) {
+            DrainDispatchCopyBuffers<ActivationType, QuantScaleType, false>(context, params, scratch, progress);
+            RoceCheckWait(wait, rows[0].copy.source, nullptr, RoceWaitKind::LocalReadiness,
+                          params.tilingData->hierarchicalSequence, 0U);
+            continue;
+        }
+        if (ready & 1U) issue(rows[0].copy);
+        if (ready & 2U) issue(rows[1].copy);
+        if (pending == 1U || ready == 3U) break;
+        if (ready & 1U) rows[0].copy = rows[1].copy;
+        pending = 1U;
+        wait = {};
+    }
+    DrainDispatchCopyBuffers<ActivationType, QuantScaleType, false>(context, params, scratch, progress);
+}
+#endif
+
 /*
  * 搬运当前物理 AIV1 在一个专家内负责的连续 row。
  * 该范围先按 source-rank prefix 拆段，再从 compact index 槽搬运 token/metadata；全部 rank 段完成后，
@@ -769,6 +1118,30 @@ __aicore__ inline void DispatchOwnedExpertRows(const TokenDispatchConfig& contex
     uint32_t coreGlobalRowEnd = coreRange.expertGlobalRowBegin + coreRange.localExpertRowEnd;
     // prefix 单调递增，二分找到与本核首行相交的第一个 source rank，避免从 rank 0 线性扫描。
     uint32_t sourceRankIdx = FindDispatchSourceRank(common, scratch, localExpertId, coreGlobalRowBegin);
+#ifdef DEEPEP_EP32_NATIVE
+    const uint32_t rows = coreGlobalRowEnd - coreGlobalRowBegin;
+    const bool pushed = localExpertId < NativePushedExperts(common.moeExpertPerRank);
+#ifdef DEEPEP_EP32_DIRECT_INPUT
+    const bool pull = coreGlobalRowEnd <= context.maxOutputSize && context.bufferConfig.copyBufferBytes >= NATIVE_DATA &&
+                      UseHierarchicalRoce(params.tilingData);
+#else
+    constexpr bool pull = false;
+#endif
+    if (!TopkWeightsPrefetch && (pushed || pull) && rows && rows <= 2U && context.bufferConfig.bufferCount >= 2 &&
+        context.bufferConfig.routeItemsPerBatch >= 16 && sourceRankIdx < common.worldSize) {
+#ifdef DEEPEP_EP32_DIRECT_INPUT
+        if (!pushed)
+            DispatchPullPair<ActivationType, QuantScaleType>(context, common, params, winRankAddr, scratch,
+                                                            localExpertId, coreGlobalRowBegin, sourceRankIdx, rows);
+        else
+#endif
+            DispatchPushedPair(context, common, params, scratch, localExpertId, coreGlobalRowBegin, sourceRankIdx, rows);
+        PublishGmm1TileReady(syncLayout, params, localExpertId, gmm1TileRowCount,
+                             static_cast<int32_t>(coreRange.localExpertRowBegin),
+                             static_cast<int32_t>(coreRange.localExpertRowEnd));
+        return;
+    }
+#endif
     int32_t dispatchedRowCount = 0;
 #ifdef DEEPEP_MEGAMOE_ROCE
     DispatchRouteBatch batch;
@@ -990,6 +1363,23 @@ template <typename ActivationType>
 __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, const Params& params,
                                            TokenDispatchScratch<ActivationType>& scratch, uint32_t expectedEpoch)
 {
+#ifdef DEEPEP_EP32_DIRECT96
+    const auto seq = params.tilingData->hierarchicalSequence;
+    LocalTensor<int32_t> snapshot(TPosition::VECCALC, static_cast<uint32_t>(scratch.validTopkIndexTensor.GetPhyAddr()),
+                                  32U * 16U);
+    auto* wire = reinterpret_cast<__ubuf__ uint32_t*>(snapshot.GetPhyAddr());
+    auto* status = reinterpret_cast<__ubuf__ uint32_t*>(scratch.expertTokenNumsOutTensor.GetPhyAddr());
+    GlobalTensor<int32_t> global;
+    global.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.expertCountRecvPtr));
+    SyncFuncStatic<HardEvent::V_MTE2, SYNC_EVENT_ID2>();
+    WaitDirectRecords<32, 2, 7>(snapshot, global[8U], seq);
+    // Re-read every count after acquiring all 32 full sequence words.
+    DataCopy(snapshot, global, 32U * 16U);
+    SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID2>();
+    asc_vf_call<CheckTransposeExpertCountsVF>(wire,
+        reinterpret_cast<__ubuf__ uint32_t*>(scratch.cumsumInfoTensor.GetPhyAddr()), status, 32U, 13U, 16U, 0U);
+    SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
+#else
     const uint32_t stride = static_cast<uint32_t>(CalcMteExpertCountRankStride(common.moeExpertPerRank));
     const uint32_t wireWords = common.worldSize * stride;
     const auto& buffers = params.tilingData->dispatchBufferConfig;
@@ -1036,6 +1426,7 @@ __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, c
             scratch.cumsumInfoTensor.SetValue(expert * common.worldSize + source, value & 0x00FFFFFF);
         }
     }
+#endif
 }
 
 // Wave 进入逐专家流水前一次准备完整 count 表；每个物理 block 只发布一次 ready。
@@ -1049,7 +1440,9 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
     if constexpr (g_coreType == AIC) {
         return;
     }
-#ifdef DEEPEP_MEGAMOE_ROCE
+#ifdef DEEPEP_EP32_NATIVE
+    if (GetSubBlockIdx() != 1U || countWorkspace.blockIdx != 20U) return;
+#elif defined(DEEPEP_MEGAMOE_ROCE)
     if (countWorkspace.shared ? (GetSubBlockIdx() != 0U || countWorkspace.blockIdx != 0U) : GetSubBlockIdx() != 1U)
         return;
 #else
@@ -1061,10 +1454,14 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
     uint32_t rawCountElementCount = common.worldSize * common.moeExpertPerRank;
     // 每次重新准备输入路由都失效缓存。不能仅靠 expertId，否则重复 launch 可能复用旧计数。
     scratch.peerRowLimitsCache = {};
+#ifdef DEEPEP_EP32_NATIVE
+    const uint32_t expectEpoch = ((params.tilingData->hierarchicalSequence >> params.tilingData->arena.domainBits) & 127U) | 128U;
+#else
     __gm__ int32_t* launchCountSlot0 =
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES);
     int32_t expectEpoch = (ReadGmByPassDCache(launchCountSlot0) & 0x7F) | 0x80;
-#ifdef DEEPEP_MEGAMOE_ROCE
+#endif
+#if defined(DEEPEP_MEGAMOE_ROCE) && !defined(DEEPEP_EP32_NATIVE)
     if (countWorkspace.shared) {
         LoadGatheredRouteCounts(common, params, scratch);
     } else
@@ -1108,25 +1505,64 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
     SyncFuncStatic<AscendC::HardEvent::S_V, SYNC_EVENT_ID2>();
 
     ComputeExpertCountTables(scratch.cumsumInfoTensor, scratch.expertTokenNumsOutTensor, common.moeExpertPerRank,
-                             common.worldSize, params.tilingData->maxOutputSize);
+                             common.worldSize, params.tilingData->maxOutputSize
+#ifdef DEEPEP_EP32_NATIVE
+                             , scratch.metaInfoTensor  // G20 owns this slot until dispatch starts.
+#endif
+                             );
+#ifdef DEEPEP_EP32_DIRECT96
+    constexpr uint32_t countWords = Direct96::summaryWord + 1U;
+#else
     SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
+    const uint32_t countWords = common.moeExpertPerRank;
+#endif
     uint64_t countOffset = GetExpertCountWorkspaceOffset(countWorkspace, common.moeExpertPerRank, 0U, true);
     SyncFuncStatic<AscendC::HardEvent::V_MTE3, SYNC_EVENT_ID2>();
-    DataCopyPad(scratch.expertRevNumsGlobalTensor[countOffset], scratch.expertTokenNumsOutTensor,
-                {1U, common.moeExpertPerRank * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
+    auto writeTotals = [&]() __aicore__ {
+        DataCopyPad(scratch.expertRevNumsGlobalTensor[countOffset], scratch.expertTokenNumsOutTensor,
+                    {1U, countWords * 4U, 0U, 0U, 0U});
+    };
+#ifndef DEEPEP_EP32_DIRECT96
+    writeTotals();
+#endif
     if constexpr (NeedCumsumReload) {
         DataCopyPad(scratch.cumsumInfoGlobalTensor, scratch.cumsumInfoTensor,
                     {1U, rawCountElementCount * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
     }
+#ifdef DEEPEP_EP32_DIRECT96
+    // Totals include metadata[0]. Retire both transfers before any metadata reuse.
+    writeTotals();
+#endif
     SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID2>();
 
+#ifdef DEEPEP_EP32_DIRECT96
+    // The epoch protects both DMA writes, including the summary at the end of totals.
+    DataSyncBarrier<MemDsbT::DDR>();
+    auto* epoch = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.closurePtr +
+                                                    PLAN_FLAG_SLOTS * HIERARCHICAL_FLAG_BYTES);
+    WriteGmByPassDCache(epoch, static_cast<int32_t>(params.tilingData->hierarchicalSequence));
+#else
     __gm__ int32_t* countTableReady =
         reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagSendCntCalToUpdParamsPtr) +
         static_cast<uint64_t>(countWorkspace.blockIdx) * INT_CACHELINE;
 #ifdef DEEPEP_MEGAMOE_ROCE
+#ifdef DEEPEP_EP32_NATIVE
+    if (countWorkspace.shared) {
+        const uint32_t work = scratch.metaInfoTensor.GetValue(0);
+        auto* epoch = reinterpret_cast<__gm__ uint64_t*>(params.peermemInfo.closurePtr +
+                                                         PLAN_FLAG_SLOTS * HIERARCHICAL_FLAG_BYTES);
+        DataSyncBarrier<MemDsbT::DDR>();
+        WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagSendCntCalToUpdParamsPtr), 1);
+        WriteGmByPassDCache(epoch, (static_cast<uint64_t>(work) << 32) |
+                                   static_cast<uint32_t>(params.tilingData->hierarchicalSequence));
+        return;
+    }
+#else
     if (countWorkspace.shared) return;
 #endif
+#endif
     WriteGmByPassDCache(countTableReady, static_cast<int32_t>(1));
+#endif
 }
 
 /*
@@ -1182,8 +1618,21 @@ __aicore__ inline void ExportCompactExpertTokenCounts(const MoeStageCommonConfig
 
     GlobalTensor<int32_t> expertTokenNumsOut;
     expertTokenNumsOut.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertTokenNumsOutGmAddr));
+#ifdef DEEPEP_EP32_ACCUMULATE
+    if (reinterpret_cast<uint64_t>(params.expertTokenNumsOutGmAddr) % 32U) {
+        SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
+        auto* dst = reinterpret_cast<__gm__ int32_t*>(params.expertTokenNumsOutGmAddr);
+        for (uint32_t i = 0; i < common.moeExpertPerRank; ++i)
+            AscendC::AtomicAdd(dst + i, scratch.expertTokenNumsOutTensor.GetValue(i));
+        return;
+    }
+    AscendC::SetAtomicAdd<int32_t>();
+#endif
     DataCopyPad(expertTokenNumsOut, scratch.expertTokenNumsOutTensor,
                 {1U, common.moeExpertPerRank * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
+#ifdef DEEPEP_EP32_ACCUMULATE
+    AscendC::SetAtomicNone();
+#endif
     SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
 }
 

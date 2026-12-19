@@ -682,6 +682,11 @@ Plan::~Plan()
         ReleaseDirectUrmaChannels(static_cast<uint32_t>(world_), symmetric_address_);
     }
 }
+bool Plan::native_enabled() const { return ep32_ && ep32_->native_enabled(); }
+std::string Plan::ep32_variant() const { return ep32_ ? ep32_->variant() : ""; }
+void Plan::ep32_drain() { TORCH_CHECK(ep32_, "Expected EP32 plan"); ep32_->drain(); }
+void Plan::ep32_clear() { TORCH_CHECK(ep32_, "Expected EP32 plan"); ep32_->clear(); }
+
 uint32_t Plan::effective_wave() const { return ep32_ ? ep32_->effective_wave() : 0; }
 bool Plan::bf16_decode_active(uint32_t bs) const { return ep32_ && ep32_->bf16_decode_active(bs); }
 
@@ -704,7 +709,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, int64_t generation,
     float activation_clamp, c10::optional<torch::Tensor> routed_table, c10::optional<torch::Tensor> shared_table,
-    bool shared_is_nz)
+    bool shared_is_nz, c10::optional<torch::Tensor> cumulative)
 {
     CheckTensor(x, 2, "x");
     CheckTensor(topk_ids, 2, "topk_ids");
@@ -713,6 +718,12 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     CheckTensor(weight2, 3, "weight2");
     CheckTensor(weight_scales1, 4, "weight_scales1");
     CheckTensor(weight_scales2, 4, "weight_scales2");
+    if (cumulative) {
+        CheckTensor(*cumulative, 1, "cumulative counts");
+        TORCH_CHECK(ep32_ && cumulative->device() == x.device() && cumulative->scalar_type() == torch::kInt32 &&
+                    cumulative->numel() == experts_ && reinterpret_cast<uintptr_t>(cumulative->data_ptr()) % alignof(int32_t) == 0,
+                    "Invalid fused cumulative counts");
+    }
     const bool urma = backend_ == Backend::Urma;
     TORCH_CHECK(ep32_ || urma || (!routed_table && !shared_table),
                 "Expert address tables require the URMA or hierarchical EP32 backend");
@@ -841,7 +852,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     torch::Tensor y = out ? *out : torch::empty(x.sizes(), x.options().dtype(torch::kBFloat16));
     CheckTensor(y, 2, "out");
     TORCH_CHECK(y.scalar_type() == torch::kBFloat16 && y.sizes() == x.sizes(), "out must be BF16 [BS,H]");
-    torch::Tensor expert_tokens = torch::empty({experts_}, x.options().dtype(torch::kInt32));
+    torch::Tensor expert_tokens = cumulative ? *cumulative : torch::empty({experts_}, x.options().dtype(torch::kInt32));
     const auto stream = c10_npu::getCurrentNPUStream();
     // Prepare backend state before assembling either device argument block.
     if (urma) {
@@ -972,7 +983,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     }
     if (ep32_) {
         ep32_->launch(mte, x, stream, routed_table, shared_table, shared_fp8,
-                      topk_ids.scalar_type() == torch::kInt64, activation_clamp, generation);
+                      topk_ids.scalar_type() == torch::kInt64, activation_clamp, generation,
+                      cumulative.has_value());
     } else {
         launch_kernel(backend_, platform_.block_dim, platform_.ub, stream.stream(), mte, urma_args);
         if (urma) last_generation_ = generation;
@@ -986,7 +998,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         record(*t);
     for (const auto* t :
          {&x_scales, &timer, &shared_weight1, &shared_weight2, &shared_weight_scales1, &shared_weight_scales2,
-          &routed_table, &shared_table})
+          &routed_table, &shared_table, &cumulative})
         if (t->has_value()) record(t->value());
     if (urma)
         urma_->for_each_tensor(record);

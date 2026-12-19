@@ -64,6 +64,26 @@ struct ExpertTokenRange {
 using Mc2MoeContext = Mc2Aclnn::Mc2MoeContext;
 
 struct GMMAddrInfo {
+#ifdef DEEPEP_EP32_N256
+    // Both projections bind the same physical expert. N256 validates alignment of all four slots.
+    bool panelActivation = false;
+    __aicore__ inline void BindActivationLayout(uint32_t offset, uint32_t rows, uint32_t gateUp, uint32_t hidden)
+    {
+        // Each wave rebases the data, MX and readiness addresses to its first full M group.
+        panelActivation = panel && !(offset % 256U) && rows && rows <= 128U && !(gateUp % 512U) && !(hidden % 256U);
+    }
+#endif
+#if defined(DEEPEP_EP32_NATIVE) || defined(DEEPEP_EP32_N256)
+    bool upProjection = false;
+#ifdef DEEPEP_EP32_NATIVE
+    __aicore__ inline bool StreamDownPrefix(uint32_t rows) const
+    {
+        return !upProjection && activationToGmm2Flag && rows <= 128U && DEEPEP_EP32_NATIVE_I > 1024U;
+    }
+#endif
+    GM_ADDR panel = nullptr;
+    uint32_t expert = 0;
+#endif
     GM_ADDR aGlobal;
     GM_ADDR bGlobal;
     GM_ADDR aScaleGlobal;
@@ -72,6 +92,13 @@ struct GMMAddrInfo {
     GM_ADDR gmm2OutGlobal;
     GM_ADDR metaInfoGlobal;
     __gm__ int32_t* activationToGmm2Flag;
+#ifdef DEEPEP_EP32_N256
+    bool shortPrefix = false;
+    __aicore__ inline bool UseLateDownHalfPrefix() const
+    {
+        return panelActivation && activationToGmm2Flag && shortPrefix;
+    }
+#endif
     __gm__ int32_t* dispatchToGmm1Flag;
     __gm__ int32_t* gmm2CombineSyncCounter;
     __gm__ int32_t* gmmToEpilogueFlag;
@@ -94,6 +121,9 @@ struct CombineCommParams {
 
 // 保存 TensorList 入口地址，供按 expert 布局解析当前专家权重。
 struct ExpertWeightTensorListAddrs {
+#ifdef DEEPEP_EP32_N256
+    bool inlineScales = false;
+#endif
     GM_ADDR weight1 = nullptr;
     GM_ADDR weightScales1 = nullptr;
     GM_ADDR weight2 = nullptr;
