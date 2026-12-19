@@ -177,7 +177,9 @@ python benchmarks/clos/bench_v2_bandwidth.py --ep-size 8 --output clos_v2_ep8
 ```
 
 每个入口默认使用 32 AIV，覆盖 BF16/FP8 × 展开/不展开共 4 组配置，每组先做精度
-检查，再测 fresh dispatch、cached dispatch、无 weight combine 和带 weight combine。
+检查，再测 fresh dispatch、无权重和带权重 cached dispatch、无权重和带权重 combine。
+`cached-dispatch` 仅发送 payload 和可选的 scale。`cached-dispatch-weighted` 复用原路由，将权重翻倍后检查接收结果。
+报告按实际打包路径统计远端索引和权重字节。通道打包按每行 K 个槽位计算，稀疏发送按有效槽位计算。旧版四项采样仍可用 `--report-only` 重算。
 可通过 `--aiv 20` 指定核数；`--dtypes bf16 --expand 0` 可缩小功能组合。
 保留 token/hidden/top-k、路由分布、bias、多机和报告重算选项。
 V1 和 V2 均可用 `--combine-aiv` 指定 Combine 通信和独立 Notify 的核数，用 `--reduce-aiv` 指定归约核数。
@@ -239,12 +241,10 @@ python benchmarks/clos/bench_v2_bandwidth.py --ep-size 32 --nnodes 2 --node-rank
 V1/V2 带宽脚本在每轮预热和 profiling 调用后等待本卡 NPU 执行完成，再提交下一轮，
 避免未完成输出和分配持续积压。该 Host 等待位于采样结束标记之外，不计入 kernel
 带宽分母；报告通过 `sampling.host_sync_each_iteration=true` 记录此测量方式。
-V2 的 fresh/cached dispatch、无权重/带权重 combine 在每轮预热、profiling（含边界
-保护轮次）和独立 Event 计时前，先执行可选 L2 清理，再等待本卡 NPU 完成，最后通过
-`buffer.runtime.barrier()` 对齐当前通信组的所有 rank，之后才开始计时并调用算子。
-L2 清理与外层同步均不计入耗时；报告通过 `all_rank_sync_each_iteration=true` 标识
-这一采样方式，旧报告仍按其原有顺序解析。V1 保留原行为，仅 combine 通过
-`buffer.barrier()` 在可选缓存清理之前对齐 rank。上述调整不改变算子内部同步。
+V1 和 V2 的上述五项操作在每轮预热、profiling（含边界保护轮次）和独立 Event 计时前，
+先按配置清理 L2，再通过 `stream_barrier` 等待本卡 NPU 并对齐通信组的所有 rank，随后开始计时。
+L2 清理与外层同步均在计时区间外。报告通过 `all_rank_sync_each_iteration=true` 标识
+这一采样方式，旧报告仍按其原有顺序解析。
 SHMEM Host barrier 内部的设备 barrier kernel 仅在采样区间之外排除，原始 profiler 仍保留它。
 它减少 rank 间的启动偏差，但不保证 kernel 同时启动；不同对齐条件下的性能需区分比较。
 

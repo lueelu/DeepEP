@@ -389,7 +389,8 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
         class Submitted(Exception): pass
         for name in ('_validate_dispatch_scope', '_validate_dispatch_tensors'):
             setattr(m, name, lambda *a: None)
-        m.load_native_module = lambda: SimpleNamespace(
+        from deep_ep.backends.direct import buffer as v1
+        m.load_native_module = v1.load_native_module = lambda: SimpleNamespace(
             dispatch_notify_cores_version=1, dispatch_metadata_output_version=2)
         m._get_allocation_stream_id = lambda _: 0
         m._try_record_event = lambda _: None
@@ -398,7 +399,7 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
         torch.empty = lambda *a, **k: object()
         x = SimpleNamespace(size=lambda dim: (129, 2816)[dim], element_size=lambda: 2,
                             dtype='torch.bfloat16', device='npu:0')
-        topk = SimpleNamespace(size=lambda dim: (129, 8)[dim])
+        topk = SimpleNamespace(size=lambda dim: (129, 8)[dim], shape=(129, 8), new_empty=lambda shape: object())
         weights = object() if {weighted} else None
         layout = tuple(object() for _ in range(6))
         plan = object()
@@ -1084,6 +1085,8 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             _native=SimpleNamespace(elastic_barrier=lambda cores: log.append(('barrier', cores))))
         bench.L2CacheFlush = lambda *args: lambda: log.append('flush')
         bench.write_json = lambda *args: None
+        from deep_ep.backends.direct import _native
+        _native.load_native_module = lambda: SimpleNamespace(last_dispatch_channel_metadata=lambda: True)
         bench.byte_ledger = lambda *args, **kw: {}
         def profile(rank, args, op, fn, **kwargs):
             assert kwargs['synchronize_each_iteration']
@@ -1097,7 +1100,7 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             return dict(sampling={})
         bench.parse_profile_collective = parse
         ops = {op:(lambda op=op: log.append(op)) for op in
-            ('dispatch','cached-dispatch','combine_unweighted','combine_weighted')}
+            ('dispatch','cached-dispatch','cached-dispatch-weighted','combine_unweighted','combine_weighted')}
         prep = ['flush','compute','sync',('barrier',1),'sync','comm']
         for api in ('v1','v2'):
             args = bench.arguments(['--aiv','8','--warmup','1','--iterations','1'])
@@ -1752,14 +1755,19 @@ def test_v1_split_combine_uses_original_private_plan_after_cached_dispatch():
         recorded, events, calls = [], [], []
         v1._record_recv_outputs_on_current_stream = lambda *args: recorded.extend(args)
         x = SimpleNamespace(size=lambda dim: (16, 1536)[dim], element_size=lambda: 2)
-        idx = SimpleNamespace(size=lambda dim: (16, 3)[dim])
+        idx = SimpleNamespace(size=lambda dim: (16, 3)[dim], _version=0)
+        v1.load_native_module = lambda: SimpleNamespace(dispatch_metadata_output_version=2)
+        changed, received = object(), object()
         dispatch_plan, combine_plan, mask = object(), object(), object()
         def dispatch(*args):
             if args[8] is not None:
                 assert args[20] is dispatch_plan
+            if args[3] is changed:
+                assert args[2] is idx and args[6] is layout['num_tokens_per_expert']
+                assert args[12] == 8 and args[22:] == (h[5], True, 32)
             plan = combine_plan if args[2] is idx else None
             prefix = SimpleNamespace(size=lambda d: (8,32)[d])
-            return x, None, None, None, [], object(), prefix, prefix, x, x, dispatch_plan, plan
+            return x, None, None, received if args[3] is changed else None, [], object(), prefix, prefix, x, x, dispatch_plan, plan
         def combine(*args):
             calls.append(args)
             return x, args[1]
@@ -1775,6 +1783,9 @@ def test_v1_split_combine_uses_original_private_plan_after_cached_dispatch():
         assert all(plan in recorded and plan in events for plan in (dispatch_plan, combine_plan))
         cached = v1.Buffer.dispatch(buf, x, handle=h)
         assert cached[4] is None
+        weighted = v1.Buffer.dispatch(buf, x, handle=h, topk_weights=changed, config=v1.Config(8), async_finish=True)
+        assert weighted[:5] == (x, None, received, None, None)
+        assert received in recorded and all(t in events for t in (received, changed, idx))
         for weights in (None, object()):
             v1.Buffer.combine(buf, cached[0], h, topk_weights=weights)
             assert calls[-1][1] is weights and calls[-1][-3:-1] == (combine_plan, 3)
@@ -1783,6 +1794,19 @@ def test_v1_split_combine_uses_original_private_plan_after_cached_dispatch():
         for legacy in (tuple(h), v1.Buffer.dispatch(buf, x, **layout)[4]):
             v1.Buffer.combine(buf, x, legacy)
             assert calls[-1][-3:-1] == (None, 0)
+            try:
+                v1.Buffer.dispatch(buf, x, handle=legacy, topk_weights=changed)
+            except ValueError as error:
+                assert 'original V1 handle' in str(error)
+            else:
+                raise AssertionError("accepted cached weights without routes")
+        idx._version += 1
+        try:
+            v1.Buffer.dispatch(buf, x, handle=h, topk_weights=changed)
+        except ValueError as error:
+            assert 'topk_idx changed' in str(error)
+        else:
+            raise AssertionError("accepted changed routing indices")
         assert len(calls) == 4
         cfg = v1.Config(16)
         for comm, reduce in ((8,32), (32,8), (8,0), (0,4), (0,0)):
@@ -1946,7 +1970,7 @@ def test_dispatch_cancellation_without_operation_lock(api):
             v2._try_record_event = lambda *a: None
             v2._use_stream_after_event = lambda *a: nullcontext()
             v2.load_native_module = lambda: SimpleNamespace(dispatch_host_entry_version=1, v2_simt_layout_version=1)
-            options = dict(topk_idx=SimpleNamespace(size=lambda dim: (16, 8)[dim]),
+            options = dict(topk_idx=SimpleNamespace(size=lambda dim: (16, 8)[dim], shape=(16, 8), new_empty=lambda shape: object()),
                            num_experts=256, num_sms=8, notify_num_sms=8, do_expand=False)
         try:
             b.dispatch(x, **options)

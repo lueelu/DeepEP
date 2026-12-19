@@ -128,7 +128,8 @@ __aicore__ inline void BuildFusedDispatchPlan(Resource& resource, GM_ADDR routes
     const uint32_t stride = (length + 7U) / 8U * 8U;
     const uint32_t begin = channel * length < td.num_tokens ? channel * length : td.num_tokens;
     const uint32_t end = begin + length < td.num_tokens ? begin + length : td.num_tokens;
-    AscendC::GlobalTensor<topk_idx_t> input;
+    AscendC::GlobalTensor<topk_idx_t> input, snapshot;
+    if (td.topk_snapshot) snapshot.SetGlobalBuffer(reinterpret_cast<__gm__ topk_idx_t*>(td.topk_snapshot));
     input.SetGlobalBuffer(reinterpret_cast<__gm__ topk_idx_t*>(td.notify_topk_idx));
     AscendC::GlobalTensor<uint8_t> output;
     output.SetGlobalBuffer(routes_gm);
@@ -167,6 +168,8 @@ __aicore__ inline void BuildFusedDispatchPlan(Resource& resource, GM_ADDR routes
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         const AscendC::DataCopyExtParams store(1, size * td.world_size, 0, 0, 0);
+        // Both stores drain before the next tile reuses the same UB.
+        if (td.topk_snapshot) AscendC::DataCopyPad(snapshot[uint64_t(start) * td.num_topk], topk, copy);
         AscendC::DataCopyPad(output[uint64_t(start) * td.world_size], routes, store);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);

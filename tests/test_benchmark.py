@@ -48,7 +48,28 @@ METADATA = dict(
 )
 
 
-@pytest.mark.parametrize("op", ["dispatch", "cached-dispatch", "combine_unweighted", "combine_weighted"])
+@pytest.mark.parametrize("packed,slots", [(False, 3), (True, 6)])
+def test_clos_weighted_cached_metadata_bytes(packed, slots):
+    from benchmarks.clos.stage_metrics import byte_ledger, route_counts
+
+    counts = route_counts([[[0, 2, 3], [2, 1, -1]], [[0, 1, 2], [3, -1, -1]]], 2)
+
+    def ledger(op):
+        return byte_ledger(
+            counts, 0, tokens=2, hidden=128, topk=3, dtype="bf16", idx_bytes=8, op=op, channel_metadata=packed
+        )
+
+    fresh, cached, weighted = map(ledger, ("dispatch", "cached-dispatch", "cached-dispatch-weighted"))
+    assert fresh["remote_src_idx_bytes"] == 8 and weighted["remote_src_idx_bytes"] == 0
+    assert weighted["remote_topk_idx_bytes"] == slots * 8
+    assert weighted["remote_weight_bytes"] == slots * 4
+    assert weighted["remote_application_bytes"] == cached["remote_application_bytes"] + slots * 12
+    assert fresh["official_logical_bytes"] == cached["official_logical_bytes"] == weighted["official_logical_bytes"]
+
+
+@pytest.mark.parametrize(
+    "op", ["dispatch", "cached-dispatch", "cached-dispatch-weighted", "combine_unweighted", "combine_weighted"]
+)
 @pytest.mark.parametrize("flush", [False, True])
 @pytest.mark.parametrize("barrier", ["_Z24barrier_on_stream_kernelim", "cached_notify_combine_kernel"])
 @pytest.mark.parametrize("api,simt_layout", [("v2", False), ("v2", True), ("v1", True)])

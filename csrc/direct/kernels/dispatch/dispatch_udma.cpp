@@ -6,7 +6,6 @@
 
 #include "kernels/dispatch/dispatch_scale_pack.h"
 #include "kernels/dispatch/dispatch_recv_copy.h"
-#include "kernels/common/v2_handle.h"
 #include "common/launch.h"
 #include "kernels/common/kernel_trace.h"
 #include "common/types.h"
@@ -297,41 +296,6 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     }
 
     trace.FinishOutput();
-    if (tiling.v2_rank_prefix != 0) {
-        // The existing completion boundary makes staged and direct metadata
-        // visible. Read the producer destination, not another AIV's output copy.
-        const uint64_t source_started = trace.Now();
-        asc_vf_call<ascend_deepep::V2HandleSourceVf>(dim3(128),
-            reinterpret_cast<__gm__ int32_t*>(rank_prefix_matrix),
-            reinterpret_cast<__gm__ int32_t*>(tiling.metadata_direct_output
-                ? recv_src_idx : symmetric_buffer + tiling.src_idx_buffer_offset),
-            reinterpret_cast<__gm__ ascend_deepep::topk_idx_t*>(
-                tiling.metadata_direct_output && !tiling.omit_topk_output
-                    ? tiling.metadata_topk_output : reinterpret_cast<uint64_t>(symmetric_buffer) + tiling.topk_idx_buffer_offset),
-            reinterpret_cast<__gm__ int32_t*>(tiling.v2_src_metadata),
-            tiling.rank, tiling.world_size, tiling.num_max_tokens_per_rank / tiling.world_size, tiling.num_topk,
-            tiling.num_output_tokens, uint32_t(core_idx), uint32_t(core_num));
-        AscendC::PipeBarrier<PIPE_V>();
-        if constexpr (Trace::enabled) {
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-        }
-        trace.Add(Trace::SourceCycles, source_started);
-        const uint64_t slots_started = trace.Now();
-        if (!tiling.dispatch_early_slots) {
-            asc_vf_call<ascend_deepep::V2HandleSlotsVf>(dim3(128),
-                reinterpret_cast<__gm__ ascend_deepep::topk_idx_t*>(topk_idx),
-                reinterpret_cast<__gm__ int32_t*>(send_head),
-                reinterpret_cast<__gm__ int32_t*>(channel_prefix_matrix),
-                reinterpret_cast<__gm__ int32_t*>(tiling.v2_dst_slots),
-                tiling.rank, tiling.world_size, tiling.num_max_tokens_per_rank / tiling.world_size, tiling.num_local_experts,
-                tiling.num_topk, tiling.num_tokens, tiling.num_channels, uint32_t(core_idx), uint32_t(core_num));
-        }
-        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-        if (!tiling.dispatch_early_slots) trace.Add(Trace::SlotsCycles, slots_started);
-    }
-
     trace.Mark(Trace::HandleDone);
     // Initialize padding in the returned GM tensors.
     const int32_t padding_tokens = num_output_tokens - recv_tokens_to_copy;

@@ -48,13 +48,23 @@ def wait(result):
     return result
 
 
-def check_cached_weight_replay(buffer, handle, x, weights, ref, args):
+def check_cached_weight_replay(buffer, handle, x, weights, ref, args, config):
     from deep_ep.backends.direct._native import load_native_module
 
     static_x = x.clone()
     static_weights = weights.clone()
 
     def dispatch():
+        if args.api == "v1":
+            result = buffer.dispatch(
+                static_x,
+                handle=handle,
+                topk_weights=static_weights,
+                config=config,
+                async_finish=False,
+                allocate_on_comm_stream=args.allocate_on_comm_stream,
+            )
+            return result[0], result[1], result[2], handle, result[-1]
         return buffer.dispatch(
             static_x,
             handle=handle,
@@ -246,13 +256,13 @@ def run_rank(rank, args):
     idx = idx_cpu.to("npu")
     weights = golden._make_weights(rank, args).to("npu")
 
-    def dispatch(value, handle=None, padded=False):
+    def dispatch(value, handle=None, padded=False, cached_weights=None):
         if args.api == "v2":
             return buffer.dispatch(
                 value,
                 handle=handle,
                 topk_idx=idx if handle is None else None,
-                topk_weights=weights if handle is None else None,
+                topk_weights=weights if handle is None else cached_weights,
                 num_experts=num_experts,
                 num_sms=args.num_aiv,
                 notify_num_sms=args.notify_num_sms if handle is None else None,
@@ -264,7 +274,8 @@ def run_rank(rank, args):
             config=config, async_finish=True, allocate_on_comm_stream=args.allocate_on_comm_stream, zero_copy=True
         )
         if handle is not None:
-            out = buffer.dispatch(value, handle=handle, **kwargs)
+            out = buffer.dispatch(value, handle=handle, topk_weights=cached_weights, **kwargs)
+            assert out[1] is None and out[3] is None and out[4] is None
             return out[0], out[1], out[2], handle, out[-1]
         counts, _, experts, membership, event = buffer.get_dispatch_layout(
             idx, num_experts, config=config, async_finish=True, allocate_on_comm_stream=args.allocate_on_comm_stream
@@ -323,6 +334,30 @@ def run_rank(rank, args):
         golden._assert_equal("src_idx", layout[3][:count], ref["recv_src_idx"])
         golden._assert_equal("send_head", layout[5], ref["send_head"])
         golden._assert_equal("recv_channel_prefix", layout[2], ref["recv_channel_prefix"])
+        if args.api == "v2":
+            golden._assert_equal("layout snapshot", handle.topk_idx, idx_cpu)
+            assert not idx.numel() or handle.topk_idx.data_ptr() != idx.data_ptr()
+            assert "recv_src_metadata" not in vars(handle) and "dst_buffer_slot_idx" not in vars(handle)
+            meta = torch.full((recv.shape[0], args.num_topk + 2), -1, dtype=torch.int32)
+            start = 0
+            for peer, end in enumerate(ref["rank_prefix"][:, rank].tolist()):
+                if end > start:
+                    meta[start:end, 0] = peer * args.num_tokens + ref["recv_src_idx"][start:end]
+                    first = (ref["recv_topk_idx"][start:end] >= 0).int().argmax(dim=1)
+                    meta[start:end, 1] = peer * args.num_topk + first
+                start = end
+            golden._assert_equal("source metadata", handle.recv_src_metadata, meta)
+            slots = torch.full_like(idx_cpu, -1, dtype=torch.int32)
+            counts = [0] * args.ep_size
+            for token, experts in enumerate(idx_cpu.tolist()):
+                seen = set()
+                for lane, expert in enumerate(experts):
+                    peer = expert // args.experts_per_rank
+                    if expert >= 0 and peer not in seen:
+                        slots[token, lane] = rank * args.num_tokens + counts[peer]
+                        counts[peer] += 1
+                        seen.add(peer)
+            golden._assert_equal("destination slots", handle.dst_buffer_slot_idx, slots)
         if args.fixed_capacity and count < layout[3].numel():
             # Poison unused capacity: cached dispatch and both combines must
             # select valid rows by prefixes, never by a zero/sentinel tail.
@@ -357,8 +392,14 @@ def run_rank(rank, args):
         cached_ref = golden._dispatch_reference(rank, args, delta=1.0)
         golden._assert_equal("cached payload", cached[:count], cached_ref["recv_x"])
         golden._assert_equal("original retained", recv[:count], ref["recv_x"])
+        changed = weights * 2
+        updated, cached_idx, routed, _, _ = wait(dispatch(cached_x, handle, cached_weights=changed))
+        assert cached_idx is None
+        golden._assert_equal("weighted cached payload", updated[:count], cached_ref["recv_x"])
+        golden._assert_equal("changed cached weights", routed[:count], ref["recv_topk_weights"] * 2)
+        golden._assert_equal("original weights retained", recv_weights[:count], ref["recv_topk_weights"])
         if args.check_cached_weight_replay:
-            check_cached_weight_replay(buffer, handle, x, weights, ref, args)
+            check_cached_weight_replay(buffer, handle, x, weights, ref, args, config)
         if args.check_events:
             check_combine_events(buffer, owned, handle, recv_weights, bias0, bias1, rank, args, config)
         print(
@@ -429,8 +470,8 @@ def main():
     p.add_argument("--check-events", action="store_true")
     p.add_argument("--check-cached-weight-replay", action="store_true")
     args = p.parse_args()
-    if args.check_cached_weight_replay and (args.api != "v2" or args.transport == "mte"):
-        p.error("cached weight replay requires V2 peer UDMA")
+    if args.check_cached_weight_replay and args.transport == "mte":
+        p.error("cached weight replay requires peer UDMA")
     if args.transport == "mte" and any(n not in (0, args.num_aiv) for n in (args.combine_num_sms, args.reduce_num_sms)):
         p.error("independent combine/reduce cores require UDMA")
     if args.transport == "mte" and args.notify_num_sms not in (None, 0, args.num_aiv):

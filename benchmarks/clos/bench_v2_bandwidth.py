@@ -38,6 +38,7 @@ from route_workloads import (
 from stage_metrics import (
     LIMITS,
     V1_LIMITS,
+    BANDWIDTH_OPERATORS,
     byte_ledger,
     file_identity,
     parse_profile,
@@ -482,8 +483,15 @@ def measure_operators(args, buffer, functions, wait, counts, rank, device, desti
                 raise ValueError("invalid caller stream duration")
             caller.append(elapsed)
             del result
+        # Read the path selected by the last launch outside the timed interval.
+        channel_metadata = False
+        if op in ("dispatch", "cached-dispatch-weighted"):
+            from deep_ep.backends.direct._native import load_native_module
+
+            channel_metadata = bool(load_native_module().last_dispatch_channel_metadata())
         operators[op] = dict(
             profile=profile,
+            channel_metadata=channel_metadata,
             caller_us=caller,
             bytes=byte_ledger(
                 counts,
@@ -494,6 +502,7 @@ def measure_operators(args, buffer, functions, wait, counts, rank, device, desti
                 dtype=args.dtype,
                 idx_bytes=idx_bytes,
                 op=op,
+                channel_metadata=channel_metadata,
             ),
         )
         write_json(destination / op / "measurement.json", operators[op])
@@ -611,11 +620,11 @@ def worker(args):
             profiling._consume_profile_result(result)
             return result
 
-        def dispatch(value, handle=None):
+        def dispatch(value, handle=None, cached_weights=None):
             return buffer.dispatch(
                 value,
                 topk_idx=idx if handle is None else None,
-                topk_weights=weights if handle is None else None,
+                topk_weights=weights if handle is None else cached_weights,
                 handle=handle,
                 num_experts=args.ep_size * args.experts_per_rank,
                 num_sms=args.num_aiv,
@@ -625,7 +634,7 @@ def worker(args):
                 async_with_compute_stream=True,
             )
 
-        def check_dispatch(result, delta=0, cached=False):
+        def check_dispatch(result, delta=0, cached=False, weight_factor=None):
             recv, recv_idx, recv_weights, handle, _ = result
             ref = golden._dispatch_reference(rank, args, delta=delta)
             if expanded:
@@ -650,10 +659,12 @@ def worker(args):
                 if not cached:
                     golden._assert_equal("dispatch indices", recv_idx, ref["recv_topk_idx"])
                 elif recv_idx is not None:
-                    raise AssertionError("payload-only cached dispatch returned topk")
+                    raise AssertionError("cached dispatch returned topk indices")
             golden._assert_equal("dispatch payload/scales", recv, expected)
             if not cached:
                 golden._assert_equal("dispatch weights", recv_weights, expected_weights)
+            elif weight_factor is not None:
+                golden._assert_equal("cached weights", recv_weights, expected_weights * weight_factor)
             elif recv_weights is not None:
                 raise AssertionError("payload-only cached dispatch returned weights")
             for name, value, wanted in [
@@ -680,6 +691,10 @@ def worker(args):
         del expert_ref
         cached = wait(dispatch(cached_x, handle))
         check_dispatch(cached, delta=1, cached=True)
+        del cached
+        cached_weights = weights * 2
+        cached = wait(dispatch(cached_x, handle, cached_weights))
+        check_dispatch(cached, delta=1, cached=True, weight_factor=2)
         del cached
         bias0 = bias1 = bias = None
         if args.combine_bias == "two":
@@ -740,6 +755,7 @@ def worker(args):
                 passed=True,
                 fresh=True,
                 cached=True,
+                cached_weighted=True,
                 combine_unweighted=True,
                 combine_weighted=True,
                 combine_bias=args.combine_bias,
@@ -749,7 +765,10 @@ def worker(args):
         print(f"PRECISION_PASSED rank={rank}", flush=True)
         functions = dict(
             dispatch=lambda: dispatch(x),
-            **{"cached-dispatch": lambda: dispatch(cached_x, handle)},
+            **{
+                "cached-dispatch": lambda: dispatch(cached_x, handle),
+                "cached-dispatch-weighted": lambda: dispatch(cached_x, handle, cached_weights),
+            },
             combine_unweighted=lambda: combine(False),
             combine_weighted=lambda: combine(True),
         )
@@ -814,6 +833,12 @@ def report(root):
     if api not in ("v1", "v2"):
         raise ValueError("unknown benchmark API")
     limits = V1_LIMITS if api == "v1" else LIMITS
+    expected_ops = set(BANDWIDTH_OPERATORS)
+    if "operators" not in plan:
+        # Captures predating weighted replay measured only four operations.
+        expected_ops.remove("cached-dispatch-weighted")
+    elif set(plan["operators"]) != expected_ops:
+        raise ValueError("invalid benchmark operator list")
     nnodes = plan["arguments"].get("nnodes", 1)
     dual = nnodes > 1
     if dual and plan["arguments"]["node_rank"] != 0:
@@ -939,7 +964,7 @@ def report(root):
                 raise ValueError("input routes changed")
             if record["route_counts"] != independent_counts:
                 raise ValueError("byte counts disagree with independently reconstructed input routing")
-            if set(record["operators"]) != {"dispatch", "cached-dispatch", "combine_unweighted", "combine_weighted"}:
+            if set(record["operators"]) != expected_ops:
                 raise ValueError("missing operator measurement")
             for data in record["operators"].values():
                 if len(data["caller_us"]) != config["iterations"] or not all(
@@ -987,6 +1012,7 @@ def report(root):
                     dtype=case["dtype"],
                     idx_bytes=import_size,
                     op=op,
+                    channel_metadata=data.get("channel_metadata", False),
                 )
                 if data["bytes"] != expected:
                     raise ValueError("byte ledger changed")
@@ -1011,7 +1037,7 @@ def report(root):
             f"AIV {case['name']} dispatch={case['aiv']} fresh_notify={channels} "
             f"permute={permute_aiv} unpermute={unpermute_aiv} combine={combine_aiv} reduce={reduce_aiv or 'fused'}"
         )
-        notify_cores = {"dispatch": channels, "cached-dispatch": case["aiv"]}
+        notify_cores = {"dispatch": channels, "cached-dispatch": case["aiv"], "cached-dispatch-weighted": case["aiv"]}
         rows.extend(
             dict(
                 case=case["name"],
@@ -1247,6 +1273,7 @@ def launch(args, *, entrypoint=None):
     args.all_rank_sync_each_iteration = True
     plan = dict(
         format_version=2,
+        operators=BANDWIDTH_OPERATORS,
         api=api,
         cases=cases,
         arguments={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},

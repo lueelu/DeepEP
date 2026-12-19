@@ -169,13 +169,20 @@ recv_x, recv_idx, recv_weights, counts, handle, _ = buffer.dispatch(
 )
 assert handle.num_channels == 32
 cached_x, *_ = buffer.dispatch(x, handle=handle, config=deep_ep.Config(16))
+cached_x, _, cached_weights, _, _, event = buffer.dispatch(
+    x, handle=handle, topk_weights=new_weights, config=deep_ep.Config(16),
+)
 ```
 
 这个例子中，首次 Layout 和 Dispatch 通信各用 8 核，Notify 建立 32 个逻辑通道。缓存调用用 16 核执行同步和通信，继续使用原来的 32 个通道。V1 handle 仍可按六元组解包。
 
 两版 peer UDMA 的 `notify_num_sms` 默认取 32，显式传 0 时首次 Notify 跟随通信核数。缓存调用省略该参数或传 0 时均继承原通道数，传其他值必须与原通道数相同。V1 调用 `permute` 和 `unpermute` 时省略 `config`，默认使用 64 核，受设备和构建上限约束。
 
-Global Clos V2 的带权 cached dispatch 启用打包时，普通执行和图捕获都在 SHMEM 工作区尾部打包 TopK 索引和权重。`ElasticBuffer.get_buffer_size_hint()` 已计入打包区及对齐空间。若手动指定的容量不足，dispatch 会在启动 cached notify 前报错。
+Global Clos V1 的带权 cached dispatch 需要使用首次传入 `topk_idx` 后返回的原始 handle，且不再传入 `topk_idx`。handle 引用首次调用的索引，调用方须保持其内容不变。新权重须为同形状的连续 FP32 张量。返回值第三项是重新路由的权重，第二、四、五项均为 `None`。仅凭 mask 创建的 handle 和手工组装的六元组仍可用于无权重缓存调用。
+
+Global Clos V2 默认在 Layout 中保存一份 `topk_idx`。使用 `do_handle_copy=False` 时，调用方须保持原索引不变。`EPHandle.recv_src_metadata` 和 `dst_buffer_slot_idx` 在首次读取时由当前流生成并缓存。异步调用先在读取流等待 Dispatch 事件。展开时复用 Permute 映射，未展开时 handle 保留返回的 `recv_topk_idx`，首次读取 `recv_src_metadata` 前请保持该张量不变。常规 cached dispatch 与 combine 都无需读取这两项。
+
+Global Clos V1/V2 的带权 cached dispatch 启用打包时，普通执行和图捕获都在 SHMEM 工作区尾部打包 TopK 索引和权重。`ElasticBuffer.get_buffer_size_hint()` 已计入打包区及对齐空间。若手动指定的容量不足，dispatch 会在启动 cached notify 前报错。
 
 Global Clos V2 的 `ElasticBuffer` 自动分配和 `get_buffer_size_hint()` 在省略 `num_topk` 或传入 0 时按 32 预留。已知路由宽度时建议显式传入实际值，最大支持 128。Dispatch 仍按 `topk_idx.shape[1]` 校验实际容量。
 

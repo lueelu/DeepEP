@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 from contextlib import contextmanager, nullcontext
+from functools import cached_property
 from typing import Any, List, Optional, Tuple, Union
 
 from deep_ep.errors import NotifyWaitAborted
@@ -15,6 +16,7 @@ from ._lifecycle import BufferLifecycle, exclusive, raise_if_notify_aborted, rem
 from .buffer import (
     _BOOTSTRAP_LOCK,
     _bootstrap_all_gather,
+    _cached_metadata_args,
     _compact_extra_tensors,
     get_global_comm_stream,
     _get_allocation_stream_id,
@@ -22,6 +24,7 @@ from .buffer import (
     _prepare_shmem_bootstrap,
     _record_recv_outputs_on_current_stream,
     _resolve_group_or_comm,
+    _route_version,
     _try_record_event,
     _use_comm_stream,
     _validate_udma_peer_order,
@@ -103,8 +106,11 @@ class EPHandle:
         self.psum_num_recv_tokens_per_scaleup_rank = psum_num_recv_tokens_per_scaleup_rank
         self.psum_num_recv_tokens_per_expert = psum_num_recv_tokens_per_expert
         self.num_unaligned_recv_tokens_per_expert = num_unaligned_recv_tokens_per_expert
-        self.recv_src_metadata = recv_src_metadata
-        self.dst_buffer_slot_idx = dst_buffer_slot_idx
+        # Explicit construction may already supply these compatibility tensors.
+        if recv_src_metadata is not None:
+            self.recv_src_metadata = recv_src_metadata
+        if dst_buffer_slot_idx is not None:
+            self.dst_buffer_slot_idx = dst_buffer_slot_idx
         self.token_metadata_at_forward = token_metadata_at_forward
         self.channel_linked_list = channel_linked_list
 
@@ -113,6 +119,65 @@ class EPHandle:
         self.cached_recv_src_metadata_before_sort = None
         self._kind = "elastic"
         self._buffer_token: Optional[object] = None
+
+    @cached_property
+    def recv_src_metadata(self):
+        """Materialize the public [global token, master, K expanded rows] on demand."""
+        if self._buffer_token is None:
+            return None
+        import torch
+
+        prefix = self.psum_num_recv_tokens_per_scaleup_rank
+        source = self._dispatch_layout[3]
+        if self.do_expand:
+            routes = self._permute_layout[2]
+        else:
+            routes = self._recv_topk_idx
+            if self._recv_topk_version != _route_version(routes):
+                raise ValueError("read recv_src_metadata before modifying recv_topk_idx")
+        _record_recv_outputs_on_current_stream(prefix, source, routes)
+        rows, k = self.num_recv_tokens, self.topk_idx.size(1)
+        metadata = source.new_full((rows, k + 2), -1)
+        if not rows:
+            return metadata
+        row = torch.arange(rows, dtype=torch.int32, device=source.device)
+        # The inclusive rank boundaries may repeat for empty source ranks.
+        rank = torch.searchsorted(prefix, row, right=True, out_int32=True)
+        valid = rank < prefix.numel()
+        metadata[:, 0] = torch.where(valid, rank * self.num_max_tokens_per_rank + source, -1)
+        hits = (routes >= 0).int()
+        # Include a sentinel for an empty row, also for fixed-capacity tails.
+        first = torch.cat((hits, hits.new_ones((rows, 1))), dim=1).argmax(dim=1).int()
+        metadata[:, 1] = torch.where(valid, rank * k + first, -1)
+        if self.do_expand:
+            metadata[:, 2:] = routes
+        return metadata
+
+    @cached_property
+    def dst_buffer_slot_idx(self):
+        """Reconstruct only the first top-k slot for each distinct destination."""
+        if self._buffer_token is None:
+            return None
+        import torch
+
+        topk = self.topk_idx
+        _, ends, _, _, _, head = self._dispatch_layout
+        _record_recv_outputs_on_current_stream(topk, ends, head)
+        tokens, k = topk.shape
+        if not tokens:
+            return head.new_empty((tokens, k))
+        world, channels = ends.shape
+        width = (tokens + channels - 1) // channels
+        channel = torch.arange(tokens, device=topk.device)[:, None] // width
+        peers = torch.where(topk >= 0, topk.long() // (self.num_experts // world), -1)
+        keep = (peers >= 0) & (peers < world)
+        for j in range(1, k):
+            keep[:, j] &= (peers[:, :j] != peers[:, j : j + 1]).all(dim=1)
+        peers = peers.clamp(0, world - 1)
+        ordinal = head.gather(1, peers)
+        prev = ends[peers, (channel - 1).clamp_min(0)]
+        base = self._buffer_owner.rank * self.num_max_tokens_per_rank
+        return torch.where(keep, base + ordinal + torch.where(channel > 0, prev, 0), -1)
 
     @property
     def num_compute_units(self):
@@ -646,6 +711,10 @@ class ElasticBuffer(BufferLifecycle):
         handle's default core count or logical channels. Zero reuses that default.
         Cached weight packing uses the SHMEM workspace tail in eager and graph
         mode. If it does not fit, dispatch raises before launching cached notify.
+        Layout copies topk_idx into the handle by default. With do_handle_copy=False,
+        keep the original indices unchanged. Wait for completion before reading
+        lazy handle metadata, and keep non-expanded recv_topk_idx unchanged until
+        the first read of recv_src_metadata.
         Keep the Buffer and handle alive until the last replay completes.
         """
 
@@ -822,8 +891,6 @@ class ElasticBuffer(BufferLifecycle):
         host_entry_option = os.environ.get("DEEPEP_CLOS_DISPATCH_HOST_ENTRY", "1")
         if host_entry_option not in ("0", "1"):
             raise ValueError("DEEPEP_CLOS_DISPATCH_HOST_ENTRY must be 0 or 1")
-        # Older wheels keep the existing two-entry path. Rebuilt wheels default
-        # to one Host entry; the explicit zero is an identical-build A/B control.
         if simt_layout == "1" and fused_layout == "1":
             raise ValueError("V2 SIMT layout requires separate layout/notify")
         host_prep = os.environ.get("DEEPEP_CLOS_NOTIFY_HOST_PREP", "0") if not cached_mode else "0"
@@ -882,7 +949,7 @@ class ElasticBuffer(BufferLifecycle):
                     num_tokens_per_expert = None
                     kernel_topk_idx = None
                     if topk_weights is not None:
-                        # V1 needs topk_idx to route weights and derives the expert
+                        # Native dispatch needs topk_idx to route weights and derives the expert
                         # count from this tensor's length. Cached notify ignores its
                         # contents, since the prefix matrices are already available.
                         import torch
@@ -893,6 +960,8 @@ class ElasticBuffer(BufferLifecycle):
                         )
                 else:
                     kernel_topk_idx = resolved_topk_idx
+                    # Layout stores its resident index tile together with the mask.
+                    snapshot = resolved_topk_idx.new_empty(resolved_topk_idx.shape) if do_handle_copy else None
                     if fused_layout == "1":
                         if self.transport != "udma":
                             raise ValueError("fused layout requires fresh V2 UDMA dispatch")
@@ -936,6 +1005,7 @@ class ElasticBuffer(BufferLifecycle):
                             resolved_num_experts,
                             resolved_num_sms,
                             allocation_stream_id,
+                            snapshot,
                         )
                     else:
                         (
@@ -949,6 +1019,7 @@ class ElasticBuffer(BufferLifecycle):
                             resolved_topk_idx,
                             resolved_num_experts,
                             allocation_stream_id,
+                            snapshot,
                         )
                     rank_prefix_matrix = None
                     channel_prefix_matrix = None
@@ -988,15 +1059,7 @@ class ElasticBuffer(BufferLifecycle):
                 if probe is not None:
                     probe.mark("args_ready")
                 if cached_mode:
-                    metadata_options = topk_weights is not None and any(
-                        os.environ.get(name, "1") == "1"
-                        for name in ("DEEPEP_CLOS_CACHED_WEIGHT_PACK", "DEEPEP_CLOS_CACHED_OMIT_TOPK_OUTPUT")
-                    )
-                    extra = (None, False) if split_notify else ()
-                    if metadata_options:
-                        if getattr(load_native_module(), "dispatch_metadata_output_version", 0) != 2:
-                            raise RuntimeError("rebuild host and kernels for cached metadata output experiments")
-                        extra = (handle._dispatch_layout[5], not do_expand)
+                    extra = _cached_metadata_args(topk_weights, handle._dispatch_layout[5], not do_expand, split_notify)
                     try:
                         # Cached calls reuse the original handle's Combine plan.
                         *result, _ = record_native(
@@ -1033,7 +1096,8 @@ class ElasticBuffer(BufferLifecycle):
                             do_expand,
                             policy.native_plan() if policy else [],
                             simt_layout == "1",
-                            *notify_args,
+                            resolved_notify_sms,
+                            snapshot,
                         )
                     except Exception as exc:
                         raise_if_notify_aborted(self, exc)
@@ -1047,7 +1111,8 @@ class ElasticBuffer(BufferLifecycle):
                             *dispatch_args,
                             do_expand,
                             policy.native_plan() if policy else [],
-                            *notify_args,
+                            resolved_notify_sms,
+                            snapshot if fused_layout == "1" else None,
                         )
                     except Exception as exc:
                         raise_if_notify_aborted(self, exc)
@@ -1110,7 +1175,6 @@ class ElasticBuffer(BufferLifecycle):
                         permute_sms,
                         allocation_stream_id,
                         None if cached_mode else public_handle[1],
-                        None if cached_mode else public_handle[3],
                         None,
                     )
                     recv_topk_idx = None
@@ -1122,8 +1186,6 @@ class ElasticBuffer(BufferLifecycle):
                 if cached_mode:
                     # The routing indices came from the handle, not this call.
                     recv_topk_idx = None
-                if not cached_mode:
-                    handle_topk_idx = resolved_topk_idx.clone() if do_handle_copy else resolved_topk_idx
                 if probe is not None:
                     probe.mark("epilogue_end")
             if probe is not None:
@@ -1138,15 +1200,15 @@ class ElasticBuffer(BufferLifecycle):
                 resolved_alignment,
                 resolved_capacity,
                 resolved_num_sms,
-                handle_topk_idx,
+                snapshot if do_handle_copy else resolved_topk_idx,
                 num_recv_tokens,
                 num_expanded_tokens,
                 list(num_recv_tokens_per_expert_list),
                 public_handle[0],
                 public_handle[1],
                 public_handle[2],
-                public_handle[3],
-                public_handle[4],
+                None,
+                None,
                 None,
                 None,
             )
@@ -1158,14 +1220,18 @@ class ElasticBuffer(BufferLifecycle):
             handle._buffer_owner = self
             handle._udma_policy = policy
             handle._dispatch_layout = dispatch_layout
+            # Expanded handles already own the full route map. Otherwise reuse
+            # the returned local indices for the public master-lane projection.
+            handle._recv_topk_idx = recv_topk_idx
+            handle._recv_topk_version = _route_version(recv_topk_idx)
             handle.num_channels = resolved_notify_sms
             handle._dispatch_plan = dispatch_plan
             handle._route_topk = int(resolved_topk_idx.size(1))
             handle._combine_plan = None
             if peer_udma:
-                if len(public_handle) != 6:
-                    raise RuntimeError("rebuild the Global Clos native libraries for compact Combine")
-                handle._combine_plan = public_handle[5]
+                if len(public_handle) != 4:
+                    raise RuntimeError("rebuild the Global Clos native libraries for lazy handle metadata")
+                handle._combine_plan = public_handle[3]
             handle._permute_layout = permute_layout
 
         if probe is not None:

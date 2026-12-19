@@ -222,12 +222,23 @@ int64_t ResolveNumAiv(int64_t num_aiv)
 
 namespace ascend_deepep::ops {
 
+static uint64_t SnapshotAddress(const torch::Tensor& indices, const c10::optional<torch::Tensor>& snapshot)
+{
+    if (!snapshot.has_value()) return 0;
+    CheckNpuContiguous(*snapshot, "topk_snapshot");
+    TORCH_CHECK(snapshot->device() == indices.device() && snapshot->scalar_type() == indices.scalar_type() &&
+                    snapshot->sizes() == indices.sizes() && !snapshot->is_alias_of(indices),
+                "topk_snapshot must be independent storage matching topk_idx");
+    return reinterpret_cast<uint64_t>(snapshot->data_ptr());
+}
+
 std::tuple<torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor> GetDispatchLayout(
     torch::Tensor topk_idx, int64_t num_experts, int rank, int world_size, int num_device_aiv, uint64_t ffts_addr,
-    c10::optional<int64_t> allocation_stream_id, bool allocate_only, int64_t simt_num_aiv)
+    c10::optional<int64_t> allocation_stream_id, bool allocate_only, int64_t simt_num_aiv,
+    c10::optional<torch::Tensor> topk_snapshot)
 {
     StreamAllocator allocator(allocation_stream_id);
-    allocator.Record({topk_idx});
+    allocator.Record({topk_idx, topk_snapshot});
     CheckNpuContiguous(topk_idx, "topk_idx");
     TORCH_CHECK(topk_idx.dim() == 2, "topk_idx must have shape [num_tokens, num_topk]");
     TORCH_CHECK(topk_idx.scalar_type() == kTopkIdxScalarType, "topk_idx must have dtype deep_ep.topk_idx_t");
@@ -271,7 +282,12 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Te
     const int64_t rank_stride = AlignUpInt64(world_size, kDispatchLayoutAlignElems);
     const int64_t expert_stride = AlignUpInt64(num_experts, kDispatchLayoutAlignElems);
     const int64_t is_token_in_rank_ub_bytes = AlignUpInt64(world_size, 32);
-    const int64_t count_ub_bytes = (rank_stride + expert_stride) * sizeof(int32_t) + is_token_in_rank_ub_bytes;
+    const int64_t snapshot_ub_bytes =
+        topk_snapshot.has_value() && !simt_num_aiv
+            ? AlignUpInt64(CheckedMulInt64(num_topk, sizeof(ascend_deepep::topk_idx_t), "snapshot row"), 32)
+            : 0;
+    const int64_t count_ub_bytes =
+        (rank_stride + expert_stride) * sizeof(int32_t) + is_token_in_rank_ub_bytes + snapshot_ub_bytes;
     const int64_t reduce_ub_bytes = kDispatchLayoutReduceBufferCount * kDispatchLayoutMaxReduceCols * sizeof(int32_t);
     TORCH_CHECK(std::max(count_ub_bytes, reduce_ub_bytes) <= kDispatchLayoutUbBytes,
                 "dispatch layout UB workspace is too small: need ", std::max(count_ub_bytes, reduce_ub_bytes),
@@ -296,6 +312,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Te
         allocator.Empty({static_cast<int64_t>(block_dim) * (rank_stride + expert_stride)}, int_options);
 
     ascend_deepep::DispatchLayoutTilingData tiling{};
+    tiling.topk_snapshot = SnapshotAddress(topk_idx, topk_snapshot);
     tiling.rank = static_cast<uint32_t>(rank);
     tiling.world_size = static_cast<uint32_t>(world_size);
     tiling.num_tokens = static_cast<uint32_t>(num_tokens);
@@ -327,7 +344,8 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
          std::vector<torch::Tensor>* public_handle, bool defer_public_expert_prefix, void* dispatch_output_control,
          const std::vector<int64_t>& launch_plan, c10::optional<torch::Tensor> cached_send_head,
          bool allow_omit_topk_output, bool layout_inputs_prepared, int64_t notify_num_aiv,
-         trace::KernelTrace* trace_sink, c10::optional<torch::Tensor>* v1_combine_plan)
+         trace::KernelTrace* trace_sink, c10::optional<torch::Tensor>* v1_combine_plan,
+         c10::optional<torch::Tensor> topk_snapshot)
 {
     DispatchHostTiming host_timing;
     trace::HostDispatchProbe probe(rank,
@@ -341,7 +359,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     TORCH_CHECK(!use_udma || dispatch_output_control != nullptr,
                 "UDMA dispatch requires its Buffer-owned output address control");
     allocator.Record({x, x_scales, topk_weights, cached_rank_prefix_matrix, cached_channel_prefix_matrix,
-                      cached_dispatch_plan, cached_send_head});
+                      cached_dispatch_plan, cached_send_head, topk_snapshot});
     // Only the composed Host entry can prove these inputs were prepared and
     // protected by GetDispatchLayout on this execution stream. General/cached
     // inputs retain unconditional protection regardless of allocation settings.
@@ -642,10 +660,13 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         TORCH_CHECK(max_expert_slots <= std::numeric_limits<int32_t>::max(), "V2 expert prefix bound exceeds int32");
         // Exact metadata ownership follows the normal stream-aware allocator.
         *public_handle = {allocator.Empty({world_size}, int_options), allocator.Empty({num_local_experts}, int_options),
-                          notify_num_recv_tokens_per_expert.narrow(0, 0, num_local_experts), torch::Tensor(),
-                          host_prep ? torch::Tensor() : allocator.Empty({num_tokens, num_topk}, int_options)};
+                          notify_num_recv_tokens_per_expert.narrow(0, 0, num_local_experts)};
     }
     ascend_deepep::DispatchTilingData tiling{};
+    if (topk_snapshot.has_value()) {
+        TORCH_CHECK(fused_layout, "only fused Notify can produce a snapshot during dispatch");
+        tiling.topk_snapshot = SnapshotAddress(*topk_idx, topk_snapshot);
+    }
     const bool metadata_double_buffer = enabled_option("DEEPEP_CLOS_NOTIFY_METADATA_DOUBLE_BUFFER", true);
     const bool fresh_channel_metadata =
         enabled_option("DEEPEP_CLOS_DISPATCH_CHANNEL_METADATA", can_pack_channels && !capturing) && !cached_mode;
@@ -755,7 +776,6 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         if (!defer_public_expert_prefix) {
             tiling.v2_expert_prefix = reinterpret_cast<uint64_t>((*public_handle)[1].data_ptr());
         }
-        if (!host_prep) tiling.v2_dst_slots = reinterpret_cast<uint64_t>((*public_handle)[4].data_ptr());
     }
     // Both APIs retain this table with the fresh handle, outside SHMEM. Cached
     // dispatch still needs the original, unmodified rank and channel prefixes.
@@ -795,9 +815,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     tiling.udma_token_schedule = use_udma && shmem.TokenSchedule();
     // Sending AIVs never copy self before submitting payload. The old overlap
     // environment variable can no longer restore that ordering.
-    const bool early_slots = enabled_option("DEEPEP_CLOS_DISPATCH_EARLY_SLOTS", true);
     const bool skip_topk_init = enabled_option("DEEPEP_CLOS_DISPATCH_SKIP_TOPK_INIT", true);
-    tiling.dispatch_early_slots = peer_dispatch && public_handle != nullptr && early_slots;
     tiling.dispatch_skip_topk_init = peer_dispatch && channel_metadata && skip_topk_init;
     const uint32_t metadata_first =
         peer_dispatch ? ascend_deepep::udma::MetadataFirst(world_size, udma_peers_per_worker, resolved_num_aiv,
@@ -807,8 +825,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     // private suffix cannot hold a row; UB pressure must not select copy-first.
     tiling.dispatch_self_after_submit = peer_dispatch && ascend_deepep::udma::DispatchSelfAfterSubmit(
                                                              metadata_first, resolved_num_aiv, !launch_plan.empty());
-    LastDispatchOverlapOptions() = tiling.dispatch_self_after_submit | (tiling.dispatch_early_slots << 1U) |
-                                   (tiling.dispatch_skip_topk_init << 2U) |
+    LastDispatchOverlapOptions() = tiling.dispatch_self_after_submit | (tiling.dispatch_skip_topk_init << 2U) |
                                    (tiling.channel_metadata_double_buffer << 3U);
 
     tiling.rank_stride = static_cast<uint32_t>(rank_stride);
@@ -901,12 +918,6 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     }
     probe.Mark(ProbePoint::NotifyEnd);
     host_timing.Mark(NotifySubmitted);
-    // Notify never reads dst_slots. Allocate owned payload metadata while its
-    // count generation runs, then update only the later dispatch launch tiling.
-    if (host_prep) {
-        (*public_handle)[4] = allocator.Empty({num_tokens, num_topk}, int_options);
-        tiling.v2_dst_slots = reinterpret_cast<uint64_t>((*public_handle)[4].data_ptr());
-    }
     host_timing.Mark(CountWaitBegin);
     int64_t num_recv_tokens = 0;
     std::vector<int64_t> num_recv_tokens_per_expert_list;
@@ -955,10 +966,6 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     tiling.num_output_tokens = static_cast<uint32_t>(num_recv_tokens);
 
     probe.Mark(ProbePoint::OutputsBegin);
-    if (public_handle != nullptr) {
-        (*public_handle)[3] = allocator.Empty({num_recv_tokens, num_topk + 2}, int_options);
-        tiling.v2_src_metadata = reinterpret_cast<uint64_t>((*public_handle)[3].data_ptr());
-    }
     auto recv_x = allocator.Empty({num_recv_tokens, hidden}, x.options());
     c10::optional<torch::Tensor> recv_x_scales = c10::nullopt;
     if (x_scales.has_value()) {

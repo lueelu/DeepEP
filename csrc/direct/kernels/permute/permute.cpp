@@ -123,11 +123,10 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     const int32_t hidden = static_cast<int32_t>(tiling.hidden);
     const int32_t num_topk = static_cast<int32_t>(tiling.num_topk);
     const int32_t num_local_experts = static_cast<int32_t>(tiling.num_local_experts);
-    const int32_t token_grain = tiling.v2_src_metadata ? 8 : 1;
-    const int32_t tokens_per_core =
-        ((num_recv_tokens + token_grain * core_num - 1) / (token_grain * core_num)) * token_grain;
+    // Only the owned mapping is stored, so even an odd K can split at any row.
+    const int32_t tokens_per_core = (tiling.num_recv_tokens + uint32_t(core_num) - 1U) / uint32_t(core_num);
     const int32_t token_begin = PermuteMin(core_idx * tokens_per_core, num_recv_tokens);
-    const int32_t token_end = PermuteMin(token_begin + tokens_per_core, num_recv_tokens);
+    const int32_t token_end = token_begin + PermuteMin(tokens_per_core, num_recv_tokens - token_begin);
 
     ascend_deepep::UbWorkspace resource;
     AscendC::LocalTensor<int32_t> count_ub = resource.template GetBufferByByte<int32_t>(kPermuteCountOffset);
@@ -380,16 +379,6 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                 }
             }
 
-            if (tiling.v2_src_metadata) {
-                AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID6);
-                AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID6);
-                asc_vf_call<ascend_deepep::V2HandlePermuteMappingVf>(dim3(128),
-                    reinterpret_cast<__ubuf__ int32_t*>(normal_mapping_tile_ub.GetPhyAddr()),
-                    reinterpret_cast<__gm__ int32_t*>(tiling.v2_src_metadata),
-                    uint32_t(tile_begin), uint32_t(tile_token_count), uint32_t(num_topk));
-                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-            }
             AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID2);
             AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID2);
             if (tiling.single_source_slots) {

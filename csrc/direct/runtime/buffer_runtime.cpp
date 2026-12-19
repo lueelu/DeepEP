@@ -342,21 +342,23 @@ BufferRuntime::AllocateDispatchLayout(torch::Tensor topk_idx, int64_t num_expert
 }
 
 std::tuple<torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor> BufferRuntime::GetDispatchLayout(
-    torch::Tensor topk_idx, int64_t num_experts, c10::optional<int64_t> allocation_stream_id)
+    torch::Tensor topk_idx, int64_t num_experts, c10::optional<int64_t> allocation_stream_id,
+    c10::optional<torch::Tensor> topk_snapshot)
 {
-    return ascend_deepep::ops::GetDispatchLayout(topk_idx, num_experts, static_cast<int>(rank_),
-                                                 static_cast<int>(num_ranks_), static_cast<int>(num_device_aiv_),
-                                                 RequireShmem().FftsAddr(), allocation_stream_id);
+    return ascend_deepep::ops::GetDispatchLayout(
+        topk_idx, num_experts, static_cast<int>(rank_), static_cast<int>(num_ranks_), static_cast<int>(num_device_aiv_),
+        RequireShmem().FftsAddr(), allocation_stream_id, false, 0, topk_snapshot);
 }
 
 std::tuple<torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor>
 BufferRuntime::GetDispatchLayoutV2Simt(torch::Tensor topk_idx, int64_t num_experts, int64_t num_aiv,
-                                       c10::optional<int64_t> allocation_stream_id)
+                                       c10::optional<int64_t> allocation_stream_id,
+                                       c10::optional<torch::Tensor> topk_snapshot)
 {
     TORCH_CHECK(num_aiv > 0, "V2 SIMT layout requires resolved num_sms");
-    return ascend_deepep::ops::GetDispatchLayout(topk_idx, num_experts, static_cast<int>(rank_),
-                                                 static_cast<int>(num_ranks_), static_cast<int>(num_device_aiv_),
-                                                 RequireShmem().FftsAddr(), allocation_stream_id, false, num_aiv);
+    return ascend_deepep::ops::GetDispatchLayout(
+        topk_idx, num_experts, static_cast<int>(rank_), static_cast<int>(num_ranks_), static_cast<int>(num_device_aiv_),
+        RequireShmem().FftsAddr(), allocation_stream_id, false, num_aiv, topk_snapshot);
 }
 
 BufferRuntime::FreshDispatchHostResult BufferRuntime::IntranodeDispatchFromTopk(
@@ -365,7 +367,8 @@ BufferRuntime::FreshDispatchHostResult BufferRuntime::IntranodeDispatchFromTopk(
     int64_t num_aiv, int64_t num_max_nvl_chunked_send_tokens, int64_t num_max_nvl_chunked_recv_tokens,
     c10::optional<int64_t> allocation_stream_id, c10::optional<int64_t> num_max_tokens_per_rank,
     int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit, bool defer_public_expert_prefix,
-    const std::vector<int64_t>& launch_plan, bool simt_layout, int64_t notify_num_aiv)
+    const std::vector<int64_t>& launch_plan, bool simt_layout, int64_t notify_num_aiv,
+    c10::optional<torch::Tensor> topk_snapshot)
 {
     TORCH_CHECK(notify_num_aiv >= 0 && notify_num_aiv <= num_device_aiv_,
                 "notify_num_aiv must be zero or within the device AIV core count");
@@ -373,8 +376,9 @@ BufferRuntime::FreshDispatchHostResult BufferRuntime::IntranodeDispatchFromTopk(
     // Same layout kernels and allocation policy as the two-call path. Keep all
     // layout owners alive through notify/dispatch submission without a Python
     // round trip. This is Host entry composition, not device-kernel fusion.
-    auto layout = simt_layout ? GetDispatchLayoutV2Simt(topk_idx, num_experts, num_aiv, allocation_stream_id)
-                              : GetDispatchLayout(topk_idx, num_experts, allocation_stream_id);
+    auto layout = simt_layout
+                      ? GetDispatchLayoutV2Simt(topk_idx, num_experts, num_aiv, allocation_stream_id, topk_snapshot)
+                      : GetDispatchLayout(topk_idx, num_experts, allocation_stream_id, topk_snapshot);
     std::vector<torch::Tensor> public_handle;
     auto result = ascend_deepep::ops::Dispatch(
         x, x_scales, topk_idx, topk_weights, std::get<0>(layout), std::get<3>(layout), std::get<2>(layout), 0,
@@ -460,7 +464,7 @@ BufferRuntime::IntranodeDispatchWithHandle(
     int64_t num_max_nvl_chunked_recv_tokens, bool /*zero_copy*/, c10::optional<int64_t> allocation_stream_id,
     c10::optional<int64_t> num_max_tokens_per_rank, int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit,
     c10::optional<torch::Tensor> cached_dispatch_plan, bool defer_public_expert_prefix,
-    const std::vector<int64_t>& launch_plan, int64_t notify_num_aiv)
+    const std::vector<int64_t>& launch_plan, int64_t notify_num_aiv, c10::optional<torch::Tensor> topk_snapshot)
 {
     TORCH_CHECK(notify_num_aiv >= 0 && notify_num_aiv <= num_device_aiv_,
                 "notify_num_aiv must be zero or within the device AIV core count");
@@ -477,7 +481,7 @@ BufferRuntime::IntranodeDispatchWithHandle(
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
         KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
         cached_dispatch_plan, &public_handle, defer_public_expert_prefix, dispatch_output_control_, launch_plan,
-        c10::nullopt, false, false, notify_num_aiv, kernel_trace_.get());
+        c10::nullopt, false, false, notify_num_aiv, kernel_trace_.get(), nullptr, topk_snapshot);
     symmetric_workspace_active_ = true;
     return {result, public_handle};
 }
@@ -563,17 +567,15 @@ BufferRuntime::Permute(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c
                        c10::optional<torch::Tensor> cached_actual_expert_counts,
                        c10::optional<torch::Tensor> cached_recv_to_expanded_idx, int64_t num_aiv,
                        c10::optional<int64_t> allocation_stream_id, c10::optional<torch::Tensor> public_expert_prefix,
-                       c10::optional<torch::Tensor> public_src_metadata,
                        c10::optional<torch::Tensor> single_source_slots)
 {
     num_aiv = num_aiv == 0 ? std::min(num_device_aiv_, ascend_deepep::platform::kMaxNumAiv) : num_aiv;
     TORCH_CHECK(num_aiv <= num_device_aiv_, "permute num_aiv must not exceed the device AIV core count ",
                 num_device_aiv_, ", got ", num_aiv);
-    return ascend_deepep::ops::Permute(x, x_scales, topk_idx, topk_weights, std::move(num_tokens_per_expert),
-                                       expert_alignment, cached_num_expanded_tokens, cached_expert_offsets,
-                                       cached_actual_expert_counts, cached_recv_to_expanded_idx, num_aiv,
-                                       RequireShmem().FftsAddr(), allocation_stream_id, public_expert_prefix,
-                                       public_src_metadata, single_source_slots);
+    return ascend_deepep::ops::Permute(
+        x, x_scales, topk_idx, topk_weights, std::move(num_tokens_per_expert), expert_alignment,
+        cached_num_expanded_tokens, cached_expert_offsets, cached_actual_expert_counts, cached_recv_to_expanded_idx,
+        num_aiv, RequireShmem().FftsAddr(), allocation_stream_id, public_expert_prefix, single_source_slots);
 }
 
 std::tuple<torch::Tensor, c10::optional<torch::Tensor>> BufferRuntime::Unpermute(

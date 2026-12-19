@@ -47,6 +47,7 @@ struct alignas(8) DispatchLayoutTilingData {
     uint32_t block_dim;
     uint32_t rank_stride;
     uint32_t expert_stride;
+    uint64_t topk_snapshot;
 };
 
 struct alignas(8) DispatchTilingData {
@@ -96,8 +97,7 @@ struct alignas(8) DispatchTilingData {
     // Fresh V2 handle outputs; zero for V1 and cached dispatch.
     uint64_t v2_rank_prefix;
     uint64_t v2_expert_prefix;
-    uint64_t v2_src_metadata;
-    uint64_t v2_dst_slots;
+    uint64_t topk_snapshot;  // Only the fused layout/notify entry writes this copy.
     // Buffer-owned symmetric address mailbox; never part of a cached handle.
     uint64_t udma_output_control;
     // Reserved symmetric scale staging, owned until dispatch completion.
@@ -120,7 +120,6 @@ struct alignas(8) DispatchTilingData {
     uint32_t channel_metadata = 0;
     uint32_t channel_metadata_tile_tokens = 32;
     uint32_t dispatch_self_after_submit = 0;
-    uint32_t dispatch_early_slots = 0;
     uint32_t dispatch_skip_topk_init = 0;
     uint32_t channel_metadata_double_buffer = 0;
     uint32_t cached_weight_pack = 0;
@@ -218,7 +217,6 @@ struct alignas(8) PermuteTilingData {
     uint32_t scale_element_bytes;
     uint32_t num_scales;
     uint64_t v2_expert_prefix;
-    uint64_t v2_src_metadata;
     uint64_t single_source_slots;
 };
 

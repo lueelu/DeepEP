@@ -50,7 +50,7 @@ class V1Operations:
         self.notify_aiv = notify_aiv
         self.combine_aiv, self.reduce_aiv = combine_aiv, reduce_aiv
 
-    def dispatch(self, x, handles=None):
+    def dispatch(self, x, handles=None, cached_weights=None):
         options = dict(config=self.config, async_finish=True, allocate_on_comm_stream=False)
         layout = None
         if handles is None:
@@ -68,7 +68,7 @@ class V1Operations:
                 **options,
             )
         else:
-            dispatched = self.buffer.dispatch(x, handle=handles[0], **options)
+            dispatched = self.buffer.dispatch(x, handle=handles[0], topk_weights=cached_weights, **options)
         expanded = None
         if self.expanded:
             options = dict(async_finish=True, allocate_on_comm_stream=False, previous_event=dispatched[-1])
@@ -82,7 +82,7 @@ class V1Operations:
                     **options,
                 )
             else:
-                expanded = self.buffer.permute(dispatched[0], handle=handles[1], **options)
+                expanded = self.buffer.permute(dispatched[0], handle=handles[1], topk_weights=dispatched[2], **options)
         return dispatched, expanded, layout, (expanded if self.expanded else dispatched)[-1]
 
     def combine(self, x, handles, weights=None, bias=None):
@@ -219,7 +219,7 @@ def worker(args):
             profiling._consume_profile_result(result)
             return result
 
-        def check_dispatch(result, delta=0, cached=False, check_storage=True):
+        def check_dispatch(result, delta=0, cached=False, check_storage=True, weight_factor=None):
             dispatched, expansion = result[:2]
             ref = golden._dispatch_reference(rank, args, delta=delta)
             golden._assert_equal("dispatch payload/scales", dispatched[0], ref["recv_x"])
@@ -245,8 +245,15 @@ def worker(args):
                     ("send_head", dispatched[4][5], ref["send_head"]),
                 ]:
                     golden._assert_equal(name, value, wanted)
-            elif any(value is not None for value in dispatched[1:5]):
-                raise AssertionError("payload-only cached dispatch returned metadata")
+            else:
+                if any(dispatched[i] is not None for i in (1, 3, 4)):
+                    raise AssertionError("cached dispatch returned new routing metadata")
+                if weight_factor is not None:
+                    golden._assert_equal("cached weights", dispatched[2], ref["recv_topk_weights"] * weight_factor)
+                    if check_storage:
+                        golden._assert_recv_storage("cached weights", dispatched[2], buffer)
+                elif dispatched[2] is not None:
+                    raise AssertionError("payload-only cached dispatch returned weights")
             raw_x = dispatched[0][0] if isinstance(dispatched[0], tuple) else dispatched[0]
             if raw_x.size(0) != sum(counts["rows"][p][rank] for p in range(args.ep_size)):
                 raise AssertionError("independent route count disagrees with actual receive rows")
@@ -266,6 +273,10 @@ def worker(args):
                     golden._assert_equal(name, value, wanted)
                 if not cached:
                     golden._assert_equal("expanded weights", expansion[1], exp["expanded_topk_weights"])
+                elif weight_factor is not None:
+                    golden._assert_equal(
+                        "expanded cached weights", expansion[1], exp["expanded_topk_weights"] * weight_factor
+                    )
                 elif expansion[1] is not None:
                     raise AssertionError("payload-only cached expand returned weights")
             return golden._dequantize_x(expected, torch.bfloat16)
@@ -281,6 +292,10 @@ def worker(args):
         del expert_ref
         cached = wait(operations.dispatch(cached_x, handles))
         check_dispatch(cached, delta=1, cached=True)
+        del cached
+        cached_weights = weights * 2
+        cached = wait(operations.dispatch(cached_x, handles, cached_weights))
+        check_dispatch(cached, delta=1, cached=True, weight_factor=2)
         del cached
         bias0 = bias1 = bias = None
         if args.combine_bias == "two":
@@ -332,6 +347,7 @@ def worker(args):
                 passed=True,
                 fresh=True,
                 cached=True,
+                cached_weighted=True,
                 expanded=expanded,
                 combine_unweighted=True,
                 combine_weighted=True,
@@ -342,7 +358,10 @@ def worker(args):
         print(f"PRECISION_PASSED rank={rank} api=v1", flush=True)
         functions = dict(
             dispatch=lambda: operations.dispatch(x),
-            **{"cached-dispatch": lambda: operations.dispatch(cached_x, handles)},
+            **{
+                "cached-dispatch": lambda: operations.dispatch(cached_x, handles),
+                "cached-dispatch-weighted": lambda: operations.dispatch(cached_x, handles, cached_weights),
+            },
             combine_unweighted=lambda: combine(False),
             combine_weighted=lambda: combine(True),
         )

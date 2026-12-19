@@ -30,15 +30,40 @@ _SUPPORTED_TRANSPORTS = frozenset(("auto", "mte", "roce", "sdma", "udma"))
 _NO_TRACE = nullcontext()
 
 
+def _cached_metadata_args(weights, send_head, omit_indices, split_notify):
+    if weights is not None and any(
+        os.environ.get(name, "1") == "1"
+        for name in ("DEEPEP_CLOS_CACHED_WEIGHT_PACK", "DEEPEP_CLOS_CACHED_OMIT_TOPK_OUTPUT")
+    ):
+        if getattr(load_native_module(), "dispatch_metadata_output_version", 0) != 2:
+            raise RuntimeError("rebuild host and kernels for cached weight packing")
+        return send_head, omit_indices
+    return (None, False) if split_notify else ()
+
+
+def _route_version(indices):
+    # Inference tensors have no version counter. Their immutability is a caller contract.
+    if indices is None or (hasattr(indices, "is_inference") and indices.is_inference()):
+        return None
+    return getattr(indices, "_version", None)
+
+
 class _V1Handle(tuple):
     """Six-tensor compatibility tuple retaining its originating Buffer."""
 
-    def __new__(cls, tensors, owner, dispatch_plan=None, combine_plan=None, route_topk=0):
+    def __new__(
+        cls, tensors, owner, dispatch_plan=None, combine_plan=None, route_topk=0, topk_idx=None, expert_counts=None
+    ):
         handle = super().__new__(cls, tensors)
         handle._buffer_owner = owner
         handle._dispatch_plan = dispatch_plan
         handle._combine_plan = combine_plan
         handle._route_topk = route_topk
+        handle._topk_idx = topk_idx
+        handle._topk_version = _route_version(topk_idx)
+        # Native cached dispatch uses only the length. Reuse the existing counts
+        # tensor instead of allocating an empty shape carrier on every replay.
+        handle._expert_counts = expert_counts if topk_idx is not None else None
         return handle
 
     @property
@@ -584,7 +609,10 @@ class Buffer(BufferLifecycle):
         UDMA writes payloads directly into the output tensors.
         Fresh peer UDMA uses 32 Notify channels by default. Pass notify_num_sms=0
         to follow Config. Cached dispatch keeps the original partition even if
-        the communication core count changes.
+        the communication core count changes. For weighted replay supply new
+        contiguous FP32 topk_weights with the original handle, omit topk_idx,
+        and keep the original indices unchanged. The third return value holds
+        the newly routed weights. Plain six-tuples support payload-only replay.
         Non-cached fixed output requires num_worst_tokens == group_size * C,
         where C is num_max_tokens_per_rank (or local T with the equal-T default).
         A smaller bound is rejected before any communication is launched.
@@ -620,8 +648,14 @@ class Buffer(BufferLifecycle):
         if handle is not None:
             if isinstance(handle, _V1Handle) and handle._buffer_owner is not self:
                 raise ValueError("V1 handle belongs to a different Buffer")
-            if topk_idx is not None or topk_weights is not None:
-                raise ValueError("cached dispatch requires topk_idx and topk_weights to be None")
+            if topk_idx is not None:
+                raise ValueError("cached dispatch requires topk_idx=None")
+            if topk_weights is not None:
+                if not isinstance(handle, _V1Handle) or handle._topk_idx is None:
+                    raise ValueError("weighted cached dispatch requires the original V1 handle with topk_idx")
+                if handle._topk_version != _route_version(handle._topk_idx):
+                    raise ValueError("topk_idx changed after dispatch; rebuild the V1 handle")
+                topk_idx = handle._topk_idx
             (
                 rank_prefix_matrix,
                 channel_prefix_matrix,
@@ -637,8 +671,8 @@ class Buffer(BufferLifecycle):
             peer_udma=self.transport == "udma" and self.udma_schedule == "peer",
             cached_channels=int(channel_prefix_matrix.size(1)) if handle is not None else None,
         )
-        # The two preceding optional native arguments are for V2 cached weights.
-        notify_args = (None, False, channels) if channels != dispatch_sms else ()
+        split_notify = channels != dispatch_sms
+        notify_args = (channels,) if split_notify else ()
         launch_policy = (
             self._udma_auto_policy.for_launch(
                 num_aiv,
@@ -655,6 +689,7 @@ class Buffer(BufferLifecycle):
         trace_call = _NO_TRACE
 
         if handle is not None:
+            extra = _cached_metadata_args(topk_weights, _send_head, True, split_notify)
             num_recv_tokens = int(recv_src_idx.size(0))
             if trace_session is not None and not capturing:
                 trace_handle = handle if isinstance(handle, _V1Handle) else None
@@ -675,7 +710,7 @@ class Buffer(BufferLifecycle):
                         recv_x,
                         recv_x_scales,
                         _recv_topk_idx,
-                        _recv_topk_weights,
+                        recv_topk_weights,
                         _num_recv_tokens_per_expert_list,
                         _rank_prefix_matrix,
                         _channel_prefix_matrix,
@@ -689,11 +724,11 @@ class Buffer(BufferLifecycle):
                         self._native.intranode_dispatch_with_plan,
                         x_tensor,
                         x_scales,
-                        None,
-                        None,
+                        topk_idx,
+                        topk_weights,
                         None,
                         is_token_in_rank_from_handle,
-                        None,
+                        handle._expert_counts if topk_weights is not None else None,
                         num_recv_tokens,
                         rank_prefix_matrix,
                         channel_prefix_matrix,
@@ -709,20 +744,23 @@ class Buffer(BufferLifecycle):
                         config.udma_wqes_per_visit,
                         getattr(handle, "_dispatch_plan", None),
                         launch_policy.native_plan() if launch_policy else [],
+                        *extra,
                         *notify_args,
                     )
                 except Exception as exc:
                     raise_if_notify_aborted(self, exc)
                     raise
-            _record_recv_outputs_on_current_stream(recv_x, recv_x_scales)
+            _record_recv_outputs_on_current_stream(recv_x, recv_x_scales, recv_topk_weights)
             plan_refs = () if dispatch_plan is None else (dispatch_plan,)
             if plan_refs:
                 _record_recv_outputs_on_current_stream(*plan_refs)
-            event = self._finish_comm_event(async_finish, (recv_x, recv_x_scales, *plan_refs, *handle))
+            event = self._finish_comm_event(
+                async_finish, (recv_x, recv_x_scales, recv_topk_weights, topk_idx, topk_weights, *plan_refs, *handle)
+            )
             return (
                 _pack_x_and_scales(recv_x, recv_x_scales, x_scales is not None),
                 None,
-                None,
+                recv_topk_weights,
                 None,
                 None,
                 event,
@@ -789,7 +827,7 @@ class Buffer(BufferLifecycle):
                     config.udma_wqes_per_visit,
                     None,
                     launch_policy.native_plan() if launch_policy else [],
-                    *notify_args,
+                    *((None, False, channels) if split_notify else ()),
                 )
             except Exception as exc:
                 raise_if_notify_aborted(self, exc)
@@ -808,6 +846,8 @@ class Buffer(BufferLifecycle):
             dispatch_plan,
             combine_plan,
             int(topk_idx.size(1)) if combine_plan is not None else 0,
+            topk_idx,
+            num_tokens_per_expert,
         )
         if trace_metadata is not None:
             v1_handle._trace_num_experts = trace_num_experts

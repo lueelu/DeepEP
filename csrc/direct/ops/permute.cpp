@@ -55,11 +55,11 @@ Permute(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<to
         c10::optional<torch::Tensor> cached_actual_expert_counts,
         c10::optional<torch::Tensor> cached_recv_to_expanded_idx, int64_t num_aiv, uint64_t ffts_addr,
         c10::optional<int64_t> allocation_stream_id, c10::optional<torch::Tensor> public_expert_prefix,
-        c10::optional<torch::Tensor> public_src_metadata, c10::optional<torch::Tensor> single_source_slots)
+        c10::optional<torch::Tensor> single_source_slots)
 {
     StreamAllocator allocator(allocation_stream_id);
     allocator.Record({x, x_scales, topk_idx, topk_weights, cached_expert_offsets, cached_actual_expert_counts,
-                      cached_recv_to_expanded_idx, public_expert_prefix, public_src_metadata, single_source_slots});
+                      cached_recv_to_expanded_idx, public_expert_prefix, single_source_slots});
     CheckNpuContiguous(x, "x");
     CheckOptionalNpuContiguous(x_scales, "x_scales");
     CheckOptionalNpuContiguous(topk_idx, "topk_idx");
@@ -167,18 +167,12 @@ Permute(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<to
     torch::Tensor scratch_buffer =
         cached_mode ? recv_to_expanded_idx : allocator.Empty({2 * resolved_num_aiv * num_local_experts}, int_options);
 
-    TORCH_CHECK(public_expert_prefix.has_value() == public_src_metadata.has_value(),
-                "both V2 permute metadata outputs are required");
     if (public_expert_prefix.has_value()) {
         TORCH_CHECK(!cached_mode, "cached permute reuses public metadata");
         CheckOptionalNpuContiguous(public_expert_prefix, "public_expert_prefix");
-        CheckOptionalNpuContiguous(public_src_metadata, "public_src_metadata");
         TORCH_CHECK(public_expert_prefix->scalar_type() == torch::kInt32 && public_expert_prefix->dim() == 1 &&
                         public_expert_prefix->numel() == num_local_experts,
                     "invalid public expert prefix");
-        TORCH_CHECK(public_src_metadata->scalar_type() == torch::kInt32 && public_src_metadata->dim() == 2 &&
-                        public_src_metadata->size(0) == x.size(0) && public_src_metadata->size(1) == num_topk + 2,
-                    "invalid public source metadata");
     }
     if (single_source_slots.has_value()) {
         CheckNpuContiguous(*single_source_slots, "single_source_slots");
@@ -195,7 +189,6 @@ Permute(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<to
         tiling.single_source_slots = reinterpret_cast<uint64_t>(single_source_slots->data_ptr());
     if (public_expert_prefix.has_value()) {
         tiling.v2_expert_prefix = reinterpret_cast<uint64_t>(public_expert_prefix->data_ptr());
-        tiling.v2_src_metadata = reinterpret_cast<uint64_t>(public_src_metadata->data_ptr());
     }
     tiling.num_recv_tokens = static_cast<uint32_t>(x.size(0));
     tiling.hidden = static_cast<uint32_t>(x.size(1));

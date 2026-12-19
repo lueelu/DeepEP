@@ -166,11 +166,20 @@ def route_counts(routes_by_rank, experts_per_rank):
     return dict(rows=rows, slots=slots, valid_slots=valid)
 
 
-def byte_ledger(counts, rank, *, tokens, hidden, topk, dtype, idx_bytes, op):
+BANDWIDTH_OPERATORS = (
+    "dispatch",
+    "cached-dispatch",
+    "cached-dispatch-weighted",
+    "combine_unweighted",
+    "combine_weighted",
+)
+
+
+def byte_ledger(counts, rank, *, tokens, hidden, topk, dtype, idx_bytes, op, channel_metadata=False):
     """Matches peer sender WQE lengths and sparse SIMT stores, not padded HBM strides."""
     if dtype not in ("bf16", "fp8") or idx_bytes not in (4, 8):
         raise ValueError("unsupported byte-accounting contract")
-    if op not in ("dispatch", "cached-dispatch", "combine_unweighted", "combine_weighted"):
+    if op not in BANDWIDTH_OPERATORS:
         raise ValueError(op)
     world = len(counts["rows"])
     combine = op.startswith("combine")
@@ -182,15 +191,19 @@ def byte_ledger(counts, rank, *, tokens, hidden, topk, dtype, idx_bytes, op):
     scales = remote_rows * ((hidden + 127) // 128) * 4 if not combine and dtype == "fp8" else 0
     fresh = op == "dispatch"
     remote_slots = sum(counts["slots"][rank]) - counts["slots"][rank][rank]
-    # Fresh metadata: one src_idx per row, index/weight only for each valid route.
+    # The channel sender transfers full K-wide rows even when the cached
+    # caller omits the receive index output (the destination is then SHMEM).
+    # Sparse SIMT scatter writes only the slots owned by each remote rank.
+    metadata_slots = remote_rows * topk if channel_metadata else remote_slots
+    send_routes = fresh or op == "cached-dispatch-weighted"
     src = remote_rows * 4 if fresh else 0
-    idx = remote_slots * idx_bytes if fresh else 0
-    weights = remote_rows * topk * 4 if op == "combine_weighted" else remote_slots * 4 if fresh else 0
+    idx = metadata_slots * idx_bytes if send_routes else 0
+    weights = remote_rows * topk * 4 if op == "combine_weighted" else metadata_slots * 4 if send_routes else 0
     # Peer scheduling publishes one uint64 SO marker per non-self peer, even if empty.
     markers = (world - 1) * 8
     # DeepEP-Ascend tests/ep/test_ep.py uses handle num_recv_tokens INCLUDING self.
     # Cached dispatch deliberately keeps the same logical numerator as fresh,
-    # although this benchmark's cached path only transmits x/scales.
+    # including for the payload-only cached measurement.
     logical_rows = sum(counts["rows"][p][rank] for p in range(world))
     logical_row_size = (
         hidden * 2
@@ -679,7 +692,7 @@ def _validate_block(
     )
     if not expanded:
         forbidden += ["unpermute_kernel", "permute_kernel"]
-    if op == "cached-dispatch":
+    if op.startswith("cached-dispatch"):
         forbidden += ["dispatch_layout_kernel", "notify_dispatch_kernel"]
     if any(counts[n] for n in forbidden):
         raise ValueError(f"unexpected stages: {counts}")
