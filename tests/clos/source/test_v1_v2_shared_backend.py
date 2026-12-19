@@ -337,16 +337,15 @@ def run_rank(rank, args):
         if args.api == "v2":
             golden._assert_equal("layout snapshot", handle.topk_idx, idx_cpu)
             assert not idx.numel() or handle.topk_idx.data_ptr() != idx.data_ptr()
-            assert "recv_src_metadata" not in vars(handle) and "dst_buffer_slot_idx" not in vars(handle)
-            meta = torch.full((recv.shape[0], args.num_topk + 2), -1, dtype=torch.int32)
-            start = 0
-            for peer, end in enumerate(ref["rank_prefix"][:, rank].tolist()):
-                if end > start:
-                    meta[start:end, 0] = peer * args.num_tokens + ref["recv_src_idx"][start:end]
-                    first = (ref["recv_topk_idx"][start:end] >= 0).int().argmax(dim=1)
-                    meta[start:end, 1] = peer * args.num_topk + first
-                start = end
-            golden._assert_equal("source metadata", handle.recv_src_metadata, meta)
+            golden._assert_equal(
+                "source rank prefix", handle.psum_num_recv_tokens_per_scaleup_rank, ref["rank_prefix"][:, rank]
+            )
+            assert not hasattr(handle, "recv_src_metadata")
+            assert not hasattr(handle, "_recv_topk_idx")
+            # Drop the receive output before testing slots, Combine and both
+            # cached dispatch modes, including fixed-capacity handles.
+            del recv_idx
+            assert "dst_buffer_slot_idx" not in vars(handle)
             slots = torch.full_like(idx_cpu, -1, dtype=torch.int32)
             counts = [0] * args.ep_size
             for token, experts in enumerate(idx_cpu.tolist()):

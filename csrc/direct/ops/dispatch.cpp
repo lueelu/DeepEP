@@ -651,9 +651,6 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         TORCH_CHECK(
             CheckedMulInt64(world_size, token_capacity, "V2 global token index") <= std::numeric_limits<int32_t>::max(),
             "V2 global token index exceeds int32");
-        TORCH_CHECK(
-            CheckedMulInt64(world_size, num_topk, "V2 source route index") <= std::numeric_limits<int32_t>::max(),
-            "V2 source route index exceeds int32");
         const int64_t max_expert_slots = CheckedAddInt64(
             CheckedMulInt64(recv_buffer_tokens, num_topk, "V2 expert slots"),
             CheckedMulInt64(num_local_experts, expert_alignment - 1, "V2 expert padding"), "V2 aligned expert slots");

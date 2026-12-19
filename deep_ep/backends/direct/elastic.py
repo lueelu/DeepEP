@@ -24,7 +24,6 @@ from .buffer import (
     _prepare_shmem_bootstrap,
     _record_recv_outputs_on_current_stream,
     _resolve_group_or_comm,
-    _route_version,
     _try_record_event,
     _use_comm_stream,
     _validate_udma_peer_order,
@@ -86,7 +85,6 @@ class EPHandle:
         psum_num_recv_tokens_per_scaleup_rank: Any,
         psum_num_recv_tokens_per_expert: Any,
         num_unaligned_recv_tokens_per_expert: Any,
-        recv_src_metadata: Any,
         dst_buffer_slot_idx: Any,
         token_metadata_at_forward: Optional[Any],
         channel_linked_list: Optional[Any],
@@ -106,52 +104,13 @@ class EPHandle:
         self.psum_num_recv_tokens_per_scaleup_rank = psum_num_recv_tokens_per_scaleup_rank
         self.psum_num_recv_tokens_per_expert = psum_num_recv_tokens_per_expert
         self.num_unaligned_recv_tokens_per_expert = num_unaligned_recv_tokens_per_expert
-        # Explicit construction may already supply these compatibility tensors.
-        if recv_src_metadata is not None:
-            self.recv_src_metadata = recv_src_metadata
         if dst_buffer_slot_idx is not None:
             self.dst_buffer_slot_idx = dst_buffer_slot_idx
         self.token_metadata_at_forward = token_metadata_at_forward
         self.channel_linked_list = channel_linked_list
 
-        # Kept for source compatibility. The current Ascend path does not
-        # install DeepEP's optional deterministic-sort hook.
-        self.cached_recv_src_metadata_before_sort = None
         self._kind = "elastic"
         self._buffer_token: Optional[object] = None
-
-    @cached_property
-    def recv_src_metadata(self):
-        """Materialize the public [global token, master, K expanded rows] on demand."""
-        if self._buffer_token is None:
-            return None
-        import torch
-
-        prefix = self.psum_num_recv_tokens_per_scaleup_rank
-        source = self._dispatch_layout[3]
-        if self.do_expand:
-            routes = self._permute_layout[2]
-        else:
-            routes = self._recv_topk_idx
-            if self._recv_topk_version != _route_version(routes):
-                raise ValueError("read recv_src_metadata before modifying recv_topk_idx")
-        _record_recv_outputs_on_current_stream(prefix, source, routes)
-        rows, k = self.num_recv_tokens, self.topk_idx.size(1)
-        metadata = source.new_full((rows, k + 2), -1)
-        if not rows:
-            return metadata
-        row = torch.arange(rows, dtype=torch.int32, device=source.device)
-        # The inclusive rank boundaries may repeat for empty source ranks.
-        rank = torch.searchsorted(prefix, row, right=True, out_int32=True)
-        valid = rank < prefix.numel()
-        metadata[:, 0] = torch.where(valid, rank * self.num_max_tokens_per_rank + source, -1)
-        hits = (routes >= 0).int()
-        # Include a sentinel for an empty row, also for fixed-capacity tails.
-        first = torch.cat((hits, hits.new_ones((rows, 1))), dim=1).argmax(dim=1).int()
-        metadata[:, 1] = torch.where(valid, rank * k + first, -1)
-        if self.do_expand:
-            metadata[:, 2:] = routes
-        return metadata
 
     @cached_property
     def dst_buffer_slot_idx(self):
@@ -712,9 +671,9 @@ class ElasticBuffer(BufferLifecycle):
         Cached weight packing uses the SHMEM workspace tail in eager and graph
         mode. If it does not fit, dispatch raises before launching cached notify.
         Layout copies topk_idx into the handle by default. With do_handle_copy=False,
-        keep the original indices unchanged. Wait for completion before reading
-        lazy handle metadata, and keep non-expanded recv_topk_idx unchanged until
-        the first read of recv_src_metadata.
+        keep the original indices unchanged. The handle does not retain the
+        non-expanded recv_topk_idx output. Wait for dispatch before reading
+        the lazily computed dst_buffer_slot_idx.
         Keep the Buffer and handle alive until the last replay completes.
         """
 
@@ -1207,10 +1166,9 @@ class ElasticBuffer(BufferLifecycle):
                 public_handle[0],
                 public_handle[1],
                 public_handle[2],
-                None,
-                None,
-                None,
-                None,
+                dst_buffer_slot_idx=None,
+                token_metadata_at_forward=None,
+                channel_linked_list=None,
             )
             if trace_metadata is not None:
                 handle._trace_handle_id = trace_metadata["handle_id"]
@@ -1220,10 +1178,6 @@ class ElasticBuffer(BufferLifecycle):
             handle._buffer_owner = self
             handle._udma_policy = policy
             handle._dispatch_layout = dispatch_layout
-            # Expanded handles already own the full route map. Otherwise reuse
-            # the returned local indices for the public master-lane projection.
-            handle._recv_topk_idx = recv_topk_idx
-            handle._recv_topk_version = _route_version(recv_topk_idx)
             handle.num_channels = resolved_notify_sms
             handle._dispatch_plan = dispatch_plan
             handle._route_topk = int(resolved_topk_idx.size(1))

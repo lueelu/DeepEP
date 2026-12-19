@@ -685,10 +685,11 @@ def worker(args):
         if fresh[3].num_sms != args.num_aiv:
             raise AssertionError("notify cores changed the communication core budget")
         expert_ref = check_dispatch(fresh)
-        recv, _, recv_weights, handle, _ = fresh
-        owned = golden._dequantize_x(recv, torch.bfloat16).clone()
+        recv_weights, handle = fresh[2:4]
+        owned = golden._dequantize_x(fresh[0], torch.bfloat16).clone()
         golden._assert_equal("expert input", owned, expert_ref)
-        del expert_ref
+        # The validated receive indices need not stay live through sampling.
+        del fresh, expert_ref
         cached = wait(dispatch(cached_x, handle))
         check_dispatch(cached, delta=1, cached=True)
         del cached

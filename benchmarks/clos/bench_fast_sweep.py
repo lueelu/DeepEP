@@ -619,14 +619,15 @@ def main():
                 do_expand=False,
                 async_with_compute_stream=True,
             )
-            fresh[-1].current_stream_wait()
+            fresh[-1].current_stream_wait(release_handle=True)
             torch.npu.synchronize()
-            recv, _, recv_weights, handle, _ = fresh
-            owned = recv.clone()
-            if weighted and recv_weights is None:
+            handle = fresh[3]
+            owned = fresh[0].clone()
+            if weighted and fresh[2] is None:
                 raise RuntimeError("fresh dispatch did not return top-k weights")
-            owned_weights = recv_weights.clone() if weighted else None
+            owned_weights = fresh[2].clone() if weighted else None
             torch.npu.synchronize()
+            del fresh
             invocations = {
                 "cached_dispatch": lambda x=x, handle=handle, a=a: buffer.dispatch(
                     x, handle=handle, num_sms=a, do_expand=False, async_with_compute_stream=True
@@ -694,7 +695,7 @@ def main():
             write(
                 out / "results.json", dict(ep=world, buffer_initializations=1, precision_checked=False, results=result)
             )
-            del invocations, fresh, recv, recv_weights, handle, owned, owned_weights, weights, x, idx
+            del invocations, handle, owned, owned_weights, weights, x, idx
             torch.npu.synchronize()
             torch.npu.empty_cache()
     finally:

@@ -310,6 +310,7 @@ def test_replay_preserves_old_and_new_modes():
 def test_full_runner_reuses_one_buffer_across_aiv_and_modes(tmp_path, monkeypatch, weighted):
     """Exercise orchestration without NPU; this is not kernel validation."""
     from types import ModuleType
+    import weakref
 
     class Tensor:
         def __getattr__(self, name):
@@ -332,6 +333,7 @@ def test_full_runner_reuses_one_buffer_across_aiv_and_modes(tmp_path, monkeypatc
 
     tensor = Tensor()
     instances, measured, configured = [], [], []
+    receive_indices = []
 
     class Buffer:
         @staticmethod
@@ -345,7 +347,11 @@ def test_full_runner_reuses_one_buffer_across_aiv_and_modes(tmp_path, monkeypatc
 
         def dispatch(self, *args, **kwargs):
             weights = tensor if kwargs.get("topk_weights") is not None else None
-            return tensor, None, weights, SimpleNamespace(num_recv_tokens=8192), tensor
+            idx = None
+            if "handle" not in kwargs:
+                idx = Tensor()
+                receive_indices.append(weakref.ref(idx))
+            return tensor, idx, weights, SimpleNamespace(num_recv_tokens=8192), tensor
 
         def combine(self, *args, **kwargs):
             return tensor, tensor
@@ -401,6 +407,7 @@ def test_full_runner_reuses_one_buffer_across_aiv_and_modes(tmp_path, monkeypatc
         monkeypatch.setenv(name, value)
 
     def measure(torch, torch_npu, buffer, group, args, directory, op, configs, invoke, logical_bytes, samples):
+        assert receive_indices and receive_indices[-1]() is None
         measured.append((op, directory.name, configs))
         if op != "cached_dispatch":
             assert logical_bytes == 8192 * (2816 * 2 + (8 * 4 if op == "combine_weighted" else 0))
