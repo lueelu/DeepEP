@@ -293,8 +293,13 @@ public:
         using Plan = MegaMoeImpl::GmmKernel::CompactL1;
         constexpr uint32_t window = Plan::Window<Steps>();
         GlobalTensor<uint8_t> w, scales;
-        w.SetGlobalBuffer(weights);
-        w.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+#ifdef DEEPEP_EP32_VEC3510
+        if constexpr (Depth != 6U)
+#endif
+        {
+            w.SetGlobalBuffer(weights);
+            w.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        }
         auto ub = [&](uint32_t offset) __aicore__ {
             return params.resource.ubBuf.template GetBufferByByte<uint8_t>(offset);
         };
@@ -322,9 +327,10 @@ public:
             nextPacked = packedSlot == 2U ? 0U : packedSlot + 1U;
             WaitFlag<HardEvent::V_MTE2>(packedSlot);
 #ifdef DEEPEP_EP32_VEC3510
-            if constexpr (Depth == 6U)
-                MegaMoeImpl::Direct96::StreamW((__ubuf__ uint8_t*)(packedSlot * 32768U), weights + i * 32768U);
-            else
+            if constexpr (Depth == 6U) {
+                MegaMoeImpl::Direct96::StreamW((__ubuf__ uint8_t*)(packedSlot * 32768U), weights);
+                weights += 32768U;  // One cursor across windows, including the two lookahead panels.
+            } else
 #endif
                 DataCopy(ub(packedSlot * 32768U), w[i * 32768U], 32768U);
             SetFlag<HardEvent::MTE2_V>(packedSlot);
@@ -343,9 +349,10 @@ public:
         auto loadScales = [&](uint32_t step, uint32_t count) __aicore__ {
             WaitFlag<HardEvent::MTE3_MTE2>(scaleSlot);
 #ifdef DEEPEP_EP32_MX3510
-            if constexpr (directMX)
-                MegaMoeImpl::Direct96::StreamMX(codePtr, scalePtr, scaleBase + step * scaleStride, count, raw, narrow);
-            else
+            if constexpr (directMX) {
+                MegaMoeImpl::Direct96::StreamMX(codePtr, scalePtr, scaleBase, count, raw, narrow);
+                if constexpr (Steps > window) scaleBase += count * scaleStride;
+            } else
 #endif
             {
                 auto src = scales[step * scaleStride];
@@ -364,18 +371,15 @@ public:
             const uint32_t slot = expandedRead, packedSlot = packedRead;
             packedRead = packedSlot == 2U ? 0U : packedSlot + 1U;
             if constexpr (expandedSlots == 2U) expandedRead ^= 1U;
-            auto dstB = params.resource.l1Buf.template GetBufferByByte<uint8_t>(
-                Plan::Layout<Depth>::weights + l1BListId * 65536U);
-            auto packed = ub(packedSlot * 32768U);
-            auto expanded = ub(96U * 1024U + slot * 65536U);
+            const uint32_t expandedOffset = 96U * 1024U + slot * 65536U;
             WaitFlag<HardEvent::MTE2_V>(packedSlot);
             WaitFlag<HardEvent::MTE3_V>(slot);
 #ifdef DEEPEP_EP32_VEC3510
             auto* srcB = (__ubuf__ uint8_t*)(packedSlot * 32768U);
-            auto* dstUb = (__ubuf__ uint8_t*)(96U * 1024U + slot * 65536U);
+            auto* dstUb = (__ubuf__ uint8_t*)expandedOffset;
 #else
-            auto* srcB = reinterpret_cast<__ubuf__ uint8_t*>(packed.GetPhyAddr());
-            auto* dstUb = reinterpret_cast<__ubuf__ uint8_t*>(expanded.GetPhyAddr());
+            auto* srcB = reinterpret_cast<__ubuf__ uint8_t*>(ub(packedSlot * 32768U).GetPhyAddr());
+            auto* dstUb = reinterpret_cast<__ubuf__ uint8_t*>(ub(expandedOffset).GetPhyAddr());
 #endif
             if constexpr (65536U % (8U * AscendC::GetVecLen()) == 0)
                 PackedNzFp4::ExpandWeight(srcB, dstUb);
@@ -383,25 +387,23 @@ public:
                 PackedNzFp4::RegComputeNz<true, 1>(srcB, dstUb, 32768U / AscendC::GetVecLen());
             SetFlag<HardEvent::V_MTE2>(packedSlot);
             if constexpr (decltype(refresh)::value) {
-                // The full scale window fits. Its tail may borrow the output until ExpandScale retires.
                 const uint32_t length = Steps % window == 0 ? window : Min(window, Steps - i);
-                {
-                    constexpr uint32_t start = 0U;
-                    const uint32_t count = length;
-                    WaitFlag<HardEvent::MTE2_V>(codeSlot);
-                    if (!raw) {
-                        auto* in = codePtr;
-                        auto* out = scalePtr + start * 2048U;
-                        // The tail borrows the start of decoded. Retire its reads before expanding the head.
-                        const uint32_t head = narrow ? 2U * chunk : chunk;
-                        if (count > head) {
-                            if (narrow) ExpandScale<2>(in + chunk * 1024U, out + head * 2048U, header & 255U, count - head);
-                            else ExpandScale<4>(in + chunk * 1024U, out + head * 2048U, header & 255U, count - head);
-                            PipeBarrier<PIPE_V>();
+                WaitFlag<HardEvent::MTE2_V>(codeSlot);
+                if (!raw) {
+                    auto unpack = [&](auto width) __aicore__ {
+                        constexpr uint32_t bits = decltype(width)::value, head = 4U * chunk / bits;
+                        // Retire the overlapping code tail before the head overwrites it.
+                        if constexpr (window > head) {
+                            if (length > head) {
+                                ExpandScale<bits>(codePtr + chunk * 1024U, scalePtr + head * 2048U,
+                                                  header & 255U, length - head);
+                                PipeBarrier<PIPE_V>();
+                            }
                         }
-                        if (narrow) ExpandScale<2>(in, out, header & 255U, Min(head, count));
-                        else ExpandScale<4>(in, out, header & 255U, Min(head, count));
-                    }
+                        ExpandScale<bits>(codePtr, scalePtr, header & 255U, Min(head, length));
+                    };
+                    if (narrow) unpack(std::integral_constant<uint32_t, 2>{});
+                    else unpack(std::integral_constant<uint32_t, 4>{});
                 }
                 SetFlag<HardEvent::V_MTE3>(scaleSlot);
                 CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(Plan::scaleFree + scaleBank);
@@ -424,7 +426,11 @@ public:
                 MegaMoeImpl::Direct96::PublishW((__cbuf__ uint8_t*)(Plan::b + l1BListId * 65536U), dstUb);
             else
 #endif
-                DataCopy(dstB, expanded, DataCopyParams{8U, 256U, 0U, 0U});
+            {
+                auto dst = params.resource.l1Buf.template GetBufferByByte<uint8_t>(
+                    Plan::Layout<Depth>::weights + l1BListId * 65536U);
+                DataCopy(dst, ub(expandedOffset), DataCopyParams{8U, 256U, 0U, 0U});
+            }
             SetFlag<HardEvent::MTE3_V>(slot);
             CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(Plan::ready + l1BListId);
             l1BListId = l1BListId + 1U == Depth ? 0U : l1BListId + 1U;

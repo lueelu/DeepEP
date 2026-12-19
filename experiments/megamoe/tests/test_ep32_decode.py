@@ -17,6 +17,8 @@ def test_ep32_decode(tmp_path, timer):
         pytest.skip("requires g++")
     # Compile the production source generator with a recording launch backend.
     jit = (ROOT / "csrc/jit/mega_moe_jit.cpp").read_text()
+    runs = (ROOT / "csrc/kernels/mega_moe_ep32/stage/mega_moe_combine_vf.hpp").read_text()
+    assert runs.count("uint32_t TakeSlotRun(") == 1
     source = r"""
 #include <array>
 #include <cassert>
@@ -27,6 +29,9 @@ def test_ep32_decode(tmp_path, timer):
 #define DEEPEP_EP32_N256
 #include "kernels/mega_moe/catlass_gmm/a8w4_k_plan.hpp"
 
+"""
+    source += runs[runs.index("__aicore__ inline uint32_t TakeSlotRun"):runs.index("constexpr AscendC::Reg::CastTrait")]
+    source += r"""
 namespace deepep::megamoe {
 struct MteLaunchArgs { const unsigned char* tiling; };
 void EnsureMegaJit() {}
@@ -59,6 +64,18 @@ template<unsigned K> void check_supply() {
 
 int main() {
     check_supply<32>();
+    for (unsigned mask = 0; mask < 256; ++mask) for (unsigned limit : {2U, 6U, 32U}) {
+        for (unsigned bits : {mask, mask << 24, mask * 0x01010101U}) {
+            while (bits) {
+                unsigned before = bits, start, k = 0;
+                while (!(before & (1U << k))) ++k;
+                unsigned n = TakeSlotRun(bits, start, limit);
+                assert(start == k && n && n <= limit && n <= 32 - k);
+                for (unsigned j = 0; j < n; ++j) before ^= 1U << (k + j);
+                assert(before == bits && (n == limit || k+n == 32 || !(bits & (1U << (k+n)))));
+            }
+        }
+    }
     static_assert(UseNativePlan(true, 0, false) && !UseNativePlan(true, 1, false));
     unsigned char data[368]{};
     auto has = [](const char* s) { return code.find(s) != std::string::npos; };

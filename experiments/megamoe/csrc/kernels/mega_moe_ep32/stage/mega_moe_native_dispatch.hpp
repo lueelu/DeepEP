@@ -133,13 +133,8 @@ __aicore__ inline uint32_t ForwardPriority(const MoeStageCommonConfig& c, const 
     RoceWaitState wait;
     while (pending) {
         SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID2>();
-#ifdef DEEPEP_EP32_DIRECT96
         for (uint32_t bits = pending; bits; bits &= bits - 1U) {
             const uint32_t i = __builtin_ctz(bits);
-#else
-        for (uint32_t i = 0; i < count; ++i) {
-            if (!(pending & (1U << i))) continue;
-#endif
             const uint32_t t = i * 16U + ((lane - rotation * i) & 15U);
 #ifdef DEEPEP_EP32_DIRECT96
             src.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(mem.relayPayloadPtr + Direct96::RowEnd(t) - 32U));
@@ -149,13 +144,11 @@ __aicore__ inline uint32_t ForwardPriority(const MoeStageCommonConfig& c, const 
             DataCopy(tails[i * 8U], src, 8U);
         }
         SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
-#ifdef DEEPEP_EP32_DIRECT96
         for (uint32_t bits = pending; bits; bits &= bits - 1U) {
             const uint32_t i = __builtin_ctz(bits);
+#ifdef DEEPEP_EP32_DIRECT96
             constexpr uint32_t marker = 7U;
 #else
-        for (uint32_t i = 0; i < count; ++i) {
-            if (!(pending & (1U << i))) continue;
             constexpr uint32_t marker = 6U;
 #endif
             if (tails.GetValue(i * 8U + marker) != seq) continue;

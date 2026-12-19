@@ -9,6 +9,17 @@
 
 namespace MegaMoeImpl {
 
+// Consume one ascending run without shifting by 32 for a full top-k mask.
+__aicore__ inline uint32_t TakeSlotRun(uint32_t& bits, uint32_t& start, uint32_t limit = 32U)
+{
+    start = __builtin_ctz(bits);
+    const uint32_t run = bits >> start;
+    const uint32_t length = ~run ? __builtin_ctz(~run) : 32U;
+    const uint32_t count = length < limit ? length : limit;
+    bits &= ~((0xffffffffU >> (32U - count)) << start);
+    return count;
+}
+
 constexpr AscendC::Reg::CastTrait GATEWAY_COMBINE_CAST_TO_FP32 = {
     AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN, AscendC::Reg::MaskMergeMode::ZEROING,
     AscendC::RoundMode::UNKNOWN};

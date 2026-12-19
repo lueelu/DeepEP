@@ -17,9 +17,14 @@ __aicore__ inline uint32_t GatewayCombinePacketReadyMask(const Params& params, u
 {
     if (mask == 0U) return 0U;
     constexpr uint32_t blockBytes = 32U;
+#ifdef DEEPEP_EP32_DIRECT96
+    constexpr uint32_t rowBytes = (NATIVE_H * 2U + GATEWAY_DATA_BYTES - 1U) / GATEWAY_DATA_BYTES * RAIL_PACKET_BYTES;
+    uint32_t topK = DEEPEP_EP32_NATIVE_T;
+#else
     const uint32_t rowBytes = CalcGatewayCombinePacketRowBytes(params.tilingData->h);
-    uint32_t packets = rowBytes / RAIL_PACKET_BYTES;
     uint32_t topK = params.tilingData->topK;
+#endif
+    uint32_t packets = rowBytes / RAIL_PACKET_BYTES;
     const uint32_t snapshotBytes = topK * packets * blockBytes;
     GlobalTensor<uint32_t> tails;
     tails.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(params.peermemInfo.gatewayCombinePtr +
@@ -30,35 +35,21 @@ __aicore__ inline uint32_t GatewayCombinePacketReadyMask(const Params& params, u
     SyncFuncStatic<HardEvent::V_MTE2, MEGAMOE_ROCE_EVENT_ID>();
 #ifdef DEEPEP_EP32_DIRECT96
     const uint32_t selected = mask;
-#endif
-#ifdef DEEPEP_EP32_BS96
-    const uint32_t start = __builtin_ctz(mask);
-    const uint32_t run = mask >> start;
-    if (packets == 22U && !(run & (run + 1U))) {
-        const uint32_t count = __builtin_ctz(~run) * 22U;
-#ifdef DEEPEP_EP32_DIRECT96
-        // The caller only tests all-ready. One reduction covers all 22..132 contiguous tails.
-        packets = count;
+    uint32_t start;
+    if (const uint32_t run = ConsecutiveSlots(mask, start)) {
+        // One contiguous snapshot, one all-ready bit. Retain the original coefficient positions.
+        DataCopy(snapshot, tails[start * packets * RAIL_PACKET_WORDS],
+                 DataCopyParams{static_cast<uint16_t>(run * packets), 1U, 15U, 0U});
+        packets *= run;
         topK = mask = 1U;
-        DataCopy(snapshot, tails[start * 22U * RAIL_PACKET_WORDS],
-#else
-        DataCopy(snapshot[start * 22U * 8U], tails[start * 22U * RAIL_PACKET_WORDS],
-#endif
-                 DataCopyParams{static_cast<uint16_t>(count), 1U, 15U, 0U});
     } else
 #endif
-    for (uint32_t topk = 0U; topk < topK;) {
-        if ((mask & (uint32_t{1} << topk)) == 0U) {
-            ++topk;
-            continue;
-        }
-        const uint32_t first = topk++;
-        while (topk < topK && (mask & (uint32_t{1} << topk)) != 0U) ++topk;
-        const uint32_t count = (topk - first) * packets;
-        // h <= 8192 and topK <= 32 bound count to 1056, within uint16_t.
+    for (uint32_t bits = mask; bits;) {
+        uint32_t first;
+        const uint32_t count = TakeSlotRun(bits, first);
         DataCopy(snapshot[first * packets * (blockBytes / sizeof(uint32_t))],
                  tails[first * packets * RAIL_PACKET_WORDS],
-                 DataCopyParams{static_cast<uint16_t>(count), 1U,
+                 DataCopyParams{static_cast<uint16_t>(count * packets), 1U,
                                 static_cast<uint16_t>(RAIL_PACKET_BYTES / blockBytes - 1U), 0U});
     }
     SyncFuncStatic<HardEvent::MTE2_V, MEGAMOE_ROCE_EVENT_ID>();
@@ -193,21 +184,30 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
                                                       uint32_t token, uint32_t mask, uint32_t lane,
                                                       __ubuf__ uint8_t* roceScratch, uint32_t sourceSlot)
 {
-    const uint32_t hidden = common.tokenHiddenDim;
+    if (!mask) return;
+    const uint32_t desired = (mask & (mask >> 1U)) ? CombineMaskCount(mask) : 2U;
+#ifdef DEEPEP_EP32_DIRECT96
+    // MakeTiling reserves the full six physical rows before RoCE scratch.
+    constexpr uint32_t hidden = NATIVE_H, top = DEEPEP_EP32_NATIVE_T, sumBytes = hidden * sizeof(float);
+    constexpr uint32_t inputStride = (hidden * 2U + GATEWAY_DATA_BYTES - 1U) / GATEWAY_DATA_BYTES * 256U;
+    static_assert(top == 6U && inputStride * 2U * top + sumBytes + 32U <= 96U * 1024U);
+    const uint32_t inputBuffers = desired;
+#else
+    const uint32_t hidden = common.tokenHiddenDim, top = common.topK;
     const uint32_t inputStride = CalcGatewayCombineInputUbRowBytes(params.tilingData) / sizeof(bfloat16_t);
     const uint32_t sumBytes = CalcGatewayCombineSumUbBytes(params.tilingData);
-    if (!mask) return;
     const uint32_t limit = params.tilingData->roceScratchUbOffset < 98304U ?
         params.tilingData->roceScratchUbOffset : 98304U;
-    const uint32_t fixed = sumBytes + Ops::Base::CeilAlign(common.topK, 8U) * 4U;
+    const uint32_t fixed = sumBytes + Ops::Base::CeilAlign(top, 8U) * 4U;
     const uint32_t fit = limit > fixed ? (limit - fixed) / (inputStride * 2U) : 0U;
-    // Host checks the two-slot fallback. Sparse tasks only ping-pong two rows.
-    const uint32_t desired = (mask & (mask >> 1U)) ? CombineMaskCount(mask) : 2U;
-    const uint32_t inputBuffers = fit < 2U ? 2U : fit < desired ? fit : desired;
+    if (fit < 2U) trap();
+    const uint32_t inputBuffers = fit < desired ? fit : desired;
+#endif
+    const uint64_t firstRow = static_cast<uint64_t>(token) * top;
     const uint32_t inputBytes = inputStride * inputBuffers * sizeof(bfloat16_t);
     LocalTensor<bfloat16_t> input(TPosition::VECCALC, 0U, inputStride * inputBuffers);
     LocalTensor<float> sum(TPosition::VECCALC, inputBytes, sumBytes / sizeof(float));
-    LocalTensor<float> weights(TPosition::VECCALC, inputBytes + sumBytes, Ops::Base::CeilAlign(common.topK, 8U));
+    LocalTensor<float> weights(TPosition::VECCALC, inputBytes + sumBytes, Ops::Base::CeilAlign(top, 8U));
     GlobalTensor<float> weightGm, partialGm;
     const uint32_t sourceHost = HierarchicalHost(HierarchicalGateway(common.rankId));
     weightGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.peermemInfo.railTopkIdsRecvPtr +
@@ -217,13 +217,13 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
     GlobalTensor<bfloat16_t> rows;
     rows.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.gatewayCombinePtr));
     {
-        DataCopyPad(weights, weightGm[static_cast<uint64_t>(token) * common.topK], {1U, common.topK * 4U, 0U, 0U, 0U},
+        DataCopyPad(weights, weightGm[firstRow], {1U, top * 4U, 0U, 0U, 0U},
                     {false, 0U, 0U, 0U});
 #ifdef DEEPEP_EP32_NATIVE
         uint32_t start = 0;
         const uint32_t run = ConsecutiveSlots(mask, start);
         if (run > 1U && run <= inputBuffers) {
-            LoadGatewayCombineRow(input, rows, static_cast<uint64_t>(token) * common.topK + start, hidden, run);
+            LoadGatewayCombineRow(input, rows, firstRow + start, hidden, run);
             SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
             constexpr uint32_t stride = (NATIVE_H * 2U + 479U) / 480U * 240U;
             auto* data = reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr());
@@ -236,12 +236,14 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
                 case 4: asc_vf_call<DedicatedGatewaySumVF<4, stride>>(data, coeff, out); break;
                 case 5: asc_vf_call<DedicatedGatewaySumVF<5, stride>>(data, coeff, out); break;
                 case 6: asc_vf_call<DedicatedGatewaySumVF<6, stride>>(data, coeff, out); break;
-                default: asc_vf_call<SumConsecutiveVF>(data, coeff, out, run, stride); break;
+                default: trap();
             }
+            // No more low-UB loads here. V_MTE3 -> MTE3_S retires the VF before post;
+            // the next packet probe also acquires V_MTE2 before touching the snapshot.
 #else
             asc_vf_call<SumConsecutiveVF>(data, coeff, out, run, stride);
-#endif
             SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
+#endif
         } else
 #endif
         if ((mask & (mask >> 1U)) && !(hidden & 63U)) {
@@ -250,11 +252,9 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
             const uint32_t packed = (inputStride / 256U) * (GATEWAY_DATA_BYTES / 2U);
             const uint32_t stride = packed % 16U ? inputStride : packed;
             while (remaining) {
-                const uint32_t k = __builtin_ctz(remaining);
-                const uint32_t bits = remaining >> k;
-                const uint32_t length = ~bits ? __builtin_ctz(~bits) : 32U;
-                const uint32_t take = length < inputBuffers ? length : inputBuffers;
-                const uint64_t row = static_cast<uint64_t>(token) * common.topK + k;
+                uint32_t k;
+                const uint32_t take = TakeSlotRun(remaining, k, inputBuffers);
+                const uint64_t row = firstRow + k;
                 if (stride == packed) LoadGatewayCombineRow(input, rows, row, hidden, take);
                 else for (uint32_t j = 0; j < take; ++j)
                     LoadGatewayCombineRow(input[j * stride], rows, row + j, hidden);
@@ -269,7 +269,6 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
                     first = false;
                 }
                 SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
-                remaining &= ~((0xffffffffU >> (32U - take)) << k);
             }
         } else {
             // The first row's MTE2_V also acquires these weights. No Scalar weight
@@ -280,19 +279,19 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
             // The caller supplies a nonempty ready mask. Seed one load, then
             // prefetch only the next selected expert in the original top-k order.
             uint32_t topk = __builtin_ctz(mask);
-            LoadGatewayCombineRow(input, rows, static_cast<uint64_t>(token) * common.topK + topk, hidden);
+            LoadGatewayCombineRow(input, rows, firstRow + topk, hidden);
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             for (uint32_t bits = mask; bits;) {
                 bits &= bits - 1U;
                 const uint32_t slot = consumed & 1U;
-                const uint32_t next = bits ? __builtin_ctz(bits) : common.topK;
-                if (next < common.topK) {
+                const uint32_t next = bits ? __builtin_ctz(bits) : top;
+                if (next < top) {
                     const uint32_t nextSlot = slot ^ 1U;
                     if (consumed != 0U) {
                         WaitFlag<HardEvent::V_MTE2>(static_cast<TEventID>(nextSlot));
                     }
                     LoadGatewayCombineRow(input[nextSlot * inputStride], rows,
-                                          static_cast<uint64_t>(token) * common.topK + next, hidden);
+                                          firstRow + next, hidden);
                     SetFlag<HardEvent::MTE2_V>(static_cast<TEventID>(nextSlot));
                 }
                 WaitFlag<HardEvent::MTE2_V>(static_cast<TEventID>(slot));

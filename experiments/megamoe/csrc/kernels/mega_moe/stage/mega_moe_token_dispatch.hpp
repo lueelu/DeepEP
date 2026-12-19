@@ -1011,67 +1011,62 @@ __aicore__ inline uint32_t FindDispatchSourceRank(const MoeStageCommonConfig& co
 }
 
 #ifdef DEEPEP_EP32_NATIVE
-// Two adjacent output rows can straddle empty sources. Only merge within one physical index slot.
+// Adjacent rows share one index DMA only within a single source slot.
+template <typename ActivationType>
+__aicore__ inline void LoadDispatchPair(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
+                                       const Params& params, TokenDispatchScratch<ActivationType>& scratch,
+                                       uint32_t expert, uint32_t first, uint32_t source, uint32_t count, DispatchRow* rows)
+{
+    const uint32_t index = expert * common.worldSize + source;
+    const uint32_t base = index ? scratch.cumsumInfoTensor.GetValue(index - 1U) : 0U;
+    const bool split = count == 2U && static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(index)) == first + 1U;
+    const uint32_t take = split ? 1U : count;
+    if (first < base || first - base + take > common.tokenNum * common.topK) trap();
+    LoadDispatchIndices(context, common, params, scratch, expert, source, first - base, take, 0U);
+    constexpr uint32_t block = ALIGN_32 / sizeof(int32_t);
+    uint32_t second = source;
+    if (split) {
+        second = FindDispatchSourceRank(common, scratch, expert, first + 1U);
+        if (second >= common.worldSize) trap();
+        LoadDispatchIndices(context, common, params, scratch, expert, second, 0U, 1U, block);
+    }
+    SyncFuncStatic<HardEvent::MTE2_S, MAX_DISPATCH_BUFFER_COUNT>();
+    rows[0] = {source, scratch.validTopkIndexTensor.GetValue(0U), static_cast<int32_t>(first)};
+    if (count == 2U)
+        rows[1] = {second, scratch.validTopkIndexTensor.GetValue(split ? block : 1U), static_cast<int32_t>(first + 1U)};
+    SyncFuncStatic<HardEvent::S_MTE2, MAX_DISPATCH_BUFFER_COUNT>();
+}
+
 template <typename ActivationType>
 __aicore__ inline void DispatchPushedPair(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
                                           const Params& params, TokenDispatchScratch<ActivationType>& scratch,
                                           uint32_t expert, uint32_t first, uint32_t source, uint32_t count)
 {
-    const uint32_t index = expert * common.worldSize + source;
-    const uint32_t base = index ? scratch.cumsumInfoTensor.GetValue(index - 1U) : 0U;
-    const bool split = count == 2U && static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(index)) == first + 1U;
-    LoadDispatchIndices(context, common, params, scratch, expert, source, first - base, split ? 1U : count, 0U);
-    constexpr uint32_t block = ALIGN_32 / sizeof(int32_t);
-    uint32_t second = source;
-    if (split) {
-        second = FindDispatchSourceRank(common, scratch, expert, first + 1U);
-        LoadDispatchIndices(context, common, params, scratch, expert, second, 0U, 1U, block);
-    }
+    DispatchRow rows[2];
+    LoadDispatchPair(context, common, params, scratch, expert, first, source, count, rows);
     DispatchCopyProgress q{};
     q.pushRank = common.rankId;
-    SyncFuncStatic<AscendC::HardEvent::MTE2_S, MAX_DISPATCH_BUFFER_COUNT>();
-    DispatchRow row{source, scratch.validTopkIndexTensor.GetValue(0U), static_cast<int32_t>(first)};
-    PumpPushedRows(context, params, scratch, q, &row);
-    if (count == 2U) {
-        row = {second, scratch.validTopkIndexTensor.GetValue(split ? block : 1U), static_cast<int32_t>(first + 1U)};
-        PumpPushedRows(context, params, scratch, q, &row);
-    }
-    SyncFuncStatic<HardEvent::S_MTE2, MAX_DISPATCH_BUFFER_COUNT>();
+    for (uint32_t i = 0; i < count; ++i) PumpPushedRows(context, params, scratch, q, &rows[i]);
     PumpPushedRows(context, params, scratch, q, nullptr);
 }
 #endif
 
 #ifdef DEEPEP_EP32_DIRECT_INPUT
-// Pull only. Each ordinal has an aligned slot, even for two rows from one source.
 template <typename ActivationType, typename QuantScaleType>
 __aicore__ inline void DispatchPullPair(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
                                         const Params& params, GM_ADDR* peers, TokenDispatchScratch<ActivationType>& scratch,
                                         uint32_t expert, uint32_t first, uint32_t source, uint32_t count)
 {
-    constexpr uint32_t block = ALIGN_32 / sizeof(int32_t);
+    DispatchRow pair[2];
+    LoadDispatchPair(context, common, params, scratch, expert, first, source, count, pair);
     DispatchProbeRow rows[2];
-    uint32_t index = expert * common.worldSize + source;
-    uint32_t base = index ? scratch.cumsumInfoTensor.GetValue(index - 1U) : 0U;
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t dst = first + i;
-        while (i && static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(index)) <= dst) {
-            if (++source >= common.worldSize) trap();
-            ++index;
-            base = dst;
-        }
-        if (dst < base || dst - base >= common.tokenNum * common.topK) trap();
-        LoadDispatchIndices(context, common, params, scratch, expert, source, dst - base, 1U, i * block);
-        rows[i].copy = {source, 0, static_cast<int32_t>(dst)};
-    }
-    SyncFuncStatic<HardEvent::MTE2_S, MAX_DISPATCH_BUFFER_COUNT>();
     DispatchCopyProgress progress{};
     uint32_t pending = 0;
     auto issue = [&](const DispatchRow& row) __aicore__ {
         IssueDispatchRow<ActivationType, QuantScaleType, false>(context, params, peers, scratch, progress, row);
     };
     for (uint32_t i = 0; i < count; ++i) {
-        DispatchRow row = rows[i].copy;
-        row.route = scratch.validTopkIndexTensor.GetValue(i * block);
+        const auto& row = pair[i];
         if (row.route < 0 || static_cast<uint32_t>(row.route) >= common.tokenNum * common.topK) trap();
         if (HierarchicalHost(row.source) == HierarchicalHost(common.rankId)) {
             if (!peers[row.source]) trap();
@@ -1081,7 +1076,6 @@ __aicore__ inline void DispatchPullPair(const TokenDispatchConfig& context, cons
             rows[pending++].copy = row;
         }
     }
-    SyncFuncStatic<HardEvent::S_MTE2, MAX_DISPATCH_BUFFER_COUNT>();
     RoceWaitState wait{};
     while (pending) {
         const uint32_t ready = ReadyDispatchRows(context, params, peers, scratch, rows, pending);

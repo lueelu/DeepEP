@@ -606,18 +606,17 @@ __aicore__ inline void OutputStripes(const MoeStageCommonConfig& c, const Params
         for (uint32_t x = 0; x < h; x += width) {
             const uint32_t n = h - x < width ? h - x : width;
             for (uint32_t bits = mask; bits;) {
-                const uint32_t k = __builtin_ctz(bits), run = bits >> k;
-                const uint32_t count = ~run ? __builtin_ctz(~run) : 32U;
+                uint32_t k;
+                const uint32_t count = TakeSlotRun(bits, k);
                 const uint32_t slot = (1U + k) * width;
                 const uint64_t src = (t * top + k) * h + x;
-#ifdef DEEPEP_EP32_DIRECT96
+#ifdef DEEPEP_EP32_NATIVE
                 if (width == h) DataCopy(rows[slot], local[src], count * h);
                 else
 #endif
                     DataCopy(rows[slot], local[src],
                              DataCopyParams{static_cast<uint16_t>(count), static_cast<uint16_t>(n / 16U),
                                             static_cast<uint16_t>((h - n) / 16U), static_cast<uint16_t>((width - n) / 16U)});
-                bits &= ~((0xffffffffU >> (32U - count)) << k);
             }
             if (shared && readyGroup != t / TileM) {
                 auto* flags = reinterpret_cast<__gm__ int32_t*>(p.workspaceInfo.sharedExpertGmm2TileCounterPtr);

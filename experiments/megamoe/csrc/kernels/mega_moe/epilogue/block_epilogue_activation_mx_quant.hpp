@@ -50,6 +50,31 @@ namespace MegaMoeImpl {
 using namespace AscendC;
 using namespace ActivationQuantMsg;
 
+#ifdef DEEPEP_EP32_N256
+// One packed E8M0 word per K128 row. Load both groups before plane 1 overwrites group 2.
+__simd_vf__ inline void SplitRoutedScalePairs(__ubuf__ uint16_t* dst, uint32_t rows)
+{
+    using namespace AscendC::Reg;
+    const uint32_t pitch = rows > 64U ? 128U : 64U;
+    RegTensor<uint32_t> a, b, high;
+    auto* src = reinterpret_cast<__ubuf__ uint32_t*>(dst);
+    LoadAlign(a, src);
+    if (pitch == 128U) LoadAlign(b, src + 64U);
+    uint32_t n = rows;
+    auto first = UpdateMask<uint32_t>(n);
+    StoreAlign<uint16_t, StoreDist::DIST_PACK_B32>(dst, reinterpret_cast<RegTensor<uint16_t>&>(a), first);
+    ShiftRights(high, a, static_cast<int16_t>(16), first);
+    StoreAlign<uint16_t, StoreDist::DIST_PACK_B32>(dst + pitch, reinterpret_cast<RegTensor<uint16_t>&>(high), first);
+    if (pitch == 128U) {
+        n = rows - 64U;
+        auto last = UpdateMask<uint32_t>(n);
+        StoreAlign<uint16_t, StoreDist::DIST_PACK_B32>(dst + 64U, reinterpret_cast<RegTensor<uint16_t>&>(b), last);
+        ShiftRights(high, b, static_cast<int16_t>(16), last);
+        StoreAlign<uint16_t, StoreDist::DIST_PACK_B32>(dst + 192U, reinterpret_cast<RegTensor<uint16_t>&>(high), last);
+    }
+}
+#endif
+
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM = 256, uint32_t TileN = 256,
           bool TopkWeightsPrefetch = false, bool IsInterleaved_ = false>
 class BlockEpilogueActivationMxQuant {
@@ -99,7 +124,7 @@ private:
     using UbPointers = Detail::ActivationMxQuantUbPointers<DataTypeIn>;
 
     __aicore__ inline void RunMxQuantTile(const UbPointers& ubPointers, uint16_t validRowCount,
-                                          uint32_t outputRowStrideElements, bool panel);
+                                          uint32_t outputRowStrideElements);
 
     __aicore__ inline void RunGatedActivationTile(__ubuf__ DataTypeIn* firstSrc, __ubuf__ DataTypeIn* secondSrc,
                                                   __ubuf__ bfloat16_t* gluResAddr, uint16_t validRowCount,
@@ -356,8 +381,7 @@ template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t 
 __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeightsPrefetch,
                                                       IsInterleaved_>::RunMxQuantTile(const UbPointers& ubPointers,
                                                                                       uint16_t validRowCount,
-                                                                                      uint32_t outputRowStrideElements,
-                                                                                      bool panel)
+                                                                                      uint32_t outputRowStrideElements)
 {
     const uint32_t dataCount = validRowCount * outputRowStrideElements;
     const uint32_t scaleCount = dataCount / ONE_BLK_SIZE;
@@ -367,14 +391,8 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
                                                           MxQuant::SCALE_ELEMENT_COUNT_PER_VECTOR);
 
     MxQuant::ComputeGroupMaxExp(ubPointers.activationOutput, ubPointers.maxExp, dataCount, dataLoopCount);
-#ifdef DEEPEP_EP32_N256
-    if (panel)
-        MxQuant::ComputeMxScale<DataTypeOut, true>(ubPointers.maxExp, ubPointers.quantScale, ubPointers.reciprocalScale,
-                                                  scaleCount, scaleLoopCount);
-    else
-#endif
-        MxQuant::ComputeMxScale<DataTypeOut>(ubPointers.maxExp, ubPointers.quantScale, ubPointers.reciprocalScale,
-                                             scaleCount, scaleLoopCount);
+    MxQuant::ComputeMxScale<DataTypeOut>(ubPointers.maxExp, ubPointers.quantScale, ubPointers.reciprocalScale,
+                                         scaleCount, scaleLoopCount);
     if constexpr (IsSameType<DataTypeOut, fp8_e4m3fn_t>::value || IsSameType<DataTypeOut, fp8_e5m2_t>::value) {
         MxQuant::QuantizeMxFp8Data<DataTypeOut>(ubPointers.activationOutput, ubPointers.reciprocalScale,
                                                 ubPointers.quantOutput, dataCount, dataLoopCount);
@@ -439,7 +457,16 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
     RunGatedActivationTile(ubPointers.firstInput, ubPointers.secondInput, ubPointers.activationOutput,
                            static_cast<uint16_t>(tileRowCount), static_cast<uint16_t>(tileColumnCount),
                            outputRowStrideElements);
-    RunMxQuantTile(ubPointers, static_cast<uint16_t>(tileRowCount), outputRowStrideElements, panelActivation);
+    RunMxQuantTile(ubPointers, static_cast<uint16_t>(tileRowCount), outputRowStrideElements);
+#ifdef DEEPEP_EP32_N256
+    if constexpr (!IsInterleaved_ && !TopkWeightsPrefetch) {
+        if (panelActivation) {
+            static_assert(MAX_SINGLE_MN / ONE_BLK_SIZE >= 512U);
+            PipeBarrier<PIPE_V>();
+            asc_vf_call<SplitRoutedScalePairs>(ubPointers.quantScale, tileRowCount);
+        }
+    }
+#endif
     SetFlag<HardEvent::V_MTE3>(0);
     WaitFlag<HardEvent::V_MTE3>(0);
 #ifdef DEEPEP_EP32_N256
