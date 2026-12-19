@@ -6,11 +6,11 @@
 
 | 目录 | 用途 | 固定提交 |
 | --- | --- | --- |
-| `shmem/` | 基础包和 MegaMoE 共用的通信 SDK | `5dd4c3710b5a272f97ca18240472e1fe50635c7a` |
+| `shmem/` | 基础包和 MegaMoE 共用的通信 SDK | `c81ee5510d2ec3179b3b919174c0b3acbda25900` |
 | `catlass/` | MegaMoE 编译时使用的模板头文件，不单独编译动态库 | `2b4bd7cbf7e67ebab23d7d5a99d472c83f90d9a1` |
 
 来源见根 [.gitmodules](../.gitmodules)，版本约束见 [dependencies.lock.json](../dependencies.lock.json)。
-SHMEM 固定到 `cann/shmem` 的 dev 提交；升级后需重编 SDK 和 wheel，准备步骤见[构建指南](../docs/build.md)。
+SHMEM 使用从 `cann/shmem:dev` 的 `5dd4c371` 派生的 `udma-on-demand-qp0` 分支，支持[按需建立 QP0](../docs/global_clos_qp_reuse.md)。升级时需同步子模块地址并重编 SDK 和 wheel，准备步骤见[构建指南](../docs/build.md)。
 两个子仓库的许可证均为 CANN Open Software License Agreement Version 2.0，原文保留在各自的 `LICENSE` 中。
 全 Clos 后端导入的 Ascend DeepEP 实现采用 CANN Open Software License Agreement Version 2.0。
 该许可与 MegaMoE 使用的 CANN 许可文本相同，统一归档于 [cann.LICENSE](cann.LICENSE)，随 wheel 分发。

@@ -23,6 +23,7 @@ import torch_npu  # noqa: F401
 
 from deep_ep import Buffer, ElasticBuffer
 from deep_ep.backends.direct import Config
+from deep_ep.backends.direct._native import load_native_module
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import common as golden
@@ -34,7 +35,7 @@ def wait(result):
     return result
 
 
-def dispatch(buffer, args, rank, delta=0.0, handle=None):
+def submit_dispatch(buffer, args, rank, delta, handle=None, reuse_bytes=0, *, weighted=True):
     x = golden._to_npu(golden._make_dispatch_x(rank, args, delta))
     kwargs = dict(allocate_on_comm_stream=args.allocate_on_comm_stream)
     if args.api == "v1":
@@ -42,16 +43,23 @@ def dispatch(buffer, args, rank, delta=0.0, handle=None):
     else:
         kwargs.update(num_sms=args.num_aiv, async_with_compute_stream=True, do_expand=args.expand)
     if handle is not None:
-        out = wait(buffer.dispatch(x, handle=handle, **kwargs))
-        return out[0], out[1], out[2], handle
+        return buffer.dispatch(x, handle=handle, **kwargs)
     idx = golden._make_topk_idx(rank, args).to("npu")
-    weights = golden._make_weights(rank, args).to("npu")
+    weights = golden._make_weights(rank, args).to("npu") if weighted else None
     experts = args.ep_size * args.experts_per_rank
     kwargs.update(topk_idx=idx, topk_weights=weights)
     if args.api == "v1":
         counts, _, per_expert, membership, event = buffer.get_dispatch_layout(
-            idx, experts, async_finish=True, allocate_on_comm_stream=args.allocate_on_comm_stream
+            idx,
+            experts,
+            config=kwargs["config"],
+            async_finish=True,
+            allocate_on_comm_stream=args.allocate_on_comm_stream,
         )
+        golden._assert_layout_count_storage((counts, None, per_expert, membership), args)
+        if reuse_bytes:
+            # This caller-stream work is newer than the explicit layout event.
+            overwrite_blocks(reuse_bytes)
         kwargs.update(
             num_tokens_per_rank=counts,
             num_tokens_per_expert=per_expert,
@@ -61,11 +69,73 @@ def dispatch(buffer, args, rank, delta=0.0, handle=None):
         )
     else:
         kwargs.update(num_experts=experts)
-    out = wait(buffer.dispatch(x, **kwargs))
+    result = buffer.dispatch(x, **kwargs)
+    native = load_native_module()
+    if native.last_dispatch_channel_metadata():
+        assert native.last_dispatch_metadata_options() & (1 << 3), "fresh metadata did not use the SHMEM tail"
+    return result
+
+
+def dispatch(buffer, args, rank, delta=0.0, handle=None):
+    out = wait(submit_dispatch(buffer, args, rank, delta, handle))
+    if handle is not None:
+        return out[0], out[1], out[2], handle
     return out[0], out[1], out[2], out[4] if args.api == "v1" else out[3]
 
 
-def check_dispatch(out, args, rank, delta=0.0, cached=False, *, check_handle=True):
+def overwrite_blocks(nbytes):
+    # Keep several matching allocations live to exercise more than one free block.
+    blocks = [torch.empty(nbytes, dtype=torch.uint8, device="npu") for _ in range(3)]
+    for block in blocks:
+        block.fill_(0xA5)
+
+
+def check_early_release(buffer, args, rank, caller, consumer, reference_handle):
+    layout = reference_handle if args.api == "v1" else reference_handle._dispatch_layout
+    route_bytes = layout[0].untyped_storage().nbytes()
+    indices = golden._make_topk_idx(rank, args)
+    comm = buffer.get_comm_stream()
+    shape = copy(args)
+    for on_comm in (False, True):
+        shape.allocate_on_comm_stream = on_comm
+        for read_handle in (False, True):
+            with torch.npu.stream(caller):
+                out = submit_dispatch(buffer, shape, rank, 12.0, reuse_bytes=0 if on_comm else route_bytes)
+            data = (*out[:3], None)
+            if read_handle:
+                with torch.npu.stream(consumer):
+                    out[-1].current_stream_wait(release_handle=True)
+                    handle = out[4] if args.api == "v1" else out[3]
+                    rows = handle if args.api == "v1" else handle._dispatch_layout
+                    saved_head = rows[5].clone()
+                    saved_src = rows[3].clone()
+                    if args.api == "v2":
+                        saved_idx = handle.topk_idx.clone()
+                    del rows, handle
+            # Drop the only new handle and completion wrapper before any host
+            # wait. In the abandoned case even the consumer wait is omitted.
+            del out
+            with torch.npu.stream(comm if on_comm else caller):
+                overwrite_blocks(route_bytes)
+            # Index-only packing ends at the same SHMEM boundary as the previous weights.
+            # Reuse that tail before checking the retained outputs of the weighted call.
+            with torch.npu.stream(caller):
+                replacement = wait(submit_dispatch(buffer, shape, rank, 13.0, weighted=False))
+            caller.synchronize()
+            if read_handle:
+                consumer.synchronize()
+            check_dispatch(data, shape, rank, 12.0, check_handle=False)
+            check_dispatch(replacement, shape, rank, 13.0, check_handle=False, weighted=False)
+            del replacement
+            if read_handle:
+                ref = golden._dispatch_reference_plan(rank, shape)
+                golden._assert_equal("released handle head", saved_head, ref["send_head"])
+                golden._assert_equal("released handle src", saved_src, ref["recv_src_idx"])
+                if args.api == "v2":
+                    golden._assert_equal("released handle indices", saved_idx, indices)
+
+
+def check_dispatch(out, args, rank, delta=0.0, cached=False, *, check_handle=True, weighted=True):
     ref = golden._dispatch_reference(rank, args, delta=delta)
     expected_x = ref["recv_x"]
     expected_weights = ref["recv_topk_weights"]
@@ -81,11 +151,25 @@ def check_dispatch(out, args, rank, delta=0.0, cached=False, *, check_handle=Tru
             assert out[1] is None
         else:
             golden._assert_equal("multi-buffer topk", out[1], ref["recv_topk_idx"])
-        golden._assert_equal("multi-buffer weights", out[2], expected_weights)
+        if weighted:
+            golden._assert_equal("multi-buffer weights", out[2], expected_weights)
+        else:
+            assert out[2] is None
     if not cached and check_handle:
         layout = out[3] if args.api == "v1" else out[3]._dispatch_layout
         golden._assert_equal("multi-buffer src_idx", layout[3], ref["recv_src_idx"])
         golden._assert_equal("multi-buffer send_head", layout[5], ref["send_head"])
+        # Reconstruct both endpoints from the independent CPU routing reference.
+        # Ignore the padding between TX and RX, which no kernel consumes.
+        assert out[3]._route_topk == args.num_topk
+        plan = out[3]._combine_plan
+        stride = (args.ep_size + 7) // 8 * 8
+        counts = torch.diff(ref["rank_prefix"], dim=0, prepend=torch.zeros_like(ref["rank_prefix"][:1]))
+        bases = counts.cumsum(dim=1, dtype=torch.int32) - counts
+        ends = ref["local_channel_prefix"]
+        starts = torch.cat((torch.zeros_like(ends[:, :1]), ends[:, :-1]), dim=1)
+        golden._assert_equal("combine TX bases", plan[: args.ep_size], bases[:, rank])
+        golden._assert_equal("combine RX starts", plan[stride:].view_as(starts), starts + bases[rank, :, None])
 
 
 def combine(buffer, out, args, rank, delta=0.0):
@@ -127,11 +211,11 @@ def run_rank(local_rank, args):
     torch.npu.set_device(device)
     dist.init_process_group("hccl", init_method=args.dist_init_method, rank=rank, world_size=args.ep_size)
     group = dist.group.WORLD
-    args.num_channels = 32 if args.api == "v2" else args.num_aiv
+    args.num_channels = 32
     small = copy(args)
     small.num_tokens = args.small_tokens
     fp8 = args.dtype == "fp8"
-    size_hint = Config(args.num_aiv).get_nvl_buffer_size_hint(
+    v1_size = Config(args.num_aiv).get_nvl_buffer_size_hint(
         args.hidden * (1 if fp8 else 2),
         args.ep_size,
         args.num_tokens,
@@ -139,9 +223,11 @@ def run_rank(local_rank, args):
         use_fp8_dispatch=fp8,
         machine_type="global_clos",
     )
-    assert size_hint == ElasticBuffer.get_buffer_size_hint(
+    v2_size = ElasticBuffer.get_buffer_size_hint(
         group, args.num_tokens, args.hidden, args.num_topk, fp8, machine_type="global_clos"
     )
+    assert v1_size == v2_size
+    size_hint = v1_size if args.api == "v1" else v2_size
 
     def create(capacity, shape):
         kw = dict(machine_type="global_clos", explicitly_destroy=True, num_max_tokens_per_rank=shape.num_tokens)
@@ -203,6 +289,7 @@ def run_rank(local_rank, args):
     stream_ids = [stream.npu_stream for stream in compute_streams]
     assert stream_ids[0] != stream_ids[1]
     assert all(stream_id != comm_stream.npu_stream for stream_id in stream_ids)
+    check_early_release(cached_buffer, small, rank, *compute_streams, pending[3])
     owners = [("old", cached_buffer, small, 16.0), ("new", buffer, args, 32.0)]
     first_outputs = []
     print(
@@ -234,6 +321,19 @@ def run_rank(local_rank, args):
                 trace(name, stream, "dispatch_returned", cycle_name)
         if cycle == 0:
             first_outputs = outputs
+            # Two fresh handles per Buffer are live before replaying the first cycle.
+            live = [(pending, small), (newer, args)]
+            live.extend((out, owner[2]) for out, owner in zip(outputs, owners))
+            bases = {golden._assert_dispatch_route_storage(out[3], shape) for out, shape in live}
+            assert len(bases) == len(live), "fresh dispatches must not share routing storage"
+            if args.expand:
+                for out, shape in live:
+                    handle = out[3]
+                    permute_base = golden._assert_permute_route_storage(
+                        handle._permute_layout[:3], handle.num_recv_tokens, shape
+                    )
+                    assert permute_base not in bases, "live Permute handles must own separate storage"
+                    bases.add(permute_base)
         for i, ((name, owner, shape, offset), stream) in enumerate(zip(owners, compute_streams)):
             with torch.npu.stream(stream):
                 check_dispatch(outputs[i], shape, rank, offset + cycle, cached=cycle != 0)

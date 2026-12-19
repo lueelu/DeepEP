@@ -6,7 +6,8 @@ Each dtype/expand/AIV configuration gets a fresh torchrun group. No kernel or
 public API instrumentation is installed. Precision is checked before profiling.
 Both APIs use the default library scheduling policy; this entrypoint exposes
 workload options, not manual scheduling knobs.
-Defaults cover BF16/FP8 and expanded/non-expanded operations at 32 AIVs.
+Defaults cover BF16/FP8, both expansion modes, 32 communication/Notify AIVs
+and all available AIVs (up to 64) for local permutation.
 """
 
 from __future__ import annotations
@@ -26,7 +27,6 @@ import time
 import traceback
 
 from stage_metrics import L2CacheFlush, L2_CACHE_FLUSH_BYTES, ProfileSamples, PROFILE_GUARD_ITERS
-from stage_metrics import prepare_v2_sample
 
 from route_workloads import (
     DEFAULTS as ROUTE_DEFAULTS,
@@ -38,6 +38,7 @@ from route_workloads import (
 from stage_metrics import (
     LIMITS,
     V1_LIMITS,
+    BANDWIDTH_OPERATORS,
     byte_ledger,
     file_identity,
     parse_profile,
@@ -68,15 +69,15 @@ def arguments(argv=None, *, description=None):
         default="none",
         help="bias inputs for weighted combine only (default: none; two reproduces older benchmarks)",
     )
-    p.add_argument("--ep-size", type=int, choices=(2, 4, 8, 16, 32, 64, 128, 256), default=8)
+    p.add_argument("--ep-size", type=int, choices=(2, 4, 8, 16, 32, 64, 128, 256, 512), default=8)
     p.add_argument(
         "--nnodes",
         type=int,
-        choices=(1, 2, 4, 8, 16, 32),
+        choices=(1, 2, 4, 8, 16, 32, 64),
         default=None,
         help="equal local rank count on each node; at most 16 devices per node",
     )
-    p.add_argument("--node-rank", type=int, choices=range(32), default=0)
+    p.add_argument("--node-rank", type=int, choices=range(64), default=0)
     p.add_argument("--master-addr", help="node 0 reachable IPv4 address/hostname; required for multi-node execution")
     p.add_argument("--master-port", type=int, default=29500, help="node coordination port; torchrun uses the next port")
     p.add_argument("--run-id", help="same unique suite name on all nodes; required for multi-node execution")
@@ -86,16 +87,30 @@ def arguments(argv=None, *, description=None):
     p.add_argument(
         "--aiv",
         type=int,
-        choices=range(2, 65, 2),
+        choices=range(8, 65, 2),
         nargs="+",
         default=[32],
+    )
+    p.add_argument(
+        "--combine-aiv",
+        type=int,
+        choices=[0, *range(8, 65, 2)],
+        default=0,
+        help="Combine communication and notify cores, 0 inherits each case's --aiv",
+    )
+    p.add_argument(
+        "--reduce-aiv",
+        type=int,
+        choices=range(0, 65, 2),
+        default=0,
+        help="Final reduction cores, 0 inherits each case's --aiv independently",
     )
     p.add_argument(
         "--notify-aiv",
         type=int,
         choices=[0, *range(8, 65, 2)],
         default=32,
-        help="V2 fresh notify cores/channels; default 32, 0 inherits --aiv (UDMA peer only)",
+        help="Fresh Notify cores/channels (default 32, 0 inherits --aiv)",
     )
     p.add_argument("--dtypes", choices=("bf16", "fp8"), nargs="+", default=["bf16", "fp8"])
     p.add_argument("--expand", type=int, choices=(0, 1), nargs="+", default=[0, 1])
@@ -228,6 +243,7 @@ def worker_command(args, case, path, *, entrypoint=None):
             command += ["--" + key.replace("_", "-"), str(value)]
     if hasattr(args, "notify_aiv"):
         command += ["--notify-aiv", str(args.notify_aiv)]
+    command += ["--combine-aiv", str(args.combine_aiv), "--reduce-aiv", str(args.reduce_aiv)]
     if args.nnodes > 1:
         command += ["--master-addr", args.master_addr, "--run-id", args.run_id]
     if args.huge_pages:
@@ -299,7 +315,16 @@ def check_idle(text, first_device, ep_size):
 
 
 def effective_udma_config(
-    buffer, config=None, *, num_aiv=None, row_bytes=None, bf16=False, expanded=False, v2=True, combine_row_bytes=None
+    buffer,
+    config=None,
+    *,
+    num_aiv=None,
+    row_bytes=None,
+    bf16=False,
+    expanded=False,
+    v2=True,
+    combine_row_bytes=None,
+    combine_aiv=0,
 ):
     """Report resolved runtime values rather than caller defaults (V1 uses Config)."""
     result = {
@@ -324,7 +349,7 @@ def effective_udma_config(
         else:
             plans = {
                 op: policy.for_launch(
-                    num_aiv,
+                    num_aiv if op == "dispatch" else (combine_aiv or num_aiv),
                     row_bytes if op == "dispatch" else (combine_row_bytes or row_bytes),
                     op,
                     element_bytes=1 if op == "dispatch" and not bf16 else 2,
@@ -379,6 +404,125 @@ def parse_profile_collective(dist, error_path, *args, **kwargs):
     return profile
 
 
+def measure_operators(args, buffer, functions, wait, counts, rank, device, destination, idx_bytes):
+    """Use identical profiler, warmup, and caller-stream sampling for both APIs."""
+    import torch
+    import torch.distributed as dist
+    import profiling
+    from deep_ep.backends.direct.elastic import stream_barrier
+
+    expanded = bool(args.expand[0])
+    operators = {}
+    flush_cache = L2CacheFlush(torch, buffer, args.flush_l2_cache)
+
+    def before_iteration():
+        # Evict first, then align every rank immediately before the sample.
+        # Both eviction and the blocking rendezvous stay outside all timers.
+        flush_cache()
+        stream_barrier(buffer, use_comm_stream=True, with_cpu_sync=True)
+
+    for op, fn in functions.items():
+        dist.barrier()
+        print(
+            f"PROFILE_BEGIN rank={rank} op={op} host_sync_each_iteration=True all_rank_sync_each_iteration=True",
+            flush=True,
+        )
+        args.profile_dir = str(destination / op / "profiler")
+        try:
+            profiling._profile_operator(
+                rank,
+                args,
+                op,
+                fn,
+                sample_callback=ProfileSamples(torch),
+                guard_iters=PROFILE_GUARD_ITERS,
+                synchronize_each_iteration=True,
+                before_iteration=before_iteration,
+            )
+        except profiling._ProfileComplete:
+            pass
+        profile = parse_profile_collective(
+            dist,
+            destination / op / "profile_error.json",
+            args.profile_dir,
+            op,
+            expanded,
+            args.iterations,
+            device,
+            args.num_aiv,
+            api=args.api,
+            flush_l2_cache=args.flush_l2_cache,
+            sample_markers=True,
+            all_rank_sync_each_iteration=True,
+            notify_aiv=args.notify_aiv,
+            permute_aiv=args.permute_aiv,
+            unpermute_aiv=args.unpermute_aiv,
+            combine_aiv=args.combine_aiv,
+            reduce_aiv=args.reduce_aiv,
+        )
+        # Independent caller-stream samples; do not subtract from profiler kernel times.
+        profile["sampling"]["host_sync_each_iteration"] = True
+        profile["sampling"]["combine_notify"] = True
+        profile["sampling"]["combine_notify_profile_only"] = False
+        dist.barrier()
+        for _ in range(args.warmup):
+            before_iteration()
+            wait(fn())
+            torch.npu.synchronize()
+        torch.npu.synchronize()
+        caller = []
+        for _ in range(args.iterations):
+            start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
+            before_iteration()
+            start.record()
+            result = wait(fn())
+            end.record()
+            end.synchronize()
+            elapsed = float(start.elapsed_time(end)) * 1000
+            if not 0 < elapsed < float("inf"):
+                raise ValueError("invalid caller stream duration")
+            caller.append(elapsed)
+            del result
+        # Read the path selected by the last launch outside the timed interval.
+        channel_metadata = False
+        metadata_pack_storage = None
+        if op in ("dispatch", "cached-dispatch-weighted"):
+            from deep_ep.backends.direct._native import load_native_module
+
+            native = load_native_module()
+            channel_metadata = bool(native.last_dispatch_channel_metadata())
+            if channel_metadata:
+                # Fresh reports SHMEM in bit 3. Cached weight packing (bit 0) always uses SHMEM.
+                shmem_bit = 1 << 3 if op == "dispatch" else 1
+                metadata_pack_storage = "shmem" if native.last_dispatch_metadata_options() & shmem_bit else "tensor"
+        operators[op] = dict(
+            profile=profile,
+            channel_metadata=channel_metadata,
+            metadata_pack_storage=metadata_pack_storage,
+            caller_us=caller,
+            bytes=byte_ledger(
+                counts,
+                rank,
+                tokens=args.num_tokens,
+                hidden=args.hidden,
+                topk=args.num_topk,
+                dtype=args.dtype,
+                idx_bytes=idx_bytes,
+                op=op,
+                channel_metadata=channel_metadata,
+            ),
+        )
+        write_json(destination / op / "measurement.json", operators[op])
+    dist.barrier()
+    return operators
+
+
+def configure_local_cores(args, buffer):
+    from deep_ep.backends.direct.config import _MAX_NUM_AIV
+
+    args.permute_aiv = args.unpermute_aiv = min(buffer.num_device_aiv, _MAX_NUM_AIV)
+
+
 def worker(args):
     # Imports follow argument handling so --help/report-only need no NPU runtime.
     # Use the installed wheel; prepending the checkout can hide its native
@@ -388,7 +532,6 @@ def worker(args):
     import torch.distributed as dist
     import torch_npu  # noqa: F401
     from deep_ep.backends.global_clos import ElasticBuffer
-    from deep_ep import topk_idx_t
     import common as golden
     import profiling
 
@@ -440,14 +583,11 @@ def worker(args):
             transport="udma",
             use_1g_huge_pages=args.huge_pages,
         )
-        # Local operators default to the supported device core count, not the
-        # communication core count. Save it for live parsing and saved reports.
-        from deep_ep.backends.direct.config import _MAX_NUM_AIV
-
-        args.permute_aiv = args.unpermute_aiv = min(buffer.num_device_aiv, _MAX_NUM_AIV)
+        configure_local_cores(args, buffer)
         args.effective_udma_config = effective_udma_config(
             buffer,
             num_aiv=args.num_aiv,
+            combine_aiv=args.combine_aiv,
             row_bytes=args.hidden * (1 if args.dtype == "fp8" else 2),
             bf16=args.dtype == "bf16",
             expanded=expanded,
@@ -487,11 +627,11 @@ def worker(args):
             profiling._consume_profile_result(result)
             return result
 
-        def dispatch(value, handle=None):
+        def dispatch(value, handle=None, cached_weights=None):
             return buffer.dispatch(
                 value,
                 topk_idx=idx if handle is None else None,
-                topk_weights=weights if handle is None else None,
+                topk_weights=weights if handle is None else cached_weights,
                 handle=handle,
                 num_experts=args.ep_size * args.experts_per_rank,
                 num_sms=args.num_aiv,
@@ -501,7 +641,7 @@ def worker(args):
                 async_with_compute_stream=True,
             )
 
-        def check_dispatch(result, delta=0, cached=False):
+        def check_dispatch(result, delta=0, cached=False, weight_factor=None):
             recv, recv_idx, recv_weights, handle, _ = result
             ref = golden._dispatch_reference(rank, args, delta=delta)
             if expanded:
@@ -526,13 +666,25 @@ def worker(args):
                 if not cached:
                     golden._assert_equal("dispatch indices", recv_idx, ref["recv_topk_idx"])
                 elif recv_idx is not None:
-                    raise AssertionError("payload-only cached dispatch returned topk")
+                    raise AssertionError("cached dispatch returned topk indices")
             golden._assert_equal("dispatch payload/scales", recv, expected)
             if not cached:
                 golden._assert_equal("dispatch weights", recv_weights, expected_weights)
+            elif weight_factor is not None:
+                golden._assert_equal("cached weights", recv_weights, expected_weights * weight_factor)
             elif recv_weights is not None:
                 raise AssertionError("payload-only cached dispatch returned weights")
             for name, value, wanted in [
+                ("rank prefix", handle._dispatch_layout[0], ref["rank_prefix"]),
+                ("public rank prefix", handle.psum_num_recv_tokens_per_scaleup_rank, ref["rank_prefix"][:, rank]),
+                # This benchmark uses expert_alignment=1 for both expansion modes.
+                ("raw expert counts", handle.num_unaligned_recv_tokens_per_expert, ref["expert_counts"]),
+                (
+                    "public expert prefix",
+                    handle.psum_num_recv_tokens_per_expert,
+                    ref["expert_counts"].cumsum(0, dtype=torch.int32),
+                ),
+                ("local prefix", handle._dispatch_layout[1], ref["local_channel_prefix"]),
                 ("src_idx", handle._dispatch_layout[3], ref["recv_src_idx"]),
                 ("send_head", handle._dispatch_layout[5], ref["send_head"]),
                 ("recv prefix", handle._dispatch_layout[2], ref["recv_channel_prefix"]),
@@ -550,12 +702,20 @@ def worker(args):
         if fresh[3].num_sms != args.num_aiv:
             raise AssertionError("notify cores changed the communication core budget")
         expert_ref = check_dispatch(fresh)
-        recv, _, recv_weights, handle, _ = fresh
-        owned = golden._dequantize_x(recv, torch.bfloat16).clone()
+        recv_weights, handle = fresh[2:4]
+        golden._assert_dispatch_route_storage(handle, args)
+        if expanded:
+            golden._assert_permute_route_storage(handle._permute_layout[:3], handle.num_recv_tokens, args)
+        owned = golden._dequantize_x(fresh[0], torch.bfloat16).clone()
         golden._assert_equal("expert input", owned, expert_ref)
-        del expert_ref
+        # The validated receive indices need not stay live through sampling.
+        del fresh, expert_ref
         cached = wait(dispatch(cached_x, handle))
         check_dispatch(cached, delta=1, cached=True)
+        del cached
+        cached_weights = weights * 2
+        cached = wait(dispatch(cached_x, handle, cached_weights))
+        check_dispatch(cached, delta=1, cached=True, weight_factor=2)
         del cached
         bias0 = bias1 = bias = None
         if args.combine_bias == "two":
@@ -575,6 +735,8 @@ def worker(args):
                 topk_weights=recv_weights if weighted else None,
                 bias=bias if weighted else None,
                 num_sms=args.num_aiv,
+                combine_num_sms=args.combine_aiv,
+                reduce_num_sms=args.reduce_aiv,
                 async_with_compute_stream=True,
             )
 
@@ -614,6 +776,7 @@ def worker(args):
                 passed=True,
                 fresh=True,
                 cached=True,
+                cached_weighted=True,
                 combine_unweighted=True,
                 combine_weighted=True,
                 combine_bias=args.combine_bias,
@@ -621,95 +784,18 @@ def worker(args):
             ),
         )
         print(f"PRECISION_PASSED rank={rank}", flush=True)
-        operators = {}
-        flush_cache = L2CacheFlush(torch, buffer, args.flush_l2_cache)
         functions = dict(
             dispatch=lambda: dispatch(x),
-            **{"cached-dispatch": lambda: dispatch(cached_x, handle)},
+            **{
+                "cached-dispatch": lambda: dispatch(cached_x, handle),
+                "cached-dispatch-weighted": lambda: dispatch(cached_x, handle, cached_weights),
+            },
             combine_unweighted=lambda: combine(False),
             combine_weighted=lambda: combine(True),
         )
-
-        def before_iteration():
-            # Evict first, then align every rank immediately before the sample.
-            # Both eviction and the blocking rendezvous stay outside all timers.
-            prepare_v2_sample(buffer, flush_cache)
-
-        for op, fn in functions.items():
-            dist.barrier()
-            print(
-                f"PROFILE_BEGIN rank={rank} op={op} host_sync_each_iteration=True all_rank_sync_each_iteration=True",
-                flush=True,
-            )
-            args.profile_dir = str(destination / op / "profiler")
-            try:
-                profiling._profile_operator(
-                    rank,
-                    args,
-                    op,
-                    fn,
-                    sample_callback=ProfileSamples(torch),
-                    guard_iters=PROFILE_GUARD_ITERS,
-                    synchronize_each_iteration=True,
-                    before_iteration=before_iteration,
-                )
-            except profiling._ProfileComplete:
-                pass
-            profile = parse_profile_collective(
-                dist,
-                destination / op / "profile_error.json",
-                args.profile_dir,
-                op,
-                expanded,
-                args.iterations,
-                device,
-                args.num_aiv,
-                flush_l2_cache=args.flush_l2_cache,
-                sample_markers=True,
-                all_rank_sync_each_iteration=True,
-                notify_aiv=args.notify_aiv,
-                permute_aiv=args.permute_aiv,
-                unpermute_aiv=args.unpermute_aiv,
-            )
-            # Independent caller-stream samples; do not subtract from profiler kernel times.
-            profile["sampling"]["host_sync_each_iteration"] = True
-            profile["sampling"]["combine_notify"] = True
-            profile["sampling"]["combine_notify_profile_only"] = False
-            dist.barrier()
-            for _ in range(args.warmup):
-                before_iteration()
-                wait(fn())
-                torch.npu.synchronize()
-            torch.npu.synchronize()
-            caller = []
-            for _ in range(args.iterations):
-                start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
-                before_iteration()
-                start.record()
-                result = wait(fn())
-                end.record()
-                end.synchronize()
-                elapsed = float(start.elapsed_time(end)) * 1000
-                if not 0 < elapsed < float("inf"):
-                    raise ValueError("invalid caller stream duration")
-                caller.append(elapsed)
-                del result
-            operators[op] = dict(
-                profile=profile,
-                caller_us=caller,
-                bytes=byte_ledger(
-                    counts,
-                    rank,
-                    tokens=args.num_tokens,
-                    hidden=args.hidden,
-                    topk=args.num_topk,
-                    dtype=args.dtype,
-                    idx_bytes=torch.empty((), dtype=topk_idx_t).element_size(),
-                    op=op,
-                ),
-            )
-            write_json(destination / op / "measurement.json", operators[op])
-        dist.barrier()
+        operators = measure_operators(
+            args, buffer, functions, wait, counts, rank, device, destination, idx.element_size()
+        )
         if library_identity(loaded_identity()) != library_identity(identity):
             raise RuntimeError("loaded libraries changed during benchmark")
         buffer.destroy()
@@ -768,6 +854,12 @@ def report(root):
     if api not in ("v1", "v2"):
         raise ValueError("unknown benchmark API")
     limits = V1_LIMITS if api == "v1" else LIMITS
+    expected_ops = set(BANDWIDTH_OPERATORS)
+    if "operators" not in plan:
+        # Captures predating weighted replay measured only four operations.
+        expected_ops.remove("cached-dispatch-weighted")
+    elif set(plan["operators"]) != expected_ops:
+        raise ValueError("invalid benchmark operator list")
     nnodes = plan["arguments"].get("nnodes", 1)
     dual = nnodes > 1
     if dual and plan["arguments"]["node_rank"] != 0:
@@ -799,6 +891,7 @@ def report(root):
                 raise ValueError("routing changed between dtype/expand/AIV cases")
             expected_route_hash = workload["route_sha256"]
         records = []
+        local_cores = None
         for rank in range(plan["arguments"]["ep_size"]):
             rank_dir = rank_directory(path, rank, plan)
             record = json.loads((rank_dir / "result.json").read_text(encoding="utf-8"))
@@ -806,6 +899,18 @@ def report(root):
             if ex["code"] != 0 or not record["precision_passed"] or not record["destroyed"] or record["rank"] != rank:
                 raise ValueError(f"{rank_dir}: failed rank")
             config = record["config"]
+            # Older V1 workers parsed --notify-aiv but used --aiv for every stage.
+            legacy_v1 = api == "v1" and not config.get("all_rank_sync_each_iteration", False)
+            if legacy_v1:
+                channels = permute_aiv = unpermute_aiv = case["aiv"]
+            else:
+                channels = plan["arguments"]["notify_aiv"] or case["aiv"]
+                if config["notify_aiv"] != plan["arguments"]["notify_aiv"] or config["num_channels"] != channels:
+                    raise ValueError("fresh Notify channel configuration mismatch")
+                permute_aiv, unpermute_aiv = config["permute_aiv"], config["unpermute_aiv"]
+            if local_cores is not None and local_cores != (permute_aiv, unpermute_aiv):
+                raise ValueError("ranks resolved different permute/unpermute core counts")
+            local_cores = (permute_aiv, unpermute_aiv)
             effective = config.get("effective_udma_config")
             if effective is not None:
                 if case["name"] in effective_configs and effective_configs[case["name"]] != effective:
@@ -836,6 +941,8 @@ def report(root):
                 ("udma_auto_policy", False),
                 ("flush_l2_cache", False),
                 ("combine_bias", "two"),
+                ("combine_aiv", 0),
+                ("reduce_aiv", 0),
                 ("profile_sample_markers", False),
                 ("combine_notify", False),
                 ("all_rank_sync_each_iteration", False),
@@ -878,7 +985,7 @@ def report(root):
                 raise ValueError("input routes changed")
             if record["route_counts"] != independent_counts:
                 raise ValueError("byte counts disagree with independently reconstructed input routing")
-            if set(record["operators"]) != {"dispatch", "cached-dispatch", "combine_unweighted", "combine_weighted"}:
+            if set(record["operators"]) != expected_ops:
                 raise ValueError("missing operator measurement")
             for data in record["operators"].values():
                 if len(data["caller_us"]) != config["iterations"] or not all(
@@ -909,10 +1016,12 @@ def report(root):
                     api=api,
                     flush_l2_cache=config["flush_l2_cache"],
                     sample_markers=config["profile_sample_markers"],
-                    notify_aiv=config["notify_aiv"] if api == "v2" else case["aiv"],
-                    permute_aiv=config["permute_aiv"] if api == "v2" else case["aiv"],
-                    unpermute_aiv=config["unpermute_aiv"] if api == "v2" else case["aiv"],
-                    all_rank_sync_each_iteration=config["all_rank_sync_each_iteration"] if api == "v2" else False,
+                    notify_aiv=channels,
+                    permute_aiv=permute_aiv,
+                    unpermute_aiv=unpermute_aiv,
+                    combine_aiv=config.get("combine_aiv"),
+                    reduce_aiv=config.get("reduce_aiv", 0),
+                    all_rank_sync_each_iteration=config.get("all_rank_sync_each_iteration", False),
                 )
                 import_size = plan["topk_idx_bytes"]
                 expected = byte_ledger(
@@ -924,6 +1033,7 @@ def report(root):
                     dtype=case["dtype"],
                     idx_bytes=import_size,
                     op=op,
+                    channel_metadata=data.get("channel_metadata", False),
                 )
                 if data["bytes"] != expected:
                     raise ValueError("byte ledger changed")
@@ -934,10 +1044,31 @@ def report(root):
             status = json.loads((launcher / "launcher_exit.json").read_text(encoding="utf-8"))
             if status["code"] != 0 or status.get("suite_aborted"):
                 raise ValueError("nonzero launcher exit")
+        fused_modes = {
+            bool(record["operators"][op]["profile"]["unseparated_stages"])
+            for record in records
+            for op in ("combine_unweighted", "combine_weighted")
+        }
+        if len(fused_modes) != 1:
+            raise ValueError("mixed fused and separate Combine captures")
+        fused = fused_modes.pop()
+        combine_aiv = plan["arguments"].get("combine_aiv") or case["aiv"]
+        reduce_aiv = None if fused else (plan["arguments"].get("reduce_aiv") or case["aiv"])
+        print(
+            f"AIV {case['name']} dispatch={case['aiv']} fresh_notify={channels} "
+            f"permute={permute_aiv} unpermute={unpermute_aiv} combine={combine_aiv} reduce={reduce_aiv or 'fused'}"
+        )
+        notify_cores = {"dispatch": channels, "cached-dispatch": case["aiv"], "cached-dispatch-weighted": case["aiv"]}
         rows.extend(
             dict(
                 case=case["name"],
                 aiv=case["aiv"],
+                num_channels=channels,
+                notify_aiv=notify_cores.get(r["op"], combine_aiv),
+                permute_aiv=permute_aiv if case["expand"] else None,
+                unpermute_aiv=unpermute_aiv if case["expand"] else None,
+                combine_aiv=combine_aiv,
+                reduce_aiv=reduce_aiv,
                 dtype=case["dtype"],
                 expanded=case["expand"],
                 flush_l2_cache=plan["arguments"].get("flush_l2_cache", False),
@@ -1006,11 +1137,9 @@ def report(root):
         "Numerator: DeepEP-Ascend logical receive bytes INCLUDING self. "
         "Denominator: this implementation comm kernel (not identical official profiling)."
     )
-    if api == "v1":
-        print(
-            "V1 combine uses a fused transfer+reduce kernel. Its comm/reduce-only fields are N/A; "
-            "logical-fused GB/s INCLUDES reduce and is not official communication bandwidth."
-        )
+    legacy_fused = any(row["fused_combine_us"] for row in rows)
+    if legacy_fused:
+        print("Legacy V1 fused captures include reduction. Communication-only bandwidth is unavailable.")
     columns = [
         "comm_us",
         "notify_us",
@@ -1023,7 +1152,9 @@ def report(root):
         "algorithm_device_sum_GBps",
     ]
     if api == "v1":
-        columns += ["layout_us", "fused_combine_us", "combine_with_reduce_us", "logical_fused_combine_GBps"]
+        columns += ["layout_us", "combine_with_reduce_us"]
+    if legacy_fused:
+        columns += ["fused_combine_us", "logical_fused_combine_GBps"]
     print("rank (0=single rank, all=whole EP group) / case / operator / " + " / ".join(columns))
     for row in rows:
         if row["rank"] in (0, "all"):
@@ -1032,12 +1163,12 @@ def report(root):
                 + " / ".join("N/A" if row[k] is None else f"{row[k]:.3f}" for k in columns)
             )
     if policies:
-        print_auto_summary(rows, plan["arguments"]["ep_size"], policies)
+        print_auto_summary(rows, plan["arguments"]["ep_size"], policies, api)
     print(f"REPORT_PASSED {root / 'report.json'}")
 
 
-def print_auto_summary(rows, ep_size, policies):
-    print("\nAUTO V2: logical GB/s per rank equivalent = whole-EP logical GB/s / EP; includes self.")
+def print_auto_summary(rows, ep_size, policies, api="v2"):
+    print(f"\nAUTO {api.upper()}: logical GB/s per rank equivalent = whole-EP logical GB/s / EP; includes self.")
     print(
         "Bandwidth denominator is comm_us only; notify/reduce are separate. "
         "Times are mean of per-sample max-rank durations, in us; absent stages = 0."
@@ -1160,9 +1291,10 @@ def launch(args, *, entrypoint=None):
     api = getattr(args, "api", "v2")
     args.profile_sample_markers = True
     args.combine_notify = True
-    args.all_rank_sync_each_iteration = api == "v2"
+    args.all_rank_sync_each_iteration = True
     plan = dict(
         format_version=2,
+        operators=BANDWIDTH_OPERATORS,
         api=api,
         cases=cases,
         arguments={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},

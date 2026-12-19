@@ -73,7 +73,8 @@ __aicore__ inline void BuildSimtLayoutPartials(Resource& resource, GM_ADDR topk_
     asc_vf_call<LayoutInitHistogramVf>(dim3(128), hist, plan.lanes, plan.row_elems);
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
-    AscendC::GlobalTensor<topk_idx_t> input;
+    AscendC::GlobalTensor<topk_idx_t> input, snapshot;
+    if (td.topk_snapshot) snapshot.SetGlobalBuffer(reinterpret_cast<__gm__ topk_idx_t*>(td.topk_snapshot));
     AscendC::GlobalTensor<uint8_t> output;
     AscendC::GlobalTensor<int32_t> scratch;
     input.SetGlobalBuffer(reinterpret_cast<__gm__ topk_idx_t*>(topk_ptr));
@@ -102,7 +103,11 @@ __aicore__ inline void BuildSimtLayoutPartials(Resource& resource, GM_ADDR topk_
             if (next < end) {
                 const uint32_t other = slot ^ 1U;
                 if (input_credit[other]) {
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(other);
+                    if (td.topk_snapshot) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(other);
+                    } else {
+                        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(other);
+                    }
                     input_credit[other] = false;
                 }
                 const uint32_t n = end - next < plan.tile ? end - next : plan.tile;
@@ -123,19 +128,33 @@ __aicore__ inline void BuildSimtLayoutPartials(Resource& resource, GM_ADDR topk_
         // Histogram updates must finish before the next VF accumulates to it.
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
-        if (td.num_topk) {
+        if (td.num_topk && !td.topk_snapshot) {
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(slot);
             input_credit[slot] = true;
         }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(slot);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(slot);
+        // Store the original indices from this tile. MTE3, not the VF, is
+        // now the last reader before MTE2 may refill this ping/pong slot.
+        if (td.topk_snapshot && td.num_topk) {
+            const AscendC::DataCopyExtParams copy(1, size * td.num_topk * sizeof(topk_idx_t), 0, 0, 0);
+            AscendC::DataCopyPad(snapshot[uint64_t(start) * td.num_topk], indices, copy);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(slot);
+            input_credit[slot] = true;
+        }
         const AscendC::DataCopyExtParams store(1, size * td.world_size, 0, 0, 0);
         AscendC::DataCopyPad(output[uint64_t(start) * td.world_size], mask, store);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(slot);
         output_credit[slot] = true;
     }
     for (uint32_t slot = 0; slot < 2; ++slot) {
-        if (input_credit[slot]) AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(slot);
+        if (input_credit[slot]) {
+            if (td.topk_snapshot) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(slot);
+            } else {
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(slot);
+            }
+        }
         if (output_credit[slot]) AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(slot);
     }
     asc_vf_call<LayoutReduceUbVf>(dim3(128), hist, reinterpret_cast<__ubuf__ int32_t*>(partial.GetPhyAddr()),

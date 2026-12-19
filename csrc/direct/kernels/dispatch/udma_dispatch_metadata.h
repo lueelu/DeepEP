@@ -3,7 +3,6 @@
 #include "kernels/dispatch/dispatch_device_trace.h"
 #include "kernels/dispatch/dispatch_diagnostics.h"
 #include "kernels/dispatch/dispatch_scale_pack.h"
-#include "kernels/common/v2_handle.h"
 #include "common/platform.h"
 #include "device_simt/shmem_device_simt_instance.h"
 
@@ -433,17 +432,6 @@ struct DispatchOverlapWork {
             DispatchMetadata(resource, x, scales, topk, weights, plan, ranks, channels,
                 workspace, head, td, core, cores, platform::kKernelUbBytes - scratch_offset,
                 recv_x, recv_scales, trace, true, false, scratch_offset);
-        }
-        if (td.dispatch_early_slots && td.v2_dst_slots) {
-            const uint64_t started = trace.Now();
-            asc_vf_call<V2HandleSlotsVf>(dim3(128), reinterpret_cast<__gm__ topk_idx_t*>(topk),
-                reinterpret_cast<__gm__ int32_t*>(head), reinterpret_cast<__gm__ int32_t*>(channels),
-                reinterpret_cast<__gm__ int32_t*>(td.v2_dst_slots), td.rank, td.world_size,
-                td.num_max_tokens_per_rank / td.world_size, td.num_local_experts,
-                td.num_topk, td.num_tokens, td.num_channels, core, cores);
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-            trace.Add(Trace::SlotsCycles, started);
         }
     }
 };

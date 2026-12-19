@@ -60,13 +60,6 @@ class L2CacheFlush:
                 self.cache.zero_()
             self.stream.synchronize()
 
-    def wrap(self, fn):
-        def invoke():
-            self()
-            return fn()
-
-        return invoke
-
 
 def prepare_v2_sample(buffer, flush_cache):
     """Finish eviction, then rendezvous on the Buffer's existing stream.
@@ -87,10 +80,13 @@ STAGES = {
     "cached_notify_combine_kernel": "notify",
     "direct_dispatch_udma_kernel": "comm",
     "direct_combine_udma_comm_kernel": "comm",
+    "direct_combine_udma_comm_indexed_kernel": "comm",
     "direct_combine_udma_early_kernel": "early_submit",
     "direct_combine_udma_remaining_kernel": "comm",
     "direct_combine_udma_reduce_kernel": "reduce",
+    "direct_combine_udma_reduce_indexed_kernel": "reduce",
     "direct_combine_udma_kernel": "fused_combine",
+    "direct_combine_udma_indexed_kernel": "fused_combine",
     "permute_kernel": "permute",
     "unpermute_kernel": "unpermute",
 }
@@ -120,15 +116,13 @@ LIMITS = [
     "Repeated fixed routing/input, caller allocation, independent GM outputs. "
     "A bandwidth comparison also requires matching routing, caching, hardware and library versions.",
 ]
-V1_LIMITS = [s for s in LIMITS if not s.startswith(("combine_stage_us", "For early single-source"))] + [
+V1_LIMITS = [s for s in LIMITS if not s.startswith("For early single-source")] + [
     "V1 uses public Buffer APIs: fresh dispatch includes get_dispatch_layout; expanded "
     "dispatch adds Buffer.permute; expanded combine adds unweighted Buffer.unpermute. "
     "Top-k weights are returned metadata (expanded_values), not payload multipliers.",
-    "Public V1 combine fuses transfer and final rank reduction. fused_combine_us measures "
-    "that entire kernel; comm_us/reduce_us/combine_stage_us and their bandwidths are null, "
-    "not zero. logical_fused_combine_GBps uses the official logical numerator but INCLUDES "
-    "reduce, so it is not the official communication bandwidth. combine_with_reduce_us "
-    "adds unpermute to that fused kernel; notify is still separate.",
+    "V1 communication bandwidth uses comm_us. combine_with_reduce_us adds unpermute, "
+    "communication and reduction, excluding notify. For legacy fused captures the "
+    "combined kernel is reported in fused_combine_us and the separate timers are unavailable.",
 ]
 
 
@@ -172,11 +166,20 @@ def route_counts(routes_by_rank, experts_per_rank):
     return dict(rows=rows, slots=slots, valid_slots=valid)
 
 
-def byte_ledger(counts, rank, *, tokens, hidden, topk, dtype, idx_bytes, op):
+BANDWIDTH_OPERATORS = (
+    "dispatch",
+    "cached-dispatch",
+    "cached-dispatch-weighted",
+    "combine_unweighted",
+    "combine_weighted",
+)
+
+
+def byte_ledger(counts, rank, *, tokens, hidden, topk, dtype, idx_bytes, op, channel_metadata=False):
     """Matches peer sender WQE lengths and sparse SIMT stores, not padded HBM strides."""
     if dtype not in ("bf16", "fp8") or idx_bytes not in (4, 8):
         raise ValueError("unsupported byte-accounting contract")
-    if op not in ("dispatch", "cached-dispatch", "combine_unweighted", "combine_weighted"):
+    if op not in BANDWIDTH_OPERATORS:
         raise ValueError(op)
     world = len(counts["rows"])
     combine = op.startswith("combine")
@@ -188,15 +191,19 @@ def byte_ledger(counts, rank, *, tokens, hidden, topk, dtype, idx_bytes, op):
     scales = remote_rows * ((hidden + 127) // 128) * 4 if not combine and dtype == "fp8" else 0
     fresh = op == "dispatch"
     remote_slots = sum(counts["slots"][rank]) - counts["slots"][rank][rank]
-    # Fresh metadata: one src_idx per row, index/weight only for each valid route.
+    # The channel sender transfers full K-wide rows even when the cached
+    # caller omits the receive index output (the destination is then SHMEM).
+    # Sparse SIMT scatter writes only the slots owned by each remote rank.
+    metadata_slots = remote_rows * topk if channel_metadata else remote_slots
+    send_routes = fresh or op == "cached-dispatch-weighted"
     src = remote_rows * 4 if fresh else 0
-    idx = remote_slots * idx_bytes if fresh else 0
-    weights = remote_rows * topk * 4 if op == "combine_weighted" else remote_slots * 4 if fresh else 0
+    idx = metadata_slots * idx_bytes if send_routes else 0
+    weights = remote_rows * topk * 4 if op == "combine_weighted" else metadata_slots * 4 if send_routes else 0
     # Peer scheduling publishes one uint64 SO marker per non-self peer, even if empty.
     markers = (world - 1) * 8
     # DeepEP-Ascend tests/ep/test_ep.py uses handle num_recv_tokens INCLUDING self.
     # Cached dispatch deliberately keeps the same logical numerator as fresh,
-    # although this benchmark's cached path only transmits x/scales.
+    # including for the payload-only cached measurement.
     logical_rows = sum(counts["rows"][p][rank] for p in range(world))
     logical_row_size = (
         hidden * 2
@@ -505,6 +512,7 @@ def parse_profile(
     notify_aiv=0,
     permute_aiv=0,
     unpermute_aiv=0,
+    combine_aiv=None,
     reduce_aiv=0,
 ):
     """A list of ops denotes equal consecutive blocks with their own guards."""
@@ -535,7 +543,7 @@ def parse_profile(
     if all_rank_sync_each_iteration and not sample_markers:
         raise ValueError("all-rank pre-sample synchronization requires sample markers")
     if all_rank_sync_each_iteration and flush_l2_cache:
-        # New V2 captures evict before the blocking rank rendezvous and start
+        # Both APIs evict before the blocking rank rendezvous and start
         # marker. Identify those flushes by Host flows before selecting kernels.
         _, _, host_ranges, _ = select_profile_samples([], trace, iterations, device)
         rows, flush_intervals, flush_kernels = split_cache_flush(
@@ -576,6 +584,7 @@ def parse_profile(
                 notify_aiv,
                 permute_aiv,
                 unpermute_aiv,
+                combine_aiv,
                 reduce_aiv,
                 block,
                 artifacts,
@@ -602,6 +611,7 @@ def _validate_block(
     notify_aiv,
     permute_aiv,
     unpermute_aiv,
+    combine_aiv,
     reduce_aiv,
     rows,
     artifacts,
@@ -614,26 +624,42 @@ def _validate_block(
     sample_markers = bool(sample_intervals)
     flush_l2_cache = bool(flush_intervals)
     combine = op.startswith("combine")
-    fused = api == "v1" and combine
     counts = Counter(r["Name"] for r in rows)
+    # Pre-split V1 bundles have no combine_aiv field. Never silently accept
+    # a stale fused binary from a new run, even when stage counts are equal.
+    fused = (
+        api == "v1"
+        and combine
+        and bool(counts["direct_combine_udma_kernel"] or counts["direct_combine_udma_indexed_kernel"])
+    )
+    if fused and (combine_aiv is not None or reduce_aiv):
+        raise ValueError("expected separate V1 communication and reduction kernels")
+    comm_aiv = (combine_aiv or aiv) if combine else aiv
     layout = "dispatch_layout_simt_kernel" if counts["dispatch_layout_simt_kernel"] else "dispatch_layout_kernel"
-    if api != "v2" and counts["dispatch_layout_simt_kernel"]:
-        raise ValueError("SIMT layout is only supported by V2")
+    if api == "v1" and op == "dispatch" and all_rank_sync_each_iteration and not counts["dispatch_layout_simt_kernel"]:
+        raise ValueError("expected SIMT layout in current V1 captures")
     early = bool(counts["direct_combine_udma_early_kernel"] or counts["direct_combine_udma_remaining_kernel"])
     if early and not (combine and expanded and api == "v2"):
         raise ValueError("early single-source stages require expanded combine")
-    main = (
-        ("direct_combine_udma_remaining_kernel" if early else "direct_combine_udma_comm_kernel")
-        if combine
-        else "direct_dispatch_udma_kernel"
+    # Token scheduling uses separate indexed binaries. Preserve the real
+    # profiler names and reject a mixed compact/indexed pair.
+    indexed = counts["direct_combine_udma_comm_indexed_kernel"] or (
+        early and counts["direct_combine_udma_reduce_indexed_kernel"]
     )
+    comm = "direct_combine_udma_comm_indexed_kernel" if indexed else "direct_combine_udma_comm_kernel"
+    reduce = "direct_combine_udma_reduce_indexed_kernel" if indexed else "direct_combine_udma_reduce_kernel"
+    main = ("direct_combine_udma_remaining_kernel" if early else comm) if combine else "direct_dispatch_udma_kernel"
     if fused:
-        main = "direct_combine_udma_kernel"
+        main = (
+            "direct_combine_udma_indexed_kernel"
+            if counts["direct_combine_udma_indexed_kernel"]
+            else "direct_combine_udma_kernel"
+        )
     required = [main]
     # Current benchmarks always enable the separate combine entry rendezvous.
     combine_notify = ["cached_notify_combine_kernel"] if combine else []
     required += (
-        combine_notify + ([] if fused else ["direct_combine_udma_reduce_kernel"])
+        combine_notify + ([] if fused else [reduce])
         if combine
         else [layout, "notify_dispatch_kernel"]
         if op == "dispatch"
@@ -643,7 +669,7 @@ def _validate_block(
         required.append("unpermute_kernel" if combine else "permute_kernel")
     if early:
         required.append("direct_combine_udma_early_kernel")
-        if counts["direct_combine_udma_comm_kernel"]:
+        if counts[comm]:
             raise ValueError("mixed serial and early communication stages")
     if any(counts[n] != iterations for n in required):
         raise ValueError(f"{root}: unexpected kernel counts {counts}; required {required}")
@@ -662,11 +688,11 @@ def _validate_block(
             "direct_combine_udma_remaining_kernel",
         ]
         if fused
-        else ["direct_combine_udma_kernel"]
+        else ["direct_combine_udma_kernel", "direct_combine_udma_indexed_kernel"]
     )
     if not expanded:
         forbidden += ["unpermute_kernel", "permute_kernel"]
-    if op == "cached-dispatch":
+    if op.startswith("cached-dispatch"):
         forbidden += ["dispatch_layout_kernel", "notify_dispatch_kernel"]
     if any(counts[n] for n in forbidden):
         raise ValueError(f"unexpected stages: {counts}")
@@ -676,7 +702,7 @@ def _validate_block(
     sequence = [r["Name"] for r in rows[:width]]
     if any([r["Name"] for r in rows[i * width : (i + 1) * width]] != sequence for i in range(iterations)):
         raise ValueError("kernel sequence changed between iterations; cannot assign samples")
-    if combine and not fused and sequence.index(main) >= sequence.index("direct_combine_udma_reduce_kernel"):
+    if combine and not fused and sequence.index(main) >= sequence.index(reduce):
         raise ValueError("reduce precedes communication")
     if expanded and (
         (combine and sequence.index("unpermute_kernel") >= sequence.index(main))
@@ -749,7 +775,7 @@ def _validate_block(
                 STAGES.get(name) in ("early_submit", "comm", "reduce", "fused_combine")
                 or name
                 in ("cached_notify_combine_kernel", "cached_notify_dispatch_kernel", "dispatch_layout_simt_kernel")
-            ) and int(row["Block Num"]) != ((reduce_aiv or aiv) if STAGES.get(name) == "reduce" else aiv):
+            ) and int(row["Block Num"]) != ((reduce_aiv or aiv) if STAGES.get(name) == "reduce" else comm_aiv):
                 raise ValueError("unexpected launch AIV count")
             times[STAGES.get(name, "other") + "_us"] += duration
             kernels.append(
@@ -781,6 +807,9 @@ def _validate_block(
             else None
         )
         times["combine_with_reduce_us"] = times["unpermute_us"] + times["fused_combine_us"] if fused else None
+        if api == "v1" and combine and not fused:
+            times["combine_with_reduce_us"] = times["combine_stage_us"] + times["reduce_us"]
+            times["fused_combine_us"] = None
         if fused:
             for key in ("comm_us", "late_comm_us", "reduce_us", "combine_stage_us", "combine_stage_span_us"):
                 times[key] = None
@@ -829,7 +858,9 @@ def summarize(records):
             data = record["operators"][op]
             samples = data["profile"]["samples"]
             n = len(samples)
-            row = dict(rank=record["rank"], op=op, **data["bytes"])
+            row = dict(
+                rank=record["rank"], op=op, metadata_pack_storage=data.get("metadata_pack_storage"), **data["bytes"]
+            )
             for key in samples[0]:
                 if key != "sample":
                     row[key] = None if samples[0][key] is None else float(sum(Decimal(s[key]) for s in samples) / n)
@@ -853,7 +884,8 @@ def summarize(records):
             output.append(row)
             local.append(row)
         # Lockstep sample number, max-rank elapsed per operation. No cross-host clock subtraction.
-        job = dict(rank="all", op=op)
+        storage = {row["metadata_pack_storage"] for row in local}
+        job = dict(rank="all", op=op, metadata_pack_storage=storage.pop() if len(storage) == 1 else "mixed")
         job["official_logical_rows"] = sum(r["official_logical_rows"] for r in local)
         for key in local[0]:
             if key.endswith("_bytes") and key != "wire_bytes":

@@ -130,3 +130,50 @@ def test_output_registration_does_not_hide_failures(monkeypatch):
     with pytest.raises(RuntimeError, match="registration failed"):
         buffer._record_recv_outputs_on_current_stream(tensor, tensor)
     assert calls == [stream]
+
+
+@pytest.mark.parametrize(
+    "previous, allocation_id, expected",
+    [
+        (False, 0, ["record", "caller"]),
+        (False, None, ["record", "caller"]),
+        (True, 0, ["record", "input", "caller"]),
+        (True, None, ["input"]),
+        (True, 1, ["input"]),
+    ],
+)
+def test_v1_orders_explicit_input_and_caller_allocation(monkeypatch, previous, allocation_id, expected):
+    from contextlib import contextmanager
+
+    log = []
+    comm = SimpleNamespace(stream_id=1)
+    current = None
+
+    class Event:
+        def __init__(self, name):
+            self.name = name
+
+        def current_stream_wait(self):
+            assert current is comm
+            log.append(self.name)
+
+    def record(stream):
+        assert current is stream is None
+        log.append("record")
+        return Event("caller")
+
+    @contextmanager
+    def switch(stream):
+        nonlocal current
+        current = stream
+        try:
+            yield
+        finally:
+            current = None
+
+    monkeypatch.setattr(buffer, "_use_comm_stream", switch)
+    monkeypatch.setattr(buffer, "_try_record_event", record)
+    dependency = SimpleNamespace(event=Event("input") if previous else None)
+    with buffer._use_comm_stream_after_dependency(comm, dependency, allocation_id):
+        assert current is comm and log == expected
+    assert current is None

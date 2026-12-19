@@ -11,10 +11,12 @@
 
 namespace ascend_deepep::udma {
 inline constexpr uint32_t kQpCount = 32;
+inline constexpr uint32_t kMaxSharedJettyRanks = 512;
 inline constexpr uint32_t kMaxPeers = 8;
-// Preserve existing P8/P16 windows; P32 uses a separate instantiation.
+// Keep separate sender windows so smaller plans retain their UB footprint.
 inline constexpr uint32_t kMidRankPeers = 16;
-inline constexpr uint32_t kMaxRankPeers = 32;
+inline constexpr uint32_t kLargeRankPeers = 32;
+inline constexpr uint32_t kMaxRankPeers = 64;
 inline constexpr uint32_t kTileTokens = 256;
 inline constexpr uint32_t kBatchWqes = 32;
 inline constexpr uint32_t kWqeBytes = 64;
@@ -22,6 +24,8 @@ inline constexpr uint32_t kDispatchSavedIndexBytes = kBatchWqes * sizeof(int32_t
 inline constexpr uint32_t kSignalBytes = 512;
 static_assert(kSignalBytes % 256 == 0, "completion slots must be 256-byte aligned");
 inline constexpr uint32_t kRankOrder = 0;
+// Internal tiling value. The public launch plan continues to request rank scheduling.
+inline constexpr uint32_t kXorRankOrder = 1;
 
 // Live dispatch WQE/descriptor/header/output-record region plus index windows.
 // Shared output-record size keeps Host gating and device layout identical.
@@ -54,11 +58,18 @@ ASCEND_DEEPEP_SCHEDULE_FN uint32_t DispatchMetadataScratchOffset(
 
 ASCEND_DEEPEP_SCHEDULE_FN bool ValidPeers(uint32_t peers)
 {
-    return peers == 1 || peers == 2 || peers == 4 || peers == 8 || peers == 16 || peers == 32;
+    return peers != 0 && peers <= kMaxRankPeers && (peers & (peers - 1U)) == 0;
+}
+// P64 is a single-lane sender for large EP. Do not widen existing peer QP
+// masks, or admit a P64/Q2 launch into the P32/Q2 specialization.
+ASCEND_DEEPEP_SCHEDULE_FN uint32_t MaxRankPeers(uint32_t world, uint32_t lanes)
+{
+    return world > 256 && lanes == 1 ? kMaxRankPeers : kLargeRankPeers;
 }
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t RankPeerCapacity(uint32_t peers)
 {
-    return peers > kMidRankPeers ? kMaxRankPeers : peers > kMaxPeers ? kMidRankPeers : kMaxPeers;
+    if (peers > kLargeRankPeers) return kMaxRankPeers;
+    return peers > kMidRankPeers ? kLargeRankPeers : peers > kMaxPeers ? kMidRankPeers : kMaxPeers;
 }
 ASCEND_DEEPEP_SCHEDULE_FN bool ValidVisit(uint32_t wqes)
 {
@@ -98,7 +109,7 @@ ASCEND_DEEPEP_SCHEDULE_FN bool DispatchSelfAfterSubmit(uint32_t first, uint32_t 
     return first == 0 || (automatic && cores - first <= 2U);
 }
 
-// Fixed local-position ownership. Removing self never shifts another peer.
+// Every traversal keeps the short group on the last owner. Spare AIVs own no peers.
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t WorkerCount(
     uint32_t rank, uint32_t world, uint32_t owner, uint32_t peers,
     uint32_t order = kRankOrder, uint32_t ranks_per_group = 0)
@@ -108,23 +119,62 @@ ASCEND_DEEPEP_SCHEDULE_FN uint32_t WorkerCount(
     const uint32_t remaining = world - 1 - owner * peers;
     return remaining < peers ? remaining : peers;
 }
-// Rank traversal starts after self. Topology fields remain in the launch ABI only.
+// Cyclic traversal starts after self. Topology fields remain in the launch ABI only.
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t Peer(
     uint32_t rank, uint32_t world, uint32_t index, uint32_t order = kRankOrder, uint32_t ranks_per_group = 0)
 {
     return (rank + 1 + index) % world;
 }
+// XOR is a permutation only for power-of-two worlds. Keep the original
+// traversal for every other world, including EP120, and for untested P.
+ASCEND_DEEPEP_SCHEDULE_FN bool UseXorOrder(uint32_t world, uint32_t peers, uint32_t order)
+{
+    return order == kXorRankOrder &&
+           ((world == 16 && (peers == 2 || peers == 4)) || (world == 32 && peers == 4) ||
+            (world == 64 && (peers == 4 || peers == 8)) || (world == 128 && (peers == 8 || peers == 16)) ||
+            (world == 256 && (peers == 16 || peers == 32)) || (world == 512 && (peers == 16 || peers == 64)));
+}
+
+// Number of old owner groups retained when a group splits in two. At EP16
+// only P2/W2 splits the P4/W2 groups. P2/W1 keeps its contiguous pairs.
+ASCEND_DEEPEP_SCHEDULE_FN uint32_t SplitGroups(uint32_t world, uint32_t peers, uint32_t lanes)
+{
+    if (world == 16 && peers == 2 && lanes == 2) return 4;
+    if ((world == 64 && peers == 4) || (world == 128 && peers == 8) || (world == 256 && peers == 16)) return 8;
+    return 0;
+}
+
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t Owner(
     uint32_t rank, uint32_t peer, uint32_t world, uint32_t peers,
-    uint32_t order = kRankOrder, uint32_t ranks_per_group = 0)
+    uint32_t order = kRankOrder, uint32_t ranks_per_group = 0, uint32_t lanes = 1)
 {
+    if (rank != peer && UseXorOrder(world, peers, order)) {
+        // Both endpoints get the same delta. Visit 16..world-1, then 1..15
+        // so the only short group stays last, as required by WorkerCount.
+        const uint32_t delta = rank ^ peer;
+        const uint32_t slot = delta >= 16 ? delta - 16 : world - 16 + delta - 1;
+        const uint32_t block = slot / peers;
+        // EP512 goes directly from 8 to 32 senders. The four quarters of
+        // P64 group g belong to g, g+8, g+16, g+24. The short tail stays last.
+        if (world == 512 && peers == 16) return block / 4 + (block % 4) * 8;
+        const uint32_t split = SplitGroups(world, peers, lanes);
+        return split ? block / 2 + (block & 1U) * split : block;
+    }
     return ((peer + world - rank - 1) % world) / peers;
 }
-// Each owner has a contiguous slice of the rank traversal; visits do not change ownership.
+// Invert Owner once per peer during sender setup. QP and visit ownership stay fixed.
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t WorkerPeer(
     uint32_t rank, uint32_t world, uint32_t owner, uint32_t peers, uint32_t index,
-    uint32_t order = kRankOrder, uint32_t ranks_per_group = 0)
+    uint32_t order = kRankOrder, uint32_t ranks_per_group = 0, uint32_t lanes = 1)
 {
+    if (UseXorOrder(world, peers, order)) {
+        const uint32_t split = SplitGroups(world, peers, lanes);
+        if (world == 512 && peers == 16) owner = (owner % 8) * 4 + owner / 8;
+        else if (split) owner = owner < split ? owner * 2 : (owner - split) * 2 + 1;
+        const uint32_t slot = owner * peers + index;
+        const uint32_t delta = slot < world - 16 ? slot + 16 : slot - (world - 16) + 1;
+        return rank ^ delta;
+    }
     return Peer(rank, world, owner * peers + index);
 }
 // Both endpoints must create the same channel/QP set. Include every supported
@@ -135,7 +185,7 @@ ASCEND_DEEPEP_SCHEDULE_FN uint64_t PeerMask(
 {
     if (rank == peer) return 0;
     uint64_t mask = 1; // SDK control QP, symmetric endpoint ownership.
-    for (uint32_t peers = 1; peers <= kMaxRankPeers; peers *= 2) {
+    for (uint32_t peers = 1; peers <= MaxRankPeers(world, workers_per_peer); peers *= 2) {
         if (Workers(world, peers) * workers_per_peer > kQpCount) continue;
         for (uint32_t lane = 0; lane < workers_per_peer; ++lane) {
             mask |= uint64_t{1} << (Owner(rank, peer, world, peers) * workers_per_peer + lane);
@@ -144,9 +194,7 @@ ASCEND_DEEPEP_SCHEDULE_FN uint64_t PeerMask(
     }
     return mask;
 }
-// Union shared by automatic resources and benchmark sessions. Reserve both
-// endpoint mappings once; launches retain exclusive SQ ownership. Group size
-// is immutable for the lifetime of these resources.
+// Tuning sessions and callers without an exact plan use the cyclic union.
 ASCEND_DEEPEP_SCHEDULE_FN uint64_t TuningPeerMask(
     uint32_t rank, uint32_t peer, uint32_t world, uint32_t ranks_per_group)
 {

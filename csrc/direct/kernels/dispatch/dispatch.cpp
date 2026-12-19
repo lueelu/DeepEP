@@ -6,7 +6,6 @@
 
 #include "kernels/dispatch/dispatch_scale_pack.h"
 #include "kernels/dispatch/dispatch_recv_copy.h"
-#include "kernels/common/v2_handle.h"
 #include "common/launch.h"
 #include "common/types.h"
 
@@ -462,28 +461,6 @@ __aicore__ inline void DispatchMteKernelImpl(
                 static_cast<uint64_t>(recv_token_begin) * topk_weights_row_bytes,
                 static_cast<uint64_t>(worker_tokens) * topk_weights_row_bytes, staging_pingpong_ub, staging_capacity);
         }
-    }
-
-    if (tiling.v2_rank_prefix != 0) {
-        // The existing completion boundary has made all local SHMEM metadata
-        // visible. Read it directly: no dependence on another AIV's GM copy.
-        asc_vf_call<ascend_deepep::V2HandleSourceVf>(dim3(128),
-            reinterpret_cast<__gm__ int32_t*>(rank_prefix_matrix),
-            reinterpret_cast<__gm__ int32_t*>(symmetric_buffer + tiling.src_idx_buffer_offset),
-            reinterpret_cast<__gm__ ascend_deepep::topk_idx_t*>(symmetric_buffer + tiling.topk_idx_buffer_offset),
-            reinterpret_cast<__gm__ int32_t*>(tiling.v2_src_metadata),
-            tiling.rank, tiling.world_size, tiling.num_max_tokens_per_rank / tiling.world_size, tiling.num_topk,
-            tiling.num_output_tokens, uint32_t(core_idx), uint32_t(core_num));
-        AscendC::PipeBarrier<PIPE_V>();
-        asc_vf_call<ascend_deepep::V2HandleSlotsVf>(dim3(128),
-            reinterpret_cast<__gm__ ascend_deepep::topk_idx_t*>(topk_idx),
-            reinterpret_cast<__gm__ int32_t*>(send_head),
-            reinterpret_cast<__gm__ int32_t*>(channel_prefix_matrix),
-            reinterpret_cast<__gm__ int32_t*>(tiling.v2_dst_slots),
-            tiling.rank, tiling.world_size, tiling.num_max_tokens_per_rank / tiling.world_size, tiling.num_local_experts,
-            tiling.num_topk, tiling.num_tokens, tiling.num_channels, uint32_t(core_idx), uint32_t(core_num));
-        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
     }
 
     // Initialize padding in the returned GM tensors.

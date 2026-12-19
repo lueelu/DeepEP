@@ -72,7 +72,14 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         resource.template GetBufferByByte<uint32_t>(static_cast<uint32_t>(is_token_in_rank_offset_bytes));
 
     __gm__ int32_t* scratch_gm = reinterpret_cast<__gm__ int32_t*>(scratch_buffer);
-    AscendC::GlobalTensor<ascend_deepep::topk_idx_t> topk_gm;
+    AscendC::GlobalTensor<ascend_deepep::topk_idx_t> topk_gm, snapshot;
+    // Only the scalar layout path needs a separate aligned row.
+    AscendC::LocalTensor<ascend_deepep::topk_idx_t> snapshot_row;
+    if (tiling.topk_snapshot) {
+        snapshot.SetGlobalBuffer(reinterpret_cast<__gm__ ascend_deepep::topk_idx_t*>(tiling.topk_snapshot));
+        snapshot_row = resource.template GetBufferByByte<ascend_deepep::topk_idx_t>(
+            static_cast<uint32_t>(is_token_in_rank_offset_bytes + is_token_in_rank_ub_bytes));
+    }
     AscendC::GlobalTensor<uint8_t> is_token_in_rank_gm;
     AscendC::GlobalTensor<int32_t> rank_out_gm;
     AscendC::GlobalTensor<int32_t> expert_out_gm;
@@ -97,9 +104,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
 
-        const int32_t route_base = token * num_topk;
+        const uint64_t route_base = uint64_t(token) * num_topk;
         for (int32_t k = 0; k < num_topk; ++k) {
-            const int32_t expert = static_cast<int32_t>(topk_gm.GetValue(route_base + k));
+            const auto idx = topk_gm.GetValue(route_base + k);
+            if (tiling.topk_snapshot) snapshot_row.SetValue(k, idx);
+            const int32_t expert = static_cast<int32_t>(idx);
             if (expert == -1) {
                 continue;
             }
@@ -115,6 +124,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
 
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        if (tiling.topk_snapshot && num_topk) {
+            const AscendC::DataCopyExtParams copy(
+                1, static_cast<uint32_t>(num_topk * sizeof(ascend_deepep::topk_idx_t)), 0, 0, 0);
+            AscendC::DataCopyPad(snapshot[route_base], snapshot_row, copy);
+        }
         AscendC::DataCopyExtParams is_token_in_rank_store_params(1, static_cast<uint32_t>(world_size), 0, 0, 0);
         AscendC::DataCopyPad(
             is_token_in_rank_gm[token * world_size], is_token_in_rank_ub, is_token_in_rank_store_params);

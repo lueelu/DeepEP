@@ -28,8 +28,9 @@ else:
 _DEFAULT_NUM_TOKENS_FOR_SIZE_HINT = 8192
 _MAX_SHMEM_INTRANODE_RANKS = 1024
 _MAX_LOCAL_EXPERTS_FOR_SIZE_HINT = 1024
+_DEFAULT_V2_TOPK_FOR_SIZE_HINT = 32
 _MAX_TOPK_FOR_SIZE_HINT = 128
-_MAX_CHANNEL_METADATA_RANKS = 256
+_MAX_UDMA_PEER_RANKS = 512
 _MAX_SCALES_FOR_SIZE_HINT = 128
 _INT_BYTES = 4
 _FLOAT_BYTES = 4
@@ -113,7 +114,7 @@ class Config:
 
     def __post_init__(self) -> None:
         for name, allowed in (
-            ("udma_peers_per_worker", (1, 2, 4, 8, 16, 32)),
+            ("udma_peers_per_worker", (1, 2, 4, 8, 16, 32, 64)),
             ("udma_wqes_per_visit", (4, 8, 16, 32, 64, 128)),
         ):
             value = getattr(self, name)
@@ -177,8 +178,10 @@ class Config:
         For the legacy dtype-independent call, pass the largest payload row
         width across dispatch and combine (2 * hidden for BF16 combine).
         An unspecified dtype reserves FP8 scales and an unspecified top-k
-        reserves 128 columns. Omit machine_type for a portable upper bound,
-        or match the Buffer's machine_type for transport-specific sizing.
+        reserves 128 columns and fixed return partitions. For global_clos,
+        pass the topk_idx width used by fresh dispatch to size compact returns.
+        Omit machine_type for a portable upper bound or match the Buffer's
+        machine_type for transport-specific sizing.
         """
         _validate_size_hint_inputs(hidden_bytes, num_ranks)
         _validate_positive_int("num_tokens", num_tokens)
@@ -200,6 +203,7 @@ class Config:
             num_topk,
             reserve_scales=use_fp8_dispatch is not False,
             transport=transport,
+            schedule="peer" if num_topk else None,
         )
 
     def get_rdma_buffer_size_hint(self, hidden_bytes: int, num_ranks: int) -> int:
@@ -230,6 +234,39 @@ class Config:
             raise ValueError(
                 "num_max_rdma_chunked_send_tokens must not exceed half of num_max_rdma_chunked_recv_tokens"
             )
+
+
+def _validate_num_sms(num_sms: int, num_device_aiv: int = _MAX_NUM_AIV, *, communication: bool = True) -> None:
+    _validate_positive_int("num_sms", num_sms)
+    if num_sms > (1 << 63) - 1:
+        raise OverflowError("num_sms exceeds int64")
+    if communication and num_sms < 8:
+        raise ValueError("communication num_sms must be at least 8")
+    if num_sms % 2:
+        raise ValueError("num_sms must be even")
+    max_num_aiv = min(_MAX_NUM_AIV, num_device_aiv)
+    if num_sms > max_num_aiv:
+        raise ValueError(f"num_sms must not exceed {max_num_aiv}")
+
+
+def _resolve_dispatch_channels(
+    notify_num_sms: int | None, dispatch_sms: int, num_device_aiv: int, *, peer_udma: bool, cached_channels: int | None
+) -> int:
+    """Fresh Notify owns one logical channel per AIV. Replay preserves that partition."""
+    if notify_num_sms is not None:
+        _validate_nonnegative_int("notify_num_sms", notify_num_sms)
+    if cached_channels is not None:
+        if notify_num_sms and notify_num_sms != cached_channels:
+            raise ValueError("cached dispatch notify_num_sms must match the handle's channel count")
+        channels = cached_channels
+    elif notify_num_sms is None and peer_udma:
+        channels = 32
+    else:
+        channels = notify_num_sms or dispatch_sms
+    _validate_num_sms(channels, num_device_aiv)
+    if channels != dispatch_sms and not peer_udma:
+        raise ValueError("independent notify cores require UDMA peer dispatch")
+    return channels
 
 
 def _validate_nonnegative_int(name: str, value: int) -> None:
@@ -263,11 +300,17 @@ def _direct_buffer_size_hint(
     reserve_scales: bool,
     transport: str | None,
     reserve_cached_pack: bool = True,
+    schedule: str | None = None,
 ) -> int:
     _validate_nonnegative_int("num_topk", num_topk)
     if num_topk > _MAX_TOPK_FOR_SIZE_HINT:
         raise ValueError(f"num_topk must not exceed {_MAX_TOPK_FOR_SIZE_HINT}")
-    topk = num_topk or _MAX_TOPK_FOR_SIZE_HINT
+    # Keep the zero sentinel on ElasticBuffer so Dispatch can validate the
+    # actual route width. Only the automatic V2 UDMA reservation defaults to 32.
+    default_topk = (
+        _DEFAULT_V2_TOPK_FOR_SIZE_HINT if schedule is not None and transport == "udma" else _MAX_TOPK_FOR_SIZE_HINT
+    )
+    topk = num_topk or default_topk
     # A Buffer may be reused with any supported communication/notify core count.
     channels = _MAX_NUM_AIV
     rank_stride = align_up(num_ranks, _COUNT_ALIGNMENT_ELEMS)
@@ -290,7 +333,7 @@ def _direct_buffer_size_hint(
     # needs the larger of the MTE payload and the UDMA cached metadata.
     payload_bytes = 0 if transport == "udma" else slots * align_up(dispatch_row_bytes, _WORKSPACE_ALIGNMENT)
     packed_bytes = 0
-    if reserve_cached_pack and transport in (None, "udma") and num_ranks <= _MAX_CHANNEL_METADATA_RANKS:
+    if reserve_cached_pack and transport in (None, "udma") and num_ranks <= _MAX_UDMA_PEER_RANKS:
         packed_rows = num_ranks * _max_packed_rows_per_rank(num_tokens, channels)
         packed_bytes = packed_rows * topk * (topk_idx_bytes + _FLOAT_BYTES)
     dispatch = (
@@ -301,7 +344,10 @@ def _direct_buffer_size_hint(
         + num_tokens * scale_row
     )
     # Dispatch and combine reuse the same region after the fixed header and notify.
-    combine = slots * (align_up(combine_row_bytes, _WORKSPACE_ALIGNMENT) + weight_row)
+    # V1 and V2 peer UDMA return at most one row per distinct expert rank.
+    # Mask-only V1, token scheduling and MTE retain fixed partitions.
+    returns = num_tokens * min(num_ranks, topk) if transport == "udma" and schedule == "peer" else slots
+    combine = returns * (align_up(combine_row_bytes, _WORKSPACE_ALIGNMENT) + weight_row)
     total = align_up(header + notify + max(dispatch, combine), _SHMEM_ALLOCATION_ALIGNMENT)
     if total > (1 << 63) - 1:
         raise OverflowError("Direct workspace exceeds int64")

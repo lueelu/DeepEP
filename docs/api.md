@@ -152,9 +152,77 @@ buffer.destroy()
 
 V1 路由 handle 和 V2 `EPHandle` 都会保留所属 Buffer 的引用。handle 只能交回其原 Buffer，显式 `destroy()` 会使旧 handle 失效。Direct V1/V2 的 fresh 和 cached dispatch 输出拥有独立 GM 存储。通信完成后，只要保留输出 Tensor 的引用，复用或销毁原 Buffer 都不会覆盖输出。
 
+Direct V1/V2 的异步 Dispatch 和 Combine 事件只保留所需的 Tensor。调用方应保留 Buffer 直到相关通信完成，再按各 rank 一致的顺序销毁。调用 `event.current_stream_wait(release_handle=True)` 只释放事件内部引用，调用方持有的路由 handle 仍绑定原 Buffer。
+
+Global Clos 的 V1 和 V2 在以下阶段共享路由存储。每次 fresh 调用都会创建新存储，缓存重放继续使用原有映射。
+
+| 阶段 | 同一块存储内的字段 |
+| --- | --- |
+| Layout | `num_tokens_per_rank` 和 `num_tokens_per_expert` |
+| UDMA Dispatch | 三张前缀矩阵、`send_head`、Dispatch 计划、可用时的紧凑 Combine 计划、Notify 总数和各本地专家的未对齐计数。V2 还在同一块存储内保留公开的 Rank 和专家前缀表 |
+| Permute | `expert_offsets`、`actual_expert_counts`、`recv_to_expanded_idx` |
+
+各字段的起点按 32 字节对齐，数据区互不重叠，行内没有额外填充。`recv_src_idx`、`is_token_in_rank` 和返回的数据张量仍各自独立。请勿原地修改路由字段。保留任一共享字段会保留该阶段的整块存储，若只需长期保存一个小字段，可在通信完成后对它调用 `clone()`。独立调用 `deep_ep.permute` 时也适用上述 Permute 存储规则。
+
+`allocate_on_comm_stream` 控制输出和路由的分配流。Layout 和 Permute 的临时工作区、融合 Notify 的临时计数在通信流上分配和使用。按通道打包的 TopK 发送数据仅供本次 Dispatch 使用，路由 handle 不持有打包区。
+
+Direct V1 允许同时传入 `previous_event` 和 `allocate_on_comm_stream=False`。当调用流和通信流不同时，通信流还会等待调用流在本次调用前提交的工作，避免过早写入刚被复用的显存。Direct V2 传入 `previous_event` 时仍须使用 `allocate_on_comm_stream=True`。
+
+异步 dispatch 后，在实际消费输出和路由的流上调用 `event.current_stream_wait()`。V1/V2 会在该流上登记返回数据及路由存储，再按 `release_handle` 释放事件保留的引用。多条流消费时，最后一次等待才设置 `release_handle=True`。该等待只建立流间依赖。若自行切换到未通过此事件等待的流，需要自行建立依赖，并为所使用的 Tensor 调用 `record_stream()` 或保留引用直到该流完成。
+
 V1 保留布尔参数 `zero_copy` 以兼容已有调用。省略、传 `True` 或传 `False` 都走同一实现。Global Clos UDMA 把 payload 直接写入接收方的输出 Tensor，Mesh+PCIe MTE 使用中转区。
 
-Global Clos V2 的带权 cached dispatch 启用打包时，普通执行和图捕获都在 SHMEM 工作区尾部打包 TopK 索引和权重。`ElasticBuffer.get_buffer_size_hint()` 已计入打包区及对齐空间。若手动指定的容量不足，dispatch 会在启动 cached notify 前报错。
+Global Clos V1 的 `get_dispatch_layout` 直接复用 V2 的 SIMT Layout。把同一份 `config` 传给 Layout 和 Dispatch，即可让两者使用相同核数。单独调用 Layout 且省略 `config` 时，采用 `Buffer.set_num_sms()` 设置的核数，默认 32。
+
+```python
+config = deep_ep.Config(8)
+rank_counts, _, expert_counts, mask, event = buffer.get_dispatch_layout(
+    topk_idx, num_experts, config=config, async_finish=True,
+)
+recv_x, recv_idx, recv_weights, counts, handle, _ = buffer.dispatch(
+    x, topk_idx=topk_idx, topk_weights=topk_weights,
+    num_tokens_per_rank=rank_counts, num_tokens_per_expert=expert_counts,
+    is_token_in_rank=mask, previous_event=event,
+    config=config, notify_num_sms=32,
+)
+assert handle.num_channels == 32
+cached_x, *_ = buffer.dispatch(x, handle=handle, config=deep_ep.Config(16))
+cached_x, _, cached_weights, _, _, event = buffer.dispatch(
+    x, handle=handle, topk_weights=new_weights, config=deep_ep.Config(16),
+)
+```
+
+这个例子中，首次 Layout 和 Dispatch 通信各用 8 核，Notify 建立 32 个逻辑通道。缓存调用用 16 核执行同步和通信，继续使用原来的 32 个通道。V1 handle 仍可按六元组解包。
+
+两版 peer UDMA 的 `notify_num_sms` 默认取 32，显式传 0 时首次 Notify 跟随通信核数。缓存调用省略该参数或传 0 时均继承原通道数，传其他值必须与原通道数相同。V1 调用 `permute` 和 `unpermute` 时省略 `config`，默认使用 64 核，受设备和构建上限约束。
+
+Global Clos V1 的带权 cached dispatch 需要使用首次传入 `topk_idx` 后返回的原始 handle，且不再传入 `topk_idx`。handle 引用首次调用的索引，调用方须保持其内容不变。新权重须为同形状的连续 FP32 张量。返回值第三项是重新路由的权重，第二、四、五项均为 `None`。仅凭 mask 创建的 handle 和手工组装的六元组仍可用于无权重缓存调用。
+
+Global Clos V2 默认在 Layout 中保存一份发送端的 `topk_idx`。使用 `do_handle_copy=False` 时，调用方须保持原索引不变。未展开的首次 Dispatch 仍在第二项返回 `recv_topk_idx`。Direct 后端的 `EPHandle` 不再提供 `recv_src_metadata` 和 `dst_buffer_slot_idx`，也不持有接收索引。用完接收索引后可以释放它并继续使用原 handle 执行 cached dispatch 和 combine。
+
+异步调用仍由返回事件临时保留输出。在消费流执行 `event.current_stream_wait(release_handle=True)` 后，释放接收索引和持有它的返回元组即可。
+
+Global Clos V1/V2 的 peer UDMA 启用按通道打包时，fresh dispatch 和带权 cached dispatch 分时复用同一块 SHMEM 工作区尾部。无权重时只打包 TopK 索引。容量提示已计入打包区和对齐空间，发送完成后 Combine 可以复用这段地址。
+
+如果手动指定的工作区能容纳接收区但放不下打包区，或打包区与输入张量重叠，fresh dispatch 会在通信流上临时分配一个 Tensor。带权 cached dispatch 的打包路径在普通执行和图捕获时都要求使用 SHMEM，空间不足或输入重叠会在启动 cached notify 前报错。
+
+Global Clos V2 的 `ElasticBuffer` 自动分配和 `get_buffer_size_hint()` 在省略 `num_topk` 或传入 0 时按 32 预留。已知路由宽度时建议显式传入实际值，最大支持 128。Dispatch 仍按 `topk_idx.shape[1]` 校验实际容量。
+
+Global Clos 的 V1 和 V2 在所有 EP 规模下都支持 peer UDMA 紧凑回传。回传区按 `num_max_tokens_per_rank × min(EP, K)` 预留，整个 SHMEM 工作区还要容纳 Dispatch 元数据及可选的 FP8 scale。首次 Dispatch 在 Notify 中生成偏移表，缓存路由复用原表。
+
+V1 调用 `Config.get_nvl_buffer_size_hint(..., machine_type="global_clos", num_topk=K)` 时，`K` 取首次 Dispatch 的 `topk_idx.shape[1]`。将该次 Dispatch 返回的六元组 handle 原样传给 Combine，即使省略 `topk_weights` 也能使用紧凑回传。仅传 rank 掩码、将 handle 转为普通 tuple 或使用 token 调度时，回传仍按 EP 分区，此时容量查询应省略 `num_topk`。
+
+Direct V1 的 `Buffer.combine` 和 V2 共用通信与归约两个 kernel。V1 在同一条通信 stream 上依次提交两者，返回的完成事件覆盖最终归约。通信阶段仍等待对端回传和本地发送完成。Global Clos UDMA 支持单独设置两个阶段的 AIV 数，Dispatch handle 的通道数保持不变。
+
+```python
+out, weights, event = buffer.combine(
+    x, handle, config=deep_ep.Config(32),
+    combine_num_sms=8, reduce_num_sms=32, async_finish=True,
+)
+event.current_stream_wait()
+```
+
+两个关键字参数默认均为 0，各自继承本次调用的 Config 核数。只设置 `combine_num_sms=8` 时，Reduce 仍继承 Config。通信核数最少为 8，归约核数最少为 2，均须为偶数且不超过设备与构建上限。Mesh+PCIe MTE 的两个阶段仍需与 Dispatch 使用相同核数。
 
 同一进程、同一设备上的 Direct V1/V2 Buffer 共用一条通信 stream，SHMEM 实例及存储仍各自独立。销毁一个 Buffer 不会销毁共享 stream。计算 stream 可以不同，输入就绪和输出完成仍通过事件衔接；异步调用允许通信与计算重叠，不表示两个 Buffer 的通信 kernel 同时执行。
 
@@ -168,7 +236,9 @@ python tests/clos/source/test_multi_buffer.py \
     --hidden 6144 --num-aiv 32 --cycles 20 --allocate-on-comm-stream
 ```
 
-`--api v1` 验证 V1；V2 可加 `--expand` 覆盖专家展开与 unpermute/combine，`--dtype fp8` 覆盖量化 payload 和 scale。每项会逐 rank 输出 `MULTI_BUFFER_PASSED`，同时要求整个命令退出码为 0。`--trace-workers` 保存各阶段及计算/通信 stream ID；旧 `--serialize-streams` 参数保留兼容，当前始终按一致顺序提交。
+`--api v1` 验证 V1。V2 可加 `--expand` 覆盖专家展开与 unpermute/combine，`--dtype fp8` 覆盖量化 payload 和 scale。每项会逐 rank 输出 `MULTI_BUFFER_PASSED`，同时要求整个命令退出码为 0。`--trace-workers` 保存各阶段及计算/通信 stream ID。旧 `--serialize-streams` 参数保留兼容，当前始终按一致顺序提交。
+
+提前释放用例会分别在计算流和通信流上分配显存。第一种场景直接丢弃异步返回的 handle 和事件，第二种场景先在第三条流上排队读取路由，再丢弃引用。两种场景都会申请与路由存储同尺寸的显存并写入，再用一次无权重的 fresh dispatch 复用带权打包区，随后校验两次输出。其余轮次按 `--allocate-on-comm-stream` 选择分配流。
 
 多机 EP64 在 8 台节点上分别执行同一命令；`NODE_RANK` 取 0～7，
 `MASTER_ADDR` 为 0 号节点的可达 IP，`MASTER_PORT` 为该作业独占的空闲端口。

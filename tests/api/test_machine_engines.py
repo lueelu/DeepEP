@@ -54,7 +54,7 @@ def public_runtime(monkeypatch, api):
     def bootstrap(*args, **kwargs):
         calls.append(("bootstrap", args[5]))
         if args[5] == "udma":
-            assert kwargs["udma_auto_options"][0] == "clos-v10"
+            assert kwargs["udma_auto_options"][0] == "clos-v11"
         return [], "test"
 
     def attach_trace_session(native, trace_group, rank, ep_size, all_gather, *, comm=None):

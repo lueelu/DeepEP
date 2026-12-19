@@ -59,27 +59,48 @@ def test_direct_workspace_hints_retain_combine_and_scale_capacity():
         config.topk_idx_bytes = 8
         public.require_native = lambda name: None
         _machine.select = lambda machine, **kwargs: dict(machine_type=machine)
-        # Values are MiB per rank for T=4096 and int64 top-k. The FP8
-        # H128 case is limited by dispatch metadata, H1536 by BF16 combine.
-        for world, hidden, topk, fp8, mte, udma in [
-            (8, 1536, 8, False, 100, 98), (8, 1536, 8, True, 98, 98),
-            (64, 1536, 8, False, 794, 778), (64, 1536, 8, True, 778, 778),
-            (64, 128, 8, True, 188, 182), (64, 1536, 0, True, 900, 936 if config._MAX_NUM_AIV == 64 else 930),
+        # MiB per rank. V1 with a known route width matches V2 peer UDMA.
+        unknown = 936 if config._MAX_NUM_AIV == 64 else 930
+        for world, hidden, topk, fp8, mte, udma, fixed in [
+            (8, 1536, 8, False, 100, 98, 98), (8, 1536, 8, True, 98, 98, 98),
+            (64, 1536, 8, False, 794, 98, 778), (64, 1536, 8, True, 778, 182, 778),
+            (64, 128, 8, True, 188, 182, 182), (64, 1536, 0, True, 900, 402, unknown),
         ]:
+            token = fixed if topk else 802
+            assert direct._v2_size_hint(world, 4096, hidden, topk, fp8, "udma", "token") == token << 20
             for machine, expected in [('mesh_pcie', mte), ('global_clos', udma)]:
                 size = public.ElasticBuffer.get_buffer_size_hint(world, 4096, hidden, topk, fp8, machine_type=machine)
                 assert size == expected << 20, (machine, world, hidden, topk, fp8, size)
-                assert size >= world * 4096 * (hidden * 2 + (topk or 128) * 4)
-                assert Config(8).get_nvl_buffer_size_hint(hidden * (1 if fp8 else 2), world, 4096,
-                    num_topk=topk, use_fp8_dispatch=fp8, machine_type=machine) == size
+                width = topk or (128 if machine == "mesh_pcie" else 32)
+                slots = world if machine == "mesh_pcie" else min(world, width)
+                assert size >= slots * 4096 * (hidden * 2 + width * 4)
+                v1_size = Config(8).get_nvl_buffer_size_hint(hidden * (1 if fp8 else 2), world, 4096,
+                    num_topk=topk, use_fp8_dispatch=fp8, machine_type=machine)
+                assert v1_size == (expected if topk or machine == "mesh_pcie" else fixed) << 20
                 assert Config(32).get_scaleup_buffer_size_hint(hidden * 2, world, 4096) >= size
+        config._MAX_NUM_AIV = 64
+        for world, bf16, fp8, default, k64, k128 in [
+            (256, 1798, 2854, 7234, 14594, 29698), (512, 1800, 5700, 7236, 14596, 29700),
+        ]:
+            hint = public.ElasticBuffer.get_buffer_size_hint
+            assert hint(world, 16384, 7168, machine_type="global_clos") == default << 20
+            for k, use_fp8, mib in [(8, False, bf16), (8, True, fp8), (0, False, default),
+                                    (32, False, default), (64, False, k64), (128, False, k128)]:
+                size = public.ElasticBuffer.get_buffer_size_hint(
+                    world, 16384, 7168, k, use_fp8, machine_type="global_clos")
+                assert size == mib << 20, (world, k, use_fp8, size)
+                if k:
+                    v1 = Config(8).get_nvl_buffer_size_hint(7168 if use_fp8 else 14336, world, 16384,
+                        num_topk=k, use_fp8_dispatch=use_fp8, machine_type="global_clos")
+                    assert v1 == size
     """)
 
 
-def test_cached_workspace_covers_channel_padding_and_both_index_widths():
-    run_host("""
+@pytest.mark.parametrize("world", [128, 512])
+def test_cached_workspace_covers_channel_padding_and_both_index_widths(world):
+    run_host(f"""
         from deep_ep.backends.direct import config as c
-        world, topk = 128, 16
+        world, topk = {world}, 16
         for index_bytes in (4, 8):
             c.topk_idx_bytes = index_bytes
             for max_channels in (48, 64):
@@ -332,8 +353,7 @@ def test_v2_core_defaults_and_handle_inheritance(operation, requested):
         def no_estimate(*args): raise AssertionError('default still uses theoretical estimator')
         obj = SimpleNamespace(_ensure_alive=lambda: None, _validate_handle=lambda _: None,
             use_fp8_dispatch=False, fused_layout_notify=False, num_max_tokens_per_rank=129, num_ranks=8, hidden=6144, num_topk=8,
-            get_buffer_size_hint=lambda *a: 0, group=None, allow_hybrid_mode=True,
-            num_bytes=1, num_device_aiv=64, get_theoretical_num_sms=no_estimate,
+            num_bytes=128 << 20, num_device_aiv=64, get_theoretical_num_sms=no_estimate,
             _udma_auto_policy=SimpleNamespace(for_launch=resolve), transport='udma', _udma_schedule="peer",
             _communication_stream=None, _unpack_bias=lambda _: (None, None),
             _udma_config=SimpleNamespace(udma_peers_per_worker=1, udma_wqes_per_visit=8))
@@ -369,7 +389,8 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
         class Submitted(Exception): pass
         for name in ('_validate_dispatch_scope', '_validate_dispatch_tensors'):
             setattr(m, name, lambda *a: None)
-        m.load_native_module = lambda: SimpleNamespace(
+        from deep_ep.backends.direct import buffer as v1
+        m.load_native_module = v1.load_native_module = lambda: SimpleNamespace(
             dispatch_notify_cores_version=1, dispatch_metadata_output_version=2)
         m._get_allocation_stream_id = lambda _: 0
         m._try_record_event = lambda _: None
@@ -378,7 +399,7 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
         torch.empty = lambda *a, **k: object()
         x = SimpleNamespace(size=lambda dim: (129, 2816)[dim], element_size=lambda: 2,
                             dtype='torch.bfloat16', device='npu:0')
-        topk = SimpleNamespace(size=lambda dim: (129, 8)[dim])
+        topk = SimpleNamespace(size=lambda dim: (129, 8)[dim], shape=(129, 8), new_empty=lambda shape: object())
         weights = object() if {weighted} else None
         layout = tuple(object() for _ in range(6))
         plan = object()
@@ -406,8 +427,7 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
             raise Submitted
         obj = SimpleNamespace(_ensure_alive=lambda: None, _validate_handle=lambda _: None,
             use_fp8_dispatch=False, fused_layout_notify=False, num_max_tokens_per_rank=129,
-            num_ranks=8, hidden=2816, num_topk=8, num_bytes=1, num_device_aiv=64,
-            get_buffer_size_hint=lambda *a: 0, group=None, allow_hybrid_mode=True,
+            num_ranks=8, hidden=2816, num_topk=8, num_bytes=128 << 20, num_device_aiv=64,
             _udma_auto_policy=SimpleNamespace(for_launch=resolve), transport='udma',
             _udma_schedule='peer', _communication_stream=None, _unpermute_pipeline_chunk_tokens=0,
             _use_early_single_source_combine=False,
@@ -424,11 +444,14 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
             assert counts[-1] == (requested or 32)
             assert vars(handle) == snapshot
         assert len(submitted) == 4
+        # The last call inherits 32 AIVs and reuses the previous resolved Config.
+        assert m._dispatch_config.cache_info().hits == 1
+        assert m._dispatch_config.cache_info().misses == 3
         if {expanded}:
             handle._permute_layout = (object(), object(), object(), [200])
             handle.num_expanded_tokens = 200
             obj._native.intranode_dispatch_with_plan = lambda *a: (
-                x, None, None, weights, [], *layout[:4], layout[5], plan)
+                x, None, None, weights, [], *layout[:4], layout[5], plan, None)
             expansion = []
             def permute(*args):
                 expansion.append(args)
@@ -681,7 +704,7 @@ def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
         b._communication_stream = None
         b._validate_handle = lambda h: None
         b._unpack_bias = lambda bias: (None, None)
-        b._finish_comm_event = lambda *a: "event"
+        b._finish_comm_event = lambda *a, **kw: "event"
         m._validate_combine_tensors = lambda *a: None
         m._get_allocation_stream_id = lambda *a: None
         m._try_record_event = lambda *a: None
@@ -689,15 +712,15 @@ def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
         m._record_recv_outputs_on_current_stream = lambda *a: None
         layout = tuple(object() for _ in range(6))
         h = SimpleNamespace(num_sms=48, do_expand=False, _dispatch_layout=layout,
-                            num_max_tokens_per_rank=128)
+                            num_max_tokens_per_rank=128, _combine_plan=object(), _route_topk=3)
         for opts, expected in [({}, (48,48)),
                 ({'combine_num_sms':8}, (8,48)),
                 ({'reduce_num_sms':8}, (48,8)),
                 ({'num_sms':48,'combine_num_sms':20,'reduce_num_sms':8}, (20,8)),
                 ({'combine_num_sms':64,'reduce_num_sms':16}, (64,16))]:
             assert b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h, **opts) == ("out", None, "event")
-            assert (calls[-1][8], calls[-1][-3]) == expected
-            assert calls[-1][-1] is layout[1]
+            assert (calls[-1][8], calls[-1][-5]) == expected
+            assert calls[-1][-3:] == (layout[1], h._combine_plan, 3)
             assert policies[-1] == expected[0]
             assert calls[-1][6] is layout[2]
             assert h.num_sms == 48 and h._dispatch_layout is layout
@@ -720,12 +743,12 @@ def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
         h._permute_layout = (None, None, object(), None)
         b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h, combine_num_sms=8, reduce_num_sms=16)
         assert aggregates[-1][4] == 64
-        assert (calls[-1][8], calls[-1][-3]) == (8,16)
+        assert (calls[-1][8], calls[-1][-5]) == (8,16)
         for cores in (2, 8, 32, 48, 64):
             b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h,
                       combine_num_sms=8, reduce_num_sms=16, unpermute_num_sms=cores)
             assert aggregates[-1][4] == cores
-            assert (calls[-1][8], calls[-1][-3]) == (8,16)
+            assert (calls[-1][8], calls[-1][-5]) == (8,16)
             assert h.num_sms == 48
         b.num_device_aiv = 48
         b.combine(SimpleNamespace(size=lambda dim: (128,2816)[dim], element_size=lambda: 2, dtype="torch.bfloat16"), h)
@@ -798,9 +821,10 @@ def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
         b._communication_stream = None
         b._validate_handle = lambda h: None
         b._unpack_bias = lambda bias: (None,None)
-        b._finish_comm_event = lambda *a: None
+        b._finish_comm_event = lambda *a, **kw: None
         x = SimpleNamespace(size=lambda dim: (128,2816)[dim],element_size=lambda:2,dtype='torch.bfloat16')
         h = SimpleNamespace(num_sms=32,do_expand=True,num_max_tokens_per_rank=128,
+            _combine_plan=object(),_route_topk=2,
             _dispatch_layout=tuple(object() for _ in range(6)),
             _permute_layout=(None,None,object(),None),_single_source_slots=object())
         base = resolve_udma_policy(True,4,'udma',None,None,None,None,None)
@@ -836,8 +860,8 @@ def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
                     b.combine(x,h,topk_weights=weights)
                     expected = base.for_launch(32,5632,'weighted' if weights is not None else 'combine',
                                                bf16=True,expanded=False)
-                    assert calls[-1][-2] == expected.native_plan()
-                    assert calls[-1][-1] is h._dispatch_layout[1]
+                    assert calls[-1][-4] == expected.native_plan()
+                    assert calls[-1][-3:] == (h._dispatch_layout[1], h._combine_plan, 2)
                     assert events == ['unpermute','begin']
                     assert calls[-1][15:19] == (None, None, None, 0)
         b._destroyed = True
@@ -857,6 +881,22 @@ def test_theoretical_communication_count_can_be_launched():
                 else:
                     _validate_num_sms(result,available)
                     assert result == (8 if overlap else available - available % 2)
+    """)
+
+
+def test_dispatch_config_cache_keys_include_both_tuning_values():
+    run_host("""
+        from deep_ep.backends.direct.elastic import _dispatch_config
+        first = _dispatch_config(32, 1, 16)
+        assert _dispatch_config(32, 4, 16).udma_peers_per_worker == 4
+        assert _dispatch_config(32, 1, 8).udma_wqes_per_visit == 8
+        assert _dispatch_config(32, 1, 16) is first
+        try:
+            _dispatch_config(32, True, 16)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("bool must not reuse the cached integer key")
     """)
 
 
@@ -901,7 +941,7 @@ def test_rank_plans_consistent_across_dtype_api_expansion_and_width_boundaries()
     run_host("""
         from dataclasses import replace
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
-        for ep in (2,4,8,16,32,48,64,128,256):
+        for ep in (2,4,8,16,32,48,64,128,256,512):
             base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
             for cores in (0,8,10,12,14,16,18,30,32,34,48,64):
                 for op in ('dispatch','combine','weighted'):
@@ -926,7 +966,7 @@ def test_rank_plans_consistent_across_dtype_api_expansion_and_width_boundaries()
 def test_core_tiers_preserve_actual_budgets_and_capacity():
     run_host("""
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
-        for ep in range(2,258):
+        for ep in range(2,513):
             base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
             reachable = set()
             previous = {}
@@ -934,7 +974,7 @@ def test_core_tiers_preserve_actual_budgets_and_capacity():
                 for op, size in (('dispatch',4096),('dispatch',4098),('combine',4096),('combine',5632),('weighted',12288)):
                     plan = base.for_launch(cores,size,op,bf16=True)
                     assert plan.send_workers <= cores and plan.send_workers*plan.qps_per_worker <= 32
-                    assert plan.peer_order == 0 and plan.peers_per_worker <= 32
+                    assert plan.peer_order == 0 and plan.peers_per_worker <= (32 if ep <= 257 else 64)
                     if plan.send_workers < previous.get((op,size),0):
                         assert ep == 8 and op == 'dispatch' and (cores == 12 or (cores == 32 and size == 4098))
                         assert plan.send_workers == 7
@@ -945,6 +985,162 @@ def test_core_tiers_preserve_actual_budgets_and_capacity():
             assert set(base.reservation_spec().split(';')) == reachable
             if ep == 16:
                 assert reachable == {'rank:2:1:1','rank:2:2:1','rank:4:2:1'}
+    """)
+
+
+def test_ep512_reserves_only_eight_and_thirty_two_sender_plans():
+    run_host("""
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        base = resolve_udma_policy(True,512,'udma',None,None,None,None,None)
+        before = base.signature()
+        assert base.reservation_spec() == 'rank:16:1:1;rank:64:1:1'
+        for cores in (8, 16, 32, 24, 30, 0, 64, 8):
+            senders, peers = (8, 64) if 0 < cores < 32 else (32, 16)
+            assert base.config(cores).udma_peers_per_worker == peers
+            for op in ('dispatch', 'combine', 'weighted'):
+                copy = 1 if op == 'combine' and 16 <= cores < 32 else 2
+                for v2, expanded in ((False, False), (True, False), (True, True)):
+                    plan = base.for_launch(cores, 14336, op, v2=v2, expanded=expanded)
+                    assert plan.native_plan() == [1,0,16,peers,1,1,32,copy,int(v2 and op == 'weighted')]
+                    assert plan.send_workers == senders
+        assert base.signature() == before
+        try: resolve_udma_policy(True,513,'udma',None,None,None,None,None)
+        except ValueError: pass
+        else: raise AssertionError('unreachable shared-Jetty world accepted')
+    """)
+
+
+def test_ep512_bandwidth_launch_on_16_and_8_device_nodes():
+    run_host("""
+        sys.path.insert(0, 'benchmarks/clos')
+        import bench_v2_bandwidth as bench
+        for nodes, local in ((32, 16), (64, 8)):
+            options = ['--ep-size','512','--node-rank',str(nodes-1),'--master-addr','192.0.2.1',
+                       '--run-id','ep512','--aiv','8','16','32']
+            if nodes == 64:
+                options.extend(['--nnodes','64'])
+            args = bench.arguments(options)
+            assert args.nnodes == nodes and bench.local_world_size(args) == local
+            for aiv in args.aiv:
+                case = dict(name=f'ep512_{aiv}', aiv=aiv, dtype='bf16', expand=1)
+                cmd = bench.worker_command(args, case, args.output)
+                assert f'--nproc-per-node={local}' in cmd and f'--node-rank={nodes-1}' in cmd
+                assert cmd[cmd.index('--aiv') + 1] == str(aiv)
+                assert cmd[cmd.index('--ep-size') + 1] == '512'
+    """)
+
+
+def test_v1_bandwidth_forwards_stage_cores_and_reports_the_actual_sender_plan():
+    run_host("""
+        from dataclasses import asdict
+        from deep_ep.backends.direct.config import Config
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        sys.path.insert(0, 'benchmarks/clos')
+        import bench_v1_bandwidth as bench
+        options = ['--ep-size','512','--node-rank','31','--master-addr','192.0.2.1',
+                   '--run-id','split','--aiv','32','--notify-aiv','16','--combine-aiv','8','--reduce-aiv','16']
+        args = bench.arguments(options)
+        case = dict(name='bf16_expand1_aiv32', aiv=32, dtype='bf16', expand=1)
+        cmd = bench.shared.worker_command(args, case, args.output, entrypoint=bench.__file__)
+        worker = bench.arguments(cmd[cmd.index('--worker'):])
+        assert (worker.api, worker.aiv, worker.notify_aiv, worker.combine_aiv, worker.reduce_aiv) == ('v1',[32],16,8,16)
+        policy = resolve_udma_policy(True,512,'udma',None,None,None,None,None)
+        def layout(idx, experts, **kwargs):
+            assert kwargs['config'].num_aiv == 32 and kwargs['async_finish']
+            return 'counts', None, 'experts', 'mask', 'layout-ready'
+        def dispatch(x, **kwargs):
+            assert kwargs['config'].num_aiv == 32
+            if 'handle' in kwargs:
+                assert kwargs['handle'] == 1 and 'notify_num_sms' not in kwargs
+            else:
+                assert kwargs['notify_num_sms'] == 16 and kwargs['previous_event'] == 'layout-ready'
+            return x, 'idx','weights',[1],1,'dispatch-ready'
+        def permute(x, **kwargs):
+            assert 'config' not in kwargs and kwargs['previous_event'] == 'dispatch-ready'
+            return x, None, 2, 'expanded'
+        def aggregate(x, handle, **kwargs):
+            assert 'config' not in kwargs and 'combine_num_sms' not in kwargs
+            return x, kwargs['expanded_values'], 'ready'
+        def combine(x, handle, **kwargs):
+            assert kwargs['config'].num_aiv == 32 and kwargs['previous_event'] == 'ready'
+            assert (kwargs['combine_num_sms'],kwargs['reduce_num_sms']) == (8,16)
+            return x, kwargs['topk_weights'], 'combined'
+        b = SimpleNamespace(udma_auto_policy=policy,udma_schedule='peer',udma_dispatch_peer_order='rank',
+            udma_combine_peer_order='rank',udma_ranks_per_group=16,udma_peers_per_group_per_worker=None,
+            udma_workers_per_peer=1,udma_qps_per_worker=1,unpermute=aggregate,combine=combine,
+            get_dispatch_layout=layout,dispatch=dispatch,permute=permute)
+        for cores in (48,64):
+            b.num_device_aiv = cores
+            bench.shared.configure_local_cores(worker,b)
+            assert worker.permute_aiv == worker.unpermute_aiv == cores
+        config = Config(32)
+        ops = bench.V1Operations(b,config,None,None,512,True,notify_aiv=worker.notify_aiv,
+                                 combine_aiv=worker.combine_aiv,reduce_aiv=worker.reduce_aiv)
+        assert ops.dispatch('x')[-1] == ops.dispatch('x', (1,2))[-1] == 'expanded'
+        assert ops.combine('x', (1,2), 'weights')[1] == ('x','weights','combined')
+        plans = bench.shared.effective_udma_config(b,config,row_bytes=14336,bf16=True,v2=False,
+            combine_aiv=worker.combine_aiv)['operation_plans']
+        for op,cores in [('dispatch',32),('combine',8),('weighted',8)]:
+            assert plans[op] == asdict(policy.for_launch(cores,14336,op,v2=False))
+    """)
+
+
+def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
+    run_host("""
+        from contextlib import nullcontext
+        from pathlib import Path
+        from deep_ep.backends.direct import elastic
+        sys.path.insert(0, 'benchmarks/clos')
+        import bench_v2_bandwidth as bench
+        log = []
+        torch.distributed = sys.modules['torch.distributed'] = SimpleNamespace(barrier=lambda: None)
+        torch.npu = SimpleNamespace(synchronize=lambda: None, Event=lambda **kw: SimpleNamespace(
+            record=lambda: log.append('timer'), synchronize=lambda: None, elapsed_time=lambda end: .01))
+        elastic._current_npu_stream = lambda: 'compute'
+        elastic._use_comm_stream = lambda stream: nullcontext()
+        elastic.EventHandle = lambda stream: SimpleNamespace(current_stream_wait=lambda: log.append(stream))
+        elastic._synchronize_npu_device = lambda: log.append('sync')
+        buffer = SimpleNamespace(_ensure_alive=lambda **kw: None, _communication_stream='comm',
+            _native=SimpleNamespace(elastic_barrier=lambda cores: log.append(('barrier', cores))))
+        bench.L2CacheFlush = lambda *args: lambda: log.append('flush')
+        bench.write_json = lambda *args: None
+        from deep_ep.backends.direct import _native
+        native = SimpleNamespace(last_dispatch_channel_metadata=lambda: native.options is not None,
+                                 last_dispatch_metadata_options=lambda: native.options)
+        _native.load_native_module = lambda: native
+        bench.byte_ledger = lambda *args, **kw: {}
+        def profile(rank, args, op, fn, **kwargs):
+            assert kwargs['synchronize_each_iteration']
+            kwargs['before_iteration']()
+            log.append('marker')
+            fn()
+        sys.modules['profiling'] = SimpleNamespace(_profile_operator=profile)
+        def parse(*args, **kwargs):
+            assert kwargs['all_rank_sync_each_iteration'] and kwargs['api'] == api
+            assert (kwargs['notify_aiv'],kwargs['permute_aiv'],kwargs['unpermute_aiv']) == (32,64,64)
+            return dict(sampling={})
+        bench.parse_profile_collective = parse
+        def launch(op):
+            native.options = metadata_options.get(op)
+            log.append(op)
+        ops = {op:(lambda op=op: launch(op)) for op in
+            ('dispatch','cached-dispatch','cached-dispatch-weighted','combine_unweighted','combine_weighted')}
+        prep = ['flush','compute','sync',('barrier',1),'sync','comm']
+        for api, fresh_options, storage in [
+            ('v1', 8, 'shmem'), ('v2', 10, 'shmem'), ('v2', 2, 'tensor'), ('v1', None, None)
+        ]:
+            metadata_options = {'dispatch': fresh_options, 'cached-dispatch-weighted': 1}
+            args = bench.arguments(['--aiv','8','--warmup','1','--iterations','1'])
+            args.api, args.num_aiv, args.dtype = api, 8, 'bf16'
+            args.permute_aiv = args.unpermute_aiv = 64
+            log.clear()
+            samples = bench.measure_operators(args,buffer,ops,lambda x:x,None,0,0,Path('.'),8)
+            assert samples['dispatch']['metadata_pack_storage'] == storage
+            assert samples['cached-dispatch-weighted']['metadata_pack_storage'] == 'shmem'
+            assert samples['cached-dispatch']['metadata_pack_storage'] is None
+            assert samples['combine_weighted']['metadata_pack_storage'] is None
+            assert log == [item for op in ops for item in
+                (*prep,'marker',op, *prep,op, *prep,'timer',op,'timer')]
     """)
 
 
@@ -1479,6 +1675,68 @@ def test_notify_abort_and_collective_reinitialize(api):
     """)
 
 
+def test_v1_simt_layout_and_notify_channels_follow_independent_budgets():
+    run_host("""
+        from contextlib import nullcontext
+        from deep_ep.backends.direct import buffer as v1
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        v1._is_capturing = lambda: False
+        v1._get_allocation_stream_id = lambda *_: None
+        v1._use_comm_stream_after_dependency = lambda *_: nullcontext()
+        v1._record_recv_outputs_on_current_stream = lambda *_: None
+        x = SimpleNamespace(size=lambda dim: (17, 4096)[dim], element_size=lambda: 2)
+        idx = SimpleNamespace(size=lambda dim: (17, 8)[dim])
+        calls, layouts = [], []
+        def layout(*args):
+            layouts.append(args)
+            return 'counts', None, 'experts', 'mask'
+        def dispatch(*args):
+            cores = args[12] or 32
+            channels = args[24] if len(args) == 25 else cores
+            if cores != channels:
+                assert args[22:24] == (None, False)
+            prefix = SimpleNamespace(size=lambda dim: (512, channels)[dim])
+            calls.append((cores, channels, args[20], args[21]))
+            return x,None,None,None,[],object(),prefix,prefix,x,x,'plan','combine'
+        policy = resolve_udma_policy(True,512,'udma',None,None,None,None,None)
+        buf = SimpleNamespace(_ensure_alive=lambda: None,_communication_stream=None,
+            num_device_aiv=64,transport='udma',udma_schedule='peer',num_max_tokens_per_rank=17,
+            rank=0,_finish_comm_event=lambda *_, **kw: None,_udma_auto_policy=policy,
+            _native=SimpleNamespace(get_dispatch_layout_v2_simt=layout,intranode_dispatch_with_plan=dispatch))
+        cfg = v1.Config(8)
+        v1.Buffer.get_dispatch_layout(buf,idx,1024,config=cfg)
+        v1.Buffer.get_dispatch_layout(buf,idx,1024)
+        assert layouts == [(idx,1024,8,None),(idx,1024,32,None)]
+        fresh = dict(topk_idx=idx,num_tokens_per_rank='counts',num_tokens_per_expert='experts',is_token_in_rank='mask')
+        for requested, expected in ((None,32),(0,8),(16,16),(64,64)):
+            h = v1.Buffer.dispatch(buf,x,**fresh,config=cfg,notify_num_sms=requested)[4]
+            assert len(h) == 6 and h.num_channels == expected
+            assert calls[-1] == (8,expected,None,policy.for_launch(8,8192,'dispatch',v2=False).native_plan())
+            for cached in (h,tuple(h)):
+                for replay in (None,0,expected):
+                    v1.Buffer.dispatch(buf,x,handle=cached,config=v1.Config(32),notify_num_sms=replay)
+                    assert calls[-1][:3] == (32,expected,'plan' if cached is h else None)
+            assert h.num_channels == expected
+        n = len(calls)
+        for request in (dict(handle=h,notify_num_sms=8),
+                        *(dict(fresh,notify_num_sms=v) for v in (-2,True,4,9,66))):
+            try: v1.Buffer.dispatch(buf,x,config=cfg,**request)
+            except (ValueError,TypeError): pass
+            else: raise AssertionError('invalid Notify configuration accepted')
+        buf.num_device_aiv = 48
+        try: v1.Buffer.dispatch(buf,x,config=cfg,notify_num_sms=64,**fresh)
+        except ValueError: pass
+        else: raise AssertionError('excessive Notify cores accepted')
+        assert len(calls) == n
+        for transport, schedule in (('mte','peer'),('udma','token')):
+            buf.transport,buf.udma_schedule=transport,schedule
+            try: v1.Buffer.dispatch(buf,x,config=cfg,notify_num_sms=16,**fresh)
+            except ValueError as exc: assert 'peer' in str(exc)
+            else: raise AssertionError('split Notify accepted for an unsupported transport')
+            assert v1.Buffer.dispatch(buf,x,config=cfg,**fresh)[4].num_channels == 8
+    """)
+
+
 def test_v1_zero_copy_values_use_the_same_native_dispatch():
     run_host("""
         from contextlib import nullcontext
@@ -1493,9 +1751,11 @@ def test_v1_zero_copy_values_use_the_same_native_dispatch():
         calls = []
         def native(*args):
             calls.append(args)
-            return recv, recv_scales, None, None, [], None, None, None, x, None, None
+            return recv, recv_scales, None, None, [], None, prefix, prefix, x, None, None, None
+        prefix = SimpleNamespace(size=lambda d: (8,32)[d])
         buf = SimpleNamespace(_ensure_alive=lambda: None, _communication_stream=None,
-            num_max_tokens_per_rank=16, rank=0, _finish_comm_event=lambda *_: None,
+            num_device_aiv=64, transport='udma', udma_schedule='peer',
+            num_max_tokens_per_rank=16, rank=0, _finish_comm_event=lambda *_, **kw: None,
             _udma_auto_policy=resolve_udma_policy(True, 8, 'udma', None, None, None, None, None),
             _native=SimpleNamespace(intranode_dispatch_with_plan=native))
         layout = dict(num_tokens_per_rank=object(), num_tokens_per_expert=object(), is_token_in_rank=object())
@@ -1512,6 +1772,93 @@ def test_v1_zero_copy_values_use_the_same_native_dispatch():
         else:
             raise AssertionError('non-boolean zero_copy accepted')
         assert len(calls) == 6
+    """)
+
+
+def test_v1_split_combine_uses_original_private_plan_after_cached_dispatch():
+    run_host("""
+        from contextlib import nullcontext
+        from deep_ep.backends.direct import buffer as v1
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        v1._is_capturing = lambda: False
+        v1._get_allocation_stream_id = lambda *_: None
+        v1._use_comm_stream_after_dependency = lambda *_: nullcontext()
+        recorded, events, calls = [], [], []
+        v1._record_recv_outputs_on_current_stream = lambda *args: recorded.extend(args)
+        x = SimpleNamespace(size=lambda dim: (16, 1536)[dim], element_size=lambda: 2)
+        idx = SimpleNamespace(size=lambda dim: (16, 3)[dim], _version=0)
+        v1.load_native_module = lambda: SimpleNamespace(dispatch_metadata_output_version=2)
+        changed, received = object(), object()
+        dispatch_plan, combine_plan, mask = object(), object(), object()
+        def dispatch(*args):
+            if args[8] is not None:
+                assert args[20] is dispatch_plan
+            if args[3] is changed:
+                assert args[2] is idx and args[6] is layout['num_tokens_per_expert']
+                assert args[12] == 8 and args[22:] == (h[5], True, 32)
+            plan = combine_plan if args[2] is idx else None
+            prefix = SimpleNamespace(size=lambda d: (8,32)[d])
+            return x, None, None, received if args[3] is changed else None, [], object(), prefix, prefix, x, x, dispatch_plan, plan
+        def finish(_, refs, *, dispatch_consumers=()):
+            events.extend(refs)
+            recorded.extend(dispatch_consumers)
+        def combine(*args):
+            calls.append(args)
+            return x, args[1]
+        buf = SimpleNamespace(_ensure_alive=lambda: None, _communication_stream=None,
+            num_max_tokens_per_rank=16, rank=0, transport='udma', _unpack_bias=v1.Buffer._unpack_bias,
+            num_device_aiv=64, udma_schedule='peer',
+            _finish_comm_event=finish,
+            _udma_auto_policy=resolve_udma_policy(True, 8, 'udma', None, None, None, None, None),
+            _native=SimpleNamespace(intranode_dispatch_with_plan=dispatch, intranode_combine=combine))
+        layout = dict(num_tokens_per_rank=object(), num_tokens_per_expert=object(), is_token_in_rank=mask)
+        h = v1.Buffer.dispatch(buf, x, topk_idx=idx, async_finish=True, **layout)[4]
+        assert len(h) == 6 and h[4] is mask and h._combine_plan is combine_plan and h._route_topk == 3
+        assert all(plan in recorded and plan in events for plan in (dispatch_plan, combine_plan))
+        cached = v1.Buffer.dispatch(buf, x, handle=h)
+        assert cached[4] is None
+        weighted = v1.Buffer.dispatch(buf, x, handle=h, topk_weights=changed, config=v1.Config(8), async_finish=True)
+        assert weighted[:5] == (x, None, received, None, None)
+        assert received in recorded and all(t in events for t in (received, changed, idx))
+        for weights in (None, object()):
+            v1.Buffer.combine(buf, cached[0], h, topk_weights=weights)
+            assert calls[-1][1] is weights and calls[-1][-3:-1] == (combine_plan, 3)
+            assert calls[-1][8] == calls[-1][-1] == 32
+        # A mask alone has no proven fan-out bound. Legacy six-tuples have no private plan.
+        for legacy in (tuple(h), v1.Buffer.dispatch(buf, x, **layout)[4]):
+            v1.Buffer.combine(buf, x, legacy)
+            assert calls[-1][-3:-1] == (None, 0)
+            try:
+                v1.Buffer.dispatch(buf, x, handle=legacy, topk_weights=changed)
+            except ValueError as error:
+                assert 'original V1 handle' in str(error)
+            else:
+                raise AssertionError("accepted cached weights without routes")
+        idx._version += 1
+        try:
+            v1.Buffer.dispatch(buf, x, handle=h, topk_weights=changed)
+        except ValueError as error:
+            assert 'topk_idx changed' in str(error)
+        else:
+            raise AssertionError("accepted changed routing indices")
+        assert len(calls) == 4
+        cfg = v1.Config(16)
+        for comm, reduce in ((8,32), (32,8), (8,0), (0,4), (0,0)):
+            v1.Buffer.combine(buf, x, h, config=cfg, combine_num_sms=comm, reduce_num_sms=reduce)
+            assert calls[-1][8] == (comm or 16) and calls[-1][-1] == (reduce or 16)
+            assert calls[-1][-3:-1] == (combine_plan, 3)
+            assert calls[-1][15] == buf._udma_auto_policy.for_launch(comm or 16,3072,"combine",v2=False).native_plan()
+            assert cfg.num_aiv == 16 and h._combine_plan is combine_plan
+        for field, invalid in (('combine_num_sms', (True,-1,4,9,66)), ('reduce_num_sms', (False,-1,3,66))):
+            for bad in invalid:
+                try: v1.Buffer.combine(buf,x,h,config=cfg,**{field:bad})
+                except (ValueError, TypeError): pass
+                else: raise AssertionError((field,bad))
+        buf._udma_auto_policy,buf.transport = None,'mte'
+        try: v1.Buffer.combine(buf,x,tuple(h),config=cfg,reduce_num_sms=8)
+        except ValueError as exc: assert "UDMA" in str(exc)
+        else: raise AssertionError("MTE accepted mismatched core counts")
+        assert len(calls) == 9
     """)
 
 
@@ -1632,6 +1979,7 @@ def test_dispatch_cancellation_without_operation_lock(api):
         m._get_allocation_stream_id = lambda *a: None
         if {api!r} == 'v1':
             b._num_max_tokens_per_rank = 16
+            b.num_device_aiv = 64
             b.transport = 'mte'
             b.group_size = 2
             v1._is_capturing = lambda: False
@@ -1651,13 +1999,12 @@ def test_dispatch_cancellation_without_operation_lock(api):
             b.num_ranks, b.num_device_aiv = 2, 64
             b.hidden, b.num_topk = 2816, 8
             b.num_bytes = 128 << 20
-            b.get_buffer_size_hint = lambda *a: 1
             v2._validate_dispatch_scope = lambda *a: None
             v2._validate_dispatch_tensors = lambda *a: None
             v2._try_record_event = lambda *a: None
             v2._use_stream_after_event = lambda *a: nullcontext()
             v2.load_native_module = lambda: SimpleNamespace(dispatch_host_entry_version=1, v2_simt_layout_version=1)
-            options = dict(topk_idx=SimpleNamespace(size=lambda dim: (16, 8)[dim]),
+            options = dict(topk_idx=SimpleNamespace(size=lambda dim: (16, 8)[dim], shape=(16, 8), new_empty=lambda shape: object()),
                            num_experts=256, num_sms=8, notify_num_sms=8, do_expand=False)
         try:
             b.dispatch(x, **options)

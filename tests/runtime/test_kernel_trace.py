@@ -467,7 +467,7 @@ int main(){
     {
         const char* kernels[] = {
             "notify_dispatch_kernel", "cached_notify_dispatch_kernel", "direct_dispatch_udma_kernel",
-            "cached_notify_combine_kernel", "direct_combine_udma_kernel", "direct_combine_udma_comm_kernel",
+            "cached_notify_combine_kernel", "direct_combine_udma_comm_kernel",
             "direct_combine_udma_reduce_kernel", "direct_combine_udma_early_kernel",
             "direct_combine_udma_remaining_kernel", "direct_combine_udma_pipeline_kernel"
         };
@@ -827,13 +827,11 @@ FRESH_NOTIFY_KERNEL = "notify_dispatch_kernel"
 CACHED_NOTIFY_KERNEL = "cached_notify_dispatch_kernel"
 DISPATCH_KERNEL = "direct_dispatch_udma_kernel"
 COMBINE_NOTIFY_KERNEL = "cached_notify_combine_kernel"
-FUSED_COMBINE_KERNEL = "direct_combine_udma_kernel"
 COMM_COMBINE_KERNEL = "direct_combine_udma_comm_kernel"
 REDUCE_COMBINE_KERNEL = "direct_combine_udma_reduce_kernel"
 SHORT_TRACE_KERNELS = {FRESH_NOTIFY_KERNEL, CACHED_NOTIFY_KERNEL, COMBINE_NOTIFY_KERNEL, REDUCE_COMBINE_KERNEL}
 TRACE_KERNELS = SHORT_TRACE_KERNELS | {
     DISPATCH_KERNEL,
-    FUSED_COMBINE_KERNEL,
     COMM_COMBINE_KERNEL,
     "direct_combine_udma_early_kernel",
     "direct_combine_udma_remaining_kernel",
@@ -1094,6 +1092,7 @@ def validate_production_trace(directory, manifests, args):
         topk=args.num_topk,
     )
     effective_aiv = args.aiv or DEFAULT_NPU_AIV
+    combine_aiv = args.combine_aiv or effective_aiv
     reduce_aiv = args.reduce_aiv or effective_aiv
     by_bus = {}
     bus_by_rank = {}
@@ -1130,7 +1129,12 @@ def validate_production_trace(directory, manifests, args):
                 for key, (low, high) in limits.items():
                     if type(row[key]) is not int or not low <= row[key] <= high:
                         raise ValueError(f"{location}: invalid production trace {key}")
-                expected_aiv = reduce_aiv if op == REDUCE_COMBINE_KERNEL else effective_aiv
+                expected_aiv = {
+                    FRESH_NOTIFY_KERNEL: args.notify_aiv or effective_aiv,
+                    COMM_COMBINE_KERNEL: combine_aiv,
+                    COMBINE_NOTIFY_KERNEL: combine_aiv,
+                    REDUCE_COMBINE_KERNEL: reduce_aiv,
+                }.get(op, effective_aiv)
                 if row["num_sms"] != expected_aiv:
                     raise ValueError(f"{location}: op {op} num_sms={row['num_sms']}, expected {expected_aiv}")
                 rank, gid = row["rank"], row["gid"]
@@ -1186,7 +1190,7 @@ def validate_production_trace(directory, manifests, args):
         CACHED_NOTIFY_KERNEL: [1, *range(per_kind + 1, 2 * per_kind)],
         DISPATCH_KERNEL: list(range(2 * per_kind)),
     }
-    combine_ops = (FUSED_COMBINE_KERNEL,) if api_version == "v1" else (COMM_COMBINE_KERNEL, REDUCE_COMBINE_KERNEL)
+    combine_ops = (COMM_COMBINE_KERNEL, REDUCE_COMBINE_KERNEL)
     dispatch_ids.update({op: [0] * (2 * per_kind) for op in combine_ops})
     expected = {op: len(ids) for op, ids in dispatch_ids.items()}
     for rank, operations in completed.items():
@@ -1248,6 +1252,8 @@ def test_validate_production_trace(tmp_path, api_version):
         windows=1,
         iterations=1,
         aiv=32,
+        notify_aiv=16,
+        combine_aiv=8,
         reduce_aiv=64,
     )
     comm_id = (1 << 64) - 1
@@ -1282,7 +1288,7 @@ def test_validate_production_trace(tmp_path, api_version):
             pid=100,
             stream=1 << 63,
             comm_id=comm_id,
-            num_sms=64 if op == REDUCE_COMBINE_KERNEL else 32,
+            num_sms={FRESH_NOTIFY_KERNEL: 16, COMM_COMBINE_KERNEL: 8, REDUCE_COMBINE_KERNEL: 64}.get(op, 32),
             launch_time="2026-11-12 15:29:04.967346",
             start_time="2026-11-12 15:29:04.967558",
             end_time="2026-11-12 15:29:04.967564",
@@ -1298,7 +1304,7 @@ def test_validate_production_trace(tmp_path, api_version):
     for dispatch, notify in enumerate([FRESH_NOTIFY_KERNEL, CACHED_NOTIFY_KERNEL] * 2):
         record(notify, dispatch // 2, dispatch)
         record(DISPATCH_KERNEL, dispatch, dispatch)
-    combine_ops = (FUSED_COMBINE_KERNEL,) if api_version == "v1" else (COMM_COMBINE_KERNEL, REDUCE_COMBINE_KERNEL)
+    combine_ops = (COMM_COMBINE_KERNEL, REDUCE_COMBINE_KERNEL)
     for count in range(4):
         for op in combine_ops:
             record(op, count, 0)
@@ -1319,6 +1325,8 @@ def test_validate_production_trace(tmp_path, api_version):
     reject(rows[1:], "without completion")
     reject(rows[:-1], "completion counts")
     reject(rows + [rows[0]], "duplicate production trace record")
+    reject([dict(rows[0], num_sms=32), *rows[1:]], "expected 16")
+    reject([*rows[:2], dict(rows[2], num_sms=16), *rows[3:]], "expected 32")
     reject([dict(rows[0], type=2), *rows[1:]], "invalid production trace op or type")
     reject([dict(rows[0], stream=0), *rows[1:]], "mismatched")
     reject([rows[0], dict(rows[1], dispatch_count=1), *rows[2:]], "dispatch_count")
@@ -1507,6 +1515,7 @@ def configure_npu_reference(args):
     args.dtype, args.seed = "bf16", 20260823
     # The golden reference uses a positive channel count. Leave args.aiv unchanged for native default selection.
     args.num_aiv, args.expert_alignment = args.aiv or DEFAULT_NPU_AIV, 1
+    args.num_channels = args.notify_aiv or args.num_aiv
 
 
 def npu_worker(args):
@@ -1602,7 +1611,7 @@ def npu_worker(args):
         def dispatch(handle=None):
             layout = None
             if handle is None:
-                layout = buffer.get_dispatch_layout(idx, num_experts, async_finish=True)
+                layout = buffer.get_dispatch_layout(idx, num_experts, config=config, async_finish=True)
                 result = buffer.dispatch(
                     x,
                     num_tokens_per_rank=layout[0],
@@ -1612,6 +1621,7 @@ def npu_worker(args):
                     topk_weights=weights,
                     expert_alignment=1,
                     previous_event=layout[-1],
+                    notify_num_sms=args.notify_aiv,
                     **dispatch_options,
                 )
             else:
@@ -1628,7 +1638,7 @@ def npu_worker(args):
                 num_experts=args.ep_size * args.experts_per_rank,
                 handle=handle,
                 num_sms=args.aiv,
-                notify_num_sms=0 if handle is None else None,
+                notify_num_sms=args.notify_aiv if handle is None else None,
                 expert_alignment=1,
                 async_with_compute_stream=True,
             )
@@ -1666,6 +1676,8 @@ def npu_worker(args):
                 handle,
                 topk_weights=recv_weights if weighted else None,
                 config=config,
+                combine_num_sms=args.combine_aiv,
+                reduce_num_sms=args.reduce_aiv,
                 async_finish=True,
                 allocate_on_comm_stream=False,
             )
@@ -1677,6 +1689,7 @@ def npu_worker(args):
                 handle,
                 topk_weights=recv_weights if weighted else None,
                 num_sms=args.aiv,
+                combine_num_sms=args.combine_aiv,
                 reduce_num_sms=args.reduce_aiv,
                 async_with_compute_stream=True,
             )
@@ -1791,6 +1804,8 @@ def npu_parser():
         num_topk=8,
         experts_per_rank=32,
         aiv=DEFAULT_NPU_AIV,
+        notify_aiv=32,
+        combine_aiv=0,
         reduce_aiv=32,
         pairs=6,
         windows=3,
@@ -1808,6 +1823,7 @@ def test_npu_reference_uses_effective_aiv(tmp_path, requested, effective):
     args = npu_parser().parse_args(["--npu", "--aiv", str(requested), "--output", str(tmp_path)])
     configure_npu_reference(args)
     assert args.num_aiv == effective
+    assert args.num_channels == 32
     assert args.aiv == requested
 
 
@@ -1934,8 +1950,8 @@ def npu_trial_values(args, manifests):
     }
 
 
-def assert_npu_trace_late_completion(trace, api_version):
-    combine_op = FUSED_COMBINE_KERNEL if api_version == "v1" else COMM_COMBINE_KERNEL
+def assert_npu_trace_late_completion(trace):
+    combine_op = COMM_COMBINE_KERNEL
     events = {}
     for path in trace.glob("kernel-trace-*.json"):
         for row in iter_production_trace(path):
@@ -1980,7 +1996,7 @@ def run_npu_trace_fault(args):
     else:
         validate_production_trace(trace, manifests, args)
         if args.trace_fault == "late-completion":
-            assert_npu_trace_late_completion(trace, args.api_version)
+            assert_npu_trace_late_completion(trace)
         elif args.trace_fault == "slot-reuse":
             assert_npu_trace_slot_reuse(trace, args.ep_size)
     (destination / "fault.json").write_text(

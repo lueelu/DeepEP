@@ -3,8 +3,8 @@
 
 [submodule "third-party/shmem"]
 	path = third-party/shmem
-	url = https://gitcode.com/cann/shmem.git
-	branch = dev
+	url = https://gitcode.com/lishaoxun/shmem.git
+	branch = udma-on-demand-qp0
 [submodule "third-party/catlass"]
 	path = third-party/catlass
 	url = https://gitcode.com/cann/catlass.git

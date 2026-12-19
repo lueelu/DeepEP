@@ -74,10 +74,11 @@ static auto buffer_runtime_registry =
         .def("allocate_dispatch_layout", &BufferRuntime::AllocateDispatchLayout, "",
              {torch::arg("topk_idx"), torch::arg("num_experts"), torch::arg("allocation_stream_id") = c10::IValue()})
         .def("get_dispatch_layout", &BufferRuntime::GetDispatchLayout, "",
-             {torch::arg("topk_idx"), torch::arg("num_experts"), torch::arg("allocation_stream_id") = c10::IValue()})
+             {torch::arg("topk_idx"), torch::arg("num_experts"), torch::arg("allocation_stream_id") = c10::IValue(),
+              torch::arg("topk_snapshot") = c10::IValue()})
         .def("get_dispatch_layout_v2_simt", &BufferRuntime::GetDispatchLayoutV2Simt, "",
              {torch::arg("topk_idx"), torch::arg("num_experts"), torch::arg("num_aiv"),
-              torch::arg("allocation_stream_id") = c10::IValue()})
+              torch::arg("allocation_stream_id") = c10::IValue(), torch::arg("topk_snapshot") = c10::IValue()})
         .def("intranode_dispatch", &BufferRuntime::IntranodeDispatch, "",
              {torch::arg("x"),
               torch::arg("x_scales"),
@@ -150,7 +151,8 @@ static auto buffer_runtime_registry =
               torch::arg("cached_dispatch_plan") = c10::IValue(),
               torch::arg("defer_public_expert_prefix") = false,
               torch::arg("launch_plan") = std::vector<int64_t>{},
-              torch::arg("notify_num_aiv") = 0})
+              torch::arg("notify_num_aiv") = 0,
+              torch::arg("topk_snapshot") = c10::IValue()})
         .def("intranode_dispatch_from_topk", &BufferRuntime::IntranodeDispatchFromTopk, "",
              {torch::arg("x"), torch::arg("x_scales"), torch::arg("topk_idx"), torch::arg("topk_weights"),
               torch::arg("num_experts"), torch::arg("expert_alignment"), torch::arg("num_worst_tokens"),
@@ -158,14 +160,16 @@ static auto buffer_runtime_registry =
               torch::arg("num_max_nvl_chunked_recv_tokens"), torch::arg("allocation_stream_id"),
               torch::arg("num_max_tokens_per_rank"), torch::arg("udma_peers_per_worker"),
               torch::arg("udma_wqes_per_visit"), torch::arg("defer_public_expert_prefix"), torch::arg("launch_plan"),
-              torch::arg("simt_layout"), torch::arg("notify_num_aiv") = 0})
+              torch::arg("simt_layout"), torch::arg("notify_num_aiv") = 0, torch::arg("topk_snapshot") = c10::IValue()})
         .def("intranode_combine", &BufferRuntime::IntranodeCombine, "",
              {torch::arg("x"), torch::arg("topk_weights"), torch::arg("bias_0"), torch::arg("bias_1"),
               torch::arg("src_idx"), torch::arg("rank_prefix_matrix"), torch::arg("channel_prefix_matrix"),
               torch::arg("send_head"), torch::arg("num_aiv"), torch::arg("num_max_nvl_chunked_send_tokens"),
               torch::arg("num_max_nvl_chunked_recv_tokens"), torch::arg("allocation_stream_id") = c10::IValue(),
               torch::arg("num_max_tokens_per_rank") = c10::IValue(), torch::arg("udma_peers_per_worker") = 4,
-              torch::arg("udma_wqes_per_visit") = 8, torch::arg("launch_plan") = std::vector<int64_t>{}})
+              torch::arg("udma_wqes_per_visit") = 8, torch::arg("launch_plan") = std::vector<int64_t>{},
+              torch::arg("combine_plan") = c10::IValue(), torch::arg("route_topk") = int64_t(0),
+              torch::arg("reduce_num_aiv") = int64_t(0)})
         .def("_intranode_combine_begin", &BufferRuntime::BeginCombine, "",
              {torch::arg("x"),
               torch::arg("topk_weights"),
@@ -188,15 +192,16 @@ static auto buffer_runtime_registry =
               torch::arg("pipeline_chunk_tokens") = int64_t(0),
               torch::arg("reduce_num_aiv") = int64_t(0),
               torch::arg("launch_plan") = std::vector<int64_t>{},
-              torch::arg("send_channel_prefix_matrix") = c10::IValue()})
+              torch::arg("send_channel_prefix_matrix") = c10::IValue(),
+              torch::arg("combine_plan") = c10::IValue(),
+              torch::arg("route_topk") = int64_t(0)})
         .def("permute", &BufferRuntime::Permute, "",
              {torch::arg("x"), torch::arg("x_scales"), torch::arg("topk_idx"), torch::arg("topk_weights"),
               torch::arg("num_tokens_per_expert"), torch::arg("expert_alignment"),
               torch::arg("cached_num_expanded_tokens"), torch::arg("cached_expert_offsets"),
               torch::arg("cached_actual_expert_counts"), torch::arg("cached_recv_to_expanded_idx"),
               torch::arg("num_aiv"), torch::arg("allocation_stream_id") = c10::IValue(),
-              torch::arg("public_expert_prefix") = c10::IValue(), torch::arg("public_src_metadata") = c10::IValue(),
-              torch::arg("single_source_slots") = c10::IValue()})
+              torch::arg("public_expert_prefix") = c10::IValue(), torch::arg("single_source_slots") = c10::IValue()})
         .def("unpermute", &BufferRuntime::Unpermute, "",
              {torch::arg("x"), torch::arg("topk_weights"), torch::arg("expanded_values"),
               torch::arg("recv_to_expanded_idx"), torch::arg("num_aiv"),

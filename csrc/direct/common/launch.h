@@ -118,23 +118,6 @@ ASCEND_DEEPEP_EXPORT void cached_notify_combine_kernel_do(
     void* stream,
     uint64_t ffts_addr, uint32_t instance_id);
 
-ASCEND_DEEPEP_EXPORT void direct_combine_kernel_do(
-    uint32_t block_dim,
-    void* stream,
-    uint8_t* x,
-    uint8_t* topk_weights,
-    uint8_t* bias_0,
-    uint8_t* bias_1,
-    uint8_t* src_idx,
-    uint8_t* rank_prefix_matrix,
-    uint8_t* channel_prefix_matrix,
-    uint8_t* send_head,
-    uint8_t* symmetric_buffer,
-    uint8_t* recv_x,
-    uint8_t* recv_topk_weights,
-    uint8_t* tiling_host,
-    uint64_t ffts_addr);
-
 ASCEND_DEEPEP_EXPORT void direct_combine_comm_kernel_do(
     uint32_t block_dim,
     void* stream,
@@ -153,23 +136,6 @@ ASCEND_DEEPEP_EXPORT void direct_combine_comm_kernel_do(
     uint64_t ffts_addr);
 
 ASCEND_DEEPEP_EXPORT void direct_combine_reduce_kernel_do(
-    uint32_t block_dim,
-    void* stream,
-    uint8_t* x,
-    uint8_t* topk_weights,
-    uint8_t* bias_0,
-    uint8_t* bias_1,
-    uint8_t* src_idx,
-    uint8_t* rank_prefix_matrix,
-    uint8_t* channel_prefix_matrix,
-    uint8_t* send_head,
-    uint8_t* symmetric_buffer,
-    uint8_t* recv_x,
-    uint8_t* recv_topk_weights,
-    uint8_t* tiling_host,
-    uint64_t ffts_addr);
-
-ASCEND_DEEPEP_EXPORT void direct_combine_udma_kernel_do(
     uint32_t block_dim,
     void* stream,
     uint8_t* x,

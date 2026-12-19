@@ -309,6 +309,7 @@ def main():
                         do_expand=bool(args.expand),
                     )
                     actual = snapshot(result, local_x, cpu_idx, all_idx)
+                    del result
                     if baseline is None:
                         baseline = actual
                     else:
@@ -345,8 +346,7 @@ def main():
                     torch.npu.synchronize()
                     group.agree(["performance", weighted, turn, mode])
                     set_mode(mode)
-                    check = invoke()
-                    policy = asdict(check[3]._udma_policy)
+                    policy = asdict(invoke()[3]._udma_policy)
                     group.agree(policy)
                     if reference_policy is not None and policy != reference_policy:
                         raise RuntimeError("dispatch policy changed during the A/B comparison")

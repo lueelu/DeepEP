@@ -99,6 +99,14 @@ def check(hidden, dtype, repeats):
             num_tokens_per_expert=[2, 2],
             num_sms=cores,
         )
+        # E=2 gives two padded int32 vectors before the 3 x 2 mapping.
+        routes_storage = h.expert_offsets.untyped_storage()
+        assert h.actual_expert_counts.untyped_storage() is routes_storage
+        assert h.recv_to_expanded_idx.untyped_storage() is routes_storage
+        assert h.actual_expert_counts.storage_offset() == 8
+        assert h.recv_to_expanded_idx.storage_offset() == 16
+        assert routes_storage.nbytes() == (16 + routes.numel()) * 4
+        assert expanded.untyped_storage() is not routes_storage
         torch.testing.assert_close(expanded.cpu(), expected, rtol=0, atol=0)
         cached, _, same_handle = permute(
             rows,

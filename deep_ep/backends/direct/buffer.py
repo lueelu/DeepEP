@@ -15,7 +15,7 @@ from deep_ep.errors import NotifyWaitAborted
 
 from ._native import get_native_class, load_native_module
 from ._lifecycle import BufferLifecycle, exclusive, raise_if_notify_aborted, remember_init
-from .config import Config, _MAX_NUM_AIV
+from .config import Config, _MAX_NUM_AIV, _resolve_dispatch_channels, _validate_nonnegative_int, _validate_num_sms
 from .event import EventHandle, EventOverlap
 from deep_ep.token_layout import PermuteHandle
 from .resources import Handle, Slot, SlotState
@@ -30,14 +30,45 @@ _SUPPORTED_TRANSPORTS = frozenset(("auto", "mte", "roce", "sdma", "udma"))
 _NO_TRACE = nullcontext()
 
 
+def _cached_metadata_args(weights, send_head, omit_indices, split_notify):
+    if weights is not None and any(
+        os.environ.get(name, "1") == "1"
+        for name in ("DEEPEP_CLOS_CACHED_WEIGHT_PACK", "DEEPEP_CLOS_CACHED_OMIT_TOPK_OUTPUT")
+    ):
+        if getattr(load_native_module(), "dispatch_metadata_output_version", 0) != 2:
+            raise RuntimeError("rebuild host and kernels for cached weight packing")
+        return send_head, omit_indices
+    return (None, False) if split_notify else ()
+
+
+def _route_version(indices):
+    # Inference tensors have no version counter. Their immutability is a caller contract.
+    if indices is None or (hasattr(indices, "is_inference") and indices.is_inference()):
+        return None
+    return getattr(indices, "_version", None)
+
+
 class _V1Handle(tuple):
     """Six-tensor compatibility tuple retaining its originating Buffer."""
 
-    def __new__(cls, tensors, owner, dispatch_plan=None):
+    def __new__(
+        cls, tensors, owner, dispatch_plan=None, combine_plan=None, route_topk=0, topk_idx=None, expert_counts=None
+    ):
         handle = super().__new__(cls, tensors)
         handle._buffer_owner = owner
         handle._dispatch_plan = dispatch_plan
+        handle._combine_plan = combine_plan
+        handle._route_topk = route_topk
+        handle._topk_idx = topk_idx
+        handle._topk_version = _route_version(topk_idx)
+        # Native cached dispatch uses only the length. Reuse the existing counts
+        # tensor instead of allocating an empty shape carrier on every replay.
+        handle._expert_counts = expert_counts if topk_idx is not None else None
         return handle
+
+    @property
+    def num_channels(self) -> int:
+        return int(self[1].size(1))
 
 
 def _is_blackwell() -> bool:
@@ -269,6 +300,7 @@ class Buffer(BufferLifecycle):
                 False,  # V1 does not fuse layout/notify.
                 shmem_init_timeout_secs,
             )
+            self.num_device_aiv = int(self._native.num_device_aiv())
             mapping_check = getattr(self, "_validate_native_mappings", None)
             if mapping_check is not None:
                 mapping_check(comm if comm is not None else resolved_group)
@@ -443,8 +475,8 @@ class Buffer(BufferLifecycle):
         """Set communication AIV task-block count using DeepEP's API name.
 
         ``new_num_sms`` does not change or reserve physical NPU cores. The value is
-        copied to :attr:`Config.num_aiv`. Each AIV is one logical channel in
-        the Ascend intranode path. Even values retain DeepEP's configuration
+        copied to :attr:`Config.num_aiv`. Peer UDMA uses the fresh Notify
+        count for logical channels. Even values retain DeepEP's configuration
         contract, and zero resets selection to the platform default.
         """
 
@@ -466,11 +498,31 @@ class Buffer(BufferLifecycle):
         self._ensure_alive(allow_aborted=True)
         return self._communication_stream
 
-    def _finish_comm_event(self, async_finish: bool, extra_tensors: Tuple[Any, ...]) -> EventOverlap:
+    def _finish_comm_event(
+        self,
+        async_finish: bool,
+        extra_tensors: Tuple[Any, ...],
+        *,
+        dispatch_consumers: Optional[Tuple[Any, ...]] = None,
+    ) -> EventOverlap:
         try:
+            if dispatch_consumers is not None:
+                streams = {}
+                _record_recv_outputs_on_current_stream(*dispatch_consumers, streams=streams)
             event = _try_record_event(self._communication_stream)
             if async_finish:
-                return EventOverlap._from_resources(event, _compact_extra_tensors(extra_tensors))
+                resources = _compact_extra_tensors(extra_tensors)
+                if dispatch_consumers is None:
+                    return EventOverlap._from_resources(event, resources)
+                # Native Layout, Dispatch and Permute protect inputs and outputs on the
+                # execution stream. Keep all owners, even for shared views.
+                return EventOverlap._from_resources(
+                    event,
+                    resources,
+                    producer_tensors=(),
+                    consumer_tensors=dispatch_consumers,
+                    consumer_streams=tuple(streams.values()),
+                )
             event.current_stream_wait()
         except Exception:
             # Native work has already been submitted. Do not reuse this Buffer
@@ -489,14 +541,24 @@ class Buffer(BufferLifecycle):
         previous_event: Optional[EventOverlap] = None,
         async_finish: bool = False,
         allocate_on_comm_stream: bool = False,
+        *,
+        config: Optional[Config] = None,
     ) -> Tuple[Any, Optional[Any], Any, Any, EventOverlap]:
-        """Calculate DeepEP V1 dispatch metadata through the native layout kernel."""
+        """Build dispatch metadata. Pass the dispatch Config to match its AIV count on UDMA."""
 
         self._ensure_alive()
         _validate_operation_flags(async_finish, allocate_on_comm_stream)
         allocation_stream_id = _get_allocation_stream_id(allocate_on_comm_stream)
         _validate_previous_event(previous_event)
-        with _use_comm_stream_after_dependency(self._communication_stream, previous_event):
+        if self.transport == "udma":
+            layout_sms = (Buffer.num_sms if config is None else _config_to_native_args(config)[0]) or 32
+            _validate_num_sms(layout_sms, self.num_device_aiv)
+            layout = self._native.get_dispatch_layout_v2_simt
+            layout_args = (layout_sms, allocation_stream_id)
+        else:
+            layout = self._native.get_dispatch_layout
+            layout_args = (allocation_stream_id,)
+        with _use_comm_stream_after_dependency(self._communication_stream, previous_event, allocation_stream_id):
             (
                 num_tokens_per_rank,
                 num_tokens_per_rdma_rank,
@@ -504,34 +566,16 @@ class Buffer(BufferLifecycle):
                 is_token_in_rank,
             ) = record_native(
                 "get_dispatch_layout",
-                self._native.get_dispatch_layout,
+                layout,
                 topk_idx,
                 num_experts,
-                allocation_stream_id,
+                *layout_args,
             )
-        _record_recv_outputs_on_current_stream(
-            num_tokens_per_rank,
-            num_tokens_per_rdma_rank,
-            num_tokens_per_expert,
-            is_token_in_rank,
-        )
+        outputs = (num_tokens_per_rank, num_tokens_per_rdma_rank, num_tokens_per_expert, is_token_in_rank)
         event = self._finish_comm_event(
-            async_finish,
-            (
-                topk_idx,
-                num_tokens_per_rank,
-                num_tokens_per_rdma_rank,
-                num_tokens_per_expert,
-                is_token_in_rank,
-            ),
+            async_finish, (topk_idx, *outputs), dispatch_consumers=_storage_representatives(*outputs)
         )
-        return (
-            num_tokens_per_rank,
-            num_tokens_per_rdma_rank,
-            num_tokens_per_expert,
-            is_token_in_rank,
-            event,
-        )
+        return (*outputs, event)
 
     def dispatch(
         self,
@@ -550,6 +594,8 @@ class Buffer(BufferLifecycle):
         async_finish: bool = False,
         allocate_on_comm_stream: bool = False,
         zero_copy: bool = False,
+        *,
+        notify_num_sms: Optional[int] = None,
     ) -> Tuple[
         Union[Any, Tuple[Any, Any]],
         Optional[Any],
@@ -563,6 +609,12 @@ class Buffer(BufferLifecycle):
         Fresh and cached dispatch return independently owned GM tensors.
         Both values of the legacy zero_copy argument use the same dispatch path.
         UDMA writes payloads directly into the output tensors.
+        Fresh peer UDMA uses 32 Notify channels by default. Pass notify_num_sms=0
+        to follow Config. Cached dispatch keeps the original partition even if
+        the communication core count changes. For weighted replay supply new
+        contiguous FP32 topk_weights with the original handle, omit topk_idx,
+        and keep the original indices unchanged. The third return value holds
+        the newly routed weights. Plain six-tuples support payload-only replay.
         Non-cached fixed output requires num_worst_tokens == group_size * C,
         where C is num_max_tokens_per_rank (or local T with the equal-T default).
         A smaller bound is rejected before any communication is launched.
@@ -593,6 +645,36 @@ class Buffer(BufferLifecycle):
         elif config is None:
             config = self.get_dispatch_config(self.group_size)
         num_aiv, nvl_send, nvl_recv = _config_to_native_args(config)
+        dispatch_sms = num_aiv or 32
+        _validate_num_sms(dispatch_sms, self.num_device_aiv)
+        if handle is not None:
+            if isinstance(handle, _V1Handle) and handle._buffer_owner is not self:
+                raise ValueError("V1 handle belongs to a different Buffer")
+            if topk_idx is not None:
+                raise ValueError("cached dispatch requires topk_idx=None")
+            if topk_weights is not None:
+                if not isinstance(handle, _V1Handle) or handle._topk_idx is None:
+                    raise ValueError("weighted cached dispatch requires the original V1 handle with topk_idx")
+                if handle._topk_version != _route_version(handle._topk_idx):
+                    raise ValueError("topk_idx changed after dispatch; rebuild the V1 handle")
+                topk_idx = handle._topk_idx
+            (
+                rank_prefix_matrix,
+                channel_prefix_matrix,
+                _recv_channel_prefix_matrix,
+                recv_src_idx,
+                is_token_in_rank_from_handle,
+                _send_head,
+            ) = _unpack_v1_handle(handle)
+        channels = _resolve_dispatch_channels(
+            notify_num_sms,
+            dispatch_sms,
+            self.num_device_aiv,
+            peer_udma=self.transport == "udma" and self.udma_schedule == "peer",
+            cached_channels=int(channel_prefix_matrix.size(1)) if handle is not None else None,
+        )
+        split_notify = channels != dispatch_sms
+        notify_args = (channels,) if split_notify else ()
         launch_policy = (
             self._udma_auto_policy.for_launch(
                 num_aiv,
@@ -609,18 +691,7 @@ class Buffer(BufferLifecycle):
         trace_call = _NO_TRACE
 
         if handle is not None:
-            if isinstance(handle, _V1Handle) and handle._buffer_owner is not self:
-                raise ValueError("V1 handle belongs to a different Buffer")
-            if topk_idx is not None or topk_weights is not None:
-                raise ValueError("cached dispatch requires topk_idx and topk_weights to be None")
-            (
-                rank_prefix_matrix,
-                channel_prefix_matrix,
-                _recv_channel_prefix_matrix,
-                recv_src_idx,
-                is_token_in_rank_from_handle,
-                _send_head,
-            ) = _unpack_v1_handle(handle)
+            extra = _cached_metadata_args(topk_weights, _send_head, True, split_notify)
             num_recv_tokens = int(recv_src_idx.size(0))
             if trace_session is not None and not capturing:
                 trace_handle = handle if isinstance(handle, _V1Handle) else None
@@ -635,13 +706,16 @@ class Buffer(BufferLifecycle):
                     cached=True,
                     capacity=self.num_max_tokens_per_rank or num_tokens,
                 )
-            with _use_comm_stream_after_dependency(self._communication_stream, previous_event), trace_call:
+            with (
+                _use_comm_stream_after_dependency(self._communication_stream, previous_event, allocation_stream_id),
+                trace_call,
+            ):
                 try:
                     (
                         recv_x,
                         recv_x_scales,
                         _recv_topk_idx,
-                        _recv_topk_weights,
+                        recv_topk_weights,
                         _num_recv_tokens_per_expert_list,
                         _rank_prefix_matrix,
                         _channel_prefix_matrix,
@@ -649,16 +723,17 @@ class Buffer(BufferLifecycle):
                         _recv_src_idx,
                         _send_head,
                         dispatch_plan,
+                        _combine_plan,
                     ) = record_native(
                         "intranode_dispatch",
                         self._native.intranode_dispatch_with_plan,
                         x_tensor,
                         x_scales,
-                        None,
-                        None,
+                        topk_idx,
+                        topk_weights,
                         None,
                         is_token_in_rank_from_handle,
-                        None,
+                        handle._expert_counts if topk_weights is not None else None,
                         num_recv_tokens,
                         rank_prefix_matrix,
                         channel_prefix_matrix,
@@ -674,19 +749,28 @@ class Buffer(BufferLifecycle):
                         config.udma_wqes_per_visit,
                         getattr(handle, "_dispatch_plan", None),
                         launch_policy.native_plan() if launch_policy else [],
+                        *extra,
+                        *notify_args,
                     )
                 except Exception as exc:
                     raise_if_notify_aborted(self, exc)
                     raise
-            _record_recv_outputs_on_current_stream(recv_x, recv_x_scales)
-            plan_refs = () if dispatch_plan is None else (dispatch_plan,)
-            if plan_refs:
-                _record_recv_outputs_on_current_stream(*plan_refs)
-            event = self._finish_comm_event(async_finish, (recv_x, recv_x_scales, *plan_refs, *handle))
+            # A plain V1 tuple may require a newly built, independent plan.
+            outputs = (recv_x, recv_x_scales, recv_topk_weights)
+            routes = (
+                _storage_representatives(*handle, dispatch_plan, getattr(handle, "_combine_plan", None))
+                if async_finish
+                else (dispatch_plan,)
+            )
+            event = self._finish_comm_event(
+                async_finish,
+                (*outputs, topk_idx, topk_weights, dispatch_plan, *handle),
+                dispatch_consumers=(*outputs, *routes),
+            )
             return (
                 _pack_x_and_scales(recv_x, recv_x_scales, x_scales is not None),
                 None,
-                None,
+                recv_topk_weights,
                 None,
                 None,
                 event,
@@ -711,7 +795,7 @@ class Buffer(BufferLifecycle):
                 capacity=self.num_max_tokens_per_rank or num_tokens,
             )
         with (
-            _use_comm_stream_after_dependency(self._communication_stream, previous_event),
+            _use_comm_stream_after_dependency(self._communication_stream, previous_event, allocation_stream_id),
             trace_call as trace_metadata,
         ):
             try:
@@ -727,6 +811,7 @@ class Buffer(BufferLifecycle):
                     recv_src_idx,
                     send_head,
                     dispatch_plan,
+                    combine_plan,
                 ) = record_native(
                     "intranode_dispatch",
                     self._native.intranode_dispatch_with_plan,
@@ -752,11 +837,11 @@ class Buffer(BufferLifecycle):
                     config.udma_wqes_per_visit,
                     None,
                     launch_policy.native_plan() if launch_policy else [],
+                    *((None, False, channels) if split_notify else ()),
                 )
             except Exception as exc:
                 raise_if_notify_aborted(self, exc)
                 raise
-        _record_recv_outputs_on_current_stream(recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights)
         v1_handle = _V1Handle(
             (
                 rank_prefix_matrix,
@@ -768,6 +853,10 @@ class Buffer(BufferLifecycle):
             ),
             self,
             dispatch_plan,
+            combine_plan,
+            int(topk_idx.size(1)) if combine_plan is not None else 0,
+            topk_idx,
+            num_tokens_per_expert,
         )
         if trace_metadata is not None:
             v1_handle._trace_num_experts = trace_num_experts
@@ -775,18 +864,11 @@ class Buffer(BufferLifecycle):
             v1_handle._trace_handle_id = trace_metadata["handle_id"]
             if "dispatch_count" in trace_metadata:
                 v1_handle._trace_dispatch_count = trace_metadata["dispatch_count"]
-        plan_refs = () if dispatch_plan is None else (dispatch_plan,)
-        _record_recv_outputs_on_current_stream(*v1_handle, *plan_refs)
+        outputs = (recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights)
         event = self._finish_comm_event(
             async_finish,
-            (
-                recv_x,
-                recv_x_scales,
-                recv_topk_idx,
-                recv_topk_weights,
-                *v1_handle,
-                *plan_refs,
-            ),
+            (*outputs, *v1_handle, dispatch_plan, combine_plan),
+            dispatch_consumers=(*outputs, *_storage_representatives(*v1_handle, dispatch_plan, combine_plan)),
         )
         return (
             _pack_x_and_scales(recv_x, recv_x_scales, x_scales is not None),
@@ -807,8 +889,16 @@ class Buffer(BufferLifecycle):
         previous_event: Optional[EventOverlap] = None,
         async_finish: bool = False,
         allocate_on_comm_stream: bool = False,
+        *,
+        combine_num_sms: int = 0,
+        reduce_num_sms: int = 0,
     ) -> Tuple[Any, Optional[Any], EventOverlap]:
-        """Combine tokens using the V1 fused communication/reduction kernel."""
+        """Submit communication and reduction on the same stream and return one completion event.
+
+        On UDMA, combine_num_sms and reduce_num_sms independently override the
+        communication and reduction AIV counts. Zero inherits the V1 Config
+        for that stage. Dispatch channels and the original handle stay unchanged.
+        """
 
         self._ensure_alive()
         _validate_operation_flags(async_finish, allocate_on_comm_stream)
@@ -823,9 +913,18 @@ class Buffer(BufferLifecycle):
         elif config is None:
             config = self.get_combine_config(self.group_size)
         num_aiv, nvl_send, nvl_recv = _config_to_native_args(config)
+        _validate_nonnegative_int("combine_num_sms", combine_num_sms)
+        _validate_nonnegative_int("reduce_num_sms", reduce_num_sms)
+        default_aiv = num_aiv or 32
+        comm_aiv = combine_num_sms or default_aiv
+        reduce_aiv = reduce_num_sms or default_aiv
+        _validate_num_sms(comm_aiv)
+        _validate_num_sms(reduce_aiv, communication=False)
+        if self.transport != "udma" and (comm_aiv != default_aiv or reduce_aiv != default_aiv):
+            raise ValueError("independent combine/reduce core counts require UDMA")
         launch_policy = (
             self._udma_auto_policy.for_launch(
-                num_aiv,
+                comm_aiv,
                 int(x.size(1)) * x.element_size(),
                 "weighted" if topk_weights is not None else "combine",
                 v2=False,
@@ -862,7 +961,10 @@ class Buffer(BufferLifecycle):
                 handle=trace_handle,
                 capacity=self.num_max_tokens_per_rank or num_tokens,
             )
-        with _use_comm_stream_after_dependency(self._communication_stream, previous_event), trace_call:
+        with (
+            _use_comm_stream_after_dependency(self._communication_stream, previous_event, allocation_stream_id),
+            trace_call,
+        ):
             recv_x, recv_topk_weights = record_native(
                 "intranode_combine",
                 self._native.intranode_combine,
@@ -874,14 +976,17 @@ class Buffer(BufferLifecycle):
                 rank_prefix_matrix,
                 channel_prefix_matrix,
                 send_head,
-                num_aiv,
+                comm_aiv,
                 nvl_send,
                 nvl_recv,
                 allocation_stream_id,
                 self.num_max_tokens_per_rank,
-                config.udma_peers_per_worker,
-                config.udma_wqes_per_visit,
+                launch_policy.peers_per_worker if launch_policy else config.udma_peers_per_worker,
+                launch_policy.wqes_per_visit if launch_policy else config.udma_wqes_per_visit,
                 launch_policy.native_plan() if launch_policy else [],
+                getattr(handle, "_combine_plan", None),
+                getattr(handle, "_route_topk", 0),
+                reduce_aiv,
             )
         _record_recv_outputs_on_current_stream(recv_x, recv_topk_weights)
         event = self._finish_comm_event(async_finish, (recv_x, recv_topk_weights))
@@ -944,7 +1049,7 @@ class Buffer(BufferLifecycle):
             cached_actual_expert_counts = handle.actual_expert_counts
             cached_mapping = handle.recv_to_expanded_idx
 
-        with _use_comm_stream_after_dependency(self._communication_stream, previous_event):
+        with _use_comm_stream_after_dependency(self._communication_stream, previous_event, allocation_stream_id):
             (
                 expanded_x,
                 expanded_x_scales,
@@ -978,24 +1083,12 @@ class Buffer(BufferLifecycle):
                 int(recv_topk_idx.size(1)),
                 expert_alignment,
             )
-        _record_recv_outputs_on_current_stream(
-            expanded_x,
-            expanded_x_scales,
-            expanded_topk_weights,
-            handle.expert_offsets,
-            handle.actual_expert_counts,
-            handle.recv_to_expanded_idx,
-        )
+        outputs = (expanded_x, expanded_x_scales, expanded_topk_weights)
+        routes = (handle.expert_offsets, handle.actual_expert_counts, handle.recv_to_expanded_idx)
         event = self._finish_comm_event(
             async_finish,
-            (
-                expanded_x,
-                expanded_x_scales,
-                expanded_topk_weights,
-                handle.expert_offsets,
-                handle.actual_expert_counts,
-                handle.recv_to_expanded_idx,
-            ),
+            (*outputs, *routes),
+            dispatch_consumers=(*outputs, *_storage_representatives(*routes)),
         )
         return (
             _pack_x_and_scales(
@@ -1034,7 +1127,7 @@ class Buffer(BufferLifecycle):
         if int(x.size(0)) != handle.num_expanded_tokens:
             raise ValueError("unpermute x must match the handle num_expanded_tokens")
         num_aiv = 0 if config is None else _config_to_native_args(config)[0]
-        with _use_comm_stream_after_dependency(self._communication_stream, previous_event):
+        with _use_comm_stream_after_dependency(self._communication_stream, previous_event, allocation_stream_id):
             aggregated_x, aggregated_values = self._native.unpermute(
                 x,
                 topk_weights,
@@ -1157,6 +1250,20 @@ def _pack_x_and_scales(x: Any, x_scales: Optional[Any], return_tuple: bool) -> U
     return x
 
 
+def _storage_representatives(*tensors):
+    """Register each routing allocation once, including legacy or rebuilt plans."""
+    # Keep the Storage objects as keys. Different views may have different data
+    # pointers, and empty views can have a null data pointer.
+    representatives = {}
+    for tensor in tensors:
+        if tensor is None:
+            continue
+        if not hasattr(tensor, "untyped_storage"):
+            return tensors
+        representatives.setdefault(tensor.untyped_storage(), tensor)
+    return tuple(representatives.values())
+
+
 def _record_recv_outputs_on_current_stream(*tensors: Any, streams: Optional[dict] = None) -> None:
     # Register owned outputs and handles on the caller stream regardless of which stream allocated them.
     import torch
@@ -1217,15 +1324,23 @@ def _use_comm_stream(stream: Any):
 
 
 @contextmanager
-def _use_comm_stream_after_dependency(stream: Any, previous_event: Any):
+def _use_comm_stream_after_dependency(stream: Any, previous_event: Any, allocation_stream_id: Optional[int]):
     dependency_event = getattr(previous_event, "event", None)
+    allocation_ready = None
     if dependency_event is None:
         # Record before switching streams so the communication stream waits
         # for all compute work submitted before this operation.
         dependency_event = _try_record_event(None)
+    elif allocation_stream_id is not None and allocation_stream_id != stream.stream_id:
+        # The explicit input event may precede the last use of a block reused
+        # by empty() on the caller stream. record_stream protects later reuse
+        # only. Order the first communication write after that previous use.
+        allocation_ready = _try_record_event(None)
 
     with _use_comm_stream(stream):
         dependency_event.current_stream_wait()
+        if allocation_ready is not None:
+            allocation_ready.current_stream_wait()
         yield
 
 

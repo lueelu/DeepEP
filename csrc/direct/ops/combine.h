@@ -41,7 +41,7 @@ inline uint32_t& LastCombinePayloadMaxRows()
 
 using CombineResult = std::tuple<torch::Tensor, c10::optional<torch::Tensor>>;
 
-// Internal one-shot continuation, consumed before ElasticBuffer.combine returns.
+// Internal one-shot continuation, consumed before Buffer/ElasticBuffer.combine returns.
 // Retains host launch arguments and the Buffer owner, not a new device buffer.
 class CombineEpilogue : public torch::CustomClassHolder {
 public:
@@ -57,7 +57,7 @@ private:
     bool consumed_{false};
 };
 
-std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
+c10::intrusive_ptr<CombineEpilogue> Combine(
     torch::Tensor x, c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> bias_0,
     c10::optional<torch::Tensor> bias_1, torch::Tensor src_idx, torch::Tensor rank_prefix_matrix,
     torch::Tensor channel_prefix_matrix, torch::Tensor send_head, int64_t num_aiv,
@@ -65,12 +65,12 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     std::size_t symmetric_buffer_bytes, std::size_t notify_workspace_bytes, bool use_udma, ShmemInstance& shmem,
     void* symmetric_buffer = nullptr, c10::optional<int64_t> allocation_stream_id = c10::nullopt,
     c10::optional<int64_t> num_max_tokens_per_rank = c10::nullopt, int64_t udma_peers_per_worker = 4,
-    int64_t udma_wqes_per_visit = 8, c10::intrusive_ptr<CombineEpilogue>* epilogue = nullptr,
-    c10::optional<torch::Tensor> expanded_x = c10::nullopt,
+    int64_t udma_wqes_per_visit = 8, c10::optional<torch::Tensor> expanded_x = c10::nullopt,
     c10::optional<torch::Tensor> single_source_slots = c10::nullopt, std::function<void()> unpermute = {},
     c10::optional<torch::Tensor> pipeline_mapping = c10::nullopt,
     c10::optional<torch::Tensor> pipeline_values = c10::nullopt, int64_t pipeline_chunk_tokens = 0,
     int64_t reduce_num_aiv = 0, const std::vector<int64_t>& launch_plan = {},
-    c10::optional<torch::Tensor> send_channel_prefix_matrix = c10::nullopt, trace::KernelTrace* trace_sink = nullptr);
+    c10::optional<torch::Tensor> send_channel_prefix_matrix = c10::nullopt, trace::KernelTrace* trace_sink = nullptr,
+    c10::optional<torch::Tensor> combine_plan = c10::nullopt, int64_t route_topk = 0);
 
 }  // namespace ascend_deepep::ops

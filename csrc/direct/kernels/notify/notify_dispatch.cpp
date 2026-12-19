@@ -629,13 +629,19 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                 tiling.notify_probe_slot + ascend_deepep::trace::kNotifyProbeDoneOffset, scratch, tiling.notify_probe_seq);
         }
     }
-    if (tiling.v2_rank_prefix != 0 && core_idx == 0) {
-        asc_vf_call<ascend_deepep::V2HandleCountsVf>(dim3(128),
+    // Publish host counts first. The shared handle VF builds the local
+    // return plan from the completed rank matrix for every peer-group size.
+    if (static_cast<uint32_t>(core_idx) < tiling.handle_workers) {
+        asc_vf_call<ascend_deepep::DispatchHandleCountsVf>(dim3(128),
             reinterpret_cast<__gm__ int32_t*>(rank_prefix_matrix),
             reinterpret_cast<__gm__ int32_t*>(num_recv_tokens_per_expert),
             reinterpret_cast<__gm__ int32_t*>(tiling.v2_rank_prefix),
             reinterpret_cast<__gm__ int32_t*>(tiling.v2_expert_prefix),
-            tiling.rank, tiling.world_size, tiling.num_local_experts, tiling.expert_alignment);
+            tiling.rank, tiling.world_size, tiling.num_local_experts, tiling.expert_alignment,
+            reinterpret_cast<__gm__ int32_t*>(num_tokens_per_rank),
+            reinterpret_cast<__gm__ int32_t*>(channel_prefix_matrix),
+            reinterpret_cast<__gm__ int32_t*>(tiling.combine_plan),
+            tiling.combine_plan_peers, tiling.rank_stride, tiling.num_channels, core_idx, tiling.handle_workers);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
     }

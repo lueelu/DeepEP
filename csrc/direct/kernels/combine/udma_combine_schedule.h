@@ -9,26 +9,27 @@
 
 namespace ascend_deepep::udma {
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
-template <uint32_t Capacity, uint32_t Phase, uint32_t Qps, class Resource, class Trace>
+template <uint32_t Capacity, uint32_t Phase, uint32_t Qps, bool Compact, class Resource, class Trace>
 __aicore__ inline void CombineRemoteImpl(
     Resource& resource, GM_ADDR x, GM_ADDR weights, GM_ADDR src_idx, GM_ADDR rank_prefix, GM_ADDR channel_prefix,
     GM_ADDR workspace, const CombineTilingData& td, uint32_t core, Trace& trace)
 {
     // Separate VF-produced count from descriptors, indices and pressure scratch.
     constexpr uint32_t sender_base_bytes = kHeadersOffset + Capacity * Qps * (2U * kWqeBytes + sizeof(uint64_t));
-    const uint32_t sender_bytes = sender_base_bytes + (td.combine_payload_max_rows > 1U ? 32U : 0U);
+    static_assert(!Compact || Phase == 0);
+    constexpr uint32_t sender_bytes = sender_base_bytes + (Compact ? 32U : 0U);
     static_assert(sender_base_bytes + 32U + Capacity * kTileTokens * sizeof(int32_t) <= platform::kKernelUbBytes);
     auto wq = resource.template GetBufferByByte<uint8_t>(0);
     auto indices = resource.template GetBufferByByte<int32_t>(sender_bytes);
-    const bool compact_weights = Phase == 0 && td.combine_compact_weights;
-    const bool simt_weights = !compact_weights && Phase == 0 && CombineSimtWeightsEnabled(td);
+    const bool compact_weights = Compact && td.has_topk_weights;
+    const bool simt_weights = !Compact && Phase == 0 && CombineSimtWeightsEnabled(td);
     if (simt_weights) {
         const uint64_t started = trace.Now();
         CombineRemoteWeights(weights, src_idx, rank_prefix, workspace, td, core);
         trace.Add(Trace::TopkCycles, started);
     }
-    CombineSenderT<Capacity, Qps, Trace> sender(td, core, reinterpret_cast<__ubuf__ uint8_t*>(wq.GetPhyAddr()), workspace,
-        x, weights, UINT32_MAX, 0, 1, 0, !simt_weights && !compact_weights);
+    CombineSenderT<Capacity, Qps, Trace, Compact> sender(td, core, reinterpret_cast<__ubuf__ uint8_t*>(wq.GetPhyAddr()),
+        workspace, x, weights, UINT32_MAX, 0, 1, 0, !Compact && !simt_weights);
     sender.SetTrace(&trace);
     trace.Set(Trace::PayloadPeers, sender.Count());
     AscendC::GlobalTensor<int32_t> src_gm, rank_gm;
@@ -38,7 +39,9 @@ __aicore__ inline void CombineRemoteImpl(
     // here is per peer, so channel boundaries need not split the return stream.
     const uint32_t fields = td.has_topk_weights && !simt_weights && !compact_weights ? 2U : 1U;
     uint32_t row[Capacity]{}, end[Capacity]{}, loaded[Capacity]{}, cursor[Capacity]{}, field[Capacity]{};
-    uint32_t peer_begin[Capacity]{};
+    uint32_t peer_begin[Capacity]{}, dst_begin[Capacity]{};
+    AscendC::GlobalTensor<int32_t> tx_bases;
+    if constexpr (Compact) tx_bases.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(td.combine_tx_bases));
     uint32_t ready_chunk[Capacity];
     if constexpr (Phase == 3) {
         for (uint32_t p = 0; p < Capacity; ++p) ready_chunk[p] = UINT32_MAX;
@@ -51,9 +54,13 @@ __aicore__ inline void CombineRemoteImpl(
         // Split the original peer row interval, retaining src_idx and output addresses.
         const uint32_t begin = row[p], length = end[p] - begin;
         peer_begin[p] = begin;
-        // Both indexed and compact sends require a bounded peer interval before
-        // loading src_idx or forming payload/compact-weight addresses.
-        if (end[p] < begin || length > td.token_capacity || end[p] > td.num_recv_tokens) {
+        // Validate both endpoints with the existing peer-interval guard.
+        bool invalid = end[p] < begin || length > td.token_capacity || end[p] > td.num_recv_tokens;
+        if constexpr (Compact) {
+            dst_begin[p] = static_cast<uint32_t>(tx_bases.GetValue(peer));
+            invalid |= uint64_t(dst_begin[p]) + length > td.combine_return_slots;
+        }
+        if (invalid) {
             trap(); return;
         }
         const uint32_t lane = core % td.udma_workers_per_peer;
@@ -66,19 +73,17 @@ __aicore__ inline void CombineRemoteImpl(
             uint32_t visit = td.udma_wqes_per_visit;
             if (row[p] < end[p]) sender.BeginVisit(p);
             while (visit && row[p] < end[p]) {
-                if constexpr (Phase == 0) {
-                    if (td.combine_payload_max_rows > 1U) {
-                        // The whole peer input is already continuous. Preserve
-                        // logical-row visits and worker slices, bypass index DMA.
-                        const uint32_t available = end[p] - row[p];
-                        trace.Count(Trace::PutRowsCalls);
-                        const uint32_t count = sender.PutRows(
-                            p, nullptr, row[p], 0U, available < visit ? available : visit, peer_begin[p]);
-                        row[p] += count;
-                        remaining -= count;
-                        visit -= count;
-                        continue;
-                    }
+                if constexpr (Compact) {
+                    // All compact peer rows, including one-row WQEs, bypass index DMA.
+                    const uint32_t available = end[p] - row[p];
+                    trace.Count(Trace::PutRowsCalls);
+                    const uint32_t count = sender.PutRows(
+                        p, nullptr, row[p], 0U, available < visit ? available : visit,
+                        dst_begin[p] + (row[p] - peer_begin[p]));
+                    row[p] += count;
+                    remaining -= count;
+                    visit -= count;
+                    continue;
                 }
                 if constexpr (Phase == 3) {
                     const uint32_t chunk = row[p] / td.pipeline_chunk_tokens;
@@ -149,7 +154,7 @@ __aicore__ inline void CombineRemoteImpl(
                 const uint32_t finish = base + uint64_t(length) * (lane + 1U) / td.udma_workers_per_peer;
                 if (begin < finish) {
                     sender.BeginVisit(p);
-                    sender.PutCompactWeights(p, begin, base, finish - begin);
+                    sender.PutCompactWeights(p, begin, base, finish - begin, dst_begin[p]);
                 }
             }
         }
@@ -167,7 +172,7 @@ __aicore__ inline void CombineRemoteImpl(
             // payload nor weight self stores collide with incoming writes.
             // The SQ now owns the WQEs. Finish MTE3's reads of the reused
             // UB before self-copy loads use it, while UDMA reads GM payload.
-            if (!td.combine_direct_self) {
+            if (!Compact && !td.combine_direct_self) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID2);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID2);
                 CombineSelfCopy(resource, x, weights, src_idx, rank_prefix, channel_prefix, workspace, td, core);
@@ -188,24 +193,27 @@ __aicore__ inline void CombineRemoteImpl(
         trace.Mark(Trace::SyncDone);
     }
 }
-template <uint32_t Phase = 0, class Resource, class Trace>
+template <uint32_t Phase = 0, bool Compact = false, class Resource, class Trace>
 __aicore__ inline void CombineRemote(
     Resource& r, GM_ADDR x, GM_ADDR weights, GM_ADDR idx, GM_ADDR rp, GM_ADDR cp,
     GM_ADDR workspace, const CombineTilingData& td, uint32_t core, Trace& trace)
 {
     if (td.udma_qps_per_worker == 2) {
         if (td.udma_peers_per_worker > kMidRankPeers)
-            CombineRemoteImpl<kMaxRankPeers, Phase, 2>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
+            CombineRemoteImpl<kLargeRankPeers, Phase, 2, Compact>(
+                r, x, weights, idx, rp, cp, workspace, td, core, trace);
         else if (td.udma_peers_per_worker > kMaxPeers)
-            CombineRemoteImpl<kMidRankPeers, Phase, 2>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
+            CombineRemoteImpl<kMidRankPeers, Phase, 2, Compact>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
         else
-            CombineRemoteImpl<kMaxPeers, Phase, 2>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
-    } else if (td.udma_peers_per_worker > kMidRankPeers)
-        CombineRemoteImpl<kMaxRankPeers, Phase, 1>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
+            CombineRemoteImpl<kMaxPeers, Phase, 2, Compact>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
+    } else if (td.udma_peers_per_worker > kLargeRankPeers)
+        CombineRemoteImpl<kMaxRankPeers, Phase, 1, Compact>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
+    else if (td.udma_peers_per_worker > kMidRankPeers)
+        CombineRemoteImpl<kLargeRankPeers, Phase, 1, Compact>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
     else if (td.udma_peers_per_worker > kMaxPeers)
-        CombineRemoteImpl<kMidRankPeers, Phase, 1>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
+        CombineRemoteImpl<kMidRankPeers, Phase, 1, Compact>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
     else
-        CombineRemoteImpl<kMaxPeers, Phase, 1>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
+        CombineRemoteImpl<kMaxPeers, Phase, 1, Compact>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
 }
 template <uint32_t Phase = 0, class Resource>
 __aicore__ inline void CombineRemote(

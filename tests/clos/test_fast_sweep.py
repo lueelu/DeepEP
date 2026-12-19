@@ -68,8 +68,8 @@ def test_grouped_profile_separates_operators_and_guards(tmp_path):
         parse()
 
 
-@pytest.mark.parametrize("ep", [2, 4, 8, 16, 32, 64, 128, 256])
-@pytest.mark.parametrize("aiv", [8, 20, 32, 64])
+@pytest.mark.parametrize("ep", [2, 4, 8, 16, 32, 64, 128, 256, 512])
+@pytest.mark.parametrize("aiv", [8, 16, 20, 32, 64])
 def test_admission_and_unique_candidates(ep, aiv):
     group = min(8, ep)
     configs = sweep.candidates(ep, aiv, group)
@@ -80,6 +80,8 @@ def test_admission_and_unique_candidates(ep, aiv):
         assert c["payload_aivs"] == owners * c["workers"] <= aiv
         assert owners * c["workers"] * c["qps"] <= 32
         assert c["workers"] == 1 or c["qps"] == 1
+        if c["peers"] == 64:
+            assert ep == 512 and c["workers"] == c["qps"] == 1
         assert c["order"] == "rank"
 
 
@@ -94,6 +96,10 @@ def test_rank_candidates_and_auto_baseline():
     for cores, peers in ((8, 32), (32, 16)):
         ep256 = sweep.candidates(256, cores, 16)
         assert ep256[0]["peers"] == peers and ep256[0]["workers"] == ep256[0]["qps"] == 1
+    for cores, peers, senders in ((8, 64, 8), (16, 64, 8), (30, 64, 8), (32, 16, 32), (64, 16, 32)):
+        ep512 = sweep.candidates(512, cores, 16)
+        assert ep512[0]["id"] == f"rank_p{peers}_w1_q1_v32"
+        assert ep512[0]["payload_aivs"] == senders
     for cores in (2, 4, 6):
         with pytest.raises(ValueError, match="communication cores"):
             sweep.candidates(64, cores, 16)
@@ -133,6 +139,7 @@ def test_mode_switch_drains_work_and_clears_previous_flags(monkeypatch):
 
 
 def test_multi_mode_cli_and_conflicts():
+    assert sweep.parse_args(["--ep-size", "512"]).experts == 512
     args = sweep.parse_args(["--combine-self-copy-modes", *sweep.SELF_COPY_MODES])
     assert args.combine_self_copy_modes == list(sweep.SELF_COPY_MODES)
     for argv in (
@@ -303,6 +310,7 @@ def test_replay_preserves_old_and_new_modes():
 def test_full_runner_reuses_one_buffer_across_aiv_and_modes(tmp_path, monkeypatch, weighted):
     """Exercise orchestration without NPU; this is not kernel validation."""
     from types import ModuleType
+    import weakref
 
     class Tensor:
         def __getattr__(self, name):
@@ -325,9 +333,13 @@ def test_full_runner_reuses_one_buffer_across_aiv_and_modes(tmp_path, monkeypatc
 
     tensor = Tensor()
     instances, measured, configured = [], [], []
+    receive_indices = []
 
     class Buffer:
-        get_buffer_size_hint = staticmethod(lambda *args: 1024)
+        @staticmethod
+        def get_buffer_size_hint(group, capacity, hidden, topk, *, transport):
+            assert transport == "udma"
+            return 1024
 
         def __init__(self, *args, **kwargs):
             instances.append(self)
@@ -335,7 +347,11 @@ def test_full_runner_reuses_one_buffer_across_aiv_and_modes(tmp_path, monkeypatc
 
         def dispatch(self, *args, **kwargs):
             weights = tensor if kwargs.get("topk_weights") is not None else None
-            return tensor, None, weights, SimpleNamespace(num_recv_tokens=8192), tensor
+            idx = None
+            if "handle" not in kwargs:
+                idx = Tensor()
+                receive_indices.append(weakref.ref(idx))
+            return tensor, idx, weights, SimpleNamespace(num_recv_tokens=8192), tensor
 
         def combine(self, *args, **kwargs):
             return tensor, tensor
@@ -391,6 +407,7 @@ def test_full_runner_reuses_one_buffer_across_aiv_and_modes(tmp_path, monkeypatc
         monkeypatch.setenv(name, value)
 
     def measure(torch, torch_npu, buffer, group, args, directory, op, configs, invoke, logical_bytes, samples):
+        assert receive_indices and receive_indices[-1]() is None
         measured.append((op, directory.name, configs))
         if op != "cached_dispatch":
             assert logical_bytes == 8192 * (2816 * 2 + (8 * 4 if op == "combine_weighted" else 0))
@@ -498,7 +515,7 @@ def test_production_qp_union_covers_all_schedules(tmp_path):
 #include <cstdio>
 using namespace ascend_deepep::udma;
 int main() {
-  for (uint32_t world : {2U,4U,8U,16U,32U,64U,128U,256U})
+  for (uint32_t world : {2U,4U,8U,16U,32U,64U,128U,256U,512U})
   for (uint32_t group : {1U,2U,4U,8U,16U,32U}) {
     if (group > world || world % group) continue;
     for (uint32_t rank=0; rank<world; ++rank)
@@ -508,8 +525,9 @@ int main() {
       if (rank==peer) { assert(mask==0); continue; }
       assert(mask & 1);
       for (uint32_t order=0; order==0; ++order)
-      for (uint32_t peers : {1U,2U,4U,8U,16U,32U})
+      for (uint32_t peers : {1U,2U,4U,8U,16U,32U,64U})
       for (uint32_t lanes : {1U,2U}) {
+        if (peers==64 && (world!=512 || lanes!=1)) continue;
         const auto workers=Workers(world,peers,order,group);
         if (workers*lanes>32) continue;
         const auto owner=Owner(rank,peer,world,peers,order,group);
@@ -560,11 +578,11 @@ using namespace ascend_deepep::udma;
 // These checks execute during compilation even when Windows blocks the EXE.
 constexpr bool pair_coverage(uint32_t world,uint32_t group,uint32_t order,uint32_t p,uint32_t lanes,
                              uint32_t rank,uint32_t peer) {
-  uint64_t expected=rank==peer ? 0 : 1;
+  uint64_t expected=0;
   for (uint32_t src : {rank,peer})
   for (uint32_t owner=0;owner<Workers(world,p,order,group);++owner)
   for (uint32_t i=0;i<WorkerCount(src,world,owner,p,order,group);++i) {
-    const auto dst=WorkerPeer(src,world,owner,p,i,order,group);
+    const auto dst=WorkerPeer(src,world,owner,p,i,order,group,lanes);
     if (dst==(src==rank ? peer : rank)) for(uint32_t lane=0;lane<lanes;++lane)
       expected |= uint64_t{1}<<(owner*lanes+lane);
   }
@@ -583,39 +601,111 @@ static_assert(Workers(128,16)==8);
 static_assert(DispatchLiveSendUbBytes(16,1)==23200);
 static_assert(DispatchLiveSendUbBytes(16,2)==26784);
 static_assert(pair_coverage(256,16,0,32,1,127,255));
+static_assert(pair_coverage(512,16,0,64,1,511,0));
+static_assert(pair_coverage(512,16,0,32,1,256,255));
+static_assert(pair_coverage(512,16,0,16,1,0,511));
+static_assert(ValidPeers(64) && !ValidPeers(0) && !ValidPeers(48) && !ValidPeers(128));
+static_assert(MaxRankPeers(256,1)==32 && MaxRankPeers(512,1)==64 && MaxRankPeers(512,2)==32);
+static_assert(Workers(512,64)==8 && WorkerCount(511,512,7,64)==63);
+static_assert(RankPeerCapacity(64)==64 && DispatchLiveSendUbBytes(64,1)==83104);
+static_assert(DispatchMetadataScratchOffset(64,1,512,64)==101536);
 static_assert(pair_coverage(64,16,0,8,1,0,0));
-int main() {
-  for (uint32_t world : {4U,8U,16U,32U,64U,128U,256U}) {
-    const uint32_t group = world < 16 ? world : 16;
-    for (uint32_t order=0; order==0; ++order)
-    for (uint32_t p : {1U,2U,4U,8U,16U,32U})
-    for (uint32_t lanes : {1U,2U}) {
-      const auto owners=Workers(world,p,order,group);
-      if (owners*lanes>32) continue;
-      const char* names[]={"rank"};
-      const auto spec=std::string(names[order])+":"+std::to_string(p)+":1:"+std::to_string(lanes);
-      std::vector<QpReservation> reservations;
-      for (uint32_t rank=0; rank<world; ++rank) reservations.emplace_back(spec,rank,world,group);
-      for (uint32_t rank=0; rank<world; ++rank) {
-        std::vector<uint64_t> expected(world,1); expected[rank]=0;
-        // Oracle enumerates real sender assignments at BOTH ends. It does not
-        // reconstruct masks with Owner(), the function used by the reservation.
-        for (uint32_t src=0; src<world; ++src)
-        for (uint32_t owner=0; owner<owners; ++owner)
-        for (uint32_t i=0; i<WorkerCount(src,world,owner,p,order,group); ++i) {
-          const auto dst=WorkerPeer(src,world,owner,p,i,order,group);
-          if (src==rank || dst==rank) for (uint32_t lane=0; lane<lanes; ++lane)
-            expected[src==rank ? dst : src] |= uint64_t{1}<<(owner*lanes+lane);
+static_assert(WorkerPeer(0,128,0,16,0,kXorRankOrder)==16);
+static_assert(WorkerPeer(16,128,0,8,0,kXorRankOrder)==0);
+static_assert(WorkerPeer(0,128,8,8,0,kXorRankOrder)==24);
+static_assert(WorkerPeer(0,128,15,8,6,kXorRankOrder)==15);
+static_assert(WorkerPeer(0,256,0,32,0,kXorRankOrder)==16);
+static_assert(WorkerPeer(0,256,8,16,0,kXorRankOrder)==32);
+static_assert(WorkerPeer(0,256,7,16,15,kXorRankOrder)==255);
+static_assert(WorkerPeer(0,256,15,16,14,kXorRankOrder)==15);
+static_assert(!UseXorOrder(256,8,kXorRankOrder));
+static_assert(WorkerPeer(0,16,1,2,0,kXorRankOrder,16,1)==3);
+static_assert(WorkerPeer(0,16,1,2,0,kXorRankOrder,16,2)==5);
+static_assert(WorkerPeer(0,120,0,8,0,kXorRankOrder)==1);
+static_assert(QpReservation::Mask(0,16,128,16,kXorRankOrder,16,1)==1);
+static_assert(QpReservation::Mask(0,32,128,16,kXorRankOrder,8,1)==2);
+static_assert(pair_coverage(16,16,kXorRankOrder,2,2,3,15));
+static_assert(pair_coverage(512,16,kXorRankOrder,64,1,511,0));
+static_assert(pair_coverage(512,16,kXorRankOrder,16,1,0,511));
+static_assert(WorkerPeer(0,512,8,16,0,kXorRankOrder)==32);
+static_assert(WorkerPeer(0,512,16,16,0,kXorRankOrder)==48);
+static_assert(WorkerPeer(0,512,24,16,0,kXorRankOrder)==64);
+static_assert(WorkerPeer(0,512,31,16,14,kXorRankOrder)==15);
+static_assert(!UseXorOrder(512,32,kXorRankOrder));
+static_assert(MetadataFirst(512,64,16,kXorRankOrder,16,1)==8);
+
+struct Schedule { uint32_t p, lanes; };
+void check_reservation(uint32_t world, std::initializer_list<Schedule> plans, uint32_t channels=0, uint32_t qp0=0) {
+  const uint32_t group = world<16 ? world : world%16==0 ? 16 : 8;
+  std::string spec;
+  for (auto [p,lanes] : plans) {
+    if (!spec.empty()) spec += ";";
+    spec += "rank:"+std::to_string(p)+":"+std::to_string(lanes)+":1";
+  }
+  std::vector<QpReservation> reservations;
+  for (uint32_t rank=0; rank<world; ++rank) reservations.emplace_back(spec,rank,world,group);
+  std::vector<std::vector<uint64_t>> expected(world, std::vector<uint64_t>(world));
+  // Accumulate each sender's bits at both endpoints independently of Host Owner().
+  for (uint32_t src=0; src<world; ++src) {
+    const auto& res=reservations[src];
+    const auto order=res.DeviceOrder();
+    assert(res.ExplicitQps() && order==kXorRankOrder);
+    for (auto [p,lanes] : plans) {
+      assert(res.Allows(kRankOrder,p,1,lanes) && res.Allows(kRankOrder,p,lanes,1));
+      std::vector<bool> seen(world);
+      uint32_t count=0;
+      for (uint32_t owner=0; owner<Workers(world,p); ++owner)
+      for (uint32_t i=0; i<WorkerCount(src,world,owner,p); ++i) {
+        const auto dst=WorkerPeer(src,world,owner,p,i,order,group,lanes);
+        assert(src!=dst && dst<world && !seen[dst]);
+        seen[dst]=true;
+        ++count;
+        assert(Owner(src,dst,world,p,order,group,lanes)==owner);
+        if (UseXorOrder(world,p,order)) {
+          assert(WorkerPeer(dst,world,owner,p,i,order,group,lanes)==src);
+          if ((world==256 && p==32) || (world==512 && p==64)) {
+            assert(WorkerPeer(src,world,owner+8*(i/16),16,i%16,order,group,lanes)==dst);
+          }
+        } else {
+          assert(dst==(src+1+owner*p+i)%world);
         }
-        assert(reservations[rank].Masks()==expected);
-        assert(reservations[rank].Allows(order,p,1,lanes));
-        assert(reservations[rank].Allows(order,p,lanes,1));
-        for (uint32_t peer=0; peer<world; ++peer) {
-          assert(expected[peer]==reservations[peer].Masks()[rank]);
-          assert((expected[peer]&~TuningPeerMask(rank,peer,world,group))==0);
+        for (uint32_t lane=0; lane<lanes; ++lane) {
+          const auto bit=uint64_t{1}<<(owner*lanes+lane);
+          expected[src][dst] |= bit;
+          expected[dst][src] |= bit;
         }
       }
+      assert(count==world-1);
     }
+  }
+  for (uint32_t rank=0; rank<world; ++rank) {
+    assert(reservations[rank].Masks()==expected[rank]);
+    uint32_t entries=0, zero=0;
+    for (uint32_t peer=0; peer<world; ++peer) {
+      const auto mask=expected[rank][peer];
+      assert(mask==reservations[peer].Masks()[rank]);
+      assert((mask==0)==(rank==peer) && (mask>>32)==0);
+      zero+=mask&1;
+      for (auto bits=mask; bits; bits&=bits-1) ++entries;
+    }
+    if (channels) assert(entries==channels && zero==qp0);
+    if (world==512 && channels) assert(!reservations[rank].Allows(kRankOrder,32,1,1));
+  }
+}
+int main() {
+  assert(!QpReservation().ExplicitQps() && QpReservation().DeviceOrder()==kRankOrder);
+  check_reservation(16,{{2,1},{2,2},{4,2}},44,4);
+  check_reservation(32,{{4,1}},31,4);
+  check_reservation(64,{{4,1},{8,1}},94,8);
+  check_reservation(120,{{4,1},{8,1},{16,1}},667,32);
+  check_reservation(128,{{8,1},{16,1}},190,16);
+  check_reservation(256,{{16,1},{32,1}},382,32);
+  check_reservation(512,{{16,1},{64,1}},894,64);
+  for (uint32_t world : {4U,8U,16U,32U,64U,128U,256U,512U})
+  for (uint32_t p : {1U,2U,4U,8U,16U,32U,64U})
+  for (uint32_t lanes : {1U,2U}) {
+    if (p>MaxRankPeers(world,lanes) || Workers(world,p)*lanes>32) continue;
+    check_reservation(world,{{p,lanes}});
   }
   const QpReservation narrow("rank:8:1:1",0,64,16);
   assert(!narrow.Allows(0,4,1,1));
@@ -630,6 +720,22 @@ int main() {
   assert(ab.Allows(0,16,1,1) && ab.Allows(0,32,1,1));
   const QpReservation p32("rank:32:1:1",0,256,16);
   assert(p32.Allows(0,32,1,1) && !p32.Allows(0,16,1,1));
+  const QpReservation all512("rank:16:1:1;rank:64:1:1",511,512,16);
+  assert(all512.Allows(0,16,1,1) && !all512.Allows(0,32,1,1) && all512.Allows(0,64,1,1));
+  assert(!all512.Allows(0,64,2,1) && !all512.Allows(0,64,1,2));
+  const QpReservation p64("rank:64:1:1",511,512,16);
+  assert(p64.Allows(0,64,1,1) && !p64.Allows(0,32,1,1));
+  assert(!QpReservation("rank:32:1:1",511,512,16).Allows(0,64,1,1));
+  for (const auto* bad : {"rank:64:2:1", "rank:64:1:2", "rank:8:1:1"}) {
+    bool rejected=false;
+    try { QpReservation unused(bad,0,512,16); } catch (const std::invalid_argument&) { rejected=true; }
+    assert(rejected);
+  }
+  for (const auto world : {256U,513U}) {
+    bool rejected=false;
+    try { QpReservation unused("rank:64:1:1",0,world,1); } catch (const std::invalid_argument&) { rejected=true; }
+    assert(rejected);
+  }
   static_assert(DispatchLiveSendUbBytes(32,1)==43168);
   static_assert(DispatchLiveSendUbBytes(32,2)==50336);
   static_assert(RankPeerCapacity(4)==8 && RankPeerCapacity(16)==16 && RankPeerCapacity(32)==32);

@@ -58,12 +58,14 @@ public:
     bool Use1gHugePages() const;
 
     std::tuple<torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor> GetDispatchLayout(
-        torch::Tensor topk_idx, int64_t num_experts, c10::optional<int64_t> allocation_stream_id = c10::nullopt);
+        torch::Tensor topk_idx, int64_t num_experts, c10::optional<int64_t> allocation_stream_id = c10::nullopt,
+        c10::optional<torch::Tensor> topk_snapshot = c10::nullopt);
     std::tuple<torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor> AllocateDispatchLayout(
         torch::Tensor topk_idx, int64_t num_experts, c10::optional<int64_t> allocation_stream_id = c10::nullopt);
     std::tuple<torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor> GetDispatchLayoutV2Simt(
         torch::Tensor topk_idx, int64_t num_experts, int64_t num_aiv,
-        c10::optional<int64_t> allocation_stream_id = c10::nullopt);
+        c10::optional<int64_t> allocation_stream_id = c10::nullopt,
+        c10::optional<torch::Tensor> topk_snapshot = c10::nullopt);
 
     using FreshDispatchHostResult =
         std::tuple<std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>,
@@ -77,7 +79,7 @@ public:
         int64_t num_max_nvl_chunked_recv_tokens, c10::optional<int64_t> allocation_stream_id,
         c10::optional<int64_t> num_max_tokens_per_rank, int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit,
         bool defer_public_expert_prefix, const std::vector<int64_t>& launch_plan, bool simt_layout,
-        int64_t notify_num_aiv = 0);
+        int64_t notify_num_aiv = 0, c10::optional<torch::Tensor> topk_snapshot = c10::nullopt);
 
     std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>,
                std::vector<int64_t>, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
@@ -94,7 +96,7 @@ public:
 
     std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>,
                std::vector<int64_t>, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
-               c10::optional<torch::Tensor>>
+               c10::optional<torch::Tensor>, c10::optional<torch::Tensor>>
     IntranodeDispatchWithPlan(
         torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
         c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> num_tokens_per_rank,
@@ -125,7 +127,7 @@ public:
                                 int64_t udma_peers_per_worker = 4, int64_t udma_wqes_per_visit = 8,
                                 c10::optional<torch::Tensor> cached_dispatch_plan = c10::nullopt,
                                 bool defer_public_expert_prefix = false, const std::vector<int64_t>& launch_plan = {},
-                                int64_t notify_num_aiv = 0);
+                                int64_t notify_num_aiv = 0, c10::optional<torch::Tensor> topk_snapshot = c10::nullopt);
 
     std::tuple<torch::Tensor, c10::optional<torch::Tensor>> IntranodeCombine(
         torch::Tensor x, c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> bias_0,
@@ -134,7 +136,8 @@ public:
         int64_t num_max_nvl_chunked_send_tokens, int64_t num_max_nvl_chunked_recv_tokens,
         c10::optional<int64_t> allocation_stream_id = c10::nullopt,
         c10::optional<int64_t> num_max_tokens_per_rank = c10::nullopt, int64_t udma_peers_per_worker = 4,
-        int64_t udma_wqes_per_visit = 8, const std::vector<int64_t>& launch_plan = {});
+        int64_t udma_wqes_per_visit = 8, const std::vector<int64_t>& launch_plan = {},
+        c10::optional<torch::Tensor> combine_plan = c10::nullopt, int64_t route_topk = 0, int64_t reduce_num_aiv = 0);
 
     c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BeginCombine(
         torch::Tensor x, c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> bias_0,
@@ -147,7 +150,8 @@ public:
         c10::optional<torch::Tensor> single_source_slots = c10::nullopt,
         c10::optional<torch::Tensor> early_unpermute_map = c10::nullopt, int64_t pipeline_chunk_tokens = 0,
         int64_t reduce_num_aiv = 0, const std::vector<int64_t>& launch_plan = {},
-        c10::optional<torch::Tensor> send_channel_prefix_matrix = c10::nullopt);
+        c10::optional<torch::Tensor> send_channel_prefix_matrix = c10::nullopt,
+        c10::optional<torch::Tensor> combine_plan = c10::nullopt, int64_t route_topk = 0);
 
     std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor,
                torch::Tensor>
@@ -159,7 +163,6 @@ public:
             c10::optional<torch::Tensor> cached_recv_to_expanded_idx, int64_t num_aiv,
             c10::optional<int64_t> allocation_stream_id = c10::nullopt,
             c10::optional<torch::Tensor> public_expert_prefix = c10::nullopt,
-            c10::optional<torch::Tensor> public_src_metadata = c10::nullopt,
             c10::optional<torch::Tensor> single_source_slots = c10::nullopt);
 
     std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Unpermute(

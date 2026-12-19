@@ -106,7 +106,7 @@ __aicore__ inline void LoadRemoteMetadataWindow(Resource& resource, Sender& send
                                                 uint32_t offset, uint32_t slot, uint32_t plan_tokens,
                                                 uint32_t* cache_begin, uint32_t* cache_rows)
 {
-    constexpr uint32_t descriptor_bytes = (Capacity * kChannelMetadataDescriptorWords * 4U + 31U) / 32U * 32U;
+    constexpr uint32_t descriptor_bytes = ChannelMetadataDescriptorBytes(Capacity);
     const auto event = slot ? EVENT_ID7 : EVENT_ID6;
     auto descriptors = resource.template GetBufferByByte<uint32_t>(offset);
     auto plans = resource.template GetBufferByByte<int32_t>(offset + descriptor_bytes);
@@ -187,9 +187,10 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
                                                  uint32_t scratch_offset, PostChannel& post_channel)
 {
     if (!sender.Count()) return;
-    constexpr uint32_t descriptor_bytes = (Capacity * kChannelMetadataDescriptorWords * 4U + 31U) / 32U * 32U;
+    constexpr uint32_t descriptor_bytes = ChannelMetadataDescriptorBytes(Capacity);
     const uint32_t slots = td.channel_metadata_double_buffer ? 2U : 1U;
-    const uint32_t budget = (platform::kKernelUbBytes - scratch_offset) / slots - descriptor_bytes;
+    const uint32_t budget = ChannelMetadataTileBudget(
+        platform::kKernelUbBytes, scratch_offset, Capacity, td.channel_metadata_double_buffer);
     const auto selected = SelectChannelMetadataTile(td.channel_metadata_tile_tokens, Capacity, td.num_topk,
                                                     sizeof(topk_idx_t), td.has_topk_weights, budget);
     if (!selected.tokens) {

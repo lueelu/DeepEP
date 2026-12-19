@@ -10,8 +10,8 @@ from tests.utils.cpp import cpp_functions
 
 
 @pytest.mark.parametrize("index_bits", [32, 64])
-def test_cached_pack_requires_sufficient_workspace(tmp_path, index_bits):
-    """Check the native EP64 T1 TopK16 layout with a legacy capacity and an exact fit."""
+def test_dispatch_pack_workspace(tmp_path, index_bits):
+    """Check shared send offsets, Fresh fallback and Cached rejection with a short workspace."""
     compiler = shutil.which("g++") or shutil.which("clang++")
     if compiler is None:
         pytest.skip("a C++17 compiler is required")
@@ -22,9 +22,14 @@ def test_cached_pack_requires_sufficient_workspace(tmp_path, index_bits):
         "CheckedAddInt64",
         "AlignUpInt64",
         "AppendWorkspaceRegion",
+        "MakeDispatchRouteLayout",
+        "MakePackedChannelLayout",
         "MakeDispatchWorkspaceLayout",
     )
-    path = tmp_path / "cached_workspace.cpp"
+    permute = (Path(__file__).resolve().parents[2] / "csrc/direct/ops/permute.cpp").read_text()
+    begin = permute.index("struct PermuteRouteLayout {")
+    permute_layout = permute[begin : permute.index("};", begin) + 2]
+    path = tmp_path / "dispatch_workspace.cpp"
     path.write_text(
         r"""
 #include <cstdint>
@@ -35,30 +40,84 @@ namespace ascend_deepep { using topk_idx_t = INDEX_TYPE; }
 constexpr int64_t kDispatchLayoutAlignElems = 8, kDispatchWorkspaceAlignment = 32;
 """
         + layout
+        + permute_layout
+        + "\nconstexpr "
+        + cpp_functions(permute, "MakePermuteRouteLayout")
         + "".join("constexpr " + cpp_functions(source, name) for name in functions)
         + r"""
+// Odd EP and T, ten logical channels. Padding separates matrices, never rows.
+constexpr auto routes = MakeDispatchRouteLayout(3, 10, 13, 3*10*8, 8+3*10, 8+8+8+5);
+static_assert(routes.channel_prefix_offset == 16 && routes.recv_channel_prefix_offset == 48);
+static_assert(routes.head_offset == 80 && routes.plan_offset == 120 && routes.combine_plan_offset == 360);
+static_assert(routes.notify_offset == 400 && routes.elements == 429);
+constexpr auto large = MakeDispatchRouteLayout(512, 32, 16384, 512*32*512, 512*33, 8+8+512+1);
+static_assert(large.combine_plan_offset == 512*(512+2*32+2*16384));
+static_assert(large.notify_offset == large.combine_plan_offset + 512*33);
+static_assert(large.elements == large.notify_offset + 8+8+512+1);
+constexpr auto empty = MakeDispatchRouteLayout(2, 8, 0, 0, 0, 8+8);
+static_assert(empty.head_offset == 40 && empty.plan_offset == 40 && empty.notify_offset == 40 && empty.elements == 56);
+constexpr auto perm = MakePermuteRouteLayout(8, 19, 3);
+static_assert(perm.counts_offset == 16 && perm.mapping_offset == 24 && perm.elements == 81);
+constexpr auto zero = MakePermuteRouteLayout(7, 0, 8);
+static_assert(zero.counts_offset == 8 && zero.mapping_offset == 16 && zero.elements == 16);
+static_assert(MakePermuteRouteLayout(1024, 0xffffffffLL, 128).elements == 2056 + 0xffffffffLL*128);
+constexpr auto idx_bytes = 3*10*8*7*sizeof(INDEX_TYPE);
+constexpr auto packed = MakePackedChannelLayout(3*10*8, 7, true);
+static_assert(packed.weights_offset == idx_bytes && packed.bytes == idx_bytes + 3*10*8*7*4);
+static_assert(MakePackedChannelLayout(3*10*8, 7, false).bytes == idx_bytes);
+static_assert(MakePackedChannelLayout(0, 7, true).bytes == 0);
+static_assert(MakePackedChannelLayout(1, 3, true).weights_offset == 32);
+
 constexpr int64_t base = 64*512 + 34304; // control + aligned fresh notify for 256 experts
-constexpr auto layout(int64_t bytes, bool pack) {
-    return MakeDispatchWorkspaceLayout(base, 64, 32, 64, 3072, 16, true, true, 0, 0, true, pack, bytes);
+constexpr auto layout(int64_t bytes, bool pack, bool cached = false, bool weighted = true) {
+    return MakeDispatchWorkspaceLayout(base, 64, 32, 64, 3072, 16, true, weighted, 0, 0, true, pack, bytes, cached);
 }
-constexpr auto fresh = layout(2<<20, false);
-constexpr auto legacy = layout(2<<20, true);
-constexpr int64_t front = base + fresh.total_bytes;
+constexpr auto receive = layout(2<<20, false);
+constexpr int64_t front = base + receive.total_bytes;
 constexpr int64_t elements = 64*32*8*16;
 constexpr int64_t exact = front + elements*(sizeof(ascend_deepep::topk_idx_t)+4);
-static_assert(fresh.total_bytes > 0 && layout(front, false).total_bytes == fresh.total_bytes);
-static_assert(fresh.packed_end_offset == 0);
-static_assert(layout(front-1, false).total_bytes == 0);
-static_assert(legacy.total_bytes == 0);
-static_assert(layout(exact-1, true).total_bytes == 0);
-static_assert(layout(exact, true).total_bytes == exact-base);
-static_assert(layout(exact, true).packed_indices_offset == front);
-static_assert(layout(exact, true).packed_weights_offset == exact - elements*4);
-static_assert(layout(8<<20, true).packed_end_offset == (8<<20));
+static_assert(receive.total_bytes > 0 && receive.packed_end_offset == 0);
+static_assert(layout(front-1, true).total_bytes == 0);  // Even the receive regions must fit.
+static_assert(layout(front, true).total_bytes == receive.total_bytes);
+static_assert(layout(exact-1, true).total_bytes == receive.total_bytes);
+static_assert(layout(exact-1, true).packed_end_offset == 0);
+static_assert(layout(exact-1, true, true).total_bytes == 0);
+constexpr auto fresh = layout(exact, true);
+constexpr auto cached = layout(exact, true, true);
+static_assert(fresh.total_bytes == exact-base && cached.total_bytes == fresh.total_bytes);
+static_assert(fresh.packed_indices_offset == front && cached.packed_indices_offset == front);
+static_assert(fresh.packed_weights_offset == exact - elements*4 && cached.packed_weights_offset == fresh.packed_weights_offset);
+static_assert(layout(exact+31, true).packed_end_offset == exact);
+static_assert(layout(exact+32, true).packed_indices_offset == front+32);
+
+// No weight rows at either end of the workspace for an unweighted fresh dispatch.
+constexpr int64_t unweighted_front = front - 64*16*4;
+constexpr int64_t index_only = unweighted_front + elements*sizeof(INDEX_TYPE);
+constexpr auto unweighted = layout(index_only, true, false, false);
+static_assert(unweighted.packed_indices_offset == unweighted_front && unweighted.packed_weights_offset == 0);
+static_assert(unweighted.packed_end_offset == index_only);
+static_assert(layout(index_only-1, true, false, false).packed_end_offset == 0);
+
+// EP512 FP8 dispatch. 62 channels pad T=16384 to 16864 rows
+// per peer, more than any of the 8/16/32/64-channel launches.
+constexpr auto large_layout(int64_t bytes, bool pack, bool cached = false) {
+    return MakeDispatchWorkspaceLayout(4LL<<20, 512, 62, 512*16384, 7168, 8, true, true,
+                                       512, 16384*512, true, pack ? 16384 : 0, bytes, cached);
+}
+constexpr auto large_front = (4LL<<20) + large_layout(8LL<<30, false).total_bytes;
+constexpr auto large_elements = 512LL * 16864 * 8;
+constexpr auto large_exact = large_front + large_elements * (sizeof(ascend_deepep::topk_idx_t) + 4);
+static_assert(large_front > (4LL<<30) && large_exact <= (5700LL<<20));
+static_assert(large_layout(large_exact - 1, true).packed_end_offset == 0);
+static_assert(large_layout(large_exact - 1, true, true).total_bytes == 0);
+static_assert(large_layout(large_exact, true).packed_indices_offset == large_front);
+static_assert(large_layout(large_exact, true, true).packed_indices_offset == large_front);
+static_assert(large_layout(large_exact, true).packed_weights_offset == large_exact - large_elements*4);
+static_assert(large_layout(5700LL<<20, true).packed_indices_offset >= large_front);
 """
     )
     subprocess.run(
-        [compiler, "-std=c++17", f"-DINDEX_TYPE=int{index_bits}_t", "-c", path, "-o", tmp_path / "cached.o"],
+        [compiler, "-std=c++17", f"-DINDEX_TYPE=int{index_bits}_t", "-c", path, "-o", tmp_path / "dispatch.o"],
         check=True,
         timeout=60,
     )
@@ -73,7 +132,8 @@ def test_serial_unpermute_self_copy_native_gate(tmp_path):
     source = (root / "csrc/direct/ops/combine.cpp").read_text()
     begin = source.index("    tiling.udma_self_copy_after_submit = use_udma;")
     end = source.index("    tiling.udma_weight_mode", begin)
-    gate = source[begin:end]
+    eligibility = next(line for line in source.splitlines() if "const bool full_peer_reduce =" in line)
+    gate = eligibility + "\n" + source[begin:end]
     harness = (
         r"""
 #include <cassert>
@@ -97,18 +157,18 @@ int main() {
     for (int pipeline_chunk_tokens : {0,32})
     for (bool topk_weights : {false,true})
     for (bool use_udma : {false,true})
-    for (bool epilogue : {false,true})
     for (bool token : {false,true})
     for (int mode : {0,1,2}) {
         std::function<void()> unpermute;
         if (run_unpermute) unpermute = [] {};
         Tiling tiling;
         tiling.udma_token_schedule = token;
+        const bool peer_udma = use_udma && !token;
         struct { int self_copy; } udma_launch{mode};
 """
         + gate
         + r"""
-        bool serial_peer = use_udma && epilogue && !token && !run_unpermute && !pipeline_chunk_tokens;
+        bool serial_peer = use_udma && !token && !run_unpermute && !pipeline_chunk_tokens;
         assert(tiling.udma_self_copy_after_submit == use_udma);
         assert(tiling.udma_self_copy_first_aiv ==
                (serial_peer && mode == 1 && !topk_weights ? 6 : 0));
@@ -331,10 +391,41 @@ def test_dispatch_channel_bounds_and_metadata_windows(tmp_path, clos_debug):
     path.write_text(
         r"""
 #include "common/dispatch_channel_metadata.h"
+#include "common/platform.h"
 #include "common/udma_schedule.h"
 #include "kernels/dispatch/dispatch_diagnostics.h"
 using namespace ascend_deepep;
 using namespace ascend_deepep::udma;
+static_assert(SupportsChannelMetadata(512, 8) && SupportsChannelMetadata(512, 128));
+static_assert(!SupportsChannelMetadata(513, 8) && !SupportsChannelMetadata(512, 129));
+constexpr uint32_t budget512(uint32_t peers, uint32_t channels, bool pingpong) {
+    return ChannelMetadataTileBudget(platform::kKernelUbBytes, DispatchMetadataScratchOffset(peers,1,512,channels),
+                                     peers, pingpong);
+}
+static_assert(budget512(64,64,true) == 58768);
+static_assert(!ChannelMetadataTileBudget(1024,1025,64,true));
+static_assert(!ChannelMetadataTileBudget(1024,0,64,true));
+static_assert(!SelectChannelMetadataTile(64,64,128,8,true,budget512(64,64,true)).tokens);
+constexpr bool packing512(uint32_t peers) {
+    for (uint32_t channels=8; channels<=64; channels+=2)
+    for (uint32_t bytes=4; bytes<=8; bytes+=4)
+    for (uint32_t slots=1; slots<=2; ++slots)
+    for (uint32_t k=8; k<=128; k*=2) {
+        const auto budget=budget512(peers,channels,slots==2);
+        const auto tile=SelectChannelMetadataTile(0,peers,k,bytes,true,budget);
+        if (!tile.tokens || (k==8 && tile.tokens!=128)) return false;
+        const auto stride=(16384+8*channels-1)/(8*channels)*8;
+        for (uint32_t count=peers-1; count<=peers; ++count) {
+            const auto cache=ExtendMetadataPlanCache(tile,count,stride,budget);
+            const auto end=DispatchMetadataScratchOffset(peers,1,512,channels) +
+                           slots*(ChannelMetadataDescriptorBytes(peers)+cache.input.bytes);
+            if (cache.plan_tokens<tile.tokens || cache.plan_tokens%8 || cache.input.index_offset%32 ||
+                cache.input.weight_offset%32 || end>platform::kKernelUbBytes) return false;
+        }
+    }
+    return true;
+}
+static_assert(packing512(16) && packing512(32) && packing512(64));
 static_assert(ValidDispatchChannel(0, 0, 0, 0, 0, 0));
 static_assert(ValidDispatchChannel(8, 9, 4, 5, 7, 12));
 static_assert(!ValidDispatchChannel(8, 9, 4, 6, 7, 13)); // count exceeds short tail
@@ -441,6 +532,27 @@ constexpr bool check_topk8_lane(uint32_t slot) {
 }
 static_assert(check_topk8_lane(0) && check_topk8_lane(1) && check_topk8_lane(7));
 
+// Last peer and last row of the last channel, with empty preceding peers.
+// K=2 hits rank 511 and rank 255, which must not alias via an 8-bit rank.
+template<uint32_t peers> constexpr bool check_last_peer() {
+    constexpr unsigned last=(512*2*8-1)*2;
+    uint32_t descriptors[peers*4]{};
+    descriptors[peers*4-4]=511;
+    descriptors[peers*4-3]=1;
+    descriptors[peers*4-2]=7;
+    descriptors[peers*4-1]=7;
+    int32_t plans[peers*8]{};
+    plans[peers*8-1]=15;
+    topk_idx_t input[]={1023,511}, out[last+3]{};
+    float weights[]={0.5f,0.25f}, packed[last+3]{};
+    for (uint32_t lane=0; lane<2; ++lane)
+        MetadataLane{{lane}}.PackRemoteMetadataVf(plans,descriptors,input,weights,out,packed,
+            peers,8,INPUT_WINDOW(15,1),2,2,2,1,8,1);
+    return out[last]==1 && out[last+1]==-1 && packed[last]==0.5f && packed[last+1]==0 &&
+           out[last-1]==0 && out[last+2]==0;
+}
+static_assert(check_last_peer<64>() && check_last_peer<63>());
+
 // Both tokens are in bounds. Only debug builds reject duplicate or reversed rows.
 constexpr bool check_plan_order(int32_t first, int32_t second) {
     MetadataLane lane{{1}};
@@ -500,7 +612,7 @@ static_assert(check_rows<8>(true, -1) && check_rows<8>(false, 73) && check_rows<
 static_assert(check_rows<5>(true) && check_rows<6>(false) && check_rows<10>(true) && check_rows<16>(true));
 """
     )
-    flags = ["-DDEEPEP_CLOS_DEBUG=1"] if clos_debug else []
+    flags = ["-DASCEND_DEEPEP_ARCH=3510", f"-DDEEPEP_CLOS_DEBUG={int(clos_debug)}"]
     subprocess.run(
         [compiler, *flags, "-std=c++17", "-c", "-I", str(root), str(path), "-o", str(tmp_path / "metadata.o")],
         check=True,

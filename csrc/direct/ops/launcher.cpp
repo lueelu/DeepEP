@@ -165,8 +165,7 @@ void LaunchCombineKernel(torch::Tensor x, const c10::optional<torch::Tensor>& to
     aclrtStream stream = GetCurrentAclStream();
     // The Buffer fixes this all-rank/all-AIV rendezvous at initialization.
     // Begin retains its control-header reset and synchronization either way.
-    const bool has_udma_begin =
-        use_udma && (phase == CombinePhase::Fused || phase == CombinePhase::Communication) && !separate_notify;
+    const bool has_udma_begin = use_udma && phase == CombinePhase::Communication && !separate_notify;
     if (!has_udma_begin && phase != CombinePhase::Reduction && phase != CombinePhase::Remaining) {
         TraceLaunch(use_udma ? trace_sink : nullptr, tiling, "cached_notify_combine", "cached_notify_combine_kernel",
                     [&](auto& td) {
@@ -178,12 +177,9 @@ void LaunchCombineKernel(torch::Tensor x, const c10::optional<torch::Tensor>& to
                         }
                     });
     }
-    const char* kernel_name = "direct_combine_udma_kernel";
-    auto* combine_kernel_do = use_udma ? &direct_combine_udma_kernel_do : &direct_combine_kernel_do;
-    if (phase == CombinePhase::Communication) {
-        kernel_name = "direct_combine_udma_comm_kernel";
-        combine_kernel_do = use_udma ? &direct_combine_udma_comm_kernel_do : &direct_combine_comm_kernel_do;
-    } else if (phase == CombinePhase::Reduction) {
+    const char* kernel_name = "direct_combine_udma_comm_kernel";
+    auto* combine_kernel_do = use_udma ? &direct_combine_udma_comm_kernel_do : &direct_combine_comm_kernel_do;
+    if (phase == CombinePhase::Reduction) {
         kernel_name = "direct_combine_udma_reduce_kernel";
         combine_kernel_do = use_udma ? &direct_combine_udma_reduce_kernel_do : &direct_combine_reduce_kernel_do;
     } else if (phase == CombinePhase::Pipeline) {

@@ -4,8 +4,9 @@ python benchmarks/clos/bench_v1_bandwidth.py --output ./bandwidth_v1_results
 
 Uses the default library scheduling policy and shares multi-node orchestration,
 input routing and byte accounting with V2.
-Uses only public V1 Buffer operations. Fused combine transfer/reduce times are
-not separable: report fused_combine_us, never fabricate a communication timer.
+Uses public V1 Buffer operations and measures communication and reduction
+separately. Fresh Notify defaults to 32 AIVs. Local permutation uses all
+available AIVs (up to 64), independent of the communication core count.
 """
 
 from __future__ import annotations
@@ -40,16 +41,20 @@ class V1Operations:
     Buffer.unpermute would multiply payload, which is a different workload.
     """
 
-    def __init__(self, buffer, config, idx, weights, num_experts, expanded):
+    def __init__(
+        self, buffer, config, idx, weights, num_experts, expanded, *, notify_aiv=32, combine_aiv=0, reduce_aiv=0
+    ):
         self.buffer, self.config = buffer, config
         self.idx, self.weights = idx, weights
         self.num_experts, self.expanded = num_experts, expanded
+        self.notify_aiv = notify_aiv
+        self.combine_aiv, self.reduce_aiv = combine_aiv, reduce_aiv
 
-    def dispatch(self, x, handles=None):
+    def dispatch(self, x, handles=None, cached_weights=None):
         options = dict(config=self.config, async_finish=True, allocate_on_comm_stream=False)
         layout = None
         if handles is None:
-            layout = self.buffer.get_dispatch_layout(self.idx, self.num_experts, async_finish=True)
+            layout = self.buffer.get_dispatch_layout(self.idx, self.num_experts, config=self.config, async_finish=True)
             dispatched = self.buffer.dispatch(
                 x,
                 num_tokens_per_rank=layout[0],
@@ -59,15 +64,14 @@ class V1Operations:
                 topk_weights=self.weights,
                 expert_alignment=1,
                 previous_event=layout[-1],
+                notify_num_sms=self.notify_aiv,
                 **options,
             )
         else:
-            dispatched = self.buffer.dispatch(x, handle=handles[0], **options)
+            dispatched = self.buffer.dispatch(x, handle=handles[0], topk_weights=cached_weights, **options)
         expanded = None
         if self.expanded:
-            options = dict(
-                config=self.config, async_finish=True, allocate_on_comm_stream=False, previous_event=dispatched[-1]
-            )
+            options = dict(async_finish=True, allocate_on_comm_stream=False, previous_event=dispatched[-1])
             if handles is None:
                 expanded = self.buffer.permute(
                     dispatched[0],
@@ -78,17 +82,26 @@ class V1Operations:
                     **options,
                 )
             else:
-                expanded = self.buffer.permute(dispatched[0], handle=handles[1], **options)
+                expanded = self.buffer.permute(dispatched[0], handle=handles[1], topk_weights=dispatched[2], **options)
         return dispatched, expanded, layout, (expanded if self.expanded else dispatched)[-1]
 
     def combine(self, x, handles, weights=None, bias=None):
         aggregated = None
-        options = dict(config=self.config, async_finish=True, allocate_on_comm_stream=False)
+        options = dict(async_finish=True, allocate_on_comm_stream=False)
         if self.expanded:
             aggregated = self.buffer.unpermute(x, handles[1], expanded_values=weights, **options)
             x, weights = aggregated[:2]
             options["previous_event"] = aggregated[-1]
-        combined = self.buffer.combine(x, handles[0], topk_weights=weights, bias=bias, **options)
+        combined = self.buffer.combine(
+            x,
+            handles[0],
+            topk_weights=weights,
+            bias=bias,
+            config=self.config,
+            combine_num_sms=self.combine_aiv,
+            reduce_num_sms=self.reduce_aiv,
+            **options,
+        )
         return aggregated, combined, combined[-1]
 
 
@@ -99,7 +112,6 @@ def worker(args):
     import torch.distributed as dist
     import torch_npu  # noqa: F401
     from deep_ep.backends.global_clos import Buffer
-    from deep_ep import topk_idx_t
     from deep_ep.backends.direct import Config
     import common as golden
     import profiling
@@ -113,10 +125,12 @@ def worker(args):
     ):
         raise RuntimeError("torchrun local/global rank mapping does not match this node")
     args.num_aiv, args.dtype, expanded = args.aiv[0], args.dtypes[0], bool(args.expand[0])
+    args.num_channels = args.notify_aiv or args.num_aiv
     args.expert_alignment = 1
     args.profile_warmup, args.profile_iters = args.warmup, args.iterations
     args.profile_sample_markers = True
     args.combine_notify = True
+    args.all_rank_sync_each_iteration = True
     device = args.first_device + local_rank
     destination = args.output / f"rank{rank}"
     destination.mkdir(parents=True, exist_ok=False)
@@ -153,11 +167,13 @@ def worker(args):
             transport="udma",
             use_1g_huge_pages=args.huge_pages,
         )
+        shared.configure_local_cores(args, buffer)
         args.effective_udma_config = shared.effective_udma_config(
             buffer,
             config,
             row_bytes=args.hidden * (1 if fp8 else 2),
             combine_row_bytes=args.hidden * 2,
+            combine_aiv=args.combine_aiv,
             bf16=not fp8,
             v2=False,
         )
@@ -187,13 +203,23 @@ def worker(args):
         )
         if input_bytes != args.num_tokens * ledger["official_logical_bytes_per_row"]:
             raise ValueError("logical row-byte formula does not match actual dispatch input tensors")
-        operations = V1Operations(buffer, config, idx, weights, args.ep_size * args.experts_per_rank, expanded)
+        operations = V1Operations(
+            buffer,
+            config,
+            idx,
+            weights,
+            args.ep_size * args.experts_per_rank,
+            expanded,
+            notify_aiv=args.notify_aiv,
+            combine_aiv=args.combine_aiv,
+            reduce_aiv=args.reduce_aiv,
+        )
 
         def wait(result):
             profiling._consume_profile_result(result)
             return result
 
-        def check_dispatch(result, delta=0, cached=False, check_storage=True):
+        def check_dispatch(result, delta=0, cached=False, check_storage=True, weight_factor=None):
             dispatched, expansion = result[:2]
             ref = golden._dispatch_reference(rank, args, delta=delta)
             golden._assert_equal("dispatch payload/scales", dispatched[0], ref["recv_x"])
@@ -204,6 +230,8 @@ def worker(args):
                     golden._assert_recv_storage("dispatch weights", dispatched[2], buffer)
                     golden._assert_recv_storage("dispatch source indices", dispatched[4][3], buffer)
             if not cached:
+                if dispatched[4].num_channels != args.num_channels:
+                    raise AssertionError("V1 handle channel count differs from the requested Notify cores")
                 golden._assert_equal("dispatch indices", dispatched[1], ref["recv_topk_idx"])
                 golden._assert_equal("dispatch weights", dispatched[2], ref["recv_topk_weights"])
                 golden._assert_equal(
@@ -217,8 +245,15 @@ def worker(args):
                     ("send_head", dispatched[4][5], ref["send_head"]),
                 ]:
                     golden._assert_equal(name, value, wanted)
-            elif any(value is not None for value in dispatched[1:5]):
-                raise AssertionError("payload-only cached dispatch returned metadata")
+            else:
+                if any(dispatched[i] is not None for i in (1, 3, 4)):
+                    raise AssertionError("cached dispatch returned new routing metadata")
+                if weight_factor is not None:
+                    golden._assert_equal("cached weights", dispatched[2], ref["recv_topk_weights"] * weight_factor)
+                    if check_storage:
+                        golden._assert_recv_storage("cached weights", dispatched[2], buffer)
+                elif dispatched[2] is not None:
+                    raise AssertionError("payload-only cached dispatch returned weights")
             raw_x = dispatched[0][0] if isinstance(dispatched[0], tuple) else dispatched[0]
             if raw_x.size(0) != sum(counts["rows"][p][rank] for p in range(args.ep_size)):
                 raise AssertionError("independent route count disagrees with actual receive rows")
@@ -238,6 +273,10 @@ def worker(args):
                     golden._assert_equal(name, value, wanted)
                 if not cached:
                     golden._assert_equal("expanded weights", expansion[1], exp["expanded_topk_weights"])
+                elif weight_factor is not None:
+                    golden._assert_equal(
+                        "expanded cached weights", expansion[1], exp["expanded_topk_weights"] * weight_factor
+                    )
                 elif expansion[1] is not None:
                     raise AssertionError("payload-only cached expand returned weights")
             return golden._dequantize_x(expected, torch.bfloat16)
@@ -245,6 +284,13 @@ def worker(args):
         fresh = wait(operations.dispatch(x))
         expert_ref = check_dispatch(fresh)
         dispatched, expansion = fresh[:2]
+        golden._assert_layout_count_storage(fresh[2], args)
+        golden._assert_dispatch_route_storage(dispatched[4], args)
+        if expanded:
+            eh = expansion[2]
+            golden._assert_permute_route_storage(
+                (eh.expert_offsets, eh.actual_expert_counts, eh.recv_to_expanded_idx), dispatched[4][3].numel(), args
+            )
         handles = (dispatched[4], expansion[2] if expanded else None)
         recv = expansion[0] if expanded else dispatched[0]
         recv_weights = expansion[1] if expanded else dispatched[2]
@@ -253,6 +299,10 @@ def worker(args):
         del expert_ref
         cached = wait(operations.dispatch(cached_x, handles))
         check_dispatch(cached, delta=1, cached=True)
+        del cached
+        cached_weights = weights * 2
+        cached = wait(operations.dispatch(cached_x, handles, cached_weights))
+        check_dispatch(cached, delta=1, cached=True, weight_factor=2)
         del cached
         bias0 = bias1 = bias = None
         if args.combine_bias == "two":
@@ -304,6 +354,7 @@ def worker(args):
                 passed=True,
                 fresh=True,
                 cached=True,
+                cached_weighted=True,
                 expanded=expanded,
                 combine_unweighted=True,
                 combine_weighted=True,
@@ -312,93 +363,18 @@ def worker(args):
             ),
         )
         print(f"PRECISION_PASSED rank={rank} api=v1", flush=True)
-        operators = {}
-        flush_cache = shared.L2CacheFlush(torch, buffer, args.flush_l2_cache)
         functions = dict(
             dispatch=lambda: operations.dispatch(x),
-            **{"cached-dispatch": lambda: operations.dispatch(cached_x, handles)},
+            **{
+                "cached-dispatch": lambda: operations.dispatch(cached_x, handles),
+                "cached-dispatch-weighted": lambda: operations.dispatch(cached_x, handles, cached_weights),
+            },
             combine_unweighted=lambda: combine(False),
             combine_weighted=lambda: combine(True),
         )
-
-        def align_combine_ranks():
-            # Host SHMEM rendezvous after local device completion; outside all timers.
-            torch.npu.synchronize()
-            buffer.barrier()
-
-        for op, fn in functions.items():
-            dist.barrier()
-            before_iteration = align_combine_ranks if op.startswith("combine") else None
-            print(f"PROFILE_BEGIN rank={rank} op={op} host_sync_each_iteration=True", flush=True)
-            args.profile_dir = str(destination / op / "profiler")
-            try:
-                profiling._profile_operator(
-                    rank,
-                    args,
-                    op,
-                    flush_cache.wrap(fn),
-                    sample_callback=shared.ProfileSamples(torch),
-                    guard_iters=shared.PROFILE_GUARD_ITERS,
-                    synchronize_each_iteration=True,
-                    before_iteration=before_iteration,
-                )
-            except profiling._ProfileComplete:
-                pass
-            profile = shared.parse_profile_collective(
-                dist,
-                destination / op / "profile_error.json",
-                args.profile_dir,
-                op,
-                expanded,
-                args.iterations,
-                device,
-                args.num_aiv,
-                api="v1",
-                flush_l2_cache=args.flush_l2_cache,
-                sample_markers=True,
-            )
-            profile["sampling"]["host_sync_each_iteration"] = True
-            profile["sampling"]["combine_notify"] = True
-            profile["sampling"]["combine_notify_profile_only"] = False
-            dist.barrier()
-            for _ in range(args.warmup):
-                if before_iteration is not None:
-                    before_iteration()
-                flush_cache()
-                wait(fn())
-                torch.npu.synchronize()
-            torch.npu.synchronize()
-            caller = []
-            for _ in range(args.iterations):
-                start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
-                if before_iteration is not None:
-                    before_iteration()
-                flush_cache()
-                start.record()
-                result = wait(fn())
-                end.record()
-                end.synchronize()
-                elapsed = float(start.elapsed_time(end)) * 1000
-                if not 0 < elapsed < float("inf"):
-                    raise ValueError("invalid caller stream duration")
-                caller.append(elapsed)
-                del result
-            operators[op] = dict(
-                profile=profile,
-                caller_us=caller,
-                bytes=byte_ledger(
-                    counts,
-                    rank,
-                    tokens=args.num_tokens,
-                    hidden=args.hidden,
-                    topk=args.num_topk,
-                    dtype=args.dtype,
-                    idx_bytes=torch.empty((), dtype=topk_idx_t).element_size(),
-                    op=op,
-                ),
-            )
-            write_json(destination / op / "measurement.json", operators[op])
-        dist.barrier()
+        operators = shared.measure_operators(
+            args, buffer, functions, wait, counts, rank, device, destination, idx.element_size()
+        )
         if library_identity(shared.loaded_identity()) != library_identity(identity):
             raise RuntimeError("loaded libraries changed during benchmark")
         buffer.destroy()

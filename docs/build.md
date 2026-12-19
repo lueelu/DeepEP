@@ -11,10 +11,11 @@ MegaMoE 和 EpGmmFused 各有一个可选构建开关。启用 MegaMoE 后，推
 
 ## 可选动态 SHMEM metadata
 
-固定地址和动态地址模式共用 `dependencies.lock.json` 中锁定的 SHMEM dev 提交，均支持按实例单边释放。
+固定地址和动态地址模式共用 `dependencies.lock.json` 中锁定的 SHMEM 提交，均支持按实例单边释放。
 默认使用固定地址。构建动态地址 SDK 时执行以下命令。
 
 ```bash
+git submodule sync -- third-party/shmem
 git submodule update --init --recursive
 python scripts/build_shmem.py --enable-device-symbol
 ```
@@ -85,7 +86,7 @@ python tests/clos/source/test_metadata_address.py --metadata-mode dynamic \
 - 同一构建 Python 环境安装匹配的 Torch/torch_npu；Clos Host 扩展需要其头文件和库，构建指纹记录框架版本及 C++ ABI。
 - 由本仓子模块构建或使用外部固定提交的 SHMEM SDK（见 `dependencies.lock.json`），安装根包含 `include/`、
   `lib/libshmem.so` 以及 `src/device`、`src/device_simt` 等 Device 头文件。
-- 普通（HT）dispatch/combine 依赖 SHMEM 的 shared-jetty 支持，包括 Host 配置接口和 Device 共享队列状态；使用锁文件固定的 `cann/shmem` dev 提交，不直接跟随分支最新版本。
+- 普通（HT）dispatch/combine 依赖 SHMEM 的 shared-jetty 支持和 `aclshmemx_set_udma_explicit_qp_masks` 接口。使用锁文件固定的 `udma-on-demand-qp0` 提交，切换前已构建过 SDK 的用户需用 `python scripts/build_shmem.py --rebuild` 重建 SDK，再重建 wheel。
 - CANN 安装中须包含 `tools/bisheng_compiler/bin/bisheng`，Device 使用 `-xasc` 编译。
 - CPU 测试使用 `requirements-dev.txt` 和 PyTorch，安装命令见[测试说明](../tests/README.md#cpu-回归)。wheel 构建依赖固定在 `pyproject.toml`。
 - wheel 构建不自动下载/编译外部 SDK。构建时将所选 SHMEM SDK 的运行库打入 wheel；驱动和 CANN 仍由部署环境提供。
@@ -107,6 +108,7 @@ EpGmmFused 通过 `DEEPEP_BUILD_EP_GMM_FUSED=ON` 构建 AllToAllV → GMM 和 GM
 
 ```bash
 source /path/to/ascend-toolkit/set_env.sh
+git submodule sync -- third-party/shmem
 git submodule update --init --recursive
 unset SHMEM_ROOT CATLASS_ROOT  # 使用仓内依赖；外部 SDK 用户见下文。
 python scripts/build_shmem.py
@@ -133,7 +135,7 @@ sdist 不携带子模块，解包后构建需显式设置 SHMEM_ROOT，以及启
 下方自动化验证入口会将原 checkout 的默认依赖路径固定为绝对路径，确保 sdist 重建使用相同 SDK。
 
 版本声明由 SDK 提供方负责，脚本校验固定公共头文件、记录头文件及库的校验和；不把“头文件一致”等同于“二进制来源可信”。
-基础包、MegaMoE（含 URMA）和 EpGmmFused 共用锁文件中的 SHMEM dev 提交。
+基础包、MegaMoE（含 URMA）和 EpGmmFused 共用锁文件中的 SHMEM 提交。
 使用外部 SDK 时必须先登记。缺少 `deepep-sdk.json`、提交不匹配或校验和不一致时，构建会停止。
 
 `setup.py` 元数据查询不需要 SDK/框架。实际构建只经 `build_support.py` 调用根 CMake。
