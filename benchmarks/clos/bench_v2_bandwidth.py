@@ -6,7 +6,8 @@ Each dtype/expand/AIV configuration gets a fresh torchrun group. No kernel or
 public API instrumentation is installed. Precision is checked before profiling.
 Both APIs use the default library scheduling policy; this entrypoint exposes
 workload options, not manual scheduling knobs.
-Defaults cover BF16/FP8 and expanded/non-expanded operations at 32 AIVs.
+Defaults cover BF16/FP8, both expansion modes, 32 communication/Notify AIVs
+and all available AIVs (up to 64) for local permutation.
 """
 
 from __future__ import annotations
@@ -26,7 +27,6 @@ import time
 import traceback
 
 from stage_metrics import L2CacheFlush, L2_CACHE_FLUSH_BYTES, ProfileSamples, PROFILE_GUARD_ITERS
-from stage_metrics import prepare_v2_sample
 
 from route_workloads import (
     DEFAULTS as ROUTE_DEFAULTS,
@@ -86,7 +86,7 @@ def arguments(argv=None, *, description=None):
     p.add_argument(
         "--aiv",
         type=int,
-        choices=range(2, 65, 2),
+        choices=range(8, 65, 2),
         nargs="+",
         default=[32],
     )
@@ -109,7 +109,7 @@ def arguments(argv=None, *, description=None):
         type=int,
         choices=[0, *range(8, 65, 2)],
         default=32,
-        help="V2 fresh notify cores/channels; default 32, 0 inherits --aiv (UDMA peer only)",
+        help="Fresh Notify cores/channels (default 32, 0 inherits --aiv)",
     )
     p.add_argument("--dtypes", choices=("bf16", "fp8"), nargs="+", default=["bf16", "fp8"])
     p.add_argument("--expand", type=int, choices=(0, 1), nargs="+", default=[0, 1])
@@ -403,6 +403,110 @@ def parse_profile_collective(dist, error_path, *args, **kwargs):
     return profile
 
 
+def measure_operators(args, buffer, functions, wait, counts, rank, device, destination, idx_bytes):
+    """Use identical profiler, warmup, and caller-stream sampling for both APIs."""
+    import torch
+    import torch.distributed as dist
+    import profiling
+    from deep_ep.backends.direct.elastic import stream_barrier
+
+    expanded = bool(args.expand[0])
+    operators = {}
+    flush_cache = L2CacheFlush(torch, buffer, args.flush_l2_cache)
+
+    def before_iteration():
+        # Evict first, then align every rank immediately before the sample.
+        # Both eviction and the blocking rendezvous stay outside all timers.
+        flush_cache()
+        stream_barrier(buffer, use_comm_stream=True, with_cpu_sync=True)
+
+    for op, fn in functions.items():
+        dist.barrier()
+        print(
+            f"PROFILE_BEGIN rank={rank} op={op} host_sync_each_iteration=True all_rank_sync_each_iteration=True",
+            flush=True,
+        )
+        args.profile_dir = str(destination / op / "profiler")
+        try:
+            profiling._profile_operator(
+                rank,
+                args,
+                op,
+                fn,
+                sample_callback=ProfileSamples(torch),
+                guard_iters=PROFILE_GUARD_ITERS,
+                synchronize_each_iteration=True,
+                before_iteration=before_iteration,
+            )
+        except profiling._ProfileComplete:
+            pass
+        profile = parse_profile_collective(
+            dist,
+            destination / op / "profile_error.json",
+            args.profile_dir,
+            op,
+            expanded,
+            args.iterations,
+            device,
+            args.num_aiv,
+            api=args.api,
+            flush_l2_cache=args.flush_l2_cache,
+            sample_markers=True,
+            all_rank_sync_each_iteration=True,
+            notify_aiv=args.notify_aiv,
+            permute_aiv=args.permute_aiv,
+            unpermute_aiv=args.unpermute_aiv,
+            combine_aiv=args.combine_aiv,
+            reduce_aiv=args.reduce_aiv,
+        )
+        # Independent caller-stream samples; do not subtract from profiler kernel times.
+        profile["sampling"]["host_sync_each_iteration"] = True
+        profile["sampling"]["combine_notify"] = True
+        profile["sampling"]["combine_notify_profile_only"] = False
+        dist.barrier()
+        for _ in range(args.warmup):
+            before_iteration()
+            wait(fn())
+            torch.npu.synchronize()
+        torch.npu.synchronize()
+        caller = []
+        for _ in range(args.iterations):
+            start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
+            before_iteration()
+            start.record()
+            result = wait(fn())
+            end.record()
+            end.synchronize()
+            elapsed = float(start.elapsed_time(end)) * 1000
+            if not 0 < elapsed < float("inf"):
+                raise ValueError("invalid caller stream duration")
+            caller.append(elapsed)
+            del result
+        operators[op] = dict(
+            profile=profile,
+            caller_us=caller,
+            bytes=byte_ledger(
+                counts,
+                rank,
+                tokens=args.num_tokens,
+                hidden=args.hidden,
+                topk=args.num_topk,
+                dtype=args.dtype,
+                idx_bytes=idx_bytes,
+                op=op,
+            ),
+        )
+        write_json(destination / op / "measurement.json", operators[op])
+    dist.barrier()
+    return operators
+
+
+def configure_local_cores(args, buffer):
+    from deep_ep.backends.direct.config import _MAX_NUM_AIV
+
+    args.permute_aiv = args.unpermute_aiv = min(buffer.num_device_aiv, _MAX_NUM_AIV)
+
+
 def worker(args):
     # Imports follow argument handling so --help/report-only need no NPU runtime.
     # Use the installed wheel; prepending the checkout can hide its native
@@ -412,7 +516,6 @@ def worker(args):
     import torch.distributed as dist
     import torch_npu  # noqa: F401
     from deep_ep.backends.global_clos import ElasticBuffer
-    from deep_ep import topk_idx_t
     import common as golden
     import profiling
 
@@ -464,11 +567,7 @@ def worker(args):
             transport="udma",
             use_1g_huge_pages=args.huge_pages,
         )
-        # Local operators default to the supported device core count, not the
-        # communication core count. Save it for live parsing and saved reports.
-        from deep_ep.backends.direct.config import _MAX_NUM_AIV
-
-        args.permute_aiv = args.unpermute_aiv = min(buffer.num_device_aiv, _MAX_NUM_AIV)
+        configure_local_cores(args, buffer)
         args.effective_udma_config = effective_udma_config(
             buffer,
             num_aiv=args.num_aiv,
@@ -648,97 +747,15 @@ def worker(args):
             ),
         )
         print(f"PRECISION_PASSED rank={rank}", flush=True)
-        operators = {}
-        flush_cache = L2CacheFlush(torch, buffer, args.flush_l2_cache)
         functions = dict(
             dispatch=lambda: dispatch(x),
             **{"cached-dispatch": lambda: dispatch(cached_x, handle)},
             combine_unweighted=lambda: combine(False),
             combine_weighted=lambda: combine(True),
         )
-
-        def before_iteration():
-            # Evict first, then align every rank immediately before the sample.
-            # Both eviction and the blocking rendezvous stay outside all timers.
-            prepare_v2_sample(buffer, flush_cache)
-
-        for op, fn in functions.items():
-            dist.barrier()
-            print(
-                f"PROFILE_BEGIN rank={rank} op={op} host_sync_each_iteration=True all_rank_sync_each_iteration=True",
-                flush=True,
-            )
-            args.profile_dir = str(destination / op / "profiler")
-            try:
-                profiling._profile_operator(
-                    rank,
-                    args,
-                    op,
-                    fn,
-                    sample_callback=ProfileSamples(torch),
-                    guard_iters=PROFILE_GUARD_ITERS,
-                    synchronize_each_iteration=True,
-                    before_iteration=before_iteration,
-                )
-            except profiling._ProfileComplete:
-                pass
-            profile = parse_profile_collective(
-                dist,
-                destination / op / "profile_error.json",
-                args.profile_dir,
-                op,
-                expanded,
-                args.iterations,
-                device,
-                args.num_aiv,
-                flush_l2_cache=args.flush_l2_cache,
-                sample_markers=True,
-                all_rank_sync_each_iteration=True,
-                notify_aiv=args.notify_aiv,
-                permute_aiv=args.permute_aiv,
-                unpermute_aiv=args.unpermute_aiv,
-                combine_aiv=args.combine_aiv,
-                reduce_aiv=args.reduce_aiv,
-            )
-            # Independent caller-stream samples; do not subtract from profiler kernel times.
-            profile["sampling"]["host_sync_each_iteration"] = True
-            profile["sampling"]["combine_notify"] = True
-            profile["sampling"]["combine_notify_profile_only"] = False
-            dist.barrier()
-            for _ in range(args.warmup):
-                before_iteration()
-                wait(fn())
-                torch.npu.synchronize()
-            torch.npu.synchronize()
-            caller = []
-            for _ in range(args.iterations):
-                start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
-                before_iteration()
-                start.record()
-                result = wait(fn())
-                end.record()
-                end.synchronize()
-                elapsed = float(start.elapsed_time(end)) * 1000
-                if not 0 < elapsed < float("inf"):
-                    raise ValueError("invalid caller stream duration")
-                caller.append(elapsed)
-                del result
-            operators[op] = dict(
-                profile=profile,
-                caller_us=caller,
-                bytes=byte_ledger(
-                    counts,
-                    rank,
-                    tokens=args.num_tokens,
-                    hidden=args.hidden,
-                    topk=args.num_topk,
-                    dtype=args.dtype,
-                    idx_bytes=torch.empty((), dtype=topk_idx_t).element_size(),
-                    op=op,
-                ),
-            )
-            write_json(destination / op / "measurement.json", operators[op])
-        dist.barrier()
+        operators = measure_operators(
+            args, buffer, functions, wait, counts, rank, device, destination, idx.element_size()
+        )
         if library_identity(loaded_identity()) != library_identity(identity):
             raise RuntimeError("loaded libraries changed during benchmark")
         buffer.destroy()
@@ -828,6 +845,7 @@ def report(root):
                 raise ValueError("routing changed between dtype/expand/AIV cases")
             expected_route_hash = workload["route_sha256"]
         records = []
+        local_cores = None
         for rank in range(plan["arguments"]["ep_size"]):
             rank_dir = rank_directory(path, rank, plan)
             record = json.loads((rank_dir / "result.json").read_text(encoding="utf-8"))
@@ -835,6 +853,18 @@ def report(root):
             if ex["code"] != 0 or not record["precision_passed"] or not record["destroyed"] or record["rank"] != rank:
                 raise ValueError(f"{rank_dir}: failed rank")
             config = record["config"]
+            # Older V1 workers parsed --notify-aiv but used --aiv for every stage.
+            legacy_v1 = api == "v1" and not config.get("all_rank_sync_each_iteration", False)
+            if legacy_v1:
+                channels = permute_aiv = unpermute_aiv = case["aiv"]
+            else:
+                channels = plan["arguments"]["notify_aiv"] or case["aiv"]
+                if config["notify_aiv"] != plan["arguments"]["notify_aiv"] or config["num_channels"] != channels:
+                    raise ValueError("fresh Notify channel configuration mismatch")
+                permute_aiv, unpermute_aiv = config["permute_aiv"], config["unpermute_aiv"]
+            if local_cores is not None and local_cores != (permute_aiv, unpermute_aiv):
+                raise ValueError("ranks resolved different permute/unpermute core counts")
+            local_cores = (permute_aiv, unpermute_aiv)
             effective = config.get("effective_udma_config")
             if effective is not None:
                 if case["name"] in effective_configs and effective_configs[case["name"]] != effective:
@@ -940,12 +970,12 @@ def report(root):
                     api=api,
                     flush_l2_cache=config["flush_l2_cache"],
                     sample_markers=config["profile_sample_markers"],
-                    notify_aiv=config["notify_aiv"] if api == "v2" else case["aiv"],
-                    permute_aiv=config["permute_aiv"] if api == "v2" else case["aiv"],
-                    unpermute_aiv=config["unpermute_aiv"] if api == "v2" else case["aiv"],
+                    notify_aiv=channels,
+                    permute_aiv=permute_aiv,
+                    unpermute_aiv=unpermute_aiv,
                     combine_aiv=config.get("combine_aiv"),
                     reduce_aiv=config.get("reduce_aiv", 0),
-                    all_rank_sync_each_iteration=config["all_rank_sync_each_iteration"] if api == "v2" else False,
+                    all_rank_sync_each_iteration=config.get("all_rank_sync_each_iteration", False),
                 )
                 import_size = plan["topk_idx_bytes"]
                 expected = byte_ledger(
@@ -977,11 +1007,19 @@ def report(root):
         fused = fused_modes.pop()
         combine_aiv = plan["arguments"].get("combine_aiv") or case["aiv"]
         reduce_aiv = None if fused else (plan["arguments"].get("reduce_aiv") or case["aiv"])
-        print(f"AIV {case['name']} dispatch={case['aiv']} combine={combine_aiv} reduce={reduce_aiv or 'fused'}")
+        print(
+            f"AIV {case['name']} dispatch={case['aiv']} fresh_notify={channels} "
+            f"permute={permute_aiv} unpermute={unpermute_aiv} combine={combine_aiv} reduce={reduce_aiv or 'fused'}"
+        )
+        notify_cores = {"dispatch": channels, "cached-dispatch": case["aiv"]}
         rows.extend(
             dict(
                 case=case["name"],
                 aiv=case["aiv"],
+                num_channels=channels,
+                notify_aiv=notify_cores.get(r["op"], combine_aiv),
+                permute_aiv=permute_aiv if case["expand"] else None,
+                unpermute_aiv=unpermute_aiv if case["expand"] else None,
                 combine_aiv=combine_aiv,
                 reduce_aiv=reduce_aiv,
                 dtype=case["dtype"],
@@ -1206,7 +1244,7 @@ def launch(args, *, entrypoint=None):
     api = getattr(args, "api", "v2")
     args.profile_sample_markers = True
     args.combine_notify = True
-    args.all_rank_sync_each_iteration = api == "v2"
+    args.all_rank_sync_each_iteration = True
     plan = dict(
         format_version=2,
         api=api,

@@ -249,6 +249,26 @@ def _validate_num_sms(num_sms: int, num_device_aiv: int = _MAX_NUM_AIV, *, commu
         raise ValueError(f"num_sms must not exceed {max_num_aiv}")
 
 
+def _resolve_dispatch_channels(
+    notify_num_sms: int | None, dispatch_sms: int, num_device_aiv: int, *, peer_udma: bool, cached_channels: int | None
+) -> int:
+    """Fresh Notify owns one logical channel per AIV. Replay preserves that partition."""
+    if notify_num_sms is not None:
+        _validate_nonnegative_int("notify_num_sms", notify_num_sms)
+    if cached_channels is not None:
+        if notify_num_sms and notify_num_sms != cached_channels:
+            raise ValueError("cached dispatch notify_num_sms must match the handle's channel count")
+        channels = cached_channels
+    elif notify_num_sms is None and peer_udma:
+        channels = 32
+    else:
+        channels = notify_num_sms or dispatch_sms
+    _validate_num_sms(channels, num_device_aiv)
+    if channels != dispatch_sms and not peer_udma:
+        raise ValueError("independent notify cores require UDMA peer dispatch")
+    return channels
+
+
 def _validate_nonnegative_int(name: str, value: int) -> None:
     if not isinstance(value, int) or isinstance(value, bool):
         raise TypeError(f"{name} must be an integer")

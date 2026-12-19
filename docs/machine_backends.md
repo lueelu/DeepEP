@@ -172,7 +172,7 @@ Clos 提供以下精度与带宽测试入口：
 
 ```bash
 python benchmarks/clos/bench_v1_bandwidth.py --ep-size 8 --output clos_v1_ep8
-python benchmarks/clos/bench_v1_bandwidth.py --ep-size 8 --aiv 16 --combine-aiv 8 --reduce-aiv 32 --output clos_v1_split
+python benchmarks/clos/bench_v1_bandwidth.py --ep-size 8 --aiv 16 --notify-aiv 32 --combine-aiv 8 --reduce-aiv 32 --output clos_v1_split
 python benchmarks/clos/bench_v2_bandwidth.py --ep-size 8 --output clos_v2_ep8
 ```
 
@@ -181,7 +181,9 @@ python benchmarks/clos/bench_v2_bandwidth.py --ep-size 8 --output clos_v2_ep8
 可通过 `--aiv 20` 指定核数；`--dtypes bf16 --expand 0` 可缩小功能组合。
 保留 token/hidden/top-k、路由分布、bias、多机和报告重算选项。
 V1 和 V2 均可用 `--combine-aiv` 指定 Combine 通信和独立 Notify 的核数，用 `--reduce-aiv` 指定归约核数。
-两者默认各自继承当前用例的 `--aiv`，不改变 Dispatch、Permute 和 Unpermute 的配置。
+两者默认各自继承当前用例的 `--aiv`。两套脚本中，`--aiv` 控制 SIMT Layout 和 Dispatch 通信，`--notify-aiv` 控制首次 Notify。展开时 Permute 和 Unpermute 默认用 64 核，受设备与构建上限约束。
+每次预热、profiler 采样和调用方计时前，先按配置完成 L2 清理，再在已有通信流上执行全 rank 屏障并等待完成。清理和屏障均在计时区间之外。此顺序适用于四种算子。
+报表中 `num_channels` 记录首次 Notify 的逻辑通道数，`notify_aiv` 对应每个算子的实际 Notify 核数。重算旧 V1 报表时沿用采集时的核数和同步方式。
 通信带宽只用 `comm_us` 作分母，`notify_us` 和 `reduce_us` 单列。V1 的 `combine_with_reduce_us`
 为 Unpermute、通信和归约的耗时之和，不含 Notify。用 `--report-only` 重算旧版 V1 融合结果时，
 保留 `fused_combine_us`，独立通信和归约耗时显示为 N/A。
@@ -278,11 +280,11 @@ SHMEM 初始化后、DeepEP 算子启动前，逐 peer 查询 metadata/workspace
 映射存在不等于物理链路健康或已验证性能。Mesh+PCIe 域内 EP4、跨域 EP8/EP16、多组 EP4 的
 NPU 精度与稳定性尚待实机验证；不能将 Mesh+Clos 环境结果视为 Mesh+PCIe 验证通过。
 
-## Global Clos V2 的 notify 与通信核数
+## Global Clos V1 和 V2 的 Notify 与通信核数
 
-UDMA peer 路径的 fresh dispatch 默认使用32个 notify AIV 和32个逻辑 channel，
-通信与独立 layout 的核数仍由 `num_sms` 决定，permute 可通过 `permute_num_sms` 独立指定。融合 layout/notify 时整个融合
-kernel 使用 notify 核数；发送 P/W/Q、visit 和 QP 分配仍按通信核数选择。
+UDMA peer 路径的 fresh Dispatch 默认使用 32 个 Notify AIV 和 32 个逻辑通道。
+V1 在 `get_dispatch_layout` 和 `dispatch` 分别传入 `config`，V2 在 `dispatch` 传入 `num_sms`。两版默认共用 SIMT Layout。
+V2 显式启用融合 Layout/Notify 时，整个融合 kernel 使用 Notify 核数。发送 P/W/Q、visit 和 QP 分配仍按通信核数选择。
 
 ```python
 recv_x, recv_topk, recv_weights, handle, event = buffer.dispatch(
@@ -297,15 +299,13 @@ handle 的 channel 数；显式0在 fresh 调用中跟随 `num_sms`，在 cached
 非零值使用设备支持的8～64之间偶数，所有 rank 必须一致。cached 调用不能改变 channel
 布局，纯同步 cached notify 跟随本次调用解析后的 `num_sms`，与逻辑 channel 数独立；
 plan 如需重建则按逻辑 channel 数启动。
-普通 UDMA peer cached dispatch 可以显式传入不同的 `num_sms`，复用原 handle 的
-channel 前缀、发送列表和接收布局；省略或传0仍继承 fresh 时保存的 `handle.num_sms`。
-例如 fresh 使用 `num_sms=32, notify_num_sms=64` 后，cached 可以使用 `num_sms=8`；
-原 handle 仍为32个默认通信核、64个逻辑 channel，不影响后续 combine 的默认设置。
+V1 的 cached Dispatch 通过 `config` 选择通信核数，V2 可显式传入不同的 `num_sms`，省略或传 0 时继承 `handle.num_sms`。
+例如首次使用 64 个 Notify 核后，缓存调用可以只用 8 个通信核，保留原来的 64 个逻辑通道。
 普通展开和非展开都支持；展开路径统一先完成 unpermute，再提交 combine。
-MTE、token 调度和 V1 保留原有默认核数规则，不支持独立 notify 核数。
+MTE 和 token 调度要求 Notify 与 Dispatch 通信核数一致。
 
-`combine_num_sms`、`reduce_num_sms` 继续独立控制 combine 和 reduce，默认继承
-`handle.num_sms`，不继承 notify 核数。独立 notify 更快不代表完整 dispatch 更快；通信
+`combine_num_sms`、`reduce_num_sms` 独立控制 Combine 和 Reduce，V1 默认继承本次调用的 `config` 核数，V2 默认继承
+`handle.num_sms`。独立 Notify 更快不代表完整 Dispatch 更快。通信
 仍包含 metadata、本卡处理和 handle 构建。需要重新编译安装 Host/kernel 后验证精度。
 
 普通展开路径的本地算子独立控核：`dispatch(..., do_expand=True, permute_num_sms=0)`
@@ -332,7 +332,7 @@ python tests/clos/source/check_token_layout.py --device 0
 检查 BF16/FP16、零/单/多贡献、乘权与独立权重输出、空分区、非对齐及跨 UB 分块的
 hidden、负零/NaN 位模式，以及 fresh/cached permute 跨核数复用映射。
 
-带宽入口 `benchmarks/clos/bench_v2_bandwidth.py` 新增 `--notify-aiv`（默认32），
+带宽入口 `bench_v1_bandwidth.py` 和 `bench_v2_bandwidth.py` 均支持 `--notify-aiv`（默认 32），
 可用 `--aiv 8 --notify-aiv 0` 对照跟随通信核数的配置；`--expand 0 1` 验证两种布局。
 每个 case 内的 fresh/cached/combine 复用同一 Buffer 和 handle，profiler 分别检查 notify
 与通信的实际核数。本参数不改变采样、精度检查或已有多 case 的会话划分。

@@ -15,7 +15,7 @@ from deep_ep.errors import NotifyWaitAborted
 
 from ._native import get_native_class, load_native_module
 from ._lifecycle import BufferLifecycle, exclusive, raise_if_notify_aborted, remember_init
-from .config import Config, _MAX_NUM_AIV, _validate_nonnegative_int, _validate_num_sms
+from .config import Config, _MAX_NUM_AIV, _resolve_dispatch_channels, _validate_nonnegative_int, _validate_num_sms
 from .event import EventHandle, EventOverlap
 from deep_ep.token_layout import PermuteHandle
 from .resources import Handle, Slot, SlotState
@@ -40,6 +40,10 @@ class _V1Handle(tuple):
         handle._combine_plan = combine_plan
         handle._route_topk = route_topk
         return handle
+
+    @property
+    def num_channels(self) -> int:
+        return int(self[1].size(1))
 
 
 def _is_blackwell() -> bool:
@@ -271,6 +275,7 @@ class Buffer(BufferLifecycle):
                 False,  # V1 does not fuse layout/notify.
                 shmem_init_timeout_secs,
             )
+            self.num_device_aiv = int(self._native.num_device_aiv())
             mapping_check = getattr(self, "_validate_native_mappings", None)
             if mapping_check is not None:
                 mapping_check(comm if comm is not None else resolved_group)
@@ -445,8 +450,8 @@ class Buffer(BufferLifecycle):
         """Set communication AIV task-block count using DeepEP's API name.
 
         ``new_num_sms`` does not change or reserve physical NPU cores. The value is
-        copied to :attr:`Config.num_aiv`. Each AIV is one logical channel in
-        the Ascend intranode path. Even values retain DeepEP's configuration
+        copied to :attr:`Config.num_aiv`. Peer UDMA uses the fresh Notify
+        count for logical channels. Even values retain DeepEP's configuration
         contract, and zero resets selection to the platform default.
         """
 
@@ -491,13 +496,23 @@ class Buffer(BufferLifecycle):
         previous_event: Optional[EventOverlap] = None,
         async_finish: bool = False,
         allocate_on_comm_stream: bool = False,
+        *,
+        config: Optional[Config] = None,
     ) -> Tuple[Any, Optional[Any], Any, Any, EventOverlap]:
-        """Calculate DeepEP V1 dispatch metadata through the native layout kernel."""
+        """Build dispatch metadata. Pass the dispatch Config to match its AIV count on UDMA."""
 
         self._ensure_alive()
         _validate_operation_flags(async_finish, allocate_on_comm_stream)
         allocation_stream_id = _get_allocation_stream_id(allocate_on_comm_stream)
         _validate_previous_event(previous_event)
+        if self.transport == "udma":
+            layout_sms = (Buffer.num_sms if config is None else _config_to_native_args(config)[0]) or 32
+            _validate_num_sms(layout_sms, self.num_device_aiv)
+            layout = self._native.get_dispatch_layout_v2_simt
+            layout_args = (layout_sms, allocation_stream_id)
+        else:
+            layout = self._native.get_dispatch_layout
+            layout_args = (allocation_stream_id,)
         with _use_comm_stream_after_dependency(self._communication_stream, previous_event):
             (
                 num_tokens_per_rank,
@@ -506,10 +521,10 @@ class Buffer(BufferLifecycle):
                 is_token_in_rank,
             ) = record_native(
                 "get_dispatch_layout",
-                self._native.get_dispatch_layout,
+                layout,
                 topk_idx,
                 num_experts,
-                allocation_stream_id,
+                *layout_args,
             )
         _record_recv_outputs_on_current_stream(
             num_tokens_per_rank,
@@ -552,6 +567,8 @@ class Buffer(BufferLifecycle):
         async_finish: bool = False,
         allocate_on_comm_stream: bool = False,
         zero_copy: bool = False,
+        *,
+        notify_num_sms: Optional[int] = None,
     ) -> Tuple[
         Union[Any, Tuple[Any, Any]],
         Optional[Any],
@@ -565,6 +582,9 @@ class Buffer(BufferLifecycle):
         Fresh and cached dispatch return independently owned GM tensors.
         Both values of the legacy zero_copy argument use the same dispatch path.
         UDMA writes payloads directly into the output tensors.
+        Fresh peer UDMA uses 32 Notify channels by default. Pass notify_num_sms=0
+        to follow Config. Cached dispatch keeps the original partition even if
+        the communication core count changes.
         Non-cached fixed output requires num_worst_tokens == group_size * C,
         where C is num_max_tokens_per_rank (or local T with the equal-T default).
         A smaller bound is rejected before any communication is launched.
@@ -595,6 +615,30 @@ class Buffer(BufferLifecycle):
         elif config is None:
             config = self.get_dispatch_config(self.group_size)
         num_aiv, nvl_send, nvl_recv = _config_to_native_args(config)
+        dispatch_sms = num_aiv or 32
+        _validate_num_sms(dispatch_sms, self.num_device_aiv)
+        if handle is not None:
+            if isinstance(handle, _V1Handle) and handle._buffer_owner is not self:
+                raise ValueError("V1 handle belongs to a different Buffer")
+            if topk_idx is not None or topk_weights is not None:
+                raise ValueError("cached dispatch requires topk_idx and topk_weights to be None")
+            (
+                rank_prefix_matrix,
+                channel_prefix_matrix,
+                _recv_channel_prefix_matrix,
+                recv_src_idx,
+                is_token_in_rank_from_handle,
+                _send_head,
+            ) = _unpack_v1_handle(handle)
+        channels = _resolve_dispatch_channels(
+            notify_num_sms,
+            dispatch_sms,
+            self.num_device_aiv,
+            peer_udma=self.transport == "udma" and self.udma_schedule == "peer",
+            cached_channels=int(channel_prefix_matrix.size(1)) if handle is not None else None,
+        )
+        # The two preceding optional native arguments are for V2 cached weights.
+        notify_args = (None, False, channels) if channels != dispatch_sms else ()
         launch_policy = (
             self._udma_auto_policy.for_launch(
                 num_aiv,
@@ -611,18 +655,6 @@ class Buffer(BufferLifecycle):
         trace_call = _NO_TRACE
 
         if handle is not None:
-            if isinstance(handle, _V1Handle) and handle._buffer_owner is not self:
-                raise ValueError("V1 handle belongs to a different Buffer")
-            if topk_idx is not None or topk_weights is not None:
-                raise ValueError("cached dispatch requires topk_idx and topk_weights to be None")
-            (
-                rank_prefix_matrix,
-                channel_prefix_matrix,
-                _recv_channel_prefix_matrix,
-                recv_src_idx,
-                is_token_in_rank_from_handle,
-                _send_head,
-            ) = _unpack_v1_handle(handle)
             num_recv_tokens = int(recv_src_idx.size(0))
             if trace_session is not None and not capturing:
                 trace_handle = handle if isinstance(handle, _V1Handle) else None
@@ -677,6 +709,7 @@ class Buffer(BufferLifecycle):
                         config.udma_wqes_per_visit,
                         getattr(handle, "_dispatch_plan", None),
                         launch_policy.native_plan() if launch_policy else [],
+                        *notify_args,
                     )
                 except Exception as exc:
                     raise_if_notify_aborted(self, exc)
@@ -756,6 +789,7 @@ class Buffer(BufferLifecycle):
                     config.udma_wqes_per_visit,
                     None,
                     launch_policy.native_plan() if launch_policy else [],
+                    *notify_args,
                 )
             except Exception as exc:
                 raise_if_notify_aborted(self, exc)

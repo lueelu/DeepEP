@@ -50,7 +50,11 @@ def dispatch(buffer, args, rank, delta=0.0, handle=None):
     kwargs.update(topk_idx=idx, topk_weights=weights)
     if args.api == "v1":
         counts, _, per_expert, membership, event = buffer.get_dispatch_layout(
-            idx, experts, async_finish=True, allocate_on_comm_stream=args.allocate_on_comm_stream
+            idx,
+            experts,
+            config=kwargs["config"],
+            async_finish=True,
+            allocate_on_comm_stream=args.allocate_on_comm_stream,
         )
         kwargs.update(
             num_tokens_per_rank=counts,
@@ -138,7 +142,7 @@ def run_rank(local_rank, args):
     torch.npu.set_device(device)
     dist.init_process_group("hccl", init_method=args.dist_init_method, rank=rank, world_size=args.ep_size)
     group = dist.group.WORLD
-    args.num_channels = 32 if args.api == "v2" else args.num_aiv
+    args.num_channels = 32
     small = copy(args)
     small.num_tokens = args.small_tokens
     fp8 = args.dtype == "fp8"

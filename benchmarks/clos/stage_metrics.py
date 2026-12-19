@@ -60,13 +60,6 @@ class L2CacheFlush:
                 self.cache.zero_()
             self.stream.synchronize()
 
-    def wrap(self, fn):
-        def invoke():
-            self()
-            return fn()
-
-        return invoke
-
 
 def prepare_v2_sample(buffer, flush_cache):
     """Finish eviction, then rendezvous on the Buffer's existing stream.
@@ -537,7 +530,7 @@ def parse_profile(
     if all_rank_sync_each_iteration and not sample_markers:
         raise ValueError("all-rank pre-sample synchronization requires sample markers")
     if all_rank_sync_each_iteration and flush_l2_cache:
-        # New V2 captures evict before the blocking rank rendezvous and start
+        # Both APIs evict before the blocking rank rendezvous and start
         # marker. Identify those flushes by Host flows before selecting kernels.
         _, _, host_ranges, _ = select_profile_samples([], trace, iterations, device)
         rows, flush_intervals, flush_kernels = split_cache_flush(
@@ -630,8 +623,8 @@ def _validate_block(
         raise ValueError("expected separate V1 communication and reduction kernels")
     comm_aiv = (combine_aiv or aiv) if combine else aiv
     layout = "dispatch_layout_simt_kernel" if counts["dispatch_layout_simt_kernel"] else "dispatch_layout_kernel"
-    if api != "v2" and counts["dispatch_layout_simt_kernel"]:
-        raise ValueError("SIMT layout is only supported by V2")
+    if api == "v1" and op == "dispatch" and all_rank_sync_each_iteration and not counts["dispatch_layout_simt_kernel"]:
+        raise ValueError("expected SIMT layout in current V1 captures")
     early = bool(counts["direct_combine_udma_early_kernel"] or counts["direct_combine_udma_remaining_kernel"])
     if early and not (combine and expanded and api == "v2"):
         raise ValueError("early single-source stages require expanded combine")

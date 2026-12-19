@@ -237,7 +237,10 @@ def run_rank(rank, args):
         assert (selection["source"] == "explicit") == args.public_clos
         assert buffer.transport == "udma"
     # Expected channels follow the API contract, not the returned handle.
-    args.num_channels = 32 if args.api == "v2" and buffer.transport == "udma" else args.num_aiv
+    communication_cores = args.num_aiv or 32
+    args.num_channels = 32 if buffer.transport == "udma" else communication_cores
+    if args.notify_num_sms is not None:
+        args.num_channels = args.notify_num_sms or communication_cores
     x = golden._make_x(rank, args).to("npu")
     idx_cpu = golden._make_topk_idx(rank, args)
     idx = idx_cpu.to("npu")
@@ -252,6 +255,7 @@ def run_rank(rank, args):
                 topk_weights=weights if handle is None else None,
                 num_experts=num_experts,
                 num_sms=args.num_aiv,
+                notify_num_sms=args.notify_num_sms if handle is None else None,
                 do_cpu_sync=False if padded else None,
                 async_with_compute_stream=True,
                 allocate_on_comm_stream=args.allocate_on_comm_stream,
@@ -263,7 +267,7 @@ def run_rank(rank, args):
             out = buffer.dispatch(value, handle=handle, **kwargs)
             return out[0], out[1], out[2], handle, out[-1]
         counts, _, experts, membership, event = buffer.get_dispatch_layout(
-            idx, num_experts, async_finish=True, allocate_on_comm_stream=args.allocate_on_comm_stream
+            idx, num_experts, config=config, async_finish=True, allocate_on_comm_stream=args.allocate_on_comm_stream
         )
         out = buffer.dispatch(
             value,
@@ -273,6 +277,7 @@ def run_rank(rank, args):
             num_tokens_per_expert=experts,
             is_token_in_rank=membership,
             previous_event=event,
+            notify_num_sms=args.notify_num_sms,
             expert_alignment=1,
             num_worst_tokens=args.num_tokens * args.ep_size if padded else 0,
             **kwargs,
@@ -313,6 +318,8 @@ def run_rank(rank, args):
             golden._assert_equal("padded routes", recv_idx[count:], torch.full_like(recv_idx[count:].cpu(), -1))
             golden._assert_equal("padded weights", recv_weights[count:], torch.zeros_like(recv_weights[count:].cpu()))
         layout = handle if args.api == "v1" else handle._dispatch_layout
+        assert handle.num_channels == args.num_channels
+        golden._assert_equal("local_channel_prefix", layout[1], ref["local_channel_prefix"])
         golden._assert_equal("src_idx", layout[3][:count], ref["recv_src_idx"])
         golden._assert_equal("send_head", layout[5], ref["send_head"])
         golden._assert_equal("recv_channel_prefix", layout[2], ref["recv_channel_prefix"])
@@ -395,6 +402,7 @@ def main():
     p.add_argument("--num-topk", type=int, default=8)
     p.add_argument("--experts-per-rank", type=int, default=32)
     p.add_argument("--num-aiv", type=int, default=64)
+    p.add_argument("--notify-num-sms", type=int, default=None)
     p.add_argument("--combine-num-sms", type=int, default=0)
     p.add_argument("--reduce-num-sms", type=int, default=0)
     p.add_argument("--udma-peers-per-worker", type=int, default=1)
@@ -425,6 +433,8 @@ def main():
         p.error("cached weight replay requires V2 peer UDMA")
     if args.transport == "mte" and any(n not in (0, args.num_aiv) for n in (args.combine_num_sms, args.reduce_num_sms)):
         p.error("independent combine/reduce cores require UDMA")
+    if args.transport == "mte" and args.notify_num_sms not in (None, 0, args.num_aiv):
+        p.error("independent notify cores require UDMA")
     if (args.public_auto or args.public_clos) and args.transport is not None:
         p.error("--public-auto selects the engine from topology; omit --transport")
     args.dtype, args.expert_alignment = "bf16", 1

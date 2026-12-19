@@ -51,8 +51,8 @@ METADATA = dict(
 @pytest.mark.parametrize("op", ["dispatch", "cached-dispatch", "combine_unweighted", "combine_weighted"])
 @pytest.mark.parametrize("flush", [False, True])
 @pytest.mark.parametrize("barrier", ["_Z24barrier_on_stream_kernelim", "cached_notify_combine_kernel"])
-@pytest.mark.parametrize("simt_layout", [False, True])
-def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush, barrier, simt_layout):
+@pytest.mark.parametrize("api,simt_layout", [("v2", False), ("v2", True), ("v1", True)])
+def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush, barrier, api, simt_layout):
     from benchmarks.clos.stage_metrics import L2_FLUSH_RANGE, PROFILE_SAMPLE_RANGE, parse_profile
 
     events, rows = [], []
@@ -92,7 +92,9 @@ def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush
             continue
         linked(f"{PROFILE_SAMPLE_RANGE}{sample}/start", host + 20, device + 20, "EVENT RECORD")
         linked(f"{PROFILE_SAMPLE_RANGE}{sample}/end", host + 80, device + 80, "EVENT RECORD")
-        rows.extend(dict(zip(columns, (name, device + 30 + i * 10, 3, 0, 1, 32))) for i, name in enumerate(names))
+        for i, name in enumerate(names):
+            cores = 16 if name == "notify_dispatch_kernel" else 32
+            rows.append(dict(zip(columns, (name, device + 30 + i * 10, 3, 0, 1, cores))))
     (tmp_path / "profiler_info_0.json").write_text("{}")
 
     def parse():
@@ -102,7 +104,17 @@ def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush
             writer.writeheader()
             writer.writerows(rows)
         return parse_profile(
-            tmp_path, op, False, 2, 0, 32, sample_markers=True, flush_l2_cache=flush, all_rank_sync_each_iteration=True
+            tmp_path,
+            op,
+            False,
+            2,
+            0,
+            32,
+            api=api,
+            notify_aiv=16,
+            sample_markers=True,
+            flush_l2_cache=flush,
+            all_rank_sync_each_iteration=True,
         )
 
     result = parse()
@@ -110,6 +122,14 @@ def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush
     assert result["sampling"]["all_rank_sync_each_iteration"] is True
     assert len(result["l2_flush_kernels"]) == (2 if flush else 0)
     assert all(s["notify_us"] == s["comm_us"] == "3" and s["other_us"] == "0" for s in result["samples"])
+    if api == "v1" and op == "dispatch":
+        for name in ("dispatch_layout_simt_kernel", "notify_dispatch_kernel", "direct_dispatch_udma_kernel"):
+            row = next(r for r in rows if r["Name"] == name)
+            original = row["Block Num"]
+            row["Block Num"] = 8
+            with pytest.raises(ValueError, match="AIV count"):
+                parse()
+            row["Block Num"] = original
     # Still reject unrelated tasks between samples instead of hiding them as
     # alignment. Internal barriers inside a sample must remain measured.
     rows.append(dict(zip(columns, ("unexpected_kernel", 2090, 2, 0, 1, 1))))

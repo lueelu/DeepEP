@@ -154,6 +154,27 @@ V1 路由 handle 和 V2 `EPHandle` 都会保留所属 Buffer 的引用。handle 
 
 V1 保留布尔参数 `zero_copy` 以兼容已有调用。省略、传 `True` 或传 `False` 都走同一实现。Global Clos UDMA 把 payload 直接写入接收方的输出 Tensor，Mesh+PCIe MTE 使用中转区。
 
+Global Clos V1 的 `get_dispatch_layout` 直接复用 V2 的 SIMT Layout。把同一份 `config` 传给 Layout 和 Dispatch，即可让两者使用相同核数。单独调用 Layout 且省略 `config` 时，采用 `Buffer.set_num_sms()` 设置的核数，默认 32。
+
+```python
+config = deep_ep.Config(8)
+rank_counts, _, expert_counts, mask, event = buffer.get_dispatch_layout(
+    topk_idx, num_experts, config=config, async_finish=True,
+)
+recv_x, recv_idx, recv_weights, counts, handle, _ = buffer.dispatch(
+    x, topk_idx=topk_idx, topk_weights=topk_weights,
+    num_tokens_per_rank=rank_counts, num_tokens_per_expert=expert_counts,
+    is_token_in_rank=mask, previous_event=event,
+    config=config, notify_num_sms=32,
+)
+assert handle.num_channels == 32
+cached_x, *_ = buffer.dispatch(x, handle=handle, config=deep_ep.Config(16))
+```
+
+这个例子中，首次 Layout 和 Dispatch 通信各用 8 核，Notify 建立 32 个逻辑通道。缓存调用用 16 核执行同步和通信，继续使用原来的 32 个通道。V1 handle 仍可按六元组解包。
+
+两版 peer UDMA 的 `notify_num_sms` 默认取 32，显式传 0 时首次 Notify 跟随通信核数。缓存调用省略该参数或传 0 时均继承原通道数，传其他值必须与原通道数相同。V1 调用 `permute` 和 `unpermute` 时省略 `config`，默认使用 64 核，受设备和构建上限约束。
+
 Global Clos V2 的带权 cached dispatch 启用打包时，普通执行和图捕获都在 SHMEM 工作区尾部打包 TopK 索引和权重。`ElasticBuffer.get_buffer_size_hint()` 已计入打包区及对齐空间。若手动指定的容量不足，dispatch 会在启动 cached notify 前报错。
 
 Global Clos V2 的 `ElasticBuffer` 自动分配和 `get_buffer_size_hint()` 在省略 `num_topk` 或传入 0 时按 32 预留。已知路由宽度时建议显式传入实际值，最大支持 128。Dispatch 仍按 `topk_idx.shape[1]` 校验实际容量。

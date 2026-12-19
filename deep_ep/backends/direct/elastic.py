@@ -27,7 +27,7 @@ from .buffer import (
     _validate_udma_peer_order,
     _validate_shmem_init_timeout,
 )
-from .config import Config, _direct_buffer_size_hint, _MAX_NUM_AIV, _validate_num_sms
+from .config import Config, _direct_buffer_size_hint, _MAX_NUM_AIV, _resolve_dispatch_channels, _validate_num_sms
 from .dtypes import topk_idx_t
 from .event import EventHandle, EventOverlap
 from .udma_policy import resolve_udma_policy
@@ -530,34 +530,10 @@ class ElasticBuffer(BufferLifecycle):
     ) -> None:
         """Order compute around one all-rank device barrier."""
 
-        self._ensure_alive(allow_aborted=True)
-        _validate_bool("use_comm_stream", use_comm_stream)
-        _validate_bool("with_cpu_sync", with_cpu_sync)
         _validate_bool("sequential", sequential)
         del sequential  # There is only one intra-node scale-up domain.
 
-        compute_stream = _current_npu_stream()
-        stream = self._communication_stream if use_comm_stream else compute_stream
-        barrier_complete = None
-        context = _use_comm_stream(stream) if use_comm_stream else nullcontext()
-        with context:
-            if use_comm_stream:
-                # DeepEP: stream_wait(comm_stream, compute_stream).
-                compute_ready = EventHandle(compute_stream)
-                compute_ready.current_stream_wait()
-            if with_cpu_sync:
-                _synchronize_npu_device()
-            # One representative AIV per rank invokes a barrier whose scope is
-            # all SHMEM PEs/ranks; this is not a one-core-only synchronization.
-            self._native.elastic_barrier(1)
-            if use_comm_stream:
-                barrier_complete = EventHandle(stream)
-        if with_cpu_sync:
-            _synchronize_npu_device()
-        if barrier_complete is not None:
-            # DeepEP: stream_wait(compute_stream, comm_stream).
-            with _use_comm_stream(compute_stream):
-                barrier_complete.current_stream_wait()
+        stream_barrier(self, use_comm_stream=use_comm_stream, with_cpu_sync=with_cpu_sync)
 
     @staticmethod
     def capture() -> EventHandle:
@@ -802,22 +778,16 @@ class ElasticBuffer(BufferLifecycle):
         _validate_num_sms(permute_sms, self.num_device_aiv, communication=False)
         if permute_num_sms and not do_expand:
             raise ValueError("permute_num_sms requires do_expand=True")
-        if notify_num_sms is not None:
-            _validate_nonnegative_int("notify_num_sms", notify_num_sms)
-        handle_channels = getattr(handle, "num_channels", handle.num_sms) if cached_mode else resolved_num_sms
         peer_udma = self.transport == "udma" and self._udma_schedule == "peer"
-        if cached_mode:
-            resolved_notify_sms = notify_num_sms or handle_channels
-        else:
-            default_notify_sms = 32 if peer_udma else resolved_num_sms
-            resolved_notify_sms = default_notify_sms if notify_num_sms is None else (notify_num_sms or resolved_num_sms)
-        _validate_num_sms(resolved_notify_sms, self.num_device_aiv)
-        if cached_mode and resolved_notify_sms != handle_channels:
-            raise ValueError("cached dispatch notify_num_sms must match EPHandle.num_channels")
+        resolved_notify_sms = _resolve_dispatch_channels(
+            notify_num_sms,
+            resolved_num_sms,
+            self.num_device_aiv,
+            peer_udma=peer_udma,
+            cached_channels=getattr(handle, "num_channels", handle.num_sms) if cached_mode else None,
+        )
         split_notify = resolved_notify_sms != resolved_num_sms
         if split_notify:
-            if not peer_udma:
-                raise ValueError("independent notify cores require UDMA peer dispatch")
             if getattr(load_native_module(), "dispatch_notify_cores_version", 0) != 1:
                 raise RuntimeError("rebuild Host/kernel libraries for independent notify cores")
         if do_expand and (self._use_early_single_source_combine or self._unpermute_pipeline_chunk_tokens):
@@ -1495,6 +1465,35 @@ def _validate_group_consensus(group: Any, name: str, value: Any) -> None:
     dist.all_gather_object(values, value, group=resolved_group)
     if any(type(peer_value) is not type(value) or peer_value != value for peer_value in values):
         raise ValueError(f"all ranks must use the same {name}; got {values}")
+
+
+def stream_barrier(buffer, *, use_comm_stream: bool, with_cpu_sync: bool) -> None:
+    """Order a Direct V1 or V2 Buffer's existing streams around the same SHMEM collective."""
+    buffer._ensure_alive(allow_aborted=True)
+    _validate_bool("use_comm_stream", use_comm_stream)
+    _validate_bool("with_cpu_sync", with_cpu_sync)
+    compute_stream = _current_npu_stream()
+    stream = buffer._communication_stream if use_comm_stream else compute_stream
+    barrier_complete = None
+    context = _use_comm_stream(stream) if use_comm_stream else nullcontext()
+    with context:
+        if use_comm_stream:
+            # DeepEP: stream_wait(comm_stream, compute_stream).
+            compute_ready = EventHandle(compute_stream)
+            compute_ready.current_stream_wait()
+        if with_cpu_sync:
+            _synchronize_npu_device()
+        # One representative AIV per rank invokes a barrier whose scope is
+        # all SHMEM PEs/ranks; this is not a one-core-only synchronization.
+        buffer._native.elastic_barrier(1)
+        if use_comm_stream:
+            barrier_complete = EventHandle(stream)
+    if with_cpu_sync:
+        _synchronize_npu_device()
+    if barrier_complete is not None:
+        # DeepEP: stream_wait(compute_stream, comm_stream).
+        with _use_comm_stream(compute_stream):
+            barrier_complete.current_stream_wait()
 
 
 def _current_npu_stream() -> Any:
