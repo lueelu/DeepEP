@@ -74,7 +74,7 @@ __aicore__ inline void CombineRemoteImpl(
             if (row[p] < end[p]) sender.BeginVisit(p);
             while (visit && row[p] < end[p]) {
                 if constexpr (Compact) {
-                    // All V2 peer rows, including one-row WQEs, bypass index DMA.
+                    // All compact peer rows, including one-row WQEs, bypass index DMA.
                     const uint32_t available = end[p] - row[p];
                     trace.Count(Trace::PutRowsCalls);
                     const uint32_t count = sender.PutRows(

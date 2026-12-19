@@ -158,7 +158,9 @@ Global Clos V2 的带权 cached dispatch 启用打包时，普通执行和图捕
 
 Global Clos V2 的 `ElasticBuffer` 自动分配和 `get_buffer_size_hint()` 在省略 `num_topk` 或传入 0 时按 32 预留。已知路由宽度时建议显式传入实际值，最大支持 128。Dispatch 仍按 `topk_idx.shape[1]` 校验实际容量。
 
-所有 EP 规模的 V2 peer UDMA Combine 都使用紧凑回传布局。设预留宽度为 `K`，回传区预留 `num_max_tokens_per_rank × min(EP, K)` 行。首次 Dispatch 在 Notify 中生成偏移表，缓存路由复用同一份表。整个 SHMEM 工作区仍须容纳 Dispatch 元数据及可选的 FP8 scale。
+Global Clos 的 V1 和 V2 在所有 EP 规模下都支持 peer UDMA 紧凑回传。回传区按 `num_max_tokens_per_rank × min(EP, K)` 预留，整个 SHMEM 工作区还要容纳 Dispatch 元数据及可选的 FP8 scale。首次 Dispatch 在 Notify 中生成偏移表，缓存路由复用原表。
+
+V1 调用 `Config.get_nvl_buffer_size_hint(..., machine_type="global_clos", num_topk=K)` 时，`K` 取首次 Dispatch 的 `topk_idx.shape[1]`。将该次 Dispatch 返回的六元组 handle 原样传给 Combine，即使省略 `topk_weights` 也能使用紧凑回传。通信和 Reduce 仍在同一个 kernel 内完成。仅传 rank 掩码、将 handle 转为普通 tuple 或使用 token 调度时，回传仍按 EP 分区，此时容量查询应省略 `num_topk`。
 
 同一进程、同一设备上的 Direct V1/V2 Buffer 共用一条通信 stream，SHMEM 实例及存储仍各自独立。销毁一个 Buffer 不会销毁共享 stream。计算 stream 可以不同，输入就绪和输出完成仍通过事件衔接；异步调用允许通信与计算重叠，不表示两个 Buffer 的通信 kernel 同时执行。
 

@@ -33,10 +33,12 @@ _NO_TRACE = nullcontext()
 class _V1Handle(tuple):
     """Six-tensor compatibility tuple retaining its originating Buffer."""
 
-    def __new__(cls, tensors, owner, dispatch_plan=None):
+    def __new__(cls, tensors, owner, dispatch_plan=None, combine_plan=None, route_topk=0):
         handle = super().__new__(cls, tensors)
         handle._buffer_owner = owner
         handle._dispatch_plan = dispatch_plan
+        handle._combine_plan = combine_plan
+        handle._route_topk = route_topk
         return handle
 
 
@@ -649,6 +651,7 @@ class Buffer(BufferLifecycle):
                         _recv_src_idx,
                         _send_head,
                         dispatch_plan,
+                        _combine_plan,
                     ) = record_native(
                         "intranode_dispatch",
                         self._native.intranode_dispatch_with_plan,
@@ -727,6 +730,7 @@ class Buffer(BufferLifecycle):
                     recv_src_idx,
                     send_head,
                     dispatch_plan,
+                    combine_plan,
                 ) = record_native(
                     "intranode_dispatch",
                     self._native.intranode_dispatch_with_plan,
@@ -768,6 +772,8 @@ class Buffer(BufferLifecycle):
             ),
             self,
             dispatch_plan,
+            combine_plan,
+            int(topk_idx.size(1)) if combine_plan is not None else 0,
         )
         if trace_metadata is not None:
             v1_handle._trace_num_experts = trace_num_experts
@@ -775,7 +781,7 @@ class Buffer(BufferLifecycle):
             v1_handle._trace_handle_id = trace_metadata["handle_id"]
             if "dispatch_count" in trace_metadata:
                 v1_handle._trace_dispatch_count = trace_metadata["dispatch_count"]
-        plan_refs = () if dispatch_plan is None else (dispatch_plan,)
+        plan_refs = tuple(plan for plan in (dispatch_plan, combine_plan) if plan is not None)
         _record_recv_outputs_on_current_stream(*v1_handle, *plan_refs)
         event = self._finish_comm_event(
             async_finish,
@@ -882,6 +888,8 @@ class Buffer(BufferLifecycle):
                 config.udma_peers_per_worker,
                 config.udma_wqes_per_visit,
                 launch_policy.native_plan() if launch_policy else [],
+                getattr(handle, "_combine_plan", None),
+                getattr(handle, "_route_topk", 0),
             )
         _record_recv_outputs_on_current_stream(recv_x, recv_topk_weights)
         event = self._finish_comm_event(async_finish, (recv_x, recv_topk_weights))

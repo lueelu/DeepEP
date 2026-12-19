@@ -93,6 +93,7 @@ STAGES = {
     "direct_combine_udma_reduce_kernel": "reduce",
     "direct_combine_udma_reduce_indexed_kernel": "reduce",
     "direct_combine_udma_kernel": "fused_combine",
+    "direct_combine_udma_indexed_kernel": "fused_combine",
     "permute_kernel": "permute",
     "unpermute_kernel": "unpermute",
 }
@@ -633,7 +634,11 @@ def _validate_block(
     reduce = "direct_combine_udma_reduce_indexed_kernel" if indexed else "direct_combine_udma_reduce_kernel"
     main = ("direct_combine_udma_remaining_kernel" if early else comm) if combine else "direct_dispatch_udma_kernel"
     if fused:
-        main = "direct_combine_udma_kernel"
+        main = (
+            "direct_combine_udma_indexed_kernel"
+            if counts["direct_combine_udma_indexed_kernel"]
+            else "direct_combine_udma_kernel"
+        )
     required = [main]
     # Current benchmarks always enable the separate combine entry rendezvous.
     combine_notify = ["cached_notify_combine_kernel"] if combine else []
@@ -667,7 +672,7 @@ def _validate_block(
             "direct_combine_udma_remaining_kernel",
         ]
         if fused
-        else ["direct_combine_udma_kernel"]
+        else ["direct_combine_udma_kernel", "direct_combine_udma_indexed_kernel"]
     )
     if not expanded:
         forbidden += ["unpermute_kernel", "permute_kernel"]

@@ -254,12 +254,15 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     TORCH_CHECK(AlignUpInt64(hidden_bytes, kCombineAlignmentBytes) <= communication_ub_bytes,
                 "one combine token row requires ", hidden_bytes,
                 " bytes plus alignment, but the combine staging area provides ", communication_ub_bytes, " bytes");
-    // The ordinary UDMA V2 epilogue writes every original token, including
-    // tokens with no contributors. Its UB accumulators remain zero-initialized;
-    // no previous output contents are read. Other paths retain their allocation.
-    const bool overwrite_output =
-        use_udma && epilogue && !unpermute && !pipeline_chunk_tokens && !shmem.TokenSchedule();
-    auto recv_x = overwrite_output ? allocator.Empty({num_tokens, hidden}, x.options())
+    // Layout follows the Dispatch handle. The epilogue only controls whether
+    // communication and reduction are launched together or separately.
+    TORCH_CHECK(route_topk >= 0 && route_topk <= kMaxCombineTopk, "invalid dispatch route width");
+    const bool peer_udma = use_udma && !shmem.TokenSchedule();
+    const bool compact = peer_udma && route_topk > 0;
+    TORCH_CHECK(compact == combine_plan.has_value(), "combine return plan does not match the dispatch route");
+    // Both variants write every token, including tokens with no contributors.
+    const bool full_peer_reduce = peer_udma && (compact || epilogue) && !unpermute && !pipeline_chunk_tokens;
+    auto recv_x = full_peer_reduce ? allocator.Empty({num_tokens, hidden}, x.options())
                                    : allocator.Zeros({num_tokens, hidden}, x.options());
 
     c10::optional<torch::Tensor> recv_topk_weights = c10::nullopt;
@@ -272,7 +275,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
         TORCH_CHECK(num_topk > 0, "topk_weights second dim must be greater than zero");
         TORCH_CHECK(num_topk <= kMaxCombineTopk, "num_topk must not exceed ", kMaxCombineTopk,
                     " for the combine UB layout");
-        recv_topk_weights = overwrite_output ? allocator.Empty({num_tokens, num_topk}, topk_weights->options())
+        recv_topk_weights = full_peer_reduce ? allocator.Empty({num_tokens, num_topk}, topk_weights->options())
                                              : allocator.Zeros({num_tokens, num_topk}, topk_weights->options());
     }
     if (bias_0.has_value()) {
@@ -301,16 +304,15 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
                 "combine workspace base overflows int64");
     const int64_t workspace_base_offset = control_bytes + static_cast<int64_t>(notify_workspace_bytes);
     // The original Top-K belongs to the route even when weights are absent.
-    // Legacy callers (route_topk == 0), MTE and token scheduling retain P slots.
-    TORCH_CHECK(route_topk >= 0 && route_topk <= kMaxCombineTopk, "invalid dispatch route width");
-    const bool compact = use_udma && epilogue && !shmem.TokenSchedule() && route_topk > 0;
-    TORCH_CHECK(compact == combine_plan.has_value(), "combine return plan does not match the dispatch route");
     const int64_t return_ranks = compact ? std::min<int64_t>(route_topk, world_size) : world_size;
     const int64_t rank_stride = AlignUpInt64(world_size, 8);
     if (compact) {
         TORCH_CHECK(!unpermute && !pipeline_chunk_tokens && !expanded_x.has_value(),
                     "compact Combine requires materialized peer rows");
-        TORCH_CHECK(!topk_weights || num_topk == route_topk, "combine weights must match the dispatch route width");
+        // V1 may return an independent weight tensor. Its row width affects
+        // only the weight stride, never the number of rank-deduplicated rows.
+        TORCH_CHECK(!epilogue || !topk_weights || num_topk == route_topk,
+                    "combine weights must match the dispatch route width");
         CheckNpuContiguous(*combine_plan, "combine_plan");
         TORCH_CHECK(combine_plan->scalar_type() == torch::kInt32 && combine_plan->device() == x.device() &&
                         combine_plan->dim() == 1 && combine_plan->numel() == rank_stride + world_size * num_channels,
@@ -412,11 +414,8 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     }
     tiling.x_row_stride = static_cast<uint32_t>(workspace.x_row_stride);
     tiling.topk_weights_row_stride = static_cast<uint32_t>(workspace.topk_weights_row_stride);
-    // The ordinary split path owns a fully materialized, contiguous input
-    // through its reduction epilogue. Local rows need no SHMEM staging.
-    // Early single-source, pipeline and token schedules retain their copies.
-    tiling.combine_direct_self = use_udma && epilogue && !tiling.udma_token_schedule && !unpermute &&
-                                 !pipeline_chunk_tokens && !expanded_x.has_value();
+    // The fused and split peer paths both retain materialized inputs through Reduce.
+    tiling.combine_direct_self = full_peer_reduce && !expanded_x.has_value();
     // Legacy staging controls never re-enable a copy on the direct-self path.
     // For staging, only the local reader uses compact dispatch row order.
     const char* compact_self = std::getenv("DEEPEP_CLOS_COMBINE_COMPACT_SELF");

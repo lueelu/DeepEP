@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 #include "common/types.h"
 #include "common/fused_layout.h"
@@ -326,7 +327,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
          std::vector<torch::Tensor>* public_handle, bool defer_public_expert_prefix, void* dispatch_output_control,
          const std::vector<int64_t>& launch_plan, c10::optional<torch::Tensor> cached_send_head,
          bool allow_omit_topk_output, bool layout_inputs_prepared, int64_t notify_num_aiv,
-         trace::KernelTrace* trace_sink)
+         trace::KernelTrace* trace_sink, c10::optional<torch::Tensor>* v1_combine_plan)
 {
     DispatchHostTiming host_timing;
     trace::HostDispatchProbe probe(rank,
@@ -443,8 +444,8 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
 
     // Default packing is limited to the supported peer-UDMA path. Legacy
     // handles without a saved plan/head can still rebuild their cached plan.
-    const bool can_pack_channels =
-        use_udma && !shmem.TokenSchedule() && ascend_deepep::SupportsChannelMetadata(world_size, num_topk);
+    const bool peer_dispatch = use_udma && !shmem.TokenSchedule();
+    const bool can_pack_channels = peer_dispatch && ascend_deepep::SupportsChannelMetadata(world_size, num_topk);
     const bool cached_weight_pack =
         cached_mode && topk_weights.has_value() &&
         enabled_option("DEEPEP_CLOS_CACHED_WEIGHT_PACK",
@@ -628,6 +629,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     }
     if (public_handle != nullptr) {
         TORCH_CHECK(!cached_mode && topk_idx.has_value(), "public handle is fresh-dispatch only");
+        TORCH_CHECK(!peer_dispatch || num_topk > 0, "V2 peer dispatch requires a positive route width");
         TORCH_CHECK(
             CheckedMulInt64(world_size, token_capacity, "V2 global token index") <= std::numeric_limits<int32_t>::max(),
             "V2 global token index exceeds int32");
@@ -749,21 +751,24 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     if (use_udma) tiling.npu_timeout_cycles = shmem.NpuTimeoutCycles();
     if (public_handle != nullptr) {
         tiling.v2_rank_prefix = reinterpret_cast<uint64_t>((*public_handle)[0].data_ptr());
-        tiling.v2_handle_workers = 1;
-        if (use_udma && !shmem.TokenSchedule()) {
-            TORCH_CHECK(num_topk > 0, "V2 peer dispatch requires a positive route width");
-            // Private handle storage, separate from the reusable SHMEM workspace.
-            // The original rank and channel prefixes remain valid for cached dispatch.
-            const auto elements = rank_stride + world_size * num_channels;
-            public_handle->push_back(allocator.Empty({elements}, int_options));
-            tiling.combine_plan = reinterpret_cast<uint64_t>(public_handle->back().data_ptr());
-            tiling.combine_plan_peers = static_cast<uint32_t>(world_size);
-            tiling.v2_handle_workers = static_cast<uint32_t>(std::min<int64_t>(num_channels, rank_stride / 8));
-        }
+        tiling.handle_workers = 1;
         if (!defer_public_expert_prefix) {
             tiling.v2_expert_prefix = reinterpret_cast<uint64_t>((*public_handle)[1].data_ptr());
         }
         if (!host_prep) tiling.v2_dst_slots = reinterpret_cast<uint64_t>((*public_handle)[4].data_ptr());
+    }
+    // Both APIs retain this table with the fresh handle, outside SHMEM. Cached
+    // dispatch still needs the original, unmodified rank and channel prefixes.
+    if (peer_dispatch && !cached_mode && num_topk > 0 && (public_handle || v1_combine_plan)) {
+        auto plan = allocator.Empty({rank_stride + world_size * num_channels}, int_options);
+        tiling.combine_plan = reinterpret_cast<uint64_t>(plan.data_ptr());
+        tiling.combine_plan_peers = static_cast<uint32_t>(world_size);
+        tiling.handle_workers = static_cast<uint32_t>(std::min<int64_t>(num_channels, rank_stride / 8));
+        if (public_handle) {
+            public_handle->push_back(std::move(plan));
+        } else {
+            *v1_combine_plan = std::move(plan);
+        }
     }
     tiling.rank = static_cast<uint32_t>(rank);
     tiling.world_size = static_cast<uint32_t>(world_size);
@@ -792,7 +797,6 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     // environment variable can no longer restore that ordering.
     const bool early_slots = enabled_option("DEEPEP_CLOS_DISPATCH_EARLY_SLOTS", true);
     const bool skip_topk_init = enabled_option("DEEPEP_CLOS_DISPATCH_SKIP_TOPK_INIT", true);
-    const bool peer_dispatch = use_udma && !shmem.TokenSchedule();
     tiling.dispatch_early_slots = peer_dispatch && public_handle != nullptr && early_slots;
     tiling.dispatch_skip_topk_init = peer_dispatch && channel_metadata && skip_topk_init;
     const uint32_t metadata_first =

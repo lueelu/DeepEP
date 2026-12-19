@@ -62,7 +62,7 @@ def _v2_size_hint(
         reserve_scales=fp8,
         transport=transport,
         reserve_cached_pack=reserve_cached_pack,
-        v2_schedule=schedule,
+        schedule=schedule,
     )
 
 
@@ -1028,7 +1028,8 @@ class ElasticBuffer(BufferLifecycle):
                             raise RuntimeError("rebuild host and kernels for cached metadata output experiments")
                         extra = (handle._dispatch_layout[5], not do_expand)
                     try:
-                        result = record_native(
+                        # Cached calls reuse the original handle's Combine plan.
+                        *result, _ = record_native(
                             "intranode_dispatch",
                             self._native.intranode_dispatch_with_plan,
                             *dispatch_args,

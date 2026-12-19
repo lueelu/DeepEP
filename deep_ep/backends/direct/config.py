@@ -178,8 +178,10 @@ class Config:
         For the legacy dtype-independent call, pass the largest payload row
         width across dispatch and combine (2 * hidden for BF16 combine).
         An unspecified dtype reserves FP8 scales and an unspecified top-k
-        reserves 128 columns. Omit machine_type for a portable upper bound,
-        or match the Buffer's machine_type for transport-specific sizing.
+        reserves 128 columns and fixed return partitions. For global_clos,
+        pass the topk_idx width used by fresh dispatch to size compact returns.
+        Omit machine_type for a portable upper bound or match the Buffer's
+        machine_type for transport-specific sizing.
         """
         _validate_size_hint_inputs(hidden_bytes, num_ranks)
         _validate_positive_int("num_tokens", num_tokens)
@@ -201,6 +203,7 @@ class Config:
             num_topk,
             reserve_scales=use_fp8_dispatch is not False,
             transport=transport,
+            schedule="peer" if num_topk else None,
         )
 
     def get_rdma_buffer_size_hint(self, hidden_bytes: int, num_ranks: int) -> int:
@@ -264,7 +267,7 @@ def _direct_buffer_size_hint(
     reserve_scales: bool,
     transport: str | None,
     reserve_cached_pack: bool = True,
-    v2_schedule: str | None = None,
+    schedule: str | None = None,
 ) -> int:
     _validate_nonnegative_int("num_topk", num_topk)
     if num_topk > _MAX_TOPK_FOR_SIZE_HINT:
@@ -272,7 +275,7 @@ def _direct_buffer_size_hint(
     # Keep the zero sentinel on ElasticBuffer so Dispatch can validate the
     # actual route width. Only the automatic V2 UDMA reservation defaults to 32.
     default_topk = (
-        _DEFAULT_V2_TOPK_FOR_SIZE_HINT if v2_schedule is not None and transport == "udma" else _MAX_TOPK_FOR_SIZE_HINT
+        _DEFAULT_V2_TOPK_FOR_SIZE_HINT if schedule is not None and transport == "udma" else _MAX_TOPK_FOR_SIZE_HINT
     )
     topk = num_topk or default_topk
     # A Buffer may be reused with any supported communication/notify core count.
@@ -308,10 +311,9 @@ def _direct_buffer_size_hint(
         + num_tokens * scale_row
     )
     # Dispatch and combine reuse the same region after the fixed header and notify.
-    # A source token returns at most once per distinct expert rank. Only
-    # V2 peer UDMA has the inverse routing plan. V1 and token/MTE keep
-    # fixed partitions, as does the worst-case Dispatch receive region.
-    returns = num_tokens * min(num_ranks, topk) if transport == "udma" and v2_schedule == "peer" else slots
+    # V1 and V2 peer UDMA return at most one row per distinct expert rank.
+    # Mask-only V1, token scheduling and MTE retain fixed partitions.
+    returns = num_tokens * min(num_ranks, topk) if transport == "udma" and schedule == "peer" else slots
     combine = returns * (align_up(combine_row_bytes, _WORKSPACE_ALIGNMENT) + weight_row)
     total = align_up(header + notify + max(dispatch, combine), _SHMEM_ALLOCATION_ALIGNMENT)
     if total > (1 << 63) - 1:

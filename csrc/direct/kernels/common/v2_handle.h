@@ -45,18 +45,19 @@ __simt_callee__ inline void BuildCombinePlan(
     }
 }
 
-// Notify's local join publishes all inputs. V1 launches no handle VF. MTE
-// and token scheduling use one worker with zero plan peers. The peer route
-// uses the same workers for the rank prefixes and the inverse routing plan.
-__simt_vf__ __launch_bounds__(128) inline void V2HandleCountsVf(
+// Notify's local join publishes all inputs. V1 peer dispatch needs only
+// the return plan. V2 also publishes the public rank and expert prefixes.
+__simt_vf__ __launch_bounds__(128) inline void DispatchHandleCountsVf(
     const __gm__ int32_t* ranks, const __gm__ int32_t* counts, __gm__ int32_t* rank_prefix,
     __gm__ int32_t* expert_prefix, uint32_t rank, uint32_t world, uint32_t experts, uint32_t alignment,
     const __gm__ int32_t* local_counts, const __gm__ int32_t* send_ends, __gm__ int32_t* plan,
     uint32_t plan_peers, uint32_t rank_stride, uint32_t channels, uint32_t core, uint32_t workers)
 {
     const uint32_t tid = core * 128U + threadIdx.x;
-    for (uint32_t p = tid; p < world; p += workers * 128U)
-        rank_prefix[p] = ranks[uint64_t(p) * world + rank];
+    if (rank_prefix != nullptr) {
+        for (uint32_t p = tid; p < world; p += workers * 128U)
+            rank_prefix[p] = ranks[uint64_t(p) * world + rank];
+    }
     if (expert_prefix != nullptr && tid == 0) {
         int32_t total = 0;
         for (uint32_t e = 0; e < experts; ++e) {

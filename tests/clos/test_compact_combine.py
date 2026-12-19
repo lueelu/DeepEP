@@ -27,8 +27,10 @@ def test_compact_combine_workspace(tmp_path):
 constexpr int64_t kCombineWorkspaceBaseAlignment = 512, kCombineAlignmentBytes = 32;
 """
         + layout
-        + "".join("constexpr " + cpp_functions(source, name) for name in
-                  ("AlignUpInt64", "CheckedMulInt64", "MakeCombineWorkspaceLayout"))
+        + "".join(
+            "constexpr " + cpp_functions(source, name)
+            for name in ("AlignUpInt64", "CheckedMulInt64", "MakeCombineWorkspaceLayout")
+        )
         + r"""
 constexpr int64_t base = 3LL << 20;
 constexpr auto weighted = MakeCombineWorkspaceLayout(base, 8, 16384, 14336, 32, true, 1800LL<<20);
@@ -99,7 +101,7 @@ struct Warp {
     }
 """
         + extract("kernels/common/v2_handle.h", "BuildCombinePlan")
-        + extract("kernels/common/v2_handle.h", "V2HandleCountsVf")
+        + extract("kernels/common/v2_handle.h", "DispatchHandleCountsVf")
         + extract("kernels/combine/udma_combine_sender.h", "BuildCombineWqesCoalesced")
         + "};\n"
         + extract("kernels/combine/combine_udma.cpp", "DenseReturnSlot")
@@ -113,8 +115,8 @@ constexpr void plan_core(const int32_t* rp, const int32_t* counts, const int32_t
         for (unsigned pass = 0; pass < 2; ++pass) {
             for (unsigned lane = 0; lane < 32; ++lane) {
                 warp.start(32*w+lane);
-                warp.V2HandleCountsVf(rp, expert_counts, ranks, experts, rank, p, 3, 4,
-                                     counts, ends, plan, p, stride, n, core, cores);
+                warp.DispatchHandleCountsVf(rp, expert_counts, ranks, experts, rank, p, 3, 4,
+                                           counts, ends, plan, p, stride, n, core, cores);
             }
         }
     }
@@ -126,8 +128,8 @@ constexpr bool counts_only() {
     Warp warp{};
     for (unsigned lane = 0; lane < 128; ++lane) {
         warp.start(lane);
-        warp.V2HandleCountsVf(rp, counts, ranks, experts, 1, 2, 1, 4,
-                              nullptr, nullptr, nullptr, 0, 8, 32, 0, 1);
+        warp.DispatchHandleCountsVf(rp, counts, ranks, experts, 1, 2, 1, 4,
+                                    nullptr, nullptr, nullptr, 0, 8, 32, 0, 1);
     }
     return ranks[0] == 2 && ranks[1] == 5 && experts[0] == 4;
 }
@@ -194,7 +196,7 @@ static_assert(verify<65, 8, 5>(64)); // Last owner wraps to the first AIV.
 // Exercise the last AIV of Notify at real EP sizes. Each source
 // sends 1, 1 + (source % 2), 1 tokens to three destinations. Only the
 // first two counts belong to the last destination's exclusive TX base.
-template<unsigned P, unsigned N, unsigned Cores = 32>
+template<unsigned P, unsigned N, unsigned Cores = 32, bool V1 = false>
 constexpr bool last_owner() {
     int32_t rp[P*P]{}, local[P]{}, ends[P*N]{}, plan[P + P*N]{};
     for (unsigned s = 0; s < P; ++s) {
@@ -211,7 +213,7 @@ constexpr bool last_owner() {
         ends[(P-1)*N + c] = c == N-1;
     }
     int32_t ranks[P]{};
-    plan_core(rp, local, ends, plan, P-1, P, P, N, Cores-1, Cores, ranks, nullptr);
+    plan_core(rp, local, ends, plan, P-1, P, P, N, Cores-1, Cores, V1 ? nullptr : ranks, nullptr);
     for (unsigned i = (Cores-1)*8; i < P; i += Cores*8)
         for (unsigned peer = i; peer < i+8; ++peer)
             if (plan[peer] != int32_t(2 + peer%2)) return false;
@@ -226,6 +228,10 @@ static_assert(last_owner<512, 8, 8>());
 static_assert(last_owner<512, 16, 16>());
 static_assert(last_owner<512, 32, 32>());
 static_assert(last_owner<512, 64>());
+// V1 Notify produces exactly the same offsets without exporting V2 prefixes.
+static_assert(last_owner<256, 16, 16, true>());
+static_assert(last_owner<512, 8, 8, true>());
+static_assert(last_owner<512, 32, 32, true>());
 
 // One batch mixes two peers and starts partway through the first peer's
 // interval. The second segment starts beyond the original token capacity.

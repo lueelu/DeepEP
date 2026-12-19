@@ -59,7 +59,7 @@ def test_direct_workspace_hints_retain_combine_and_scale_capacity():
         config.topk_idx_bytes = 8
         public.require_native = lambda name: None
         _machine.select = lambda machine, **kwargs: dict(machine_type=machine)
-        # MiB per rank. V1 and token scheduling retain fixed partitions.
+        # MiB per rank. V1 with a known route width matches V2 peer UDMA.
         unknown = 936 if config._MAX_NUM_AIV == 64 else 930
         for world, hidden, topk, fp8, mte, udma, fixed in [
             (8, 1536, 8, False, 100, 98, 98), (8, 1536, 8, True, 98, 98, 98),
@@ -76,7 +76,7 @@ def test_direct_workspace_hints_retain_combine_and_scale_capacity():
                 assert size >= slots * 4096 * (hidden * 2 + width * 4)
                 v1_size = Config(8).get_nvl_buffer_size_hint(hidden * (1 if fp8 else 2), world, 4096,
                     num_topk=topk, use_fp8_dispatch=fp8, machine_type=machine)
-                assert v1_size == (mte if machine == "mesh_pcie" else fixed) << 20
+                assert v1_size == (expected if topk or machine == "mesh_pcie" else fixed) << 20
                 assert Config(32).get_scaleup_buffer_size_hint(hidden * 2, world, 4096) >= size
         config._MAX_NUM_AIV = 64
         for world, bf16, fp8, default, k64, k128 in [
@@ -89,6 +89,10 @@ def test_direct_workspace_hints_retain_combine_and_scale_capacity():
                 size = public.ElasticBuffer.get_buffer_size_hint(
                     world, 16384, 7168, k, use_fp8, machine_type="global_clos")
                 assert size == mib << 20, (world, k, use_fp8, size)
+                if k:
+                    v1 = Config(8).get_nvl_buffer_size_hint(7168 if use_fp8 else 14336, world, 16384,
+                        num_topk=k, use_fp8_dispatch=use_fp8, machine_type="global_clos")
+                    assert v1 == size
     """)
 
 
@@ -443,7 +447,7 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
             handle._permute_layout = (object(), object(), object(), [200])
             handle.num_expanded_tokens = 200
             obj._native.intranode_dispatch_with_plan = lambda *a: (
-                x, None, None, weights, [], *layout[:4], layout[5], plan)
+                x, None, None, weights, [], *layout[:4], layout[5], plan, None)
             expansion = []
             def permute(*args):
                 expansion.append(args)
@@ -1551,7 +1555,7 @@ def test_v1_zero_copy_values_use_the_same_native_dispatch():
         calls = []
         def native(*args):
             calls.append(args)
-            return recv, recv_scales, None, None, [], None, None, None, x, None, None
+            return recv, recv_scales, None, None, [], None, None, None, x, None, None, None
         buf = SimpleNamespace(_ensure_alive=lambda: None, _communication_stream=None,
             num_max_tokens_per_rank=16, rank=0, _finish_comm_event=lambda *_: None,
             _udma_auto_policy=resolve_udma_policy(True, 8, 'udma', None, None, None, None, None),
@@ -1570,6 +1574,49 @@ def test_v1_zero_copy_values_use_the_same_native_dispatch():
         else:
             raise AssertionError('non-boolean zero_copy accepted')
         assert len(calls) == 6
+    """)
+
+
+def test_v1_fused_combine_uses_original_private_plan_after_cached_dispatch():
+    run_host("""
+        from contextlib import nullcontext
+        from deep_ep.backends.direct import buffer as v1
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        v1._is_capturing = lambda: False
+        v1._get_allocation_stream_id = lambda *_: None
+        v1._use_comm_stream_after_dependency = lambda *_: nullcontext()
+        recorded, events, calls = [], [], []
+        v1._record_recv_outputs_on_current_stream = lambda *args: recorded.extend(args)
+        x = SimpleNamespace(size=lambda dim: (16, 1536)[dim], element_size=lambda: 2)
+        idx = SimpleNamespace(size=lambda dim: (16, 3)[dim])
+        dispatch_plan, combine_plan, mask = object(), object(), object()
+        def dispatch(*args):
+            if args[8] is not None:
+                assert args[20] is dispatch_plan
+            plan = combine_plan if args[2] is idx else None
+            return x, None, None, None, [], object(), object(), object(), x, x, dispatch_plan, plan
+        def combine(*args):
+            calls.append(args)
+            return x, args[1]
+        buf = SimpleNamespace(_ensure_alive=lambda: None, _communication_stream=None,
+            num_max_tokens_per_rank=16, rank=0, _unpack_bias=v1.Buffer._unpack_bias,
+            _finish_comm_event=lambda _, refs: events.extend(refs),
+            _udma_auto_policy=resolve_udma_policy(True, 8, 'udma', None, None, None, None, None),
+            _native=SimpleNamespace(intranode_dispatch_with_plan=dispatch, intranode_combine=combine))
+        layout = dict(num_tokens_per_rank=object(), num_tokens_per_expert=object(), is_token_in_rank=mask)
+        h = v1.Buffer.dispatch(buf, x, topk_idx=idx, async_finish=True, **layout)[4]
+        assert len(h) == 6 and h[4] is mask and h._combine_plan is combine_plan and h._route_topk == 3
+        assert all(plan in recorded and plan in events for plan in (dispatch_plan, combine_plan))
+        cached = v1.Buffer.dispatch(buf, x, handle=h)
+        assert cached[4] is None
+        for weights in (None, object()):
+            v1.Buffer.combine(buf, cached[0], h, topk_weights=weights)
+            assert calls[-1][1] is weights and calls[-1][-2:] == (combine_plan, 3)
+        # A mask alone has no proven fan-out bound. Legacy six-tuples have no private plan.
+        for legacy in (tuple(h), v1.Buffer.dispatch(buf, x, **layout)[4]):
+            v1.Buffer.combine(buf, x, legacy)
+            assert calls[-1][-2:] == (None, 0)
+        assert len(calls) == 4
     """)
 
 

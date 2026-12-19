@@ -196,7 +196,9 @@ V2 通信带宽分母仅为通信 kernel 耗时，notify/reduce 单列；V1 的 
 初始化仅预留 P64 与 P16 的并集，每 rank 共 894 条逻辑通道，其中 64 条使用 QP0。
 
 V2 的 `do_expand=False/True` 共享上述调度。Dispatch 的载荷仍直接写入接收张量。
-紧凑 Combine 的回传行数按 `token_capacity × min(EP, 预留 topk)` 计算，未指定 topk 时预留 32。
+V1 和 V2 的 peer UDMA 紧凑 Combine 都按 `token_capacity × min(EP, 预留 topk)` 计算回传行数。
+V1 使用带 `topk_idx` 的首次 Dispatch 所返回的原始 handle，通信和 Reduce 保持融合。
+容量查询未指定 topk 时，V2 预留 32，V1 为仅提供 rank 掩码的调用按 EP 分区保守预留。
 
 EP512 默认在非图捕获的 fresh Dispatch 和持有完整路由计划的带权 cached Dispatch 中
 按通道打包元数据。每核只加载自己负责的 Peer 的 token 列表，同一个输入块的 TopK 索引和

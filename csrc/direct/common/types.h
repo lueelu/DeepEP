@@ -139,9 +139,9 @@ struct alignas(8) DispatchTilingData {
     // Diagnostic-only core-0 publication; separate from production trace slots.
     uint64_t notify_probe_slot = 0;
     uint64_t notify_probe_seq = 0;
-    // Owned by the V2 handle. Padded TX bases, then absolute RX channel starts.
+    // Owned by the dispatch handle. Padded TX bases, then absolute RX channel starts.
     uint64_t combine_plan = 0;
-    uint32_t v2_handle_workers = 0;
+    uint32_t handle_workers = 0;
     uint32_t combine_plan_peers = 0;
 };
 
@@ -194,7 +194,7 @@ struct alignas(8) CombineTilingData {
     // Ordinary peer-schedule weights use dispatch row order.
     uint32_t combine_compact_weights = 0;
     uint64_t combine_send_channel_prefix = 0;
-    // Ordinary V2 reduction reads this rank's contribution from the input.
+    // Ordinary peer reduction reads this rank's contribution from the input.
     // Internal eligibility, not a user-selectable scheduling policy.
     uint32_t combine_direct_self = 0;
     uint32_t combine_return_slots = 0; // Absolute upper bound for compact WQE destinations.
