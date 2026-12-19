@@ -858,7 +858,9 @@ def summarize(records):
             data = record["operators"][op]
             samples = data["profile"]["samples"]
             n = len(samples)
-            row = dict(rank=record["rank"], op=op, **data["bytes"])
+            row = dict(
+                rank=record["rank"], op=op, metadata_pack_storage=data.get("metadata_pack_storage"), **data["bytes"]
+            )
             for key in samples[0]:
                 if key != "sample":
                     row[key] = None if samples[0][key] is None else float(sum(Decimal(s[key]) for s in samples) / n)
@@ -882,7 +884,8 @@ def summarize(records):
             output.append(row)
             local.append(row)
         # Lockstep sample number, max-rank elapsed per operation. No cross-host clock subtraction.
-        job = dict(rank="all", op=op)
+        storage = {row["metadata_pack_storage"] for row in local}
+        job = dict(rank="all", op=op, metadata_pack_storage=storage.pop() if len(storage) == 1 else "mixed")
         job["official_logical_rows"] = sum(r["official_logical_rows"] for r in local)
         for key in local[0]:
             if key.endswith("_bytes") and key != "wire_bytes":

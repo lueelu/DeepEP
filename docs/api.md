@@ -164,7 +164,7 @@ Global Clos 的 V1 和 V2 在以下阶段共享路由存储。每次 fresh 调�
 
 各字段的起点按 32 字节对齐，数据区互不重叠，行内没有额外填充。`recv_src_idx`、`is_token_in_rank` 和返回的数据张量仍各自独立。请勿原地修改路由字段。保留任一共享字段会保留该阶段的整块存储，若只需长期保存一个小字段，可在通信完成后对它调用 `clone()`。独立调用 `deep_ep.permute` 时也适用上述 Permute 存储规则。
 
-`allocate_on_comm_stream` 仍控制输出和路由的分配流。Layout 和 Permute 的临时工作区、融合 Notify 的临时计数和 fresh 按通道打包的发送数据仅在通信流上使用和分配。打包的索引和权重使用同一块临时存储，路由 handle 不持有它。带权 cached dispatch 继续复用 SHMEM 尾部。
+`allocate_on_comm_stream` 控制输出和路由的分配流。Layout 和 Permute 的临时工作区、融合 Notify 的临时计数在通信流上分配和使用。按通道打包的 TopK 发送数据仅供本次 Dispatch 使用，路由 handle 不持有打包区。
 
 Direct V1 允许同时传入 `previous_event` 和 `allocate_on_comm_stream=False`。当调用流和通信流不同时，通信流还会等待调用流在本次调用前提交的工作，避免过早写入刚被复用的显存。Direct V2 传入 `previous_event` 时仍须使用 `allocate_on_comm_stream=True`。
 
@@ -202,7 +202,9 @@ Global Clos V2 默认在 Layout 中保存一份发送端的 `topk_idx`。使用 
 
 异步调用仍由返回事件临时保留输出。在消费流执行 `event.current_stream_wait(release_handle=True)` 后，释放接收索引和持有它的返回元组即可。
 
-Global Clos V1/V2 的带权 cached dispatch 启用打包时，普通执行和图捕获都在 SHMEM 工作区尾部打包 TopK 索引和权重。`ElasticBuffer.get_buffer_size_hint()` 已计入打包区及对齐空间。若手动指定的容量不足，dispatch 会在启动 cached notify 前报错。
+Global Clos V1/V2 的 peer UDMA 启用按通道打包时，fresh dispatch 和带权 cached dispatch 分时复用同一块 SHMEM 工作区尾部。无权重时只打包 TopK 索引。容量提示已计入打包区和对齐空间，发送完成后 Combine 可以复用这段地址。
+
+如果手动指定的工作区能容纳接收区但放不下打包区，或打包区与输入张量重叠，fresh dispatch 会在通信流上临时分配一个 Tensor。带权 cached dispatch 的打包路径在普通执行和图捕获时都要求使用 SHMEM，空间不足或输入重叠会在启动 cached notify 前报错。
 
 Global Clos V2 的 `ElasticBuffer` 自动分配和 `get_buffer_size_hint()` 在省略 `num_topk` 或传入 0 时按 32 预留。已知路由宽度时建议显式传入实际值，最大支持 128。Dispatch 仍按 `topk_idx.shape[1]` 校验实际容量。
 
@@ -236,7 +238,7 @@ python tests/clos/source/test_multi_buffer.py \
 
 `--api v1` 验证 V1。V2 可加 `--expand` 覆盖专家展开与 unpermute/combine，`--dtype fp8` 覆盖量化 payload 和 scale。每项会逐 rank 输出 `MULTI_BUFFER_PASSED`，同时要求整个命令退出码为 0。`--trace-workers` 保存各阶段及计算/通信 stream ID。旧 `--serialize-streams` 参数保留兼容，当前始终按一致顺序提交。
 
-提前释放用例会分别在计算流和通信流上分配显存。第一种场景直接丢弃异步返回的 handle 和事件，第二种场景先在第三条流上排队读取路由，再丢弃引用。两种场景都会在 Host 等待前申请同尺寸显存并写入，随后校验结果。其余轮次按 `--allocate-on-comm-stream` 选择分配流。
+提前释放用例会分别在计算流和通信流上分配显存。第一种场景直接丢弃异步返回的 handle 和事件，第二种场景先在第三条流上排队读取路由，再丢弃引用。两种场景都会申请与路由存储同尺寸的显存并写入，再用一次无权重的 fresh dispatch 复用带权打包区，随后校验两次输出。其余轮次按 `--allocate-on-comm-stream` 选择分配流。
 
 多机 EP64 在 8 台节点上分别执行同一命令；`NODE_RANK` 取 0～7，
 `MASTER_ADDR` 为 0 号节点的可达 IP，`MASTER_PORT` 为该作业独占的空闲端口。

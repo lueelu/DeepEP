@@ -485,13 +485,20 @@ def measure_operators(args, buffer, functions, wait, counts, rank, device, desti
             del result
         # Read the path selected by the last launch outside the timed interval.
         channel_metadata = False
+        metadata_pack_storage = None
         if op in ("dispatch", "cached-dispatch-weighted"):
             from deep_ep.backends.direct._native import load_native_module
 
-            channel_metadata = bool(load_native_module().last_dispatch_channel_metadata())
+            native = load_native_module()
+            channel_metadata = bool(native.last_dispatch_channel_metadata())
+            if channel_metadata:
+                # Fresh reports SHMEM in bit 3. Cached weight packing (bit 0) always uses SHMEM.
+                shmem_bit = 1 << 3 if op == "dispatch" else 1
+                metadata_pack_storage = "shmem" if native.last_dispatch_metadata_options() & shmem_bit else "tensor"
         operators[op] = dict(
             profile=profile,
             channel_metadata=channel_metadata,
+            metadata_pack_storage=metadata_pack_storage,
             caller_us=caller,
             bytes=byte_ledger(
                 counts,

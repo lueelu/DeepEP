@@ -10,8 +10,8 @@ from tests.utils.cpp import cpp_functions
 
 
 @pytest.mark.parametrize("index_bits", [32, 64])
-def test_cached_pack_requires_sufficient_workspace(tmp_path, index_bits):
-    """Check fresh route and pack offsets plus legacy and exact-fit cached workspace limits."""
+def test_dispatch_pack_workspace(tmp_path, index_bits):
+    """Check shared send offsets, Fresh fallback and Cached rejection with a short workspace."""
     compiler = shutil.which("g++") or shutil.which("clang++")
     if compiler is None:
         pytest.skip("a C++17 compiler is required")
@@ -29,7 +29,7 @@ def test_cached_pack_requires_sufficient_workspace(tmp_path, index_bits):
     permute = (Path(__file__).resolve().parents[2] / "csrc/direct/ops/permute.cpp").read_text()
     begin = permute.index("struct PermuteRouteLayout {")
     permute_layout = permute[begin : permute.index("};", begin) + 2]
-    path = tmp_path / "cached_workspace.cpp"
+    path = tmp_path / "dispatch_workspace.cpp"
     path.write_text(
         r"""
 #include <cstdint>
@@ -69,41 +69,55 @@ static_assert(MakePackedChannelLayout(0, 7, true).bytes == 0);
 static_assert(MakePackedChannelLayout(1, 3, true).weights_offset == 32);
 
 constexpr int64_t base = 64*512 + 34304; // control + aligned fresh notify for 256 experts
-constexpr auto layout(int64_t bytes, bool pack) {
-    return MakeDispatchWorkspaceLayout(base, 64, 32, 64, 3072, 16, true, true, 0, 0, true, pack, bytes);
+constexpr auto layout(int64_t bytes, bool pack, bool cached = false, bool weighted = true) {
+    return MakeDispatchWorkspaceLayout(base, 64, 32, 64, 3072, 16, true, weighted, 0, 0, true, pack, bytes, cached);
 }
-constexpr auto fresh = layout(2<<20, false);
-constexpr auto legacy = layout(2<<20, true);
-constexpr int64_t front = base + fresh.total_bytes;
+constexpr auto receive = layout(2<<20, false);
+constexpr int64_t front = base + receive.total_bytes;
 constexpr int64_t elements = 64*32*8*16;
 constexpr int64_t exact = front + elements*(sizeof(ascend_deepep::topk_idx_t)+4);
-static_assert(fresh.total_bytes > 0 && layout(front, false).total_bytes == fresh.total_bytes);
-static_assert(fresh.packed_end_offset == 0);
-static_assert(layout(front-1, false).total_bytes == 0);
-static_assert(legacy.total_bytes == 0);
-static_assert(layout(exact-1, true).total_bytes == 0);
-static_assert(layout(exact, true).total_bytes == exact-base);
-static_assert(layout(exact, true).packed_indices_offset == front);
-static_assert(layout(exact, true).packed_weights_offset == exact - elements*4);
-static_assert(layout(8<<20, true).packed_end_offset == (8<<20));
+static_assert(receive.total_bytes > 0 && receive.packed_end_offset == 0);
+static_assert(layout(front-1, true).total_bytes == 0);  // Even the receive regions must fit.
+static_assert(layout(front, true).total_bytes == receive.total_bytes);
+static_assert(layout(exact-1, true).total_bytes == receive.total_bytes);
+static_assert(layout(exact-1, true).packed_end_offset == 0);
+static_assert(layout(exact-1, true, true).total_bytes == 0);
+constexpr auto fresh = layout(exact, true);
+constexpr auto cached = layout(exact, true, true);
+static_assert(fresh.total_bytes == exact-base && cached.total_bytes == fresh.total_bytes);
+static_assert(fresh.packed_indices_offset == front && cached.packed_indices_offset == front);
+static_assert(fresh.packed_weights_offset == exact - elements*4 && cached.packed_weights_offset == fresh.packed_weights_offset);
+static_assert(layout(exact+31, true).packed_end_offset == exact);
+static_assert(layout(exact+32, true).packed_indices_offset == front+32);
 
-// EP512 weighted cached dispatch. 62 channels pad T=16384 to 16864 rows
+// No weight rows at either end of the workspace for an unweighted fresh dispatch.
+constexpr int64_t unweighted_front = front - 64*16*4;
+constexpr int64_t index_only = unweighted_front + elements*sizeof(INDEX_TYPE);
+constexpr auto unweighted = layout(index_only, true, false, false);
+static_assert(unweighted.packed_indices_offset == unweighted_front && unweighted.packed_weights_offset == 0);
+static_assert(unweighted.packed_end_offset == index_only);
+static_assert(layout(index_only-1, true, false, false).packed_end_offset == 0);
+
+// EP512 FP8 dispatch. 62 channels pad T=16384 to 16864 rows
 // per peer, more than any of the 8/16/32/64-channel launches.
-constexpr auto large_layout(int64_t bytes, bool pack) {
+constexpr auto large_layout(int64_t bytes, bool pack, bool cached = false) {
     return MakeDispatchWorkspaceLayout(4LL<<20, 512, 62, 512*16384, 7168, 8, true, true,
-                                       512, 16384*512, true, pack ? 16384 : 0, bytes);
+                                       512, 16384*512, true, pack ? 16384 : 0, bytes, cached);
 }
 constexpr auto large_front = (4LL<<20) + large_layout(8LL<<30, false).total_bytes;
 constexpr auto large_elements = 512LL * 16864 * 8;
 constexpr auto large_exact = large_front + large_elements * (sizeof(ascend_deepep::topk_idx_t) + 4);
 static_assert(large_front > (4LL<<30) && large_exact <= (5700LL<<20));
-static_assert(large_layout(large_exact - 1, true).total_bytes == 0);
+static_assert(large_layout(large_exact - 1, true).packed_end_offset == 0);
+static_assert(large_layout(large_exact - 1, true, true).total_bytes == 0);
 static_assert(large_layout(large_exact, true).packed_indices_offset == large_front);
+static_assert(large_layout(large_exact, true, true).packed_indices_offset == large_front);
 static_assert(large_layout(large_exact, true).packed_weights_offset == large_exact - large_elements*4);
+static_assert(large_layout(5700LL<<20, true).packed_indices_offset >= large_front);
 """
     )
     subprocess.run(
-        [compiler, "-std=c++17", f"-DINDEX_TYPE=int{index_bits}_t", "-c", path, "-o", tmp_path / "cached.o"],
+        [compiler, "-std=c++17", f"-DINDEX_TYPE=int{index_bits}_t", "-c", path, "-o", tmp_path / "dispatch.o"],
         check=True,
         timeout=60,
     )

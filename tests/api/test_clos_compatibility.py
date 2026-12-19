@@ -1105,7 +1105,9 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
         bench.L2CacheFlush = lambda *args: lambda: log.append('flush')
         bench.write_json = lambda *args: None
         from deep_ep.backends.direct import _native
-        _native.load_native_module = lambda: SimpleNamespace(last_dispatch_channel_metadata=lambda: True)
+        native = SimpleNamespace(last_dispatch_channel_metadata=lambda: native.options is not None,
+                                 last_dispatch_metadata_options=lambda: native.options)
+        _native.load_native_module = lambda: native
         bench.byte_ledger = lambda *args, **kw: {}
         def profile(rank, args, op, fn, **kwargs):
             assert kwargs['synchronize_each_iteration']
@@ -1118,15 +1120,25 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             assert (kwargs['notify_aiv'],kwargs['permute_aiv'],kwargs['unpermute_aiv']) == (32,64,64)
             return dict(sampling={})
         bench.parse_profile_collective = parse
-        ops = {op:(lambda op=op: log.append(op)) for op in
+        def launch(op):
+            native.options = metadata_options.get(op)
+            log.append(op)
+        ops = {op:(lambda op=op: launch(op)) for op in
             ('dispatch','cached-dispatch','cached-dispatch-weighted','combine_unweighted','combine_weighted')}
         prep = ['flush','compute','sync',('barrier',1),'sync','comm']
-        for api in ('v1','v2'):
+        for api, fresh_options, storage in [
+            ('v1', 8, 'shmem'), ('v2', 10, 'shmem'), ('v2', 2, 'tensor'), ('v1', None, None)
+        ]:
+            metadata_options = {'dispatch': fresh_options, 'cached-dispatch-weighted': 1}
             args = bench.arguments(['--aiv','8','--warmup','1','--iterations','1'])
             args.api, args.num_aiv, args.dtype = api, 8, 'bf16'
             args.permute_aiv = args.unpermute_aiv = 64
             log.clear()
-            bench.measure_operators(args,buffer,ops,lambda x:x,None,0,0,Path('.'),8)
+            samples = bench.measure_operators(args,buffer,ops,lambda x:x,None,0,0,Path('.'),8)
+            assert samples['dispatch']['metadata_pack_storage'] == storage
+            assert samples['cached-dispatch-weighted']['metadata_pack_storage'] == 'shmem'
+            assert samples['cached-dispatch']['metadata_pack_storage'] is None
+            assert samples['combine_weighted']['metadata_pack_storage'] is None
             assert log == [item for op in ops for item in
                 (*prep,'marker',op, *prep,op, *prep,'timer',op,'timer')]
     """)

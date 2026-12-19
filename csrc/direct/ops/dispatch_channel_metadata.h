@@ -26,6 +26,7 @@ inline unsigned& LastDispatchOverlapOptions()
     static thread_local unsigned options = 0;
     return options;
 }
+// Bits 0..3: cached weight packing in SHMEM, direct output, omitted TopK, fresh packing in SHMEM.
 inline unsigned& LastDispatchMetadataOptions()
 {
     static thread_local unsigned options = 0;

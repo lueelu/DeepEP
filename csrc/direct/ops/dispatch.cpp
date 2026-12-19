@@ -134,7 +134,8 @@ DispatchWorkspaceLayout MakeDispatchWorkspaceLayout(int64_t base_offset, int64_t
                                                     int64_t recv_buffer_tokens, int64_t hidden_bytes, int64_t num_topk,
                                                     bool has_topk_idx, bool has_topk_weights, int64_t scale_row_bytes,
                                                     int64_t scale_input_buffer_bytes, bool use_udma,
-                                                    int64_t cached_pack_capacity, std::size_t workspace_bytes)
+                                                    int64_t pack_capacity, std::size_t workspace_bytes,
+                                                    bool cached_mode)
 {
     DispatchWorkspaceLayout layout{};
     int64_t cursor = base_offset;
@@ -199,23 +200,25 @@ DispatchWorkspaceLayout MakeDispatchWorkspaceLayout(int64_t base_offset, int64_t
                 "dispatch requires ", cursor, " bytes of symmetric workspace, but Buffer provides ", workspace_bytes,
                 " bytes");
     layout.total_bytes = cursor - base_offset;
-    if (!cached_pack_capacity) return layout;
+    if (!pack_capacity) return layout;
 
     // Local send sources grow down from the aligned end. Each (peer, channel)
     // owns a disjoint segment until sender.Quiet() in the dispatch kernel.
     // Each channel rounds its token slice up to eight rows, even when T < channels.
-    const auto padded_tokens = AlignUpInt64(cached_pack_capacity, num_channels * kDispatchLayoutAlignElems);
-    const auto packed_rows = CheckedMulInt64(world_size, padded_tokens, "cached metadata rows");
-    const auto index_bytes = CheckedMulInt64(packed_rows, topk_idx_row_bytes, "cached packed indices");
-    const auto weight_bytes = CheckedMulInt64(packed_rows, topk_weights_row_bytes, "cached packed weights");
-    cursor = AppendWorkspaceRegion(cursor, index_bytes, "cached packed indices");
-    cursor = AppendWorkspaceRegion(cursor, weight_bytes, "cached packed weights");
-    TORCH_CHECK(static_cast<std::size_t>(cursor) <= workspace_bytes, "cached dispatch with weight packing requires ",
-                cursor, " bytes of symmetric workspace, but Buffer provides ", workspace_bytes,
-                " bytes. Use ElasticBuffer.get_buffer_size_hint() to size the Buffer.");
+    const auto padded_tokens = AlignUpInt64(pack_capacity, num_channels * kDispatchLayoutAlignElems);
+    const auto packed_rows = CheckedMulInt64(world_size, padded_tokens, "packed metadata rows");
+    const auto packed = MakePackedChannelLayout(packed_rows, num_topk, has_topk_weights);
+    cursor = AppendWorkspaceRegion(cursor, packed.bytes, "packed metadata");
+    if (static_cast<std::size_t>(cursor) > workspace_bytes) {
+        // Explicitly sized buffers may have room only for the receive regions.
+        TORCH_CHECK(!cached_mode, "cached dispatch with weight packing requires ", cursor,
+                    " bytes of symmetric workspace, but Buffer provides ", workspace_bytes,
+                    " bytes. Use ElasticBuffer.get_buffer_size_hint() to size the Buffer.");
+        return layout;
+    }
     layout.packed_end_offset = static_cast<int64_t>(workspace_bytes - workspace_bytes % kDispatchWorkspaceAlignment);
-    layout.packed_weights_offset = layout.packed_end_offset - weight_bytes;
-    layout.packed_indices_offset = layout.packed_weights_offset - index_bytes;
+    layout.packed_indices_offset = layout.packed_end_offset - packed.bytes;
+    if (has_topk_weights) layout.packed_weights_offset = layout.packed_indices_offset + packed.weights_offset;
     layout.total_bytes = cursor - base_offset;
     return layout;
 }
@@ -227,7 +230,7 @@ void CheckNpuContiguous(const torch::Tensor& tensor, const char* name)
 }
 
 // A caller can wrap part of the SHMEM allocation as a tensor. Check its
-// visible byte range, including strided FP8 scales, before using the tail.
+// visible byte range, including strided FP8 scales, before reusing a region.
 bool OverlapsPackedMetadata(const torch::Tensor& tensor, uintptr_t begin, uintptr_t end)
 {
     if (!tensor.numel()) return false;
@@ -510,6 +513,14 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         cached_mode && topk_weights.has_value() &&
         enabled_option("DEEPEP_CLOS_CACHED_WEIGHT_PACK",
                        can_pack_channels && cached_dispatch_plan.has_value() && cached_send_head.has_value());
+    const bool fresh_channel_metadata =
+        enabled_option("DEEPEP_CLOS_DISPATCH_CHANNEL_METADATA", can_pack_channels && !capturing) && !cached_mode;
+    const bool channel_metadata = fresh_channel_metadata || cached_weight_pack;
+    if (channel_metadata) {
+        TORCH_CHECK(can_pack_channels && topk_idx.has_value(),
+                    "channel metadata requires peer-scheduled UDMA dispatch with a supported EP and top-k width");
+        TORCH_CHECK(!capturing || cached_weight_pack, "fresh channel metadata does not support graph capture");
+    }
     if (cached_weight_pack) {
         TORCH_CHECK(
             use_udma && !shmem.TokenSchedule() && cached_dispatch_plan.has_value() && cached_send_head.has_value(),
@@ -617,7 +628,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         CheckedMulInt64(
             // Reserve from capacity, including ranks with T=0.
             token_capacity, scale_row_bytes, "dispatch input scale staging buffer"),
-        use_udma, cached_weight_pack ? token_capacity : 0, symmetric_buffer_bytes);
+        use_udma, channel_metadata ? token_capacity : 0, symmetric_buffer_bytes, cached_mode);
     TORCH_CHECK(dispatch_workspace.recv_channel_prefix_offset % kNotifyWorkspaceAlignment == 0,
                 "dispatch workspace must start at a 512-byte aligned offset");
     notify_workspace_bytes = static_cast<std::size_t>(reserved_notify_workspace_bytes);
@@ -681,23 +692,34 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         tiling.topk_snapshot = SnapshotAddress(*topk_idx, topk_snapshot);
     }
     const bool metadata_double_buffer = enabled_option("DEEPEP_CLOS_NOTIFY_METADATA_DOUBLE_BUFFER", true);
-    const bool fresh_channel_metadata =
-        enabled_option("DEEPEP_CLOS_DISPATCH_CHANNEL_METADATA", can_pack_channels && !capturing) && !cached_mode;
-    const bool channel_metadata = fresh_channel_metadata || cached_weight_pack;
     tiling.cached_weight_pack = cached_weight_pack;
     tiling.cached_metadata_head = cached_weight_pack ? reinterpret_cast<uint64_t>(send_head.data_ptr()) : 0;
     tiling.metadata_direct_output = channel_metadata && direct_metadata;
     tiling.omit_topk_output = omit_topk_output;
-    LastDispatchMetadataOptions() =
-        uint32_t(cached_weight_pack) | (tiling.metadata_direct_output << 1U) | (uint32_t(omit_topk_output) << 2U);
     LastDispatchChannelMetadata() = false;
     LastDispatchChannelMetadataTileTokens() = 0;
-    PackedChannelLayout packed{};
     const auto workspace_base = reinterpret_cast<uintptr_t>(symmetric_buffer);
+    const auto overlaps_inputs = [&](uintptr_t begin, uintptr_t end) {
+        if (OverlapsPackedMetadata(x, begin, end) || OverlapsPackedMetadata(is_token_in_rank, begin, end)) return true;
+        for (const auto* input :
+             {&x_scales, &topk_idx, &topk_weights, &num_tokens_per_rank, &num_tokens_per_expert, &topk_snapshot,
+              &cached_rank_prefix_matrix, &cached_channel_prefix_matrix, &cached_dispatch_plan, &cached_send_head}) {
+            if (input->has_value() && OverlapsPackedMetadata(**input, begin, end)) return true;
+        }
+        return false;
+    };
+    // The existing peer-scale guard excludes inputs anywhere in the workspace.
+    // A successful check also covers the TopK tail, so scan the inputs only once on the common FP8 path.
+    const bool packed_scales = peer_dispatch && x_scales.has_value() && num_tokens > 0 && num_scales > 0 &&
+                               x_element_bytes == 1 && scale_element_bytes == sizeof(uint32_t) && !capturing &&
+                               symmetric_buffer &&
+                               num_tokens <= std::numeric_limits<uint32_t>::max() / scale_row_bytes &&
+                               !overlaps_inputs(workspace_base, workspace_base + symmetric_buffer_bytes);
+    const auto packed_begin = workspace_base + dispatch_workspace.packed_indices_offset;
+    const auto packed_end = workspace_base + dispatch_workspace.packed_end_offset;
+    const bool packed_in_shmem = dispatch_workspace.packed_end_offset && symmetric_buffer &&
+                                 (packed_scales || !overlaps_inputs(packed_begin, packed_end));
     if (channel_metadata) {
-        TORCH_CHECK(can_pack_channels && topk_idx.has_value(),
-                    "channel metadata requires peer-scheduled UDMA dispatch with a supported EP and top-k width");
-        TORCH_CHECK(!capturing || cached_weight_pack, "fresh channel metadata does not support graph capture");
         const char* tile_option = std::getenv("DEEPEP_CLOS_NOTIFY_METADATA_TILE_TOKENS");
         uint32_t requested_tile = 0;
         if (tile_option && *tile_option) {
@@ -723,23 +745,11 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         const int64_t row_bytes = CheckedMulInt64(num_topk, sizeof(ascend_deepep::topk_idx_t), "metadata index row");
         TORCH_CHECK(CheckedMulInt64(length, row_bytes, "metadata channel WQE bytes") <= UINT32_MAX,
                     "channel metadata exceeds WQE byte-count capacity");
-        if (cached_weight_pack) {
-            TORCH_CHECK(symmetric_buffer != nullptr, "cached weight packing requires a symmetric workspace");
-            tiling.packed_channel_indices = workspace_base + dispatch_workspace.packed_indices_offset;
-            tiling.packed_channel_weights = workspace_base + dispatch_workspace.packed_weights_offset;
-            const auto packed_end = workspace_base + dispatch_workspace.packed_end_offset;
-            const auto check_input = [&](const torch::Tensor& input) {
-                TORCH_CHECK(!OverlapsPackedMetadata(input, tiling.packed_channel_indices, packed_end),
-                            "cached dispatch input overlaps its packed SHMEM metadata");
-            };
-            check_input(x);
-            check_input(is_token_in_rank);
-            for (const auto* input : {&x_scales, &topk_idx, &topk_weights, &cached_rank_prefix_matrix,
-                                      &cached_channel_prefix_matrix, &cached_dispatch_plan, &cached_send_head}) {
-                if (input->has_value()) check_input(**input);
-            }
-        } else {
-            packed = MakePackedChannelLayout(plan_elements, num_topk, topk_weights.has_value());
+        TORCH_CHECK(!cached_weight_pack || symmetric_buffer, "cached weight packing requires a symmetric workspace");
+        TORCH_CHECK(!cached_weight_pack || packed_in_shmem, "cached dispatch input overlaps its packed SHMEM metadata");
+        if (packed_in_shmem) {
+            tiling.packed_channel_indices = packed_begin;
+            if (topk_weights) tiling.packed_channel_weights = workspace_base + dispatch_workspace.packed_weights_offset;
         }
         tiling.channel_metadata = 1;
         tiling.notify_topk_idx = reinterpret_cast<uint64_t>(topk_idx->data_ptr());
@@ -768,9 +778,12 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
          {world_size, num_channels, plan_stride},
          int_options},
     });
-    if (fresh_channel_metadata) {
-        // Notify produces these send sources and Dispatch drains them on the same stream.
+    if (fresh_channel_metadata && !packed_in_shmem) {
+        // A short or aliased tail only needs a local fallback sized for this rank's actual plan.
+        const auto packed = MakePackedChannelLayout(plan_elements, num_topk, topk_weights.has_value());
         packed_storage = allocator.EmptyOnExecutionStream({packed.bytes}, int_options.dtype(torch::kUInt8));
+        tiling.packed_channel_indices = reinterpret_cast<uint64_t>(packed_storage.data_ptr());
+        if (topk_weights) tiling.packed_channel_weights = tiling.packed_channel_indices + packed.weights_offset;
     }
     if (fresh_udma) {
         // One view per field, including when Notify uses a different AIV count from Dispatch.
@@ -810,10 +823,9 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
             (*public_handle)[2] = notify_num_recv_tokens_per_expert.narrow(0, 0, num_local_experts);
         }
     }
-    if (fresh_channel_metadata) {
-        tiling.packed_channel_indices = reinterpret_cast<uint64_t>(packed_storage.data_ptr());
-        if (topk_weights) tiling.packed_channel_weights = tiling.packed_channel_indices + packed.weights_offset;
-    }
+    LastDispatchMetadataOptions() = uint32_t(cached_weight_pack) | (tiling.metadata_direct_output << 1U) |
+                                    (uint32_t(omit_topk_output) << 2U) |
+                                    (uint32_t(fresh_channel_metadata && packed_in_shmem) << 3U);
     LastDispatchChannelMetadata() = channel_metadata;
     tiling.metadata_src_threads = metadata_src_256 ? 256U : 128U;
     tiling.metadata_src_lanes = metadata_src_256 && world_size <= 8 ? 32U : 16U;
@@ -929,24 +941,6 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     // Reuse it as immutable peer-ordered send staging on either SHMEM page size.
     // The individual row limits were checked above. Payload and scales do
     // not share a single transfer or require a combined UB allocation.
-    bool packed_scales = peer_dispatch && x_scales.has_value() && num_tokens > 0 && num_scales > 0 &&
-                         x_element_bytes == 1 && scale_element_bytes == sizeof(uint32_t) && !capturing &&
-                         symmetric_buffer != nullptr &&
-                         num_tokens <= std::numeric_limits<uint32_t>::max() / scale_row_bytes;
-    if (packed_scales) {
-        // Workspace-backed inputs may alias this otherwise unused region.
-        for (const auto& input :
-             {c10::optional<torch::Tensor>(x), x_scales, topk_idx, topk_weights, num_tokens_per_rank,
-              c10::optional<torch::Tensor>(is_token_in_rank), num_tokens_per_expert, cached_rank_prefix_matrix,
-              cached_channel_prefix_matrix, cached_dispatch_plan, cached_send_head}) {
-            if (!input.has_value() || input->numel() == 0) continue;
-            const auto address = reinterpret_cast<uintptr_t>(input->data_ptr());
-            if (address >= workspace_base && address - workspace_base < symmetric_buffer_bytes) {
-                packed_scales = false;
-                break;
-            }
-        }
-    }
     if (packed_scales) {
         const int64_t peer_bytes = CheckedMulInt64(num_tokens, scale_row_bytes, "packed peer scale bytes");
         const int64_t bytes = CheckedMulInt64(world_size, peer_bytes, "packed scale bytes");

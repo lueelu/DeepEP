@@ -338,6 +338,10 @@ hidden、负零/NaN 位模式，以及 fresh/cached permute 跨核数复用映�
 每个 case 内的 fresh/cached/combine 复用同一 Buffer 和 handle，profiler 分别检查 notify
 与通信的实际核数。本参数不改变采样、精度检查或已有多 case 的会话划分。
 
+两版带宽测试在计时结束后读取最后一次 Dispatch 的打包位置。`measurement.json` 和
+`summary.csv` 的 `metadata_pack_storage` 字段用 `shmem` 表示复用工作区尾部，
+`tensor` 表示使用临时张量。未按通道打包时留空，各 rank 路径不同时汇总为 `mixed`。
+
 ## 生命周期
 
 同一进程不能并存 Mesh+Clos 和 Direct SHMEM 会话。初始化/销毁使用共享锁，native 端检查

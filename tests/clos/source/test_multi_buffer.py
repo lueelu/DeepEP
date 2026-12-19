@@ -23,6 +23,7 @@ import torch_npu  # noqa: F401
 
 from deep_ep import Buffer, ElasticBuffer
 from deep_ep.backends.direct import Config
+from deep_ep.backends.direct._native import load_native_module
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import common as golden
@@ -34,7 +35,7 @@ def wait(result):
     return result
 
 
-def submit_dispatch(buffer, args, rank, delta, handle=None, reuse_bytes=0):
+def submit_dispatch(buffer, args, rank, delta, handle=None, reuse_bytes=0, *, weighted=True):
     x = golden._to_npu(golden._make_dispatch_x(rank, args, delta))
     kwargs = dict(allocate_on_comm_stream=args.allocate_on_comm_stream)
     if args.api == "v1":
@@ -44,7 +45,7 @@ def submit_dispatch(buffer, args, rank, delta, handle=None, reuse_bytes=0):
     if handle is not None:
         return buffer.dispatch(x, handle=handle, **kwargs)
     idx = golden._make_topk_idx(rank, args).to("npu")
-    weights = golden._make_weights(rank, args).to("npu")
+    weights = golden._make_weights(rank, args).to("npu") if weighted else None
     experts = args.ep_size * args.experts_per_rank
     kwargs.update(topk_idx=idx, topk_weights=weights)
     if args.api == "v1":
@@ -68,7 +69,11 @@ def submit_dispatch(buffer, args, rank, delta, handle=None, reuse_bytes=0):
         )
     else:
         kwargs.update(num_experts=experts)
-    return buffer.dispatch(x, **kwargs)
+    result = buffer.dispatch(x, **kwargs)
+    native = load_native_module()
+    if native.last_dispatch_channel_metadata():
+        assert native.last_dispatch_metadata_options() & (1 << 3), "fresh metadata did not use the SHMEM tail"
+    return result
 
 
 def dispatch(buffer, args, rank, delta=0.0, handle=None):
@@ -89,7 +94,6 @@ def check_early_release(buffer, args, rank, caller, consumer, reference_handle):
     layout = reference_handle if args.api == "v1" else reference_handle._dispatch_layout
     route_bytes = layout[0].untyped_storage().nbytes()
     indices = golden._make_topk_idx(rank, args)
-    packed_bytes = reference_handle._dispatch_plan.numel() * args.num_topk * (indices.element_size() + 4)
     comm = buffer.get_comm_stream()
     shape = copy(args)
     for on_comm in (False, True):
@@ -113,11 +117,16 @@ def check_early_release(buffer, args, rank, caller, consumer, reference_handle):
             del out
             with torch.npu.stream(comm if on_comm else caller):
                 overwrite_blocks(route_bytes)
-            # Packed send sources are always allocated on the execution stream.
-            with torch.npu.stream(comm):
-                overwrite_blocks(packed_bytes)
-            (consumer if read_handle else comm).synchronize()
+            # Index-only packing ends at the same SHMEM boundary as the previous weights.
+            # Reuse that tail before checking the retained outputs of the weighted call.
+            with torch.npu.stream(caller):
+                replacement = wait(submit_dispatch(buffer, shape, rank, 13.0, weighted=False))
+            caller.synchronize()
+            if read_handle:
+                consumer.synchronize()
             check_dispatch(data, shape, rank, 12.0, check_handle=False)
+            check_dispatch(replacement, shape, rank, 13.0, check_handle=False, weighted=False)
+            del replacement
             if read_handle:
                 ref = golden._dispatch_reference_plan(rank, shape)
                 golden._assert_equal("released handle head", saved_head, ref["send_head"])
@@ -126,7 +135,7 @@ def check_early_release(buffer, args, rank, caller, consumer, reference_handle):
                     golden._assert_equal("released handle indices", saved_idx, indices)
 
 
-def check_dispatch(out, args, rank, delta=0.0, cached=False, *, check_handle=True):
+def check_dispatch(out, args, rank, delta=0.0, cached=False, *, check_handle=True, weighted=True):
     ref = golden._dispatch_reference(rank, args, delta=delta)
     expected_x = ref["recv_x"]
     expected_weights = ref["recv_topk_weights"]
@@ -142,7 +151,10 @@ def check_dispatch(out, args, rank, delta=0.0, cached=False, *, check_handle=Tru
             assert out[1] is None
         else:
             golden._assert_equal("multi-buffer topk", out[1], ref["recv_topk_idx"])
-        golden._assert_equal("multi-buffer weights", out[2], expected_weights)
+        if weighted:
+            golden._assert_equal("multi-buffer weights", out[2], expected_weights)
+        else:
+            assert out[2] is None
     if not cached and check_handle:
         layout = out[3] if args.api == "v1" else out[3]._dispatch_layout
         golden._assert_equal("multi-buffer src_idx", layout[3], ref["recv_src_idx"])
