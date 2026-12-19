@@ -303,9 +303,9 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     // The original Top-K belongs to the route even when weights are absent.
     // Legacy callers (route_topk == 0), MTE and token scheduling retain P slots.
     TORCH_CHECK(route_topk >= 0 && route_topk <= kMaxCombineTopk, "invalid dispatch route width");
-    const bool compact = use_udma && epilogue && !shmem.TokenSchedule() && route_topk > 0 && route_topk < world_size;
+    const bool compact = use_udma && epilogue && !shmem.TokenSchedule() && route_topk > 0;
     TORCH_CHECK(compact == combine_plan.has_value(), "combine return plan does not match the dispatch route");
-    const int64_t return_ranks = compact ? route_topk : world_size;
+    const int64_t return_ranks = compact ? std::min<int64_t>(route_topk, world_size) : world_size;
     const int64_t rank_stride = AlignUpInt64(world_size, 8);
     if (compact) {
         TORCH_CHECK(!unpermute && !pipeline_chunk_tokens && !expanded_x.has_value(),
@@ -431,41 +431,22 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     const char* wqe_fast = std::getenv("DEEPEP_CLOS_COMBINE_WQE_FAST");
     TORCH_CHECK(!wqe_fast || std::strcmp(wqe_fast, "0") == 0 || std::strcmp(wqe_fast, "1") == 0,
                 "DEEPEP_CLOS_COMBINE_WQE_FAST must be 0 or 1");
-    tiling.combine_wqe_fast = wqe_fast && std::strcmp(wqe_fast, "1") == 0 && use_udma && epilogue &&
+    tiling.combine_wqe_fast = !compact && wqe_fast && std::strcmp(wqe_fast, "1") == 0 && use_udma && epilogue &&
                               !tiling.udma_token_schedule && !unpermute && !pipeline_chunk_tokens &&
                               !expanded_x.has_value();
     const uint32_t payload_max_rows = ParseCombinePayloadMaxRows(std::getenv("DEEPEP_CLOS_COMBINE_PAYLOAD_MAX_ROWS"),
                                                                  static_cast<uint64_t>(hidden_bytes));
-    tiling.combine_payload_max_rows = use_udma && epilogue && !tiling.udma_token_schedule && !unpermute &&
-                                              !pipeline_chunk_tokens && !expanded_x.has_value() &&
-                                              workspace.x_row_stride == hidden_bytes &&
-                                              send_channel_prefix_matrix.has_value()
-                                          ? payload_max_rows
-                                          : 1U;
+    // Padded rows cannot be concatenated. A one-row WQE still uses the same
+    // absolute compact slot as a multi-row WQE.
+    tiling.combine_payload_max_rows = compact && workspace.x_row_stride == hidden_bytes ? payload_max_rows : 1U;
     const char* self_db = std::getenv("DEEPEP_CLOS_COMBINE_SELF_DOUBLE_BUFFER");
     TORCH_CHECK(!self_db || std::strcmp(self_db, "0") == 0 || std::strcmp(self_db, "1") == 0,
                 "DEEPEP_CLOS_COMBINE_SELF_DOUBLE_BUFFER must be 0 or 1");
     tiling.combine_self_double_buffer = self_db && std::strcmp(self_db, "1") == 0 && tiling.compact_self_rows;
-    const char* compact_weights = std::getenv("DEEPEP_CLOS_COMBINE_COMPACT_WEIGHTS");
-    TORCH_CHECK(!compact_weights || std::strcmp(compact_weights, "0") == 0 || std::strcmp(compact_weights, "1") == 0,
-                "DEEPEP_CLOS_COMBINE_COMPACT_WEIGHTS must be 0 or 1");
-    const bool compact_weights_enabled = !compact_weights || std::strcmp(compact_weights, "1") == 0;
-    // V2 supplies the original send prefixes. Older native callers without
-    // that mapping retain their token-addressed weight layout.
-    // Fixed token-addressed weights cannot be used inside a compact buffer.
-    tiling.combine_compact_weights = (compact || compact_weights_enabled) && send_channel_prefix_matrix.has_value() &&
-                                     topk_weights.has_value() && use_udma && epilogue && !tiling.udma_token_schedule &&
-                                     !unpermute && !pipeline_chunk_tokens && !expanded_x.has_value();
-    // Mixed legacy weight descriptors still require token-addressed rows.
-    if (topk_weights.has_value() && !tiling.combine_compact_weights) tiling.combine_payload_max_rows = 1U;
-    if (compact || tiling.combine_compact_weights || tiling.combine_payload_max_rows > 1U) {
-        TORCH_CHECK(send_channel_prefix_matrix.has_value(),
-                    "compact combine requires the original dispatch send channel prefixes");
-        CheckNpuContiguous(*send_channel_prefix_matrix, "send_channel_prefix_matrix");
-        TORCH_CHECK(send_channel_prefix_matrix->scalar_type() == torch::kInt32 &&
-                        send_channel_prefix_matrix->sizes() == channel_prefix_matrix.sizes() &&
-                        send_channel_prefix_matrix->device() == x.device(),
-                    "send channel prefixes must be int32 [world_size, dispatch_channels] on the input device");
+    // Both fields always use the same return plan. The original send ends
+    // remain available on the handle for cached Dispatch.
+    tiling.combine_compact_weights = compact && topk_weights.has_value();
+    if (compact) {
         // Weight-only reduction reuses UB after payload reduction has drained:
         // 2 * 512 B vectors, aligned prefix table, then 16 token rows of heads.
         const int64_t prefix_bytes = CheckedMulInt64(
@@ -475,9 +456,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
                     "compact combine weight metadata exceeds UB capacity");
         TORCH_CHECK(AlignUpInt64(prefix_bytes, 32) + 14 * 64 <= platform::kKernelUbBytes,
                     "compact combine payload metadata exceeds UB capacity");
-        tiling.combine_send_channel_prefix = compact
-            ? tiling.combine_tx_bases + rank_stride * sizeof(int32_t)
-            : reinterpret_cast<uint64_t>(send_channel_prefix_matrix->data_ptr());
+        tiling.combine_send_channel_prefix = tiling.combine_tx_bases + rank_stride * sizeof(int32_t);
         // Retain the padded workspace reservation; the dense view fits inside
         // it, so changing this mode never reallocates the symmetric Buffer.
         if (tiling.combine_compact_weights)

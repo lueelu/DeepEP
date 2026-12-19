@@ -455,7 +455,8 @@ class ElasticBuffer(BufferLifecycle):
     ) -> int:
         """Estimate 2-MiB-aligned intranode dispatch/combine SHMEM capacity.
 
-        An unspecified top-k reserves 128 entries. The estimate reserves up
+        An unspecified top-k reserves 32 entries on UDMA. Pass the actual
+        width for larger routes (up to 128). The estimate reserves up
         to 1024 local experts per rank and 128 FP8 scale columns per token.
         It reserves metadata for all supported AIVs, including explicit
         64-AIV launches on Ascend950. UDMA receives payload in owned GM.
@@ -1190,7 +1191,7 @@ class ElasticBuffer(BufferLifecycle):
             handle._dispatch_plan = dispatch_plan
             handle._route_topk = int(resolved_topk_idx.size(1))
             handle._combine_plan = None
-            if peer_udma and self.num_ranks > handle._route_topk:
+            if peer_udma:
                 if len(public_handle) != 6:
                     raise RuntimeError("rebuild the Global Clos native libraries for compact Combine")
                 handle._combine_plan = public_handle[5]

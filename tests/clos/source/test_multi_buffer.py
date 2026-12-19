@@ -86,7 +86,7 @@ def check_dispatch(out, args, rank, delta=0.0, cached=False, *, check_handle=Tru
         layout = out[3] if args.api == "v1" else out[3]._dispatch_layout
         golden._assert_equal("multi-buffer src_idx", layout[3], ref["recv_src_idx"])
         golden._assert_equal("multi-buffer send_head", layout[5], ref["send_head"])
-        if args.api == "v2" and args.ep_size > args.num_topk:
+        if args.api == "v2":
             # Reconstruct both endpoints from the independent CPU routing reference.
             # Ignore the padding between TX and RX, which no kernel consumes.
             plan = out[3]._combine_plan

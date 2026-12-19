@@ -179,7 +179,8 @@ __simt_vf__ __launch_bounds__(32) inline void BuildCombineWqesCoalesced(
     }
     // Conservative 64-KiB cap, not a claim about the hardware's maximum length.
     const uint32_t byte_cap = x_bytes <= 65536U ? 65536U / x_bytes : 1U;
-    const uint32_t limit = x_stride != x_bytes ? 1U : (max_rows < byte_cap ? max_rows : byte_cap);
+    // The launch wrapper already limits padded destinations to a single row.
+    const uint32_t limit = max_rows < byte_cap ? max_rows : byte_cap;
     const bool head = active && (lane - run_begin) % limit == 0;
     const uint32_t heads = asc_ballot(head);
     // Portable 32-bit population counts; no additional UB workspace or VF.
@@ -210,7 +211,8 @@ __simt_vf__ __launch_bounds__(32) inline void BuildCombineWqesCoalesced(
     wqe[7] = x + uint64_t(row) * x_bytes;
 }
 
-template <uint32_t Capacity = kMaxPeers, uint32_t Qps = 1, class Trace = DisabledDispatchDeviceTrace>
+template <uint32_t Capacity = kMaxPeers, uint32_t Qps = 1, class Trace = DisabledDispatchDeviceTrace,
+          bool Compact = false>
 class CombineSenderT : public SenderT<Capacity, Qps, Trace> {
     using Base = SenderT<Capacity, Qps, Trace>;
     using Base::scratch_; using Base::count_; using Base::peers_; using Base::qp_;
@@ -259,8 +261,7 @@ public:
         auto* span = reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kRequestsOffset) + spans_ * 4U;
         // Different peers can share an SQ batch. Keep the destination with
         // each span, including one-row WQEs and split worker visits.
-        span[0] = td_.combine_return_slots || td_.combine_payload_max_rows > 1U
-                      ? uint64_t(dst_row) : reinterpret_cast<uint64_t>(indices);
+        span[0] = Compact ? uint64_t(dst_row) : reinterpret_cast<uint64_t>(indices);
         span[1] = uint64_t(row) | (uint64_t(n) << 32U);
         span[2] = uint64_t(p) | (uint64_t(field) << 32U);
         span[3] = rows_pending_;
@@ -309,14 +310,11 @@ public:
         if (!rows_pending_)
             return;
         const uint64_t built = Base::TraceNow();
-        const uint64_t rank_slot = td_.combine_return_slots ? 0 : uint64_t(td_.rank) * td_.token_capacity;
+        const uint64_t rank_slot = uint64_t(td_.rank) * td_.token_capacity;
         AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID5);
         AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID5);
         uint32_t submitted = rows_pending_;
-        const bool coalesce = td_.combine_return_slots || (td_.combine_payload_max_rows > 1U && fields_ == 1U &&
-            row_step_ == 1U && index_step_ == 1U && !td_.single_source_slots &&
-            td_.x_row_stride == uint64_t(td_.hidden) * td_.x_element_bytes);
-        if (coalesce) {
+        if constexpr (Compact) {
             auto* actual_count = reinterpret_cast<__ubuf__ uint32_t*>(
                 scratch_ + kCombineBasesOffset + Capacity * Qps * sizeof(uint64_t));
             asc_vf_call<BuildCombineWqesCoalesced>(
@@ -324,10 +322,9 @@ public:
                 reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kRequestsOffset),
                 reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kHeadersOffset),
                 reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kCombineBasesOffset), actual_count,
-                x_, td_.x_buffer_offset + rank_slot * td_.x_row_stride,
+                x_, td_.x_buffer_offset,
                 td_.hidden * td_.x_element_bytes, td_.x_row_stride,
-                td_.combine_return_slots ? td_.combine_return_slots : td_.token_capacity, spans_, rows_pending_,
-                td_.combine_payload_max_rows);
+                td_.combine_return_slots, spans_, rows_pending_, td_.combine_payload_max_rows);
             // VF count is consumed by scalar SQ bookkeeping, not just MTE3.
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
@@ -373,8 +370,7 @@ public:
         const uint32_t chunk_rows = 65536U / row_bytes;
         while (rows) {
             const uint32_t count = rows < chunk_rows ? rows : chunk_rows;
-            const uint64_t base = td_.combine_return_slots ? dst_begin : uint64_t(td_.rank) * td_.token_capacity;
-            const uint64_t slot = base + (row - peer_begin);
+            const uint64_t slot = uint64_t(dst_begin) + (row - peer_begin);
             Base::PutAbsolute(p, peers_[Base::QueuePeer(p)].remote_base + td_.topk_weights_buffer_offset +
                                    slot * row_bytes,
                               reinterpret_cast<__gm__ uint8_t*>(weights_ + uint64_t(row) * row_bytes),

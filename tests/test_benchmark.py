@@ -239,16 +239,17 @@ def test_local_profile_stage_uses_independent_device_cores(tmp_path, stage):
 
 
 @pytest.mark.parametrize("expanded", [False, True])
-@pytest.mark.parametrize("api", ["v1", "v2"])
-def test_clos_combine_notify_is_separate_and_complete(tmp_path, expanded, api):
+@pytest.mark.parametrize("api, indexed", [("v1", False), ("v2", False), ("v2", True)])
+def test_clos_combine_notify_is_separate_and_complete(tmp_path, expanded, api, indexed):
     from benchmarks.clos.stage_metrics import parse_profile
 
     columns = ["Name", "Start Time(us)", "Duration(us)", "Device_id", "Step Id", "Block Num"]
     names = (["unpermute_kernel"] if expanded else []) + ["cached_notify_combine_kernel"]
+    suffix = "_indexed" if indexed else ""
     names += (
         ["direct_combine_udma_kernel"]
         if api == "v1"
-        else ["direct_combine_udma_comm_kernel", "direct_combine_udma_reduce_kernel"]
+        else [f"direct_combine_udma_comm{suffix}_kernel", f"direct_combine_udma_reduce{suffix}_kernel"]
     )
     rows = [
         dict(zip(columns, (name, 100 * sample + 10 * i, 3, 0, 1, 32)))
@@ -284,6 +285,10 @@ def test_clos_combine_notify_is_separate_and_complete(tmp_path, expanded, api):
     wrong_aiv = [dict(r, **{"Block Num": 1}) if r["Name"] == "cached_notify_combine_kernel" else r for r in rows]
     with pytest.raises(ValueError, match="AIV count"):
         parse(wrong_aiv)
+    if indexed:
+        mixed = [dict(r, Name=r["Name"].replace("reduce_indexed_kernel", "reduce_kernel")) for r in rows]
+        with pytest.raises(ValueError, match="kernel counts"):
+            parse(mixed)
 
 
 @pytest.mark.parametrize(

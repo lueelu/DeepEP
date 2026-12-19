@@ -754,12 +754,16 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     if (use_udma) tiling.npu_timeout_cycles = shmem.NpuTimeoutCycles();
     if (public_handle != nullptr) {
         tiling.v2_rank_prefix = reinterpret_cast<uint64_t>((*public_handle)[0].data_ptr());
-        if (use_udma && !shmem.TokenSchedule() && num_topk > 0 && world_size > num_topk) {
+        tiling.v2_handle_workers = 1;
+        if (use_udma && !shmem.TokenSchedule()) {
+            TORCH_CHECK(num_topk > 0, "V2 peer dispatch requires a positive route width");
             // Private handle storage, separate from the reusable SHMEM workspace.
             // The original rank and channel prefixes remain valid for cached dispatch.
             const auto elements = rank_stride + world_size * num_channels;
             public_handle->push_back(allocator.Empty({elements}, int_options));
             tiling.combine_plan = reinterpret_cast<uint64_t>(public_handle->back().data_ptr());
+            tiling.combine_plan_peers = static_cast<uint32_t>(world_size);
+            tiling.v2_handle_workers = static_cast<uint32_t>(std::min<int64_t>(num_channels, rank_stride / 8));
         }
         if (!defer_public_expert_prefix) {
             tiling.v2_expert_prefix = reinterpret_cast<uint64_t>((*public_handle)[1].data_ptr());

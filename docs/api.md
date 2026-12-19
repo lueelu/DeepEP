@@ -156,6 +156,10 @@ V1 保留布尔参数 `zero_copy` 以兼容已有调用。省略、传 `True` �
 
 Global Clos V2 的带权 cached dispatch 启用打包时，普通执行和图捕获都在 SHMEM 工作区尾部打包 TopK 索引和权重。`ElasticBuffer.get_buffer_size_hint()` 已计入打包区及对齐空间。若手动指定的容量不足，dispatch 会在启动 cached notify 前报错。
 
+Global Clos V2 的 `ElasticBuffer` 自动分配和 `get_buffer_size_hint()` 在省略 `num_topk` 或传入 0 时按 32 预留。已知路由宽度时建议显式传入实际值，最大支持 128。Dispatch 仍按 `topk_idx.shape[1]` 校验实际容量。
+
+所有 EP 规模的 V2 peer UDMA Combine 都使用紧凑回传布局。设预留宽度为 `K`，回传区预留 `num_max_tokens_per_rank × min(EP, K)` 行。首次 Dispatch 在 Notify 中生成偏移表，缓存路由复用同一份表。整个 SHMEM 工作区仍须容纳 Dispatch 元数据及可选的 FP8 scale。
+
 同一进程、同一设备上的 Direct V1/V2 Buffer 共用一条通信 stream，SHMEM 实例及存储仍各自独立。销毁一个 Buffer 不会销毁共享 stream。计算 stream 可以不同，输入就绪和输出完成仍通过事件衔接；异步调用允许通信与计算重叠，不表示两个 Buffer 的通信 kernel 同时执行。
 
 所有 rank 须按相同顺序提交不同 Buffer 的操作，包括 dispatch、combine 和 barrier。建议由一个 Host 线程统一提交；本地线程锁或共享 stream 本身不能纠正跨 rank 不一致的调用顺序。创建和销毁也应统一组织，不与在途 Host 调用竞争。MPI bootstrap、MegaMoE 与 fused 实验入口保留独占运行时约束。

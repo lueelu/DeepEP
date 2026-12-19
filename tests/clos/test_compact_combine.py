@@ -62,6 +62,7 @@ def test_compact_combine_addresses(tmp_path):
 #define __ubuf__
 #define __aicore__ constexpr
 #define __simt_vf__ constexpr
+#define __simt_callee__ constexpr
 #define __launch_bounds__(n)
 constexpr void asc_threadfence() {}
 void trap();
@@ -96,23 +97,40 @@ struct Warp {
         return mask;
     }
 """
-        + extract("kernels/common/v2_handle.h", "V2CombinePlanVf")
+        + extract("kernels/common/v2_handle.h", "BuildCombinePlan")
+        + extract("kernels/common/v2_handle.h", "V2HandleCountsVf")
         + extract("kernels/combine/udma_combine_sender.h", "BuildCombineWqesCoalesced")
         + "};\n"
         + extract("kernels/combine/combine_udma.cpp", "DenseReturnSlot")
         + r"""
 constexpr void plan_core(const int32_t* rp, const int32_t* counts, const int32_t* ends, int32_t* plan,
-                         unsigned rank, unsigned p, unsigned stride, unsigned n, unsigned core, unsigned cores) {
+                         unsigned rank, unsigned p, unsigned stride, unsigned n, unsigned core, unsigned cores,
+                         int32_t* ranks, int32_t* experts) {
+    constexpr int32_t expert_counts[] = {3, 0, 5};
     for (unsigned w = 0; w < 4; ++w) {
         Warp warp{};
         for (unsigned pass = 0; pass < 2; ++pass) {
             for (unsigned lane = 0; lane < 32; ++lane) {
                 warp.start(32*w+lane);
-                warp.V2CombinePlanVf(rp, counts, ends, plan, rank, p, stride, n, core, cores);
+                warp.V2HandleCountsVf(rp, expert_counts, ranks, experts, rank, p, 3, 4,
+                                     counts, ends, plan, p, stride, n, core, cores);
             }
         }
     }
 }
+
+// Token scheduling and MTE still produce the ordinary handle without a plan.
+constexpr bool counts_only() {
+    int32_t rp[4]{1, 2, 3, 5}, ranks[2]{}, counts[1]{2}, experts[1]{};
+    Warp warp{};
+    for (unsigned lane = 0; lane < 128; ++lane) {
+        warp.start(lane);
+        warp.V2HandleCountsVf(rp, counts, ranks, experts, 1, 2, 1, 4,
+                              nullptr, nullptr, nullptr, 0, 8, 32, 0, 1);
+    }
+    return ranks[0] == 2 && ranks[1] == 5 && experts[0] == 4;
+}
+static_assert(counts_only());
 
 // Include empty sources, self hits, duplicate destinations and sparse tails.
 constexpr bool hit(unsigned s, unsigned t, unsigned d, unsigned p) {
@@ -138,13 +156,18 @@ constexpr bool verify(unsigned rank) {
     for (unsigned d = 0; d < P; ++d)
         for (unsigned c = 1; c < N; ++c) ends[d*N+c] += ends[d*N+c-1];
     for (auto& v : plan) v = -1;
-    for (unsigned core = 0; core < 8; ++core)
-        plan_core(rp, local, ends, plan, rank, P, stride, N, core, 8);
+    constexpr unsigned workers = stride / 8 < N ? stride / 8 : N;
+    int32_t ranks[P]{}, experts[3]{};
+    for (unsigned core = 0; core < workers; ++core)
+        plan_core(rp, local, ends, plan, rank, P, stride, N, core, workers, ranks, experts);
+    if (experts[0] != 4 || experts[1] != 4 || experts[2] != 12) return false;
+    for (unsigned s = 0; s < P; ++s)
+        if (ranks[s] != rp[s*P+rank]) return false;
     ascend_deepep::CombineTilingData td{};
     td.num_tokens = T;
     td.num_channels = N;
     td.token_capacity = T + 2;
-    td.combine_return_slots = td.token_capacity * 2;
+    // Reduce only needs the absolute starts, irrespective of the WQE limit.
     AscendC::LocalTensor<int32_t> starts{plan + stride};
     unsigned slot = 0;
     for (unsigned d = 0; d < P; ++d) {
@@ -160,7 +183,9 @@ constexpr bool verify(unsigned rank) {
     }
     return slot <= 2*T;
 }
-static_assert(verify<4, 8, 13>(0) && verify<4, 8, 13>(1));
+static_assert(verify<2, 8, 13>(0) && verify<2, 8, 13>(1));
+static_assert(verify<4, 8, 13>(0) && verify<4, 8, 13>(1) && verify<4, 8, 13>(3));
+static_assert(verify<8, 32, 27>(7));
 static_assert(verify<13, 10, 31>(9));
 static_assert(verify<37, 64, 11>(36));
 static_assert(verify<65, 8, 5>(64)); // Last owner wraps to the first AIV.
@@ -184,13 +209,13 @@ constexpr bool last_owner() {
         ends[(P-2)*N + c] = 1 + (c == N-1);
         ends[(P-1)*N + c] = c == N-1;
     }
-    plan_core(rp, local, ends, plan, P-1, P, P, N, 31, 32);
+    int32_t ranks[P]{};
+    plan_core(rp, local, ends, plan, P-1, P, P, N, 31, 32, ranks, nullptr);
     for (unsigned i = 31*8; i < P; i += 32*8)
         for (unsigned peer = i; peer < i+8; ++peer)
             if (plan[peer] != int32_t(2 + peer%2)) return false;
     ascend_deepep::CombineTilingData td{};
     td.num_tokens = td.num_channels = N;
-    td.combine_return_slots = 3*N;
     AscendC::LocalTensor<int32_t> starts{plan + P};
     return DenseReturnSlot(td, starts, P-2, 0, 0) == 1 &&
            DenseReturnSlot(td, starts, P-2, N-1, 0) == 2 && starts.GetValue(P*N-1) == 3;
@@ -225,7 +250,7 @@ constexpr bool wqes(unsigned limit, unsigned bytes, unsigned stride) {
     return count == n;
 }
 static_assert(wqes(1, 14336, 14336) && wqes(2, 14336, 14336) && wqes(4, 14336, 14336));
-static_assert(wqes(4, 130, 160) && wqes(4, 32768, 32768));
+static_assert(wqes(1, 130, 160) && wqes(4, 32768, 32768));
 """,
         encoding="utf-8",
     )

@@ -28,6 +28,7 @@ else:
 _DEFAULT_NUM_TOKENS_FOR_SIZE_HINT = 8192
 _MAX_SHMEM_INTRANODE_RANKS = 1024
 _MAX_LOCAL_EXPERTS_FOR_SIZE_HINT = 1024
+_DEFAULT_V2_TOPK_FOR_SIZE_HINT = 32
 _MAX_TOPK_FOR_SIZE_HINT = 128
 _MAX_CHANNEL_METADATA_RANKS = 256
 _MAX_SCALES_FOR_SIZE_HINT = 128
@@ -268,7 +269,12 @@ def _direct_buffer_size_hint(
     _validate_nonnegative_int("num_topk", num_topk)
     if num_topk > _MAX_TOPK_FOR_SIZE_HINT:
         raise ValueError(f"num_topk must not exceed {_MAX_TOPK_FOR_SIZE_HINT}")
-    topk = num_topk or _MAX_TOPK_FOR_SIZE_HINT
+    # Keep the zero sentinel on ElasticBuffer so Dispatch can validate the
+    # actual route width. Only the automatic V2 UDMA reservation defaults to 32.
+    default_topk = (
+        _DEFAULT_V2_TOPK_FOR_SIZE_HINT if v2_schedule is not None and transport == "udma" else _MAX_TOPK_FOR_SIZE_HINT
+    )
+    topk = num_topk or default_topk
     # A Buffer may be reused with any supported communication/notify core count.
     channels = _MAX_NUM_AIV
     rank_stride = align_up(num_ranks, _COUNT_ALIGNMENT_ELEMS)

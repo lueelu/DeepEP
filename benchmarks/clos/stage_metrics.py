@@ -87,9 +87,11 @@ STAGES = {
     "cached_notify_combine_kernel": "notify",
     "direct_dispatch_udma_kernel": "comm",
     "direct_combine_udma_comm_kernel": "comm",
+    "direct_combine_udma_comm_indexed_kernel": "comm",
     "direct_combine_udma_early_kernel": "early_submit",
     "direct_combine_udma_remaining_kernel": "comm",
     "direct_combine_udma_reduce_kernel": "reduce",
+    "direct_combine_udma_reduce_indexed_kernel": "reduce",
     "direct_combine_udma_kernel": "fused_combine",
     "permute_kernel": "permute",
     "unpermute_kernel": "unpermute",
@@ -622,18 +624,21 @@ def _validate_block(
     early = bool(counts["direct_combine_udma_early_kernel"] or counts["direct_combine_udma_remaining_kernel"])
     if early and not (combine and expanded and api == "v2"):
         raise ValueError("early single-source stages require expanded combine")
-    main = (
-        ("direct_combine_udma_remaining_kernel" if early else "direct_combine_udma_comm_kernel")
-        if combine
-        else "direct_dispatch_udma_kernel"
+    # Token scheduling uses separate indexed binaries. Preserve the real
+    # profiler names and reject a mixed compact/indexed pair.
+    indexed = counts["direct_combine_udma_comm_indexed_kernel"] or (
+        early and counts["direct_combine_udma_reduce_indexed_kernel"]
     )
+    comm = "direct_combine_udma_comm_indexed_kernel" if indexed else "direct_combine_udma_comm_kernel"
+    reduce = "direct_combine_udma_reduce_indexed_kernel" if indexed else "direct_combine_udma_reduce_kernel"
+    main = ("direct_combine_udma_remaining_kernel" if early else comm) if combine else "direct_dispatch_udma_kernel"
     if fused:
         main = "direct_combine_udma_kernel"
     required = [main]
     # Current benchmarks always enable the separate combine entry rendezvous.
     combine_notify = ["cached_notify_combine_kernel"] if combine else []
     required += (
-        combine_notify + ([] if fused else ["direct_combine_udma_reduce_kernel"])
+        combine_notify + ([] if fused else [reduce])
         if combine
         else [layout, "notify_dispatch_kernel"]
         if op == "dispatch"
@@ -643,7 +648,7 @@ def _validate_block(
         required.append("unpermute_kernel" if combine else "permute_kernel")
     if early:
         required.append("direct_combine_udma_early_kernel")
-        if counts["direct_combine_udma_comm_kernel"]:
+        if counts[comm]:
             raise ValueError("mixed serial and early communication stages")
     if any(counts[n] != iterations for n in required):
         raise ValueError(f"{root}: unexpected kernel counts {counts}; required {required}")
@@ -676,7 +681,7 @@ def _validate_block(
     sequence = [r["Name"] for r in rows[:width]]
     if any([r["Name"] for r in rows[i * width : (i + 1) * width]] != sequence for i in range(iterations)):
         raise ValueError("kernel sequence changed between iterations; cannot assign samples")
-    if combine and not fused and sequence.index(main) >= sequence.index("direct_combine_udma_reduce_kernel"):
+    if combine and not fused and sequence.index(main) >= sequence.index(reduce):
         raise ValueError("reduce precedes communication")
     if expanded and (
         (combine and sequence.index("unpermute_kernel") >= sequence.index(main))

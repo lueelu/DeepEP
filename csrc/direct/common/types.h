@@ -141,6 +141,8 @@ struct alignas(8) DispatchTilingData {
     uint64_t notify_probe_seq = 0;
     // Owned by the V2 handle. Padded TX bases, then absolute RX channel starts.
     uint64_t combine_plan = 0;
+    uint32_t v2_handle_workers = 0;
+    uint32_t combine_plan_peers = 0;
 };
 
 struct alignas(8) CombineTilingData {
@@ -195,7 +197,7 @@ struct alignas(8) CombineTilingData {
     // Ordinary V2 reduction reads this rank's contribution from the input.
     // Internal eligibility, not a user-selectable scheduling policy.
     uint32_t combine_direct_self = 0;
-    uint32_t combine_return_slots = 0; // Nonzero for a compact V2 return plan.
+    uint32_t combine_return_slots = 0; // Absolute upper bound for compact WQE destinations.
     uint64_t combine_tx_bases = 0;
     uint64_t kernel_trace_slot = 0;
     uint64_t kernel_trace_seq = 0;

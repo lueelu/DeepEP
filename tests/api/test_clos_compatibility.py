@@ -64,21 +64,28 @@ def test_direct_workspace_hints_retain_combine_and_scale_capacity():
         for world, hidden, topk, fp8, mte, udma, fixed in [
             (8, 1536, 8, False, 100, 98, 98), (8, 1536, 8, True, 98, 98, 98),
             (64, 1536, 8, False, 794, 98, 778), (64, 1536, 8, True, 778, 182, 778),
-            (64, 128, 8, True, 188, 182, 182), (64, 1536, 0, True, 900, unknown, unknown),
+            (64, 128, 8, True, 188, 182, 182), (64, 1536, 0, True, 900, 402, unknown),
         ]:
-            assert direct._v2_size_hint(world, 4096, hidden, topk, fp8, "udma", "token") == fixed << 20
+            token = fixed if topk else 802
+            assert direct._v2_size_hint(world, 4096, hidden, topk, fp8, "udma", "token") == token << 20
             for machine, expected in [('mesh_pcie', mte), ('global_clos', udma)]:
                 size = public.ElasticBuffer.get_buffer_size_hint(world, 4096, hidden, topk, fp8, machine_type=machine)
                 assert size == expected << 20, (machine, world, hidden, topk, fp8, size)
-                slots = world if machine == "mesh_pcie" else min(world, topk or 128)
-                assert size >= slots * 4096 * (hidden * 2 + (topk or 128) * 4)
+                width = topk or (128 if machine == "mesh_pcie" else 32)
+                slots = world if machine == "mesh_pcie" else min(world, width)
+                assert size >= slots * 4096 * (hidden * 2 + width * 4)
                 v1_size = Config(8).get_nvl_buffer_size_hint(hidden * (1 if fp8 else 2), world, 4096,
                     num_topk=topk, use_fp8_dispatch=fp8, machine_type=machine)
                 assert v1_size == (mte if machine == "mesh_pcie" else fixed) << 20
                 assert Config(32).get_scaleup_buffer_size_hint(hidden * 2, world, 4096) >= size
         config._MAX_NUM_AIV = 64
-        for world, bf16, fp8, unknown in [(256, 1798, 2854, 29698), (512, 1800, 4908, 29700)]:
-            for k, use_fp8, mib in [(8, False, bf16), (8, True, fp8), (0, False, unknown)]:
+        for world, bf16, fp8, default, k64, k128 in [
+            (256, 1798, 2854, 7234, 14594, 29698), (512, 1800, 4908, 7236, 14596, 29700),
+        ]:
+            hint = public.ElasticBuffer.get_buffer_size_hint
+            assert hint(world, 16384, 7168, machine_type="global_clos") == default << 20
+            for k, use_fp8, mib in [(8, False, bf16), (8, True, fp8), (0, False, default),
+                                    (32, False, default), (64, False, k64), (128, False, k128)]:
                 size = public.ElasticBuffer.get_buffer_size_hint(
                     world, 16384, 7168, k, use_fp8, machine_type="global_clos")
                 assert size == mib << 20, (world, k, use_fp8, size)
