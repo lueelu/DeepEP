@@ -200,13 +200,16 @@ __aicore__ inline void CombineRemote(
 {
     if (td.udma_qps_per_worker == 2) {
         if (td.udma_peers_per_worker > kMidRankPeers)
-            CombineRemoteImpl<kMaxRankPeers, Phase, 2, Compact>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
+            CombineRemoteImpl<kLargeRankPeers, Phase, 2, Compact>(
+                r, x, weights, idx, rp, cp, workspace, td, core, trace);
         else if (td.udma_peers_per_worker > kMaxPeers)
             CombineRemoteImpl<kMidRankPeers, Phase, 2, Compact>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
         else
             CombineRemoteImpl<kMaxPeers, Phase, 2, Compact>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
-    } else if (td.udma_peers_per_worker > kMidRankPeers)
+    } else if (td.udma_peers_per_worker > kLargeRankPeers)
         CombineRemoteImpl<kMaxRankPeers, Phase, 1, Compact>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
+    else if (td.udma_peers_per_worker > kMidRankPeers)
+        CombineRemoteImpl<kLargeRankPeers, Phase, 1, Compact>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
     else if (td.udma_peers_per_worker > kMaxPeers)
         CombineRemoteImpl<kMidRankPeers, Phase, 1, Compact>(r, x, weights, idx, rp, cp, workspace, td, core, trace);
     else

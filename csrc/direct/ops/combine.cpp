@@ -227,7 +227,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
         TORCH_CHECK(shmem.SharedJetty(), "UDMA requires a shared-Jetty Buffer runtime");
         TORCH_CHECK(udma_peers_per_worker > 0 && udma_peers_per_worker <= ascend_deepep::udma::kMaxRankPeers &&
                         ascend_deepep::udma::ValidPeers(udma_peers_per_worker),
-                    "udma_peers_per_worker must be 1, 2, 4, 8, 16 or 32");
+                    "udma_peers_per_worker must be 1, 2, 4, 8, 16, 32 or 64");
         TORCH_CHECK(udma_launch.order == ascend_deepep::udma::kRankOrder, "only rank peer order is supported");
         TORCH_CHECK(udma_wqes_per_visit == 4 || udma_wqes_per_visit == 8 || udma_wqes_per_visit == 16 ||
                         udma_wqes_per_visit == 32 || udma_wqes_per_visit == 64 || udma_wqes_per_visit == 128,

@@ -11,10 +11,12 @@
 
 namespace ascend_deepep::udma {
 inline constexpr uint32_t kQpCount = 32;
+inline constexpr uint32_t kMaxSharedJettyRanks = 512;
 inline constexpr uint32_t kMaxPeers = 8;
-// Preserve existing P8/P16 windows; P32 uses a separate instantiation.
+// Keep separate sender windows so smaller plans retain their UB footprint.
 inline constexpr uint32_t kMidRankPeers = 16;
-inline constexpr uint32_t kMaxRankPeers = 32;
+inline constexpr uint32_t kLargeRankPeers = 32;
+inline constexpr uint32_t kMaxRankPeers = 64;
 inline constexpr uint32_t kTileTokens = 256;
 inline constexpr uint32_t kBatchWqes = 32;
 inline constexpr uint32_t kWqeBytes = 64;
@@ -54,11 +56,18 @@ ASCEND_DEEPEP_SCHEDULE_FN uint32_t DispatchMetadataScratchOffset(
 
 ASCEND_DEEPEP_SCHEDULE_FN bool ValidPeers(uint32_t peers)
 {
-    return peers == 1 || peers == 2 || peers == 4 || peers == 8 || peers == 16 || peers == 32;
+    return peers != 0 && peers <= kMaxRankPeers && (peers & (peers - 1U)) == 0;
+}
+// P64 is a single-lane sender for large EP. Do not widen existing peer QP
+// masks, or admit a P64/Q2 launch into the P32/Q2 specialization.
+ASCEND_DEEPEP_SCHEDULE_FN uint32_t MaxRankPeers(uint32_t world, uint32_t lanes)
+{
+    return world > 256 && lanes == 1 ? kMaxRankPeers : kLargeRankPeers;
 }
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t RankPeerCapacity(uint32_t peers)
 {
-    return peers > kMidRankPeers ? kMaxRankPeers : peers > kMaxPeers ? kMidRankPeers : kMaxPeers;
+    if (peers > kLargeRankPeers) return kMaxRankPeers;
+    return peers > kMidRankPeers ? kLargeRankPeers : peers > kMaxPeers ? kMidRankPeers : kMaxPeers;
 }
 ASCEND_DEEPEP_SCHEDULE_FN bool ValidVisit(uint32_t wqes)
 {
@@ -135,7 +144,7 @@ ASCEND_DEEPEP_SCHEDULE_FN uint64_t PeerMask(
 {
     if (rank == peer) return 0;
     uint64_t mask = 1; // SDK control QP, symmetric endpoint ownership.
-    for (uint32_t peers = 1; peers <= kMaxRankPeers; peers *= 2) {
+    for (uint32_t peers = 1; peers <= MaxRankPeers(world, workers_per_peer); peers *= 2) {
         if (Workers(world, peers) * workers_per_peer > kQpCount) continue;
         for (uint32_t lane = 0; lane < workers_per_peer; ++lane) {
             mask |= uint64_t{1} << (Owner(rank, peer, world, peers) * workers_per_peer + lane);

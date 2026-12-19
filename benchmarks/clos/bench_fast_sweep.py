@@ -28,7 +28,10 @@ def candidates(ep, aiv, group_size, visits=(4, 8, 16, 32, 64, 128)):
     if aiv < 8 or aiv > 64 or aiv % 2:
         raise ValueError("communication cores must be even in [8, 64]")
     result = []
-    for peers, (workers, qps), visit in itertools.product((1, 2, 4, 8, 16, 32), ((1, 1), (1, 2), (2, 1)), visits):
+    peer_counts = (1, 2, 4, 8, 16, 32, 64) if ep > 256 else (1, 2, 4, 8, 16, 32)
+    for peers, (workers, qps), visit in itertools.product(peer_counts, ((1, 1), (1, 2), (2, 1)), visits):
+        if peers == 64 and workers * qps != 1:
+            continue
         owners = math.ceil((ep - 1) / peers)
         if owners * workers > aiv or owners * workers * qps > 32:
             continue
@@ -39,7 +42,7 @@ def candidates(ep, aiv, group_size, visits=(4, 8, 16, 32, 64, 128)):
     # Put the production automatic configuration first, as a measured baseline.
     workers = 2 if ep <= 8 else 1
     peers, visit = (1, 8) if ep <= 16 else (4, 32)
-    while math.ceil((ep - 1) / peers) * workers > min(aiv, 32) and peers < 32:
+    while math.ceil((ep - 1) / peers) * workers > min(aiv, 32) and peers < peer_counts[-1]:
         peers *= 2
     if ep == 128 and aiv == 8:
         peers = 16
@@ -100,7 +103,7 @@ def replay_config(config, op, report, legal, mode_override=None):
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--ep-size", type=int, choices=(2, 4, 8, 16, 32, 64, 128, 256), default=64)
+    p.add_argument("--ep-size", type=int, choices=(2, 4, 8, 16, 32, 64, 128, 256, 512), default=64)
     p.add_argument("--ranks-per-group", type=int, default=None)
     p.add_argument("--case", type=parse_shape, action="append", help="repeat TOKENS,HIDDEN,TOPK,AIV")
     p.add_argument("--output", type=Path, default=Path("fast_sweep"))
@@ -108,7 +111,7 @@ def parse_args(argv=None):
     p.add_argument("--shmem-port", type=int, default=29620)
     p.add_argument("--timeout", type=int, default=1800)
     p.add_argument("--seed", type=int, default=20260823)
-    p.add_argument("--experts", type=int, default=256)
+    p.add_argument("--experts", type=int, help="total experts (default: max(256, EP))")
     p.add_argument("--warmup", type=int, default=2)
     p.add_argument("--samples", type=int, default=8)
     p.add_argument("--final-samples", type=int, default=30)
@@ -166,6 +169,8 @@ def parse_args(argv=None):
     if args.ranks_per_group < 1 or args.ep_size % args.ranks_per_group:
         p.error("ranks-per-group must be a positive EP divisor")
     args.case = args.case or [dict(tokens=t, hidden=h, topk=k, aiv=a) for t, h, k, a in SHAPES]
+    if args.experts is None:
+        args.experts = max(256, args.ep_size)
     if args.experts % args.ep_size or args.experts < max(c["topk"] for c in args.case):
         p.error("experts must be divisible by EP and cover topk")
     if args.warmup < 0 or min(args.samples, args.final_samples, args.top) < 1:

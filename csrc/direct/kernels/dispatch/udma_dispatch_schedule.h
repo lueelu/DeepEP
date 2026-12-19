@@ -424,13 +424,18 @@ __aicore__ inline void DispatchRemote(
 {
     if (td.udma_qps_per_worker == 2) {
         if (td.udma_peers_per_worker > kMidRankPeers)
-            DispatchRemoteImpl<kMaxRankPeers, 2>(r, x, scales, plan, rp, cp, workspace, td, core, cores, trace, post_submit);
+            DispatchRemoteImpl<kLargeRankPeers, 2>(
+                r, x, scales, plan, rp, cp, workspace, td, core, cores, trace, post_submit);
         else if (td.udma_peers_per_worker > kMaxPeers)
             DispatchRemoteImpl<kMidRankPeers, 2>(r, x, scales, plan, rp, cp, workspace, td, core, cores, trace, post_submit);
         else
             DispatchRemoteImpl<kMaxPeers, 2>(r, x, scales, plan, rp, cp, workspace, td, core, cores, trace, post_submit);
-    } else if (td.udma_peers_per_worker > kMidRankPeers)
-        DispatchRemoteImpl<kMaxRankPeers, 1>(r, x, scales, plan, rp, cp, workspace, td, core, cores, trace, post_submit);
+    } else if (td.udma_peers_per_worker > kLargeRankPeers)
+        DispatchRemoteImpl<kMaxRankPeers, 1>(
+            r, x, scales, plan, rp, cp, workspace, td, core, cores, trace, post_submit);
+    else if (td.udma_peers_per_worker > kMidRankPeers)
+        DispatchRemoteImpl<kLargeRankPeers, 1>(
+            r, x, scales, plan, rp, cp, workspace, td, core, cores, trace, post_submit);
     else if (td.udma_peers_per_worker > kMaxPeers)
         DispatchRemoteImpl<kMidRankPeers, 1>(r, x, scales, plan, rp, cp, workspace, td, core, cores, trace, post_submit);
     else

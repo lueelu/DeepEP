@@ -916,7 +916,7 @@ def test_rank_plans_consistent_across_dtype_api_expansion_and_width_boundaries()
     run_host("""
         from dataclasses import replace
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
-        for ep in (2,4,8,16,32,48,64,128,256):
+        for ep in (2,4,8,16,32,48,64,128,256,512):
             base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
             for cores in (0,8,10,12,14,16,18,30,32,34,48,64):
                 for op in ('dispatch','combine','weighted'):
@@ -941,7 +941,7 @@ def test_rank_plans_consistent_across_dtype_api_expansion_and_width_boundaries()
 def test_core_tiers_preserve_actual_budgets_and_capacity():
     run_host("""
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
-        for ep in range(2,258):
+        for ep in range(2,513):
             base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
             reachable = set()
             previous = {}
@@ -949,7 +949,7 @@ def test_core_tiers_preserve_actual_budgets_and_capacity():
                 for op, size in (('dispatch',4096),('dispatch',4098),('combine',4096),('combine',5632),('weighted',12288)):
                     plan = base.for_launch(cores,size,op,bf16=True)
                     assert plan.send_workers <= cores and plan.send_workers*plan.qps_per_worker <= 32
-                    assert plan.peer_order == 0 and plan.peers_per_worker <= 32
+                    assert plan.peer_order == 0 and plan.peers_per_worker <= (32 if ep <= 257 else 64)
                     if plan.send_workers < previous.get((op,size),0):
                         assert ep == 8 and op == 'dispatch' and (cores == 12 or (cores == 32 and size == 4098))
                         assert plan.send_workers == 7
@@ -960,6 +960,45 @@ def test_core_tiers_preserve_actual_budgets_and_capacity():
             assert set(base.reservation_spec().split(';')) == reachable
             if ep == 16:
                 assert reachable == {'rank:2:1:1','rank:2:2:1','rank:4:2:1'}
+    """)
+
+
+def test_ep512_uses_one_reserved_qp_per_sender_for_all_core_tiers():
+    run_host("""
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        base = resolve_udma_policy(True,512,'udma',None,None,None,None,None)
+        before = base.signature()
+        assert base.reservation_spec() == 'rank:16:1:1;rank:32:1:1;rank:64:1:1'
+        for cores, senders, peers in ((8,8,64),(16,16,32),(32,32,16),(0,32,16),(8,8,64)):
+            assert base.config(cores).udma_peers_per_worker == peers
+            for op in ('dispatch', 'combine', 'weighted'):
+                plan = base.for_launch(cores, 14336, op)
+                assert plan.native_plan() == [1,0,16,peers,1,1,32,2,int(op == 'weighted')]
+                assert plan.send_workers == senders
+        assert base.signature() == before
+        try: resolve_udma_policy(True,513,'udma',None,None,None,None,None)
+        except ValueError: pass
+        else: raise AssertionError('unreachable shared-Jetty world accepted')
+    """)
+
+
+def test_ep512_bandwidth_launch_on_16_and_8_device_nodes():
+    run_host("""
+        sys.path.insert(0, 'benchmarks/clos')
+        import bench_v2_bandwidth as bench
+        for nodes, local in ((32, 16), (64, 8)):
+            options = ['--ep-size','512','--node-rank',str(nodes-1),'--master-addr','192.0.2.1',
+                       '--run-id','ep512','--aiv','8','16','32']
+            if nodes == 64:
+                options.extend(['--nnodes','64'])
+            args = bench.arguments(options)
+            assert args.nnodes == nodes and bench.local_world_size(args) == local
+            for aiv in args.aiv:
+                case = dict(name=f'ep512_{aiv}', aiv=aiv, dtype='bf16', expand=1)
+                cmd = bench.worker_command(args, case, args.output)
+                assert f'--nproc-per-node={local}' in cmd and f'--node-rank={nodes-1}' in cmd
+                assert cmd[cmd.index('--aiv') + 1] == str(aiv)
+                assert cmd[cmd.index('--ep-size') + 1] == '512'
     """)
 
 

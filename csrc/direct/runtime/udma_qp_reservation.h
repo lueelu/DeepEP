@@ -17,7 +17,7 @@ public:
     QpReservation(const std::string& spec, uint32_t rank, uint32_t world, uint32_t group)
     {
         if (spec.empty()) return;
-        if (!world || world > 257 || rank >= world || !group || group > world || world % group)
+        if (!world || world > kMaxSharedJettyRanks || rank >= world || !group || group > world || world % group)
             throw std::invalid_argument("QP reservation requires a valid world and fixed group size");
         masks_.resize(world, 0);
         std::size_t begin = 0;
@@ -74,13 +74,13 @@ public:
 private:
     static bool Valid(uint32_t world, uint32_t p, uint32_t lanes)
     {
-        if (!ValidPeers(p)) return false;
+        if (!ValidPeers(p) || p > MaxRankPeers(world, lanes)) return false;
         return Workers(world, p) * lanes <= kQpCount;
     }
     static uint64_t Bit(uint32_t p, uint32_t lanes)
     {
-        const uint32_t slot = p == 1 ? 0 : p == 2 ? 1 : p == 4 ? 2 : p == 8 ? 3 : p == 16 ? 4 : 5;
-        return uint64_t{1} << (slot * 2 + lanes - 1);
+        // Each valid P is itself a single bit. Use separate halves for one and two lanes.
+        return uint64_t{p} << ((lanes - 1U) * 32U);
     }
 
 public:

@@ -180,7 +180,22 @@ python benchmarks/clos/bench_v2_bandwidth.py --ep-size 8 --output clos_v2_ep8
 V2 通信带宽分母仅为通信 kernel 耗时，notify/reduce 单列；V1 的 fused combine
 保留融合耗时，不能将其当作独立通信耗时。
 
-带宽脚本接受 EP128 和 EP256。EP256 默认 16 台、每台 16 rank；每台 8 rank 时用
+全 Clos 的 UDMA peer 调度支持 EP512。Dispatch 和 Combine 根据通信核数自动选择每核的
+远端 rank 数，跳过本 rank。每个发送核独占一个 QP，复用同一 Buffer 切换核数时无需重建连接。
+
+| EP512 通信 AIV | 每核最多负责的远端 rank | 最后一个发送核负责的远端 rank | 发送 QP 数 |
+| --- | --- | --- | --- |
+| 8 | 64 | 63 | 8 |
+| 16 | 32 | 31 | 16 |
+| 32 | 16 | 15 | 32 |
+
+V2 的 `do_expand=False/True` 共享上述调度。Dispatch 的载荷仍直接写入接收张量。
+EP512 的路由元数据走 SIMT 路径，现有的按通道打包优化上限为 EP256。
+紧凑 Combine 的回传行数按 `token_capacity × min(EP, 预留 topk)` 计算，未指定 topk 时预留 32。
+
+带宽测试使用 `--ep-size 512 --aiv 8 16 32` 可依次覆盖三档核数。EP512 默认 32 台、
+每台 16 rank。每台 8 rank 时用 `--nnodes 64`，各节点的 `--node-rank` 为 0 到 63。
+EP256 默认 16 台、每台 16 rank；每台 8 rank 时用
 `--nnodes 32`，各节点的 `--node-rank` 为 0 到 31。EP32 默认两机、每机 16 rank；
 每机只有 8 卡时显式设置 `--nnodes 4`。所有节点
 使用相同的 `--ep-size`、`--nnodes`、`--master-addr` 和 `--run-id`，分别设置

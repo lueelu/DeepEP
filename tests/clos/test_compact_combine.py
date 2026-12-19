@@ -80,7 +80,8 @@ template<class T> struct LocalTensor {
 struct Warp {
     struct { uint32_t x; } threadIdx{};
     uint32_t step = 0, vote = 0;
-    uint32_t values[64][32]{}, masks[3]{};
+    // EP512 / 8 AIV / 4 warps, with 10 up-shuffles and a broadcast per peer.
+    uint32_t values[16 * 11][32]{}, masks[3]{};
     constexpr void start(uint32_t thread) { threadIdx.x = thread; step = vote = 0; }
     constexpr uint32_t asc_shfl(uint32_t v, uint32_t src, uint32_t width) {
         auto& lanes = values[step++];
@@ -190,10 +191,10 @@ static_assert(verify<13, 10, 31>(9));
 static_assert(verify<37, 64, 11>(36));
 static_assert(verify<65, 8, 5>(64)); // Last owner wraps to the first AIV.
 
-// Exercise the last AIV of a 32-AIV Notify at real EP sizes. Each source
+// Exercise the last AIV of Notify at real EP sizes. Each source
 // sends 1, 1 + (source % 2), 1 tokens to three destinations. Only the
 // first two counts belong to the last destination's exclusive TX base.
-template<unsigned P, unsigned N>
+template<unsigned P, unsigned N, unsigned Cores = 32>
 constexpr bool last_owner() {
     int32_t rp[P*P]{}, local[P]{}, ends[P*N]{}, plan[P + P*N]{};
     for (unsigned s = 0; s < P; ++s) {
@@ -210,8 +211,8 @@ constexpr bool last_owner() {
         ends[(P-1)*N + c] = c == N-1;
     }
     int32_t ranks[P]{};
-    plan_core(rp, local, ends, plan, P-1, P, P, N, 31, 32, ranks, nullptr);
-    for (unsigned i = 31*8; i < P; i += 32*8)
+    plan_core(rp, local, ends, plan, P-1, P, P, N, Cores-1, Cores, ranks, nullptr);
+    for (unsigned i = (Cores-1)*8; i < P; i += Cores*8)
         for (unsigned peer = i; peer < i+8; ++peer)
             if (plan[peer] != int32_t(2 + peer%2)) return false;
     ascend_deepep::CombineTilingData td{};
@@ -221,6 +222,9 @@ constexpr bool last_owner() {
            DenseReturnSlot(td, starts, P-2, N-1, 0) == 2 && starts.GetValue(P*N-1) == 3;
 }
 static_assert(last_owner<256, 32>());
+static_assert(last_owner<512, 8, 8>());
+static_assert(last_owner<512, 16, 16>());
+static_assert(last_owner<512, 32, 32>());
 static_assert(last_owner<512, 64>());
 
 // One batch mixes two peers and starts partway through the first peer's

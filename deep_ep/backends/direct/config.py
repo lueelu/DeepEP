@@ -114,7 +114,7 @@ class Config:
 
     def __post_init__(self) -> None:
         for name, allowed in (
-            ("udma_peers_per_worker", (1, 2, 4, 8, 16, 32)),
+            ("udma_peers_per_worker", (1, 2, 4, 8, 16, 32, 64)),
             ("udma_wqes_per_visit", (4, 8, 16, 32, 64, 128)),
         ):
             value = getattr(self, name)

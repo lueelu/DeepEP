@@ -153,7 +153,10 @@ class UdmaPolicy:
         policy = self
         if self.world_size in (128, 256) and 8 <= num_aiv < 16 and self.workers_per_peer == self.qps_per_worker == 1:
             policy = replace(self, peer_order=0, peers_per_worker=self.world_size // 8, wqes_per_visit=32)
-        while policy.send_workers > budget and policy.peers_per_worker < 32:
+        # At EP512 an eight-AIV launch owns 64 peers per sender (63 on
+        # the last one). Each sender still has a single, exclusive QP.
+        max_peers = 64 if self.world_size > 256 and self.workers_per_peer == self.qps_per_worker == 1 else 32
+        while policy.send_workers > budget and policy.peers_per_worker < max_peers:
             policy = replace(policy, peers_per_worker=policy.peers_per_worker * 2)
         policy.validate_num_aiv(num_aiv)
         return policy
@@ -303,8 +306,8 @@ def resolve_udma_policy(
             operation_config=operation_config,
         )
         return None
-    if isinstance(world_size, bool) or not isinstance(world_size, int) or not 2 <= world_size <= 1024:
-        raise ValueError("automatic UDMA policy requires EP between 2 and 1024")
+    if isinstance(world_size, bool) or not isinstance(world_size, int) or not 2 <= world_size <= 512:
+        raise ValueError("automatic UDMA policy requires EP between 2 and 512")
     w, q = (2 if world_size <= 8 else 1), 1
     p, visit = (1, 8) if world_size <= 16 else (4, 32)
     if world_size in (128, 256):

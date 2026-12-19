@@ -157,7 +157,9 @@ ShmemInstance::ShmemInstance(int64_t rank, int64_t world_size, std::string ip_po
             "two QPs per worker require shared-Jetty UDMA peer schedule and one worker per peer");
     qps_per_worker_ = static_cast<uint32_t>(udma_qps_per_worker);
     const uint32_t qp_lanes = workers_per_peer_ * qps_per_worker_;
-    if (ascend_deepep::udma::Workers(world_size, ascend_deepep::udma::kMaxRankPeers) * qp_lanes >
+    if (shared_jetty_ && world_size > ascend_deepep::udma::kMaxSharedJettyRanks)
+        throw std::invalid_argument("shared Jetty supports at most 512 ranks");
+    if (ascend_deepep::udma::Workers(world_size, ascend_deepep::udma::MaxRankPeers(world_size, qp_lanes)) * qp_lanes >
         ascend_deepep::udma::kQpCount)
         throw std::invalid_argument("no peer configuration fits the 32 sending QP limit");
     if (udma_peers_per_group_per_worker != 0)
@@ -232,7 +234,8 @@ ShmemInstance::LaunchPlan ShmemInstance::ResolveLaunch(const std::vector<int64_t
     if ((cores != 0 && cores < 8) || cores > 64 || cores % 2)
         throw std::invalid_argument("communication AIV count must be zero or even in [8, 64]");
     if (values.empty()) {
-        if (peers < 1 || peers > kMaxRankPeers || !ValidPeers(peers) || visit < 4 || visit > 128 || !ValidVisit(visit))
+        if (peers < 1 || peers > MaxRankPeers(world_size_, workers_per_peer_ * qps_per_worker_) ||
+            !ValidPeers(peers) || visit < 4 || visit > 128 || !ValidVisit(visit))
             throw std::invalid_argument("invalid rank P or visit in manual UDMA launch");
         const auto order = combine ? combine_peer_order_ : dispatch_peer_order_;
         const auto p = uint32_t(peers);
@@ -250,9 +253,9 @@ ShmemInstance::LaunchPlan ShmemInstance::ResolveLaunch(const std::vector<int64_t
     const auto v = values[6], copy = values[7], weight = values[8];
     // Dispatch plans also carry the normalized after-submit marker (2).
     // Spare-AIV copy (1) and weight transport overrides remain combine-only.
-    if (order != kRankOrder || group != ranks_per_group_ || p < 1 || p > kMaxRankPeers || !ValidPeers(p) ||
-        (w != 1 && w != 2) || (q != 1 && q != 2) || w * q > 2 || v < 4 || v > 128 || !ValidVisit(v) || copy < 0 ||
-        copy > 2 || weight < 0 || weight > 2 || (!combine && ((copy != 0 && copy != 2) || weight)))
+    if (order != kRankOrder || group != ranks_per_group_ || (w != 1 && w != 2) || (q != 1 && q != 2) || w * q > 2 ||
+        p < 1 || p > MaxRankPeers(world_size_, w * q) || !ValidPeers(p) || v < 4 || v > 128 || !ValidVisit(v) ||
+        copy < 0 || copy > 2 || weight < 0 || weight > 2 || (!combine && ((copy != 0 && copy != 2) || weight)))
         throw std::invalid_argument("UDMA launch plan is outside the reserved schedule set");
     const auto owners = Workers(world_size_, p, order, group);
     const auto aivs = cores == 0 ? 32 : cores;
@@ -450,8 +453,6 @@ void ShmemInstance::InitRuntime()
     bool runtime_started = false;
     try {
         const bool udma = (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0;
-        if (first && shared_jetty_ && world_size_ > static_cast<int>(ascend_deepep::udma::kQpCount * 8 + 1))
-            throw std::invalid_argument("shared Jetty supports at most 257 ranks");
         aclshmemx_init_attr_t attributes{};
         FillInitAttributes(rank_, world_size_, local_mem_size_, ip_port_, data_op_engine_type_, &attributes);
         // Keep an aligned, rank-local copy alive throughout both initialization paths.
