@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -36,12 +38,73 @@ uint64_t Address(const torch::Tensor& tensor)
     return reinterpret_cast<uint64_t>(tensor.data_ptr());
 }
 
-uint32_t SelectCv(int64_t world, int64_t bs, bool variable_token_counts)
+enum class AutoToggle : int { Off = 0, On = 1, Auto = 2 };
+
+AutoToggle ParseAutoToggleEnv(const char* name, AutoToggle default_val)
 {
-    if (variable_token_counts) {
-        return world == 16 ? 128U : 256U;
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || *raw == '\0') return default_val;
+    if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "off") == 0 || std::strcmp(raw, "OFF") == 0) {
+        return AutoToggle::Off;
     }
-    return world == 16 && bs <= 2560 ? 128U : 256U;
+    if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "on") == 0 || std::strcmp(raw, "ON") == 0) {
+        return AutoToggle::On;
+    }
+    if (std::strcmp(raw, "auto") == 0 || std::strcmp(raw, "AUTO") == 0) {
+        return AutoToggle::Auto;
+    }
+    TORCH_CHECK(false, name, " must be 0, 1, or auto; got '", raw, "'");
+}
+
+int64_t ParsePositiveIntEnv(const char* name, int64_t default_val)
+{
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || *raw == '\0') return default_val;
+    char* end = nullptr;
+    const long long val = std::strtoll(raw, &end, 10);
+    TORCH_CHECK(end != raw && *end == '\0' && val > 0, name, " must be a positive integer; got '", raw, "'");
+    return static_cast<int64_t>(val);
+}
+
+uint32_t ResolveZeroPackMode(int64_t bs, bool use_direct_urma)
+{
+    if (!use_direct_urma) return 0U;
+    const AutoToggle toggle = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ZERO_PACK", AutoToggle::Auto);
+    const int64_t max_bs = ParsePositiveIntEnv("DEEPEP_MEGAMOE_URMA_ZERO_PACK_MAX_BS", 1024);
+    const bool enable = (toggle == AutoToggle::On) || (toggle == AutoToggle::Auto && bs <= max_bs);
+    if (!enable) return 0U;
+    const AutoToggle multi_sge = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_SCALE_MULTI_SGE", AutoToggle::Off);
+    return (multi_sge == AutoToggle::On) ? 2U : 1U;
+}
+
+uint32_t ResolveZeroPackFlags()
+{
+    const char* raw = std::getenv("DEEPEP_MEGAMOE_URMA_ZERO_PACK_FLAGS");
+    if (raw == nullptr || *raw == '\0') {
+        return MegaMoeUrma::kZeroPackFlagRelaxSharedHead | MegaMoeUrma::kZeroPackFlagSmallBsDualQp;
+    }
+    char* end = nullptr;
+    const unsigned long val = std::strtoul(raw, &end, 0);
+    TORCH_CHECK(end != raw && *end == '\0', "DEEPEP_MEGAMOE_URMA_ZERO_PACK_FLAGS must be an integer; got '", raw, "'");
+    return static_cast<uint32_t>(val);
+}
+
+uint32_t SelectCv(int64_t world, int64_t max_tokens, bool variable_token_counts)
+{
+    if (world == 16) {
+        if (variable_token_counts) return 128U;
+        return max_tokens <= 2560 ? 128U : 256U;
+    }
+    const AutoToggle zp = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ZERO_PACK", AutoToggle::Auto);
+    const AutoToggle zr = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER", AutoToggle::Auto);
+    const bool small_bs_opt = (zp != AutoToggle::Off) || (zr != AutoToggle::Off);
+    if (small_bs_opt && max_tokens <= 1024) {
+        const int64_t small_cv = ParsePositiveIntEnv("DEEPEP_MEGAMOE_URMA_SMALL_BS_CV", 128);
+        TORCH_CHECK(small_cv == 128 || small_cv == 256,
+                    "DEEPEP_MEGAMOE_URMA_SMALL_BS_CV must be 128 or 256; got ", small_cv);
+        return static_cast<uint32_t>(small_cv);
+    }
+    return 256U;
 }
 
 Config UrmaLayout(int64_t world, int64_t max_tokens, int64_t topk, int64_t hidden, int64_t max_recv_rows,
@@ -92,7 +155,8 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
                                   int64_t local_experts, uint32_t topk_weights_type, const PlatformInfo& platform,
                                   bool use_direct_urma)
 {
-    const int64_t workspace_cv = world == 16 ? 128 : 256;
+    // Reserve packReady capacity for cv=128 so small-BS cvRows=128 never overflows packReady.
+    const int64_t workspace_cv = 128;
     const int64_t max_recv_rows = world * max_tokens * topk;
     const int64_t num_experts = world * local_experts;
     const Config layout = UrmaLayout(world, max_tokens, topk, hidden, max_recv_rows, workspace_cv, topk_weights_type);
@@ -413,6 +477,10 @@ void UrmaPlan::bind_workspace_regions(int64_t shared_intermediate)
     base_args_.symmetric = symmetric_address_;
     base_args_.ffts = ffts_;
     base_args_.directUrmaChannels = direct_urma_channels_;
+    base_args_.zeroPackMode = ResolveZeroPackMode(bs_, direct_urma_channels_ != 0U);
+    base_args_.zeroReorderMode = 0U;
+    base_args_.gmm2CapacityRows = 0U;
+    base_args_.zeroPackFlags = ResolveZeroPackFlags();
 }
 
 void UrmaPlan::warmup_jit(uint32_t shared_mode)

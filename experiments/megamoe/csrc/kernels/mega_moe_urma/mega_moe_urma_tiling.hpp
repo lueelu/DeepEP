@@ -348,7 +348,35 @@ struct Arguments {
     uint64_t gmm2SlotFree;          // per-(remotePeer, ringSlot) CQE-retired CV counter (128B slots)
     uint32_t activationRingGroups;  // 0=linear, 64=M-group ring window for activation & gathered scales
     uint32_t gmm2RingCvs;           // 0=linear, 16=per-peer CQE-recycled CV ring for gmm2Output
+    uint32_t zeroPackMode;          // 0=mainline Pack, 1=Zero-Pack + scale mini-pack, 2=Zero-Pack + 13-SGE scale
+    uint32_t zeroReorderMode;       // 0=mainline Reorder, 1=Zero-Reorder when receiveRows <= gmm2CapacityRows
+    uint32_t gmm2CapacityRows;      // Linear row capacity of gmm2Output for runtime Zero-Reorder guard
+    uint32_t zeroPackFlags;         // bit0=relax sharedHeadReady gate, bit1=EP4 small-BS dual-QP dispatch
 };
+#if defined(__NPU_DEVICE__)
+#define MEGAMOE_URMA_MODE_INLINE __aicore__ inline
+#else
+#define MEGAMOE_URMA_MODE_INLINE inline
+#endif
+constexpr uint32_t kZeroPackFlagRelaxSharedHead = 1U << 0;
+constexpr uint32_t kZeroPackFlagSmallBsDualQp = 1U << 1;
+
+MEGAMOE_URMA_MODE_INLINE bool ZeroPackActive(const Arguments& a)
+{
+    return a.zeroPackMode != 0U && a.directUrmaChannels != 0U;
+}
+
+template <class S>
+MEGAMOE_URMA_MODE_INLINE bool ZeroPackUseMultiSge(const Arguments& a)
+{
+    return ZeroPackActive(a) && a.zeroPackMode == 2U && S::kWeightsType == 0U;
+}
+
+MEGAMOE_URMA_MODE_INLINE bool ZeroReorderActive(const Arguments& a)
+{
+    return a.zeroReorderMode != 0U && a.directUrmaChannels != 0U && a.config.receiveRows <= a.gmm2CapacityRows;
+}
+#undef MEGAMOE_URMA_MODE_INLINE
 static_assert(sizeof(Fragment) == 40);
 static_assert(sizeof(RowSegment) == 40);
 static_assert(sizeof(PeerReorderSpan) == 24);

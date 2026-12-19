@@ -121,7 +121,7 @@ public:
     {
         return active_;
     }
-    template <class S, class Completion>
+    template <class S, class Completion, bool CopyX = true, bool CopyScale = true>
     __aicore__ inline void Submit(const Arguments& args, uint64_t begin, uint64_t count, Completion& completion)
     {
         if (count == 0U) return;
@@ -133,13 +133,18 @@ public:
         GlobalTensor<int32_t> routes;
         GlobalTensor<int64_t> inverse;
         GlobalTensor<float> routeWeights;
-        routeWeights.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(args.weights));
-        x.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.x));
-        xScale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.xScale));
-        expandedX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.expandedX));
-        expandedScale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.expandedScale));
-        selfX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.symmetric + args.config.receiveXOffset));
-        selfScale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.symmetric + args.config.receiveScaleOffset));
+        if constexpr (CopyScale) {
+            routeWeights.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(args.weights));
+            xScale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.xScale));
+            expandedScale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.expandedScale));
+            selfScale.SetGlobalBuffer(
+                reinterpret_cast<__gm__ uint8_t*>(args.symmetric + args.config.receiveScaleOffset));
+        }
+        if constexpr (CopyX) {
+            x.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.x));
+            expandedX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.expandedX));
+            selfX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.symmetric + args.config.receiveXOffset));
+        }
         routes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(args.expertRoutes));
         inverse.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(args.reduceIndex));
         LocalTensor<int32_t> routeIndices(TPosition::VECCALC, kPackUbBase + kPackOrderOffset, kPackMetadataRows);
@@ -194,38 +199,67 @@ public:
             for (uint32_t index = 0U; index < batchRows; ++index) {
                 const uint64_t localRow = batch + index;
                 const uint64_t row = begin + localRow;
-                const uint32_t slot = nextSlot_;
-                const auto event = static_cast<TEventID>(slot);
-                LocalTensor<uint8_t> token(TPosition::VECCALC, kPackUbBase + slot * kPackSlotBytes, kPackTokenCapacity);
-                LocalTensor<uint8_t> scale(TPosition::VECCALC, kPackUbBase + slot * kPackSlotBytes + kPackTokenCapacity,
-                                           kPackScaleCapacity);
                 const uint32_t flat = static_cast<uint32_t>(routeIndices.GetValue(index));
-                const uint64_t tokenRow = flat / S::kTopK;
-                WaitFlag<HardEvent::MTE3_MTE2>(event);
-                DataCopyPad(token, x[tokenRow * h], {1U, h, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
-                DataCopyPad(scale, xScale[tokenRow * scales], {1U, scales, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
-                if (S::kWeightsType) {
-                    // Append the selected route's FP32 weight in a padded,
-                    // 32B-aligned block of the existing scale PUT payload.
-                    auto weight = scale[(scales + 31U) / 32U * 32U].ReinterpretCast<float>();
-                    DataCopyPad(weight, routeWeights[flat], {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0.0F});
-                }
-                SetFlag<HardEvent::MTE2_MTE3>(event);
-                WaitFlag<HardEvent::MTE2_MTE3>(event);
-                if (IsSelfExpandedRow(row, args.config)) {
-                    const uint64_t receiveRow = SelfReceiveRow(row, args.config);
-                    DataCopyPad(selfX[receiveRow * h], token, {1U, h, 0U, 0U, 0U});
-                    DataCopyPad(selfScale[receiveRow * wireScales], scale, {1U, wireScales, 0U, 0U, 0U});
+                if constexpr (CopyX || CopyScale) {
+                    const uint32_t slot = nextSlot_;
+                    const auto event = static_cast<TEventID>(slot);
+                    const uint64_t tokenRow = flat / S::kTopK;
+                    WaitFlag<HardEvent::MTE3_MTE2>(event);
+                    if constexpr (CopyX) {
+                        LocalTensor<uint8_t> token(TPosition::VECCALC, kPackUbBase + slot * kPackSlotBytes,
+                                                   kPackTokenCapacity);
+                        DataCopyPad(token, x[tokenRow * h], {1U, h, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+                    }
+                    if constexpr (CopyScale) {
+                        LocalTensor<uint8_t> scale(TPosition::VECCALC,
+                                                   kPackUbBase + slot * kPackSlotBytes + kPackTokenCapacity,
+                                                   kPackScaleCapacity);
+                        DataCopyPad(scale, xScale[tokenRow * scales], {1U, scales, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+                        if (S::kWeightsType) {
+                            // Append the selected route's FP32 weight in a padded,
+                            // 32B-aligned block of the existing scale PUT payload.
+                            auto weight = scale[(scales + 31U) / 32U * 32U].ReinterpretCast<float>();
+                            DataCopyPad(weight, routeWeights[flat], {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0.0F});
+                        }
+                    }
+                    SetFlag<HardEvent::MTE2_MTE3>(event);
+                    WaitFlag<HardEvent::MTE2_MTE3>(event);
+                    if (IsSelfExpandedRow(row, args.config)) {
+                        const uint64_t receiveRow = SelfReceiveRow(row, args.config);
+                        if constexpr (CopyX) {
+                            LocalTensor<uint8_t> token(TPosition::VECCALC, kPackUbBase + slot * kPackSlotBytes,
+                                                       kPackTokenCapacity);
+                            DataCopyPad(selfX[receiveRow * h], token, {1U, h, 0U, 0U, 0U});
+                        }
+                        if constexpr (CopyScale) {
+                            LocalTensor<uint8_t> scale(TPosition::VECCALC,
+                                                       kPackUbBase + slot * kPackSlotBytes + kPackTokenCapacity,
+                                                       kPackScaleCapacity);
+                            DataCopyPad(selfScale[receiveRow * wireScales], scale, {1U, wireScales, 0U, 0U, 0U});
+                        }
+                    } else {
+                        if constexpr (CopyX) {
+                            LocalTensor<uint8_t> token(TPosition::VECCALC, kPackUbBase + slot * kPackSlotBytes,
+                                                       kPackTokenCapacity);
+                            DataCopyPad(expandedX[row * h], token, {1U, h, 0U, 0U, 0U});
+                        }
+                        if constexpr (CopyScale) {
+                            LocalTensor<uint8_t> scale(TPosition::VECCALC,
+                                                       kPackUbBase + slot * kPackSlotBytes + kPackTokenCapacity,
+                                                       kPackScaleCapacity);
+                            DataCopyPad(expandedScale[row * wireScales], scale, {1U, wireScales, 0U, 0U, 0U});
+                        }
+                    }
+                    // Byte-exact DMA avoids dirty Scalar cache-line writeback when
+                    // different Pack owners update adjacent inverse entries.
+                    DataCopyPad(inverse[flat], inverseRows[index * kPackInverseStride / sizeof(int64_t)],
+                                {1U, static_cast<uint32_t>(sizeof(int64_t)), 0U, 0U, 0U});
+                    SetFlag<HardEvent::MTE3_MTE2>(event);
+                    nextSlot_ = (nextSlot_ + 1U) % kPackPipelineSlots;
                 } else {
-                    DataCopyPad(expandedX[row * h], token, {1U, h, 0U, 0U, 0U});
-                    DataCopyPad(expandedScale[row * wireScales], scale, {1U, wireScales, 0U, 0U, 0U});
+                    DataCopyPad(inverse[flat], inverseRows[index * kPackInverseStride / sizeof(int64_t)],
+                                {1U, static_cast<uint32_t>(sizeof(int64_t)), 0U, 0U, 0U});
                 }
-                // Byte-exact DMA avoids dirty Scalar cache-line writeback when
-                // different Pack owners update adjacent inverse entries.
-                DataCopyPad(inverse[flat], inverseRows[index * kPackInverseStride / sizeof(int64_t)],
-                            {1U, static_cast<uint32_t>(sizeof(int64_t)), 0U, 0U, 0U});
-                SetFlag<HardEvent::MTE3_MTE2>(event);
-                nextSlot_ = (nextSlot_ + 1U) % kPackPipelineSlots;
                 // Retire only the PREVIOUS segment's captured fence, after this
                 // segment has submitted five rows (or its entire short tail).
                 if (localRow + 1U == retireAfter) completion.RetirePending();
@@ -370,7 +404,7 @@ public:
         if (rows == 0U) return;
         timer_.Begin(Phase::Pack);
         const uint64_t start = timer_.TraceBegin();
-        pipeline_.template Submit<S>(args_, row, rows, *this);
+        pipeline_.template Submit<S, PackBatch<S>, true, true>(args_, row, rows, *this);
         // Submit retires an older fence at min(5,rows), so event0 is free here.
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(static_cast<AscendC::TEventID>(0U));
         meta_ = TraceMeta{};
@@ -384,6 +418,36 @@ public:
         // quota's retirement. Its own ready may be published in a later bar.
         timer_.TraceEnd(TraceEvent::Pack, start, meta_);
         timer_.End(Phase::Pack, meta_.bytes);
+    }
+    __aicore__ inline void SubmitScaleOnly(uint32_t peer, uint32_t cv, uint64_t row, uint64_t rows)
+    {
+        if (rows == 0U) return;
+        timer_.Begin(Phase::Pack);
+        const uint64_t start = timer_.TraceBegin();
+        pipeline_.template Submit<S, PackBatch<S>, false, true>(args_, row, rows, *this);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(static_cast<AscendC::TEventID>(0U));
+        meta_ = TraceMeta{};
+        meta_.peer = peer;
+        meta_.cv = cv;
+        meta_.row = row;
+        meta_.rows = rows;
+        meta_.bytes = rows * S::kDispatchScaleStride;
+        pending_ = true;
+        timer_.TraceEnd(TraceEvent::Pack, start, meta_);
+        timer_.End(Phase::Pack, meta_.bytes);
+    }
+    __aicore__ inline void SubmitInverseOnly(uint64_t row, uint64_t rows)
+    {
+        if (rows == 0U) return;
+        timer_.Begin(Phase::Pack);
+        const uint64_t start = timer_.TraceBegin();
+        pipeline_.template Submit<S, PackBatch<S>, false, false>(args_, row, rows, *this);
+        TraceMeta meta{};
+        meta.row = row;
+        meta.rows = rows;
+        meta.bytes = rows * sizeof(int64_t);
+        timer_.TraceEnd(TraceEvent::Pack, start, meta);
+        timer_.End(Phase::Pack, meta.bytes);
     }
     __aicore__ inline void FlushReady()
     {
@@ -435,6 +499,61 @@ __aicore__ inline void PackOneRound(const Arguments& args, uint32_t round, uint3
             const uint64_t last = end < next ? end : next;
             if (first < last) {
                 pack.Submit(peer, round, chunk.localRow + first - cursor, last - first);
+            }
+        }
+        cursor = next;
+    }
+}
+
+// Zero-Pack helper pass for one CV round:
+// 1. Prioritize local self rows (1/EP) with full copy into selfX/selfScale + PackReadyFlag.
+// 2. For remote peers: either pack only tiny xScale(+routeWeight) + reduceIndex (mini-scale),
+//    or scatter only 8B reduceIndex (when Comm AIV1 sends xScale via 13-SGE Multi-SGE).
+template <class S>
+__aicore__ inline void PackOneRoundZeroPack(const Arguments& args, uint32_t round, uint32_t worker, uint32_t workers,
+                                            PackBatch<S>& pack, bool packRemoteScale)
+{
+    if (round >= args.config.packRoundCount) return;
+    const uint32_t selfRank = args.config.rank;
+    const Chunk selfChunk = LoadPackChunk<S>(args, round, selfRank);
+    if (selfChunk.rows != 0U) {
+        const uint64_t selfBegin = PackPartitionBegin(selfChunk.rows, worker, workers);
+        const uint64_t selfEnd = PackPartitionBegin(selfChunk.rows, worker + 1U, workers);
+        if (selfBegin < selfEnd) {
+            pack.Submit(selfRank, round, selfChunk.localRow + selfBegin, selfEnd - selfBegin);
+        }
+    }
+    uint64_t remoteRows = 0U;
+    for (uint32_t peer = 0U; peer < S::kEp; ++peer) {
+        if (peer == selfRank) continue;
+        remoteRows += LoadPackChunk<S>(args, round, peer).rows;
+    }
+    if (remoteRows == 0U) {
+        pack.FlushReady();
+        return;
+    }
+    const uint64_t begin = PackPartitionBegin(remoteRows, worker, workers);
+    const uint64_t end = PackPartitionBegin(remoteRows, worker + 1U, workers);
+    if (begin == end) {
+        pack.FlushReady();
+        return;
+    }
+    uint64_t cursor = 0U;
+    for (uint32_t peer = 0U; peer < S::kEp && cursor < end; ++peer) {
+        if (peer == selfRank) continue;
+        const Chunk chunk = LoadPackChunk<S>(args, round, peer);
+        const uint64_t next = cursor + chunk.rows;
+        if (next > begin && cursor < end) {
+            const uint64_t first = begin > cursor ? begin : cursor;
+            const uint64_t last = end < next ? end : next;
+            if (first < last) {
+                const uint64_t row = chunk.localRow + first - cursor;
+                const uint64_t count = last - first;
+                if (packRemoteScale) {
+                    pack.SubmitScaleOnly(peer, round, row, count);
+                } else {
+                    pack.SubmitInverseOnly(row, count);
+                }
             }
         }
         cursor = next;

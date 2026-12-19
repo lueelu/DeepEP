@@ -89,19 +89,27 @@ __aicore__ inline void ProcessRouted(Arguments& args)
     SetCtrlSpr<UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL, UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL>(0);
 
     // 2. Publish readiness and fill the startup Pack rounds.
+    // In Zero-Pack mode, skip startup PackOneRound(0) and TraceLocalSync(0) completely:
+    // Comm AIV1s immediately enter RunCooperativeAiv1 to fire discrete WQEs, while
+    // AIV0 immediately starts RunAiv0RouteSummary and helpers run lightweight self+inverse.
+    const bool zeroPack = ZeroPackActive(args);
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 1U && block < communicationWorkers) {
             PublishPeerStart<S>(args, block, timer);
         }
-        timer.CoarseBegin(CoarsePhase::Pack);
-        const uint32_t worker = LocalWorkerIndex(block, GetSubBlockIdx());
-        for (uint32_t round = 0U; round < kPackStartupRounds; ++round) {
-            PackOneRound<S>(args, round, worker, S::kVectorCores, timer);
+        if (!zeroPack) {
+            timer.CoarseBegin(CoarsePhase::Pack);
+            const uint32_t worker = LocalWorkerIndex(block, GetSubBlockIdx());
+            for (uint32_t round = 0U; round < kPackStartupRounds; ++round) {
+                PackOneRound<S>(args, round, worker, S::kVectorCores, timer);
+            }
+            timer.CoarseEnd(CoarsePhase::Pack);
         }
     }
-    if constexpr (g_coreType == AIV) timer.CoarseEnd(CoarsePhase::Pack);
     // No CV loop contains a rank-wide or local full-core synchronization.
-    TraceLocalSync(timer, 0U);
+    if (!zeroPack) {
+        TraceLocalSync(timer, 0U);
+    }
     // 3. Each engine advances its role concurrently.
     if constexpr (g_coreType == AIC) {
         WaitRouteSummary(args, timer, S::kExperts <= 1984U);
@@ -247,7 +255,7 @@ __aicore__ inline void ProcessShared(Arguments& a)
     } else {
         if (block < comm) {
             PublishPeerStart<S>(a, block, timer);
-        } else {
+        } else if (!ZeroPackActive(a)) {
             timer.CoarseBegin(CoarsePhase::Pack);
             PackBatch<S> pack(a, timer);
             const uint32_t packWorkers = S::kCubeCores - comm;
