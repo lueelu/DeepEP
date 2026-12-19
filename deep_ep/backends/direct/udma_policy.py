@@ -4,7 +4,7 @@ import logging
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
-from .config import Config, _MAX_NUM_AIV
+from .config import Config, _MAX_NUM_AIV, _MAX_UDMA_PEER_RANKS
 
 _NARROW_HIDDEN = 2048
 
@@ -306,8 +306,8 @@ def resolve_udma_policy(
             operation_config=operation_config,
         )
         return None
-    if isinstance(world_size, bool) or not isinstance(world_size, int) or not 2 <= world_size <= 512:
-        raise ValueError("automatic UDMA policy requires EP between 2 and 512")
+    if isinstance(world_size, bool) or not isinstance(world_size, int) or not 2 <= world_size <= _MAX_UDMA_PEER_RANKS:
+        raise ValueError(f"automatic UDMA policy requires EP between 2 and {_MAX_UDMA_PEER_RANKS}")
     w, q = (2 if world_size <= 8 else 1), 1
     p, visit = (1, 8) if world_size <= 16 else (4, 32)
     if world_size in (128, 256):

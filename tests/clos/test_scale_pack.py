@@ -55,6 +55,20 @@ static_assert(layout(exact, true).total_bytes == exact-base);
 static_assert(layout(exact, true).packed_indices_offset == front);
 static_assert(layout(exact, true).packed_weights_offset == exact - elements*4);
 static_assert(layout(8<<20, true).packed_end_offset == (8<<20));
+
+// EP512 weighted cached dispatch. 62 channels pad T=16384 to 16864 rows
+// per peer, more than any of the 8/16/32/64-channel launches.
+constexpr auto large_layout(int64_t bytes, bool pack) {
+    return MakeDispatchWorkspaceLayout(4LL<<20, 512, 62, 512*16384, 7168, 8, true, true,
+                                       512, 16384*512, true, pack ? 16384 : 0, bytes);
+}
+constexpr auto large_front = (4LL<<20) + large_layout(8LL<<30, false).total_bytes;
+constexpr auto large_elements = 512LL * 16864 * 8;
+constexpr auto large_exact = large_front + large_elements * (sizeof(ascend_deepep::topk_idx_t) + 4);
+static_assert(large_front > (4LL<<30) && large_exact <= (5700LL<<20));
+static_assert(large_layout(large_exact - 1, true).total_bytes == 0);
+static_assert(large_layout(large_exact, true).packed_indices_offset == large_front);
+static_assert(large_layout(large_exact, true).packed_weights_offset == large_exact - large_elements*4);
 """
     )
     subprocess.run(
@@ -331,10 +345,41 @@ def test_dispatch_channel_bounds_and_metadata_windows(tmp_path, clos_debug):
     path.write_text(
         r"""
 #include "common/dispatch_channel_metadata.h"
+#include "common/platform.h"
 #include "common/udma_schedule.h"
 #include "kernels/dispatch/dispatch_diagnostics.h"
 using namespace ascend_deepep;
 using namespace ascend_deepep::udma;
+static_assert(SupportsChannelMetadata(512, 8) && SupportsChannelMetadata(512, 128));
+static_assert(!SupportsChannelMetadata(513, 8) && !SupportsChannelMetadata(512, 129));
+constexpr uint32_t budget512(uint32_t peers, uint32_t channels, bool pingpong) {
+    return ChannelMetadataTileBudget(platform::kKernelUbBytes, DispatchMetadataScratchOffset(peers,1,512,channels),
+                                     peers, pingpong);
+}
+static_assert(budget512(64,64,true) == 58768);
+static_assert(!ChannelMetadataTileBudget(1024,1025,64,true));
+static_assert(!ChannelMetadataTileBudget(1024,0,64,true));
+static_assert(!SelectChannelMetadataTile(64,64,128,8,true,budget512(64,64,true)).tokens);
+constexpr bool packing512(uint32_t peers) {
+    for (uint32_t channels=8; channels<=64; channels+=2)
+    for (uint32_t bytes=4; bytes<=8; bytes+=4)
+    for (uint32_t slots=1; slots<=2; ++slots)
+    for (uint32_t k=8; k<=128; k*=2) {
+        const auto budget=budget512(peers,channels,slots==2);
+        const auto tile=SelectChannelMetadataTile(0,peers,k,bytes,true,budget);
+        if (!tile.tokens || (k==8 && tile.tokens!=128)) return false;
+        const auto stride=(16384+8*channels-1)/(8*channels)*8;
+        for (uint32_t count=peers-1; count<=peers; ++count) {
+            const auto cache=ExtendMetadataPlanCache(tile,count,stride,budget);
+            const auto end=DispatchMetadataScratchOffset(peers,1,512,channels) +
+                           slots*(ChannelMetadataDescriptorBytes(peers)+cache.input.bytes);
+            if (cache.plan_tokens<tile.tokens || cache.plan_tokens%8 || cache.input.index_offset%32 ||
+                cache.input.weight_offset%32 || end>platform::kKernelUbBytes) return false;
+        }
+    }
+    return true;
+}
+static_assert(packing512(16) && packing512(32) && packing512(64));
 static_assert(ValidDispatchChannel(0, 0, 0, 0, 0, 0));
 static_assert(ValidDispatchChannel(8, 9, 4, 5, 7, 12));
 static_assert(!ValidDispatchChannel(8, 9, 4, 6, 7, 13)); // count exceeds short tail
@@ -441,6 +486,27 @@ constexpr bool check_topk8_lane(uint32_t slot) {
 }
 static_assert(check_topk8_lane(0) && check_topk8_lane(1) && check_topk8_lane(7));
 
+// Last peer and last row of the last channel, with empty preceding peers.
+// K=2 hits rank 511 and rank 255, which must not alias via an 8-bit rank.
+template<uint32_t peers> constexpr bool check_last_peer() {
+    constexpr unsigned last=(512*2*8-1)*2;
+    uint32_t descriptors[peers*4]{};
+    descriptors[peers*4-4]=511;
+    descriptors[peers*4-3]=1;
+    descriptors[peers*4-2]=7;
+    descriptors[peers*4-1]=7;
+    int32_t plans[peers*8]{};
+    plans[peers*8-1]=15;
+    topk_idx_t input[]={1023,511}, out[last+3]{};
+    float weights[]={0.5f,0.25f}, packed[last+3]{};
+    for (uint32_t lane=0; lane<2; ++lane)
+        MetadataLane{{lane}}.PackRemoteMetadataVf(plans,descriptors,input,weights,out,packed,
+            peers,8,INPUT_WINDOW(15,1),2,2,2,1,8,1);
+    return out[last]==1 && out[last+1]==-1 && packed[last]==0.5f && packed[last+1]==0 &&
+           out[last-1]==0 && out[last+2]==0;
+}
+static_assert(check_last_peer<64>() && check_last_peer<63>());
+
 // Both tokens are in bounds. Only debug builds reject duplicate or reversed rows.
 constexpr bool check_plan_order(int32_t first, int32_t second) {
     MetadataLane lane{{1}};
@@ -500,7 +566,7 @@ static_assert(check_rows<8>(true, -1) && check_rows<8>(false, 73) && check_rows<
 static_assert(check_rows<5>(true) && check_rows<6>(false) && check_rows<10>(true) && check_rows<16>(true));
 """
     )
-    flags = ["-DDEEPEP_CLOS_DEBUG=1"] if clos_debug else []
+    flags = ["-DASCEND_DEEPEP_ARCH=3510", f"-DDEEPEP_CLOS_DEBUG={int(clos_debug)}"]
     subprocess.run(
         [compiler, *flags, "-std=c++17", "-c", "-I", str(root), str(path), "-o", str(tmp_path / "metadata.o")],
         check=True,

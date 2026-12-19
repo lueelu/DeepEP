@@ -190,8 +190,20 @@ V2 通信带宽分母仅为通信 kernel 耗时，notify/reduce 单列；V1 的 
 | 32 | 16 | 15 | 32 |
 
 V2 的 `do_expand=False/True` 共享上述调度。Dispatch 的载荷仍直接写入接收张量。
-EP512 的路由元数据走 SIMT 路径，现有的按通道打包优化上限为 EP256。
 紧凑 Combine 的回传行数按 `token_capacity × min(EP, 预留 topk)` 计算，未指定 topk 时预留 32。
+
+EP512 默认在非图捕获的 fresh Dispatch 和持有完整路由计划的带权 cached Dispatch 中
+按通道打包元数据。每核只加载自己负责的 Peer 的 token 列表，同一个输入块的 TopK 索引和
+权重由这些 Peer 共用。Ascend950 上，表中三档核数在带权 TopK8 下均可采用 128 个 token
+的双缓冲分块。TopK 较大时根据 UB 余量缩小分块。
+
+打包只传输有效行，发送暂存区仍按每个 Peer 和通道的最大行数预留。fresh 使用本次调用
+分配的临时张量，带权 cached 使用 SHMEM 尾部。EP512、每 rank 16384 个 token、H=7168、
+K=8、int64 索引时，`ElasticBuffer.get_buffer_size_hint()` 给出的 BF16 和 FP8 容量
+分别为每 rank 1800 MiB 和 5700 MiB。FP8 估算按最多 128 列 scale 预留。
+上述容量仅统计 SHMEM。同一配置下，32 个通道的带权 fresh Dispatch 还会临时分配
+512 MiB 索引和 256 MiB 权重用于打包。
+手动指定容量时应重新核对，尤其是带权 cached 调用。
 
 带宽测试使用 `--ep-size 512 --aiv 8 16 32` 可依次覆盖三档核数。EP512 默认 32 台、
 每台 16 rank。每台 8 rank 时用 `--nnodes 64`，各节点的 `--node-rank` 为 0 到 63。

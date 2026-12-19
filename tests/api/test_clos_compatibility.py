@@ -80,7 +80,7 @@ def test_direct_workspace_hints_retain_combine_and_scale_capacity():
                 assert Config(32).get_scaleup_buffer_size_hint(hidden * 2, world, 4096) >= size
         config._MAX_NUM_AIV = 64
         for world, bf16, fp8, default, k64, k128 in [
-            (256, 1798, 2854, 7234, 14594, 29698), (512, 1800, 4908, 7236, 14596, 29700),
+            (256, 1798, 2854, 7234, 14594, 29698), (512, 1800, 5700, 7236, 14596, 29700),
         ]:
             hint = public.ElasticBuffer.get_buffer_size_hint
             assert hint(world, 16384, 7168, machine_type="global_clos") == default << 20
@@ -92,10 +92,11 @@ def test_direct_workspace_hints_retain_combine_and_scale_capacity():
     """)
 
 
-def test_cached_workspace_covers_channel_padding_and_both_index_widths():
-    run_host("""
+@pytest.mark.parametrize("world", [128, 512])
+def test_cached_workspace_covers_channel_padding_and_both_index_widths(world):
+    run_host(f"""
         from deep_ep.backends.direct import config as c
-        world, topk = 128, 16
+        world, topk = {world}, 16
         for index_bytes in (4, 8):
             c.topk_idx_bytes = index_bytes
             for max_channels in (48, 64):

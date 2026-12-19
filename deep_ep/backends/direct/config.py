@@ -30,7 +30,7 @@ _MAX_SHMEM_INTRANODE_RANKS = 1024
 _MAX_LOCAL_EXPERTS_FOR_SIZE_HINT = 1024
 _DEFAULT_V2_TOPK_FOR_SIZE_HINT = 32
 _MAX_TOPK_FOR_SIZE_HINT = 128
-_MAX_CHANNEL_METADATA_RANKS = 256
+_MAX_UDMA_PEER_RANKS = 512
 _MAX_SCALES_FOR_SIZE_HINT = 128
 _INT_BYTES = 4
 _FLOAT_BYTES = 4
@@ -297,7 +297,7 @@ def _direct_buffer_size_hint(
     # needs the larger of the MTE payload and the UDMA cached metadata.
     payload_bytes = 0 if transport == "udma" else slots * align_up(dispatch_row_bytes, _WORKSPACE_ALIGNMENT)
     packed_bytes = 0
-    if reserve_cached_pack and transport in (None, "udma") and num_ranks <= _MAX_CHANNEL_METADATA_RANKS:
+    if reserve_cached_pack and transport in (None, "udma") and num_ranks <= _MAX_UDMA_PEER_RANKS:
         packed_rows = num_ranks * _max_packed_rows_per_rank(num_tokens, channels)
         packed_bytes = packed_rows * topk * (topk_idx_bytes + _FLOAT_BYTES)
     dispatch = (
