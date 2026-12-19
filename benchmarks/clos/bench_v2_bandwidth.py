@@ -668,6 +668,8 @@ def worker(args):
             elif recv_weights is not None:
                 raise AssertionError("payload-only cached dispatch returned weights")
             for name, value, wanted in [
+                ("rank prefix", handle._dispatch_layout[0], ref["rank_prefix"]),
+                ("local prefix", handle._dispatch_layout[1], ref["local_channel_prefix"]),
                 ("src_idx", handle._dispatch_layout[3], ref["recv_src_idx"]),
                 ("send_head", handle._dispatch_layout[5], ref["send_head"]),
                 ("recv prefix", handle._dispatch_layout[2], ref["recv_channel_prefix"]),

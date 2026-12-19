@@ -1,36 +1,20 @@
-"""Check Direct handle ownership and destination slots with CPU tensors."""
+"""Check Direct handle ownership and routing metadata with CPU tensors."""
 
 from contextlib import nullcontext
+import inspect
 from types import SimpleNamespace
 import weakref
 
 import pytest
 
 
-@pytest.mark.parametrize("expand", [False, True])
-@pytest.mark.parametrize("world", [4, 512])
-def test_lazy_handle_routes(expand, world):
-    torch = pytest.importorskip("torch")
+def test_direct_handle_omits_redundant_route_tables():
+    pytest.importorskip("torch")
     from deep_ep.backends.direct.elastic import EPHandle
 
-    # Two channels, two experts per rank. Include a masked lane, duplicates,
-    # a high peer, and a repeated destination in the second channel.
-    topk = torch.tensor([[0, 1, 2], [0, 2 * world - 1, -1], [2, 5, 3], [-1, 1, -1]])
-    head = torch.full((4, world), -1, dtype=torch.int32)
-    head[0, 0] = head[0, 1] = head[1, world - 1] = 0
-    head[1, 0] = 1
-    head[2, 1] = head[2, 2] = head[3, 0] = 0
-    ends = torch.zeros((world, 2), dtype=torch.int32)
-    ends[0], ends[1], ends[2], ends[-1] = torch.tensor([[2, 3], [1, 2], [0, 1], [1, 1]])
-    handle = EPHandle(expand, 2 * world, 1, 4, 8, topk, 4, 0, [], None, None, None, None, None, None)
-    handle._buffer_token = object()
-    handle._buffer_owner = SimpleNamespace(rank=1)
-    handle._dispatch_layout = (None, ends, None, None, None, head)
-
-    assert "dst_buffer_slot_idx" not in vars(handle)
-    slots = handle.dst_buffer_slot_idx
-    assert slots.dtype == torch.int32 and slots.tolist() == [[4, -1, 4], [5, 4, -1], [5, 4, -1], [-1, 6, -1]]
-    assert handle.dst_buffer_slot_idx is slots
+    for field in ("recv_src_metadata", "dst_buffer_slot_idx"):
+        assert field not in inspect.signature(EPHandle).parameters
+        assert not hasattr(EPHandle, field)
 
 
 @pytest.mark.parametrize("expand", [False, True])
@@ -92,5 +76,6 @@ def test_dispatch_releases_receive_indices_while_handle_lives(monkeypatch, expan
     assert receive_ref() is None
     assert torch.equal(handle.topk_idx, topk)
     assert not hasattr(handle, "recv_src_metadata")
+    assert not hasattr(handle, "dst_buffer_slot_idx")
     assert not hasattr(handle, "cached_recv_src_metadata_before_sort")
     assert not hasattr(handle, "_recv_topk_idx") and not hasattr(handle, "_recv_topk_version")

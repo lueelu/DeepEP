@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import os
 from contextlib import contextmanager, nullcontext
-from functools import cached_property
 from typing import Any, List, Optional, Tuple, Union
 
 from deep_ep.errors import NotifyWaitAborted
@@ -85,7 +84,6 @@ class EPHandle:
         psum_num_recv_tokens_per_scaleup_rank: Any,
         psum_num_recv_tokens_per_expert: Any,
         num_unaligned_recv_tokens_per_expert: Any,
-        dst_buffer_slot_idx: Any,
         token_metadata_at_forward: Optional[Any],
         channel_linked_list: Optional[Any],
     ) -> None:
@@ -104,39 +102,11 @@ class EPHandle:
         self.psum_num_recv_tokens_per_scaleup_rank = psum_num_recv_tokens_per_scaleup_rank
         self.psum_num_recv_tokens_per_expert = psum_num_recv_tokens_per_expert
         self.num_unaligned_recv_tokens_per_expert = num_unaligned_recv_tokens_per_expert
-        if dst_buffer_slot_idx is not None:
-            self.dst_buffer_slot_idx = dst_buffer_slot_idx
         self.token_metadata_at_forward = token_metadata_at_forward
         self.channel_linked_list = channel_linked_list
 
         self._kind = "elastic"
         self._buffer_token: Optional[object] = None
-
-    @cached_property
-    def dst_buffer_slot_idx(self):
-        """Reconstruct only the first top-k slot for each distinct destination."""
-        if self._buffer_token is None:
-            return None
-        import torch
-
-        topk = self.topk_idx
-        _, ends, _, _, _, head = self._dispatch_layout
-        _record_recv_outputs_on_current_stream(topk, ends, head)
-        tokens, k = topk.shape
-        if not tokens:
-            return head.new_empty((tokens, k))
-        world, channels = ends.shape
-        width = (tokens + channels - 1) // channels
-        channel = torch.arange(tokens, device=topk.device)[:, None] // width
-        peers = torch.where(topk >= 0, topk.long() // (self.num_experts // world), -1)
-        keep = (peers >= 0) & (peers < world)
-        for j in range(1, k):
-            keep[:, j] &= (peers[:, :j] != peers[:, j : j + 1]).all(dim=1)
-        peers = peers.clamp(0, world - 1)
-        ordinal = head.gather(1, peers)
-        prev = ends[peers, (channel - 1).clamp_min(0)]
-        base = self._buffer_owner.rank * self.num_max_tokens_per_rank
-        return torch.where(keep, base + ordinal + torch.where(channel > 0, prev, 0), -1)
 
     @property
     def num_compute_units(self):
@@ -672,8 +642,7 @@ class ElasticBuffer(BufferLifecycle):
         mode. If it does not fit, dispatch raises before launching cached notify.
         Layout copies topk_idx into the handle by default. With do_handle_copy=False,
         keep the original indices unchanged. The handle does not retain the
-        non-expanded recv_topk_idx output. Wait for dispatch before reading
-        the lazily computed dst_buffer_slot_idx.
+        non-expanded recv_topk_idx output.
         Keep the Buffer and handle alive until the last replay completes.
         """
 
@@ -1166,7 +1135,6 @@ class ElasticBuffer(BufferLifecycle):
                 public_handle[0],
                 public_handle[1],
                 public_handle[2],
-                dst_buffer_slot_idx=None,
                 token_metadata_at_forward=None,
                 channel_linked_list=None,
             )

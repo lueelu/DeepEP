@@ -341,22 +341,10 @@ def run_rank(rank, args):
                 "source rank prefix", handle.psum_num_recv_tokens_per_scaleup_rank, ref["rank_prefix"][:, rank]
             )
             assert not hasattr(handle, "recv_src_metadata")
+            assert not hasattr(handle, "dst_buffer_slot_idx")
             assert not hasattr(handle, "_recv_topk_idx")
-            # Drop the receive output before testing slots, Combine and both
-            # cached dispatch modes, including fixed-capacity handles.
+            # Exercise Combine and both cached modes after dropping the receive indices.
             del recv_idx
-            assert "dst_buffer_slot_idx" not in vars(handle)
-            slots = torch.full_like(idx_cpu, -1, dtype=torch.int32)
-            counts = [0] * args.ep_size
-            for token, experts in enumerate(idx_cpu.tolist()):
-                seen = set()
-                for lane, expert in enumerate(experts):
-                    peer = expert // args.experts_per_rank
-                    if expert >= 0 and peer not in seen:
-                        slots[token, lane] = rank * args.num_tokens + counts[peer]
-                        counts[peer] += 1
-                        seen.add(peer)
-            golden._assert_equal("destination slots", handle.dst_buffer_slot_idx, slots)
         if args.fixed_capacity and count < layout[3].numel():
             # Poison unused capacity: cached dispatch and both combines must
             # select valid rows by prefixes, never by a zero/sentinel tail.
