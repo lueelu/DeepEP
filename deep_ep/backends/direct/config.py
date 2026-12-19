@@ -236,6 +236,19 @@ class Config:
             )
 
 
+def _validate_num_sms(num_sms: int, num_device_aiv: int = _MAX_NUM_AIV, *, communication: bool = True) -> None:
+    _validate_positive_int("num_sms", num_sms)
+    if num_sms > (1 << 63) - 1:
+        raise OverflowError("num_sms exceeds int64")
+    if communication and num_sms < 8:
+        raise ValueError("communication num_sms must be at least 8")
+    if num_sms % 2:
+        raise ValueError("num_sms must be even")
+    max_num_aiv = min(_MAX_NUM_AIV, num_device_aiv)
+    if num_sms > max_num_aiv:
+        raise ValueError(f"num_sms must not exceed {max_num_aiv}")
+
+
 def _validate_nonnegative_int(name: str, value: int) -> None:
     if not isinstance(value, int) or isinstance(value, bool):
         raise TypeError(f"{name} must be an integer")

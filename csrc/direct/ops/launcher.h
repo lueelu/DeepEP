@@ -40,7 +40,7 @@ void LaunchDispatchKernel(
     const ascend_deepep::DispatchTilingData& tiling, void* symmetric_buffer, uint64_t ffts_addr, bool use_udma,
     ascend_deepep::trace::KernelTrace* trace_sink);
 
-enum class CombinePhase { Fused, Communication, Reduction, EarlySingles, Remaining, Pipeline };
+enum class CombinePhase { Communication, Reduction, EarlySingles, Remaining, Pipeline };
 
 void LaunchCombineKernel(torch::Tensor x, const c10::optional<torch::Tensor>& topk_weights,
                          const c10::optional<torch::Tensor>& bias_0, const c10::optional<torch::Tensor>& bias_1,

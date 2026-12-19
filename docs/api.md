@@ -160,7 +160,19 @@ Global Clos V2 的 `ElasticBuffer` 自动分配和 `get_buffer_size_hint()` 在�
 
 Global Clos 的 V1 和 V2 在所有 EP 规模下都支持 peer UDMA 紧凑回传。回传区按 `num_max_tokens_per_rank × min(EP, K)` 预留，整个 SHMEM 工作区还要容纳 Dispatch 元数据及可选的 FP8 scale。首次 Dispatch 在 Notify 中生成偏移表，缓存路由复用原表。
 
-V1 调用 `Config.get_nvl_buffer_size_hint(..., machine_type="global_clos", num_topk=K)` 时，`K` 取首次 Dispatch 的 `topk_idx.shape[1]`。将该次 Dispatch 返回的六元组 handle 原样传给 Combine，即使省略 `topk_weights` 也能使用紧凑回传。通信和 Reduce 仍在同一个 kernel 内完成。仅传 rank 掩码、将 handle 转为普通 tuple 或使用 token 调度时，回传仍按 EP 分区，此时容量查询应省略 `num_topk`。
+V1 调用 `Config.get_nvl_buffer_size_hint(..., machine_type="global_clos", num_topk=K)` 时，`K` 取首次 Dispatch 的 `topk_idx.shape[1]`。将该次 Dispatch 返回的六元组 handle 原样传给 Combine，即使省略 `topk_weights` 也能使用紧凑回传。仅传 rank 掩码、将 handle 转为普通 tuple 或使用 token 调度时，回传仍按 EP 分区，此时容量查询应省略 `num_topk`。
+
+Direct V1 的 `Buffer.combine` 和 V2 共用通信与归约两个 kernel。V1 在同一条通信 stream 上依次提交两者，返回的完成事件覆盖最终归约。通信阶段仍等待对端回传和本地发送完成。Global Clos UDMA 支持单独设置两个阶段的 AIV 数，Dispatch handle 的通道数保持不变。
+
+```python
+out, weights, event = buffer.combine(
+    x, handle, config=deep_ep.Config(32),
+    combine_num_sms=8, reduce_num_sms=32, async_finish=True,
+)
+event.current_stream_wait()
+```
+
+两个关键字参数默认均为 0，各自继承本次调用的 Config 核数。只设置 `combine_num_sms=8` 时，Reduce 仍继承 Config。通信核数最少为 8，归约核数最少为 2，均须为偶数且不超过设备与构建上限。Mesh+PCIe MTE 的两个阶段仍需与 Dispatch 使用相同核数。
 
 同一进程、同一设备上的 Direct V1/V2 Buffer 共用一条通信 stream，SHMEM 实例及存储仍各自独立。销毁一个 Buffer 不会销毁共享 stream。计算 stream 可以不同，输入就绪和输出完成仍通过事件衔接；异步调用允许通信与计算重叠，不表示两个 Buffer 的通信 kernel 同时执行。
 

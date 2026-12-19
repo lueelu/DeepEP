@@ -75,7 +75,6 @@ python -u benchmarks/clos/bench_v2_bandwidth.py \
 | `cached_notify_dispatch_kernel` | cached Dispatch 的通知同步 | 短 |
 | `direct_dispatch_udma_kernel` | Dispatch 通信 | 长 |
 | `cached_notify_combine_kernel` | 独立 Combine Notify | 短 |
-| `direct_combine_udma_kernel` | Combine 通信和归约融合 | 长 |
 | `direct_combine_udma_comm_kernel` | Combine 独立通信 | 长 |
 | `direct_combine_udma_reduce_kernel` | Combine 独立归约 | 短 |
 | `direct_combine_udma_early_kernel` | Combine 提前发送 | 长 |
@@ -83,6 +82,8 @@ python -u benchmarks/clos/bench_v2_bandwidth.py \
 | `direct_combine_udma_pipeline_kernel` | Combine 流水阶段 | 长 |
 
 每个实际启动的 kernel 独立记录。以 V1 为例，fresh Dispatch 通常启动 `notify_dispatch_kernel` 和 `direct_dispatch_udma_kernel`，cached Dispatch 通常启动 `cached_notify_dispatch_kernel` 和 `direct_dispatch_udma_kernel`。
+
+V1 和 V2 的常规 Combine 都按顺序记录 `direct_combine_udma_comm_kernel` 和 `direct_combine_udma_reduce_kernel`。两条记录的 `num_sms` 分别对应通信和归约的实际 AIV 数，验收脚本可通过 `--combine-aiv` 与 `--reduce-aiv` 分别指定。
 
 #### 文件轮转与留存
 

@@ -4,8 +4,8 @@ python benchmarks/clos/bench_v1_bandwidth.py --output ./bandwidth_v1_results
 
 Uses the default library scheduling policy and shares multi-node orchestration,
 input routing and byte accounting with V2.
-Uses only public V1 Buffer operations. Fused combine transfer/reduce times are
-not separable: report fused_combine_us, never fabricate a communication timer.
+Uses public V1 Buffer operations and measures communication and reduction
+separately. Each stage can override the default --aiv core count.
 """
 
 from __future__ import annotations
@@ -40,10 +40,11 @@ class V1Operations:
     Buffer.unpermute would multiply payload, which is a different workload.
     """
 
-    def __init__(self, buffer, config, idx, weights, num_experts, expanded):
+    def __init__(self, buffer, config, idx, weights, num_experts, expanded, *, combine_aiv=0, reduce_aiv=0):
         self.buffer, self.config = buffer, config
         self.idx, self.weights = idx, weights
         self.num_experts, self.expanded = num_experts, expanded
+        self.combine_aiv, self.reduce_aiv = combine_aiv, reduce_aiv
 
     def dispatch(self, x, handles=None):
         options = dict(config=self.config, async_finish=True, allocate_on_comm_stream=False)
@@ -88,7 +89,15 @@ class V1Operations:
             aggregated = self.buffer.unpermute(x, handles[1], expanded_values=weights, **options)
             x, weights = aggregated[:2]
             options["previous_event"] = aggregated[-1]
-        combined = self.buffer.combine(x, handles[0], topk_weights=weights, bias=bias, **options)
+        combined = self.buffer.combine(
+            x,
+            handles[0],
+            topk_weights=weights,
+            bias=bias,
+            combine_num_sms=self.combine_aiv,
+            reduce_num_sms=self.reduce_aiv,
+            **options,
+        )
         return aggregated, combined, combined[-1]
 
 
@@ -158,6 +167,7 @@ def worker(args):
             config,
             row_bytes=args.hidden * (1 if fp8 else 2),
             combine_row_bytes=args.hidden * 2,
+            combine_aiv=args.combine_aiv,
             bf16=not fp8,
             v2=False,
         )
@@ -187,7 +197,16 @@ def worker(args):
         )
         if input_bytes != args.num_tokens * ledger["official_logical_bytes_per_row"]:
             raise ValueError("logical row-byte formula does not match actual dispatch input tensors")
-        operations = V1Operations(buffer, config, idx, weights, args.ep_size * args.experts_per_rank, expanded)
+        operations = V1Operations(
+            buffer,
+            config,
+            idx,
+            weights,
+            args.ep_size * args.experts_per_rank,
+            expanded,
+            combine_aiv=args.combine_aiv,
+            reduce_aiv=args.reduce_aiv,
+        )
 
         def wait(result):
             profiling._consume_profile_result(result)
@@ -354,6 +373,8 @@ def worker(args):
                 device,
                 args.num_aiv,
                 api="v1",
+                combine_aiv=args.combine_aiv,
+                reduce_aiv=args.reduce_aiv,
                 flush_l2_cache=args.flush_l2_cache,
                 sample_markers=True,
             )

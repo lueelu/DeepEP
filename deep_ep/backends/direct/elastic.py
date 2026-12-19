@@ -27,7 +27,7 @@ from .buffer import (
     _validate_udma_peer_order,
     _validate_shmem_init_timeout,
 )
-from .config import Config, _direct_buffer_size_hint, _MAX_NUM_AIV
+from .config import Config, _direct_buffer_size_hint, _MAX_NUM_AIV, _validate_num_sms
 from .dtypes import topk_idx_t
 from .event import EventHandle, EventOverlap
 from .udma_policy import resolve_udma_policy
@@ -1711,17 +1711,6 @@ def _validate_combine_tensors(
             raise TypeError(f"{name} must have dtype torch.bfloat16")
         if tuple(value.shape) != expected_bias_shape:
             raise ValueError(f"{name} has an invalid shape")
-
-
-def _validate_num_sms(num_sms: int, num_device_aiv: int = _MAX_NUM_AIV, *, communication: bool = True) -> None:
-    _validate_positive_int("num_sms", num_sms)
-    if communication and num_sms < 8:
-        raise ValueError("communication num_sms must be at least 8")
-    if num_sms % 2:
-        raise ValueError("num_sms must be even")
-    max_num_aiv = min(_MAX_NUM_AIV, num_device_aiv)
-    if num_sms > max_num_aiv:
-        raise ValueError(f"num_sms must not exceed {max_num_aiv}")
 
 
 def _validate_bool(name: str, value: Any) -> None:

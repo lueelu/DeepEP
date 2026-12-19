@@ -1010,6 +1010,41 @@ def test_ep512_bandwidth_launch_on_16_and_8_device_nodes():
     """)
 
 
+def test_v1_bandwidth_forwards_stage_cores_and_reports_the_actual_sender_plan():
+    run_host("""
+        from dataclasses import asdict
+        from deep_ep.backends.direct.config import Config
+        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        sys.path.insert(0, 'benchmarks/clos')
+        import bench_v1_bandwidth as bench
+        options = ['--ep-size','512','--node-rank','31','--master-addr','192.0.2.1',
+                   '--run-id','split','--aiv','32','--combine-aiv','8','--reduce-aiv','16']
+        args = bench.arguments(options)
+        case = dict(name='bf16_expand1_aiv32', aiv=32, dtype='bf16', expand=1)
+        cmd = bench.shared.worker_command(args, case, args.output, entrypoint=bench.__file__)
+        worker = bench.arguments(cmd[cmd.index('--worker'):])
+        assert (worker.api, worker.aiv, worker.combine_aiv, worker.reduce_aiv) == ('v1',[32],8,16)
+        policy = resolve_udma_policy(True,512,'udma',None,None,None,None,None)
+        def aggregate(x, handle, **kwargs):
+            assert kwargs['config'].num_aiv == 32 and 'combine_num_sms' not in kwargs
+            return x, kwargs['expanded_values'], 'ready'
+        def combine(x, handle, **kwargs):
+            assert kwargs['config'].num_aiv == 32 and kwargs['previous_event'] == 'ready'
+            assert (kwargs['combine_num_sms'],kwargs['reduce_num_sms']) == (8,16)
+            return x, kwargs['topk_weights'], 'combined'
+        b = SimpleNamespace(udma_auto_policy=policy,udma_schedule='peer',udma_dispatch_peer_order='rank',
+            udma_combine_peer_order='rank',udma_ranks_per_group=16,udma_peers_per_group_per_worker=None,
+            udma_workers_per_peer=1,udma_qps_per_worker=1,unpermute=aggregate,combine=combine)
+        config = Config(32)
+        ops = bench.V1Operations(b,config,None,None,512,True,combine_aiv=worker.combine_aiv,reduce_aiv=worker.reduce_aiv)
+        assert ops.combine('x', (1,2), 'weights')[1] == ('x','weights','combined')
+        plans = bench.shared.effective_udma_config(b,config,row_bytes=14336,bf16=True,v2=False,
+            combine_aiv=worker.combine_aiv)['operation_plans']
+        for op,cores in [('dispatch',32),('combine',8),('weighted',8)]:
+            assert plans[op] == asdict(policy.for_launch(cores,14336,op,v2=False))
+    """)
+
+
 def test_benchmark_reports_auto_weight_transport_and_hidden_boundaries():
     run_host("""
         from dataclasses import asdict
@@ -1577,7 +1612,7 @@ def test_v1_zero_copy_values_use_the_same_native_dispatch():
     """)
 
 
-def test_v1_fused_combine_uses_original_private_plan_after_cached_dispatch():
+def test_v1_split_combine_uses_original_private_plan_after_cached_dispatch():
     run_host("""
         from contextlib import nullcontext
         from deep_ep.backends.direct import buffer as v1
@@ -1599,7 +1634,7 @@ def test_v1_fused_combine_uses_original_private_plan_after_cached_dispatch():
             calls.append(args)
             return x, args[1]
         buf = SimpleNamespace(_ensure_alive=lambda: None, _communication_stream=None,
-            num_max_tokens_per_rank=16, rank=0, _unpack_bias=v1.Buffer._unpack_bias,
+            num_max_tokens_per_rank=16, rank=0, transport='udma', _unpack_bias=v1.Buffer._unpack_bias,
             _finish_comm_event=lambda _, refs: events.extend(refs),
             _udma_auto_policy=resolve_udma_policy(True, 8, 'udma', None, None, None, None, None),
             _native=SimpleNamespace(intranode_dispatch_with_plan=dispatch, intranode_combine=combine))
@@ -1611,12 +1646,30 @@ def test_v1_fused_combine_uses_original_private_plan_after_cached_dispatch():
         assert cached[4] is None
         for weights in (None, object()):
             v1.Buffer.combine(buf, cached[0], h, topk_weights=weights)
-            assert calls[-1][1] is weights and calls[-1][-2:] == (combine_plan, 3)
+            assert calls[-1][1] is weights and calls[-1][-3:-1] == (combine_plan, 3)
+            assert calls[-1][8] == calls[-1][-1] == 32
         # A mask alone has no proven fan-out bound. Legacy six-tuples have no private plan.
         for legacy in (tuple(h), v1.Buffer.dispatch(buf, x, **layout)[4]):
             v1.Buffer.combine(buf, x, legacy)
-            assert calls[-1][-2:] == (None, 0)
+            assert calls[-1][-3:-1] == (None, 0)
         assert len(calls) == 4
+        cfg = v1.Config(16)
+        for comm, reduce in ((8,32), (32,8), (8,0), (0,4), (0,0)):
+            v1.Buffer.combine(buf, x, h, config=cfg, combine_num_sms=comm, reduce_num_sms=reduce)
+            assert calls[-1][8] == (comm or 16) and calls[-1][-1] == (reduce or 16)
+            assert calls[-1][-3:-1] == (combine_plan, 3)
+            assert calls[-1][15] == buf._udma_auto_policy.for_launch(comm or 16,3072,"combine",v2=False).native_plan()
+            assert cfg.num_aiv == 16 and h._combine_plan is combine_plan
+        for field, invalid in (('combine_num_sms', (True,-1,4,9,66)), ('reduce_num_sms', (False,-1,3,66))):
+            for bad in invalid:
+                try: v1.Buffer.combine(buf,x,h,config=cfg,**{field:bad})
+                except (ValueError, TypeError): pass
+                else: raise AssertionError((field,bad))
+        buf._udma_auto_policy,buf.transport = None,'mte'
+        try: v1.Buffer.combine(buf,x,tuple(h),config=cfg,reduce_num_sms=8)
+        except ValueError as exc: assert "UDMA" in str(exc)
+        else: raise AssertionError("MTE accepted mismatched core counts")
+        assert len(calls) == 9
     """)
 
 

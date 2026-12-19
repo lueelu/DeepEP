@@ -289,6 +289,61 @@ def test_clos_combine_notify_is_separate_and_complete(tmp_path, expanded, api, i
         mixed = [*rows[:-1], dict(rows[-1], Name=rows[-1]["Name"].replace("_indexed_kernel", "_kernel"))]
         with pytest.raises(ValueError, match="kernel counts"):
             parse(mixed)
+    if api == "v1":
+        parse(rows)
+        with pytest.raises(ValueError, match="separate V1"):
+            parse_profile(tmp_path, "combine_unweighted", expanded, 2, 0, 32, api=api, combine_aiv=0)
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("expanded", [False, True])
+@pytest.mark.parametrize("op", ["combine_unweighted", "combine_weighted"])
+def test_v1_split_bandwidth_stage_cores_and_denominator(tmp_path, indexed, expanded, op):
+    from benchmarks.clos.stage_metrics import parse_profile, summarize
+
+    suffix = "_indexed" if indexed else ""
+    stages = [("unpermute_kernel", 16, 2)] if expanded else []
+    stages += [
+        ("cached_notify_combine_kernel", 8, 3),
+        (f"direct_combine_udma_comm{suffix}_kernel", 8, 5),
+        (f"direct_combine_udma_reduce{suffix}_kernel", 32, 7),
+    ]
+    (tmp_path / "trace_view.json").write_text("{}")
+    (tmp_path / "profiler_info_0.json").write_text("{}")
+
+    def parse(launches):
+        with (tmp_path / "kernel_details.csv").open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["Name", "Start Time(us)", "Duration(us)", "Device_id", "Step Id", "Block Num"])
+            for i, (name, cores, duration) in enumerate(launches):
+                writer.writerow([name, i * 10, duration, 0, 1, cores])
+        return parse_profile(tmp_path, op, expanded, 1, 0, 16, api="v1", combine_aiv=8, reduce_aiv=32)
+
+    profile = parse(stages)
+    sample = profile["samples"][0]
+    assert (sample["notify_us"], sample["comm_us"], sample["reduce_us"]) == ("3", "5", "7")
+    assert sample["fused_combine_us"] is None and profile["unseparated_stages"] == []
+    assert sample["combine_stage_us"] == ("7" if expanded else "5")
+    assert sample["combine_with_reduce_us"] == ("14" if expanded else "12")
+    assert sample["device_sum_us"] == ("17" if expanded else "15")
+    ledger = dict(
+        official_logical_rows=10,
+        official_logical_bytes=10000,
+        remote_payload_bytes=5000,
+        remote_application_bytes=6000,
+        algorithm_bytes=50000,
+    )
+    data = dict(profile=profile, bytes=ledger, caller_us=[20])
+    for row in summarize([dict(rank=0, operators={op: data})]):
+        assert row["official_logical_GBps"] == 2 and row["remote_payload_GBps"] == 1
+        assert row["logical_fused_combine_GBps"] is None
+    for i, (name, _, duration) in enumerate(stages):
+        with pytest.raises(ValueError, match="AIV count"):
+            parse([*stages[:i], (name, 4, duration), *stages[i + 1 :]])
+    with pytest.raises(ValueError, match="kernel counts"):
+        parse(stages[:-1])
+    with pytest.raises(ValueError, match="reduce precedes"):
+        parse([*stages[:-2], stages[-1], stages[-2]])
 
 
 @pytest.mark.parametrize(

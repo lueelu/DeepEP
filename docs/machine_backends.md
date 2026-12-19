@@ -172,6 +172,7 @@ Clos 提供以下精度与带宽测试入口：
 
 ```bash
 python benchmarks/clos/bench_v1_bandwidth.py --ep-size 8 --output clos_v1_ep8
+python benchmarks/clos/bench_v1_bandwidth.py --ep-size 8 --aiv 16 --combine-aiv 8 --reduce-aiv 32 --output clos_v1_split
 python benchmarks/clos/bench_v2_bandwidth.py --ep-size 8 --output clos_v2_ep8
 ```
 
@@ -179,8 +180,11 @@ python benchmarks/clos/bench_v2_bandwidth.py --ep-size 8 --output clos_v2_ep8
 检查，再测 fresh dispatch、cached dispatch、无 weight combine 和带 weight combine。
 可通过 `--aiv 20` 指定核数；`--dtypes bf16 --expand 0` 可缩小功能组合。
 保留 token/hidden/top-k、路由分布、bias、多机和报告重算选项。
-V2 通信带宽分母仅为通信 kernel 耗时，notify/reduce 单列；V1 的 fused combine
-保留融合耗时，不能将其当作独立通信耗时。
+V1 和 V2 均可用 `--combine-aiv` 指定 Combine 通信和独立 Notify 的核数，用 `--reduce-aiv` 指定归约核数。
+两者默认各自继承当前用例的 `--aiv`，不改变 Dispatch、Permute 和 Unpermute 的配置。
+通信带宽只用 `comm_us` 作分母，`notify_us` 和 `reduce_us` 单列。V1 的 `combine_with_reduce_us`
+为 Unpermute、通信和归约的耗时之和，不含 Notify。用 `--report-only` 重算旧版 V1 融合结果时，
+保留 `fused_combine_us`，独立通信和归约耗时显示为 N/A。
 
 全 Clos 的 UDMA peer 调度支持 EP512。Dispatch 和 Combine 根据通信核数自动选择每核的
 远端 rank 数，跳过本 rank。每个发送核独占一个 QP，复用同一 Buffer 切换核数时无需重建连接。
@@ -197,7 +201,7 @@ V2 通信带宽分母仅为通信 kernel 耗时，notify/reduce 单列；V1 的 
 
 V2 的 `do_expand=False/True` 共享上述调度。Dispatch 的载荷仍直接写入接收张量。
 V1 和 V2 的 peer UDMA 紧凑 Combine 都按 `token_capacity × min(EP, 预留 topk)` 计算回传行数。
-V1 使用带 `topk_idx` 的首次 Dispatch 所返回的原始 handle，通信和 Reduce 保持融合。
+V1 使用带 `topk_idx` 的首次 Dispatch 所返回的原始 handle，拆分后的两个 kernel 复用同一份回传偏移表。
 容量查询未指定 topk 时，V2 预留 32，V1 为仅提供 rank 掩码的调用按 EP 分区保守预留。
 
 EP512 默认在非图捕获的 fresh Dispatch 和持有完整路由计划的带权 cached Dispatch 中

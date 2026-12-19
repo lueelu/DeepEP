@@ -15,7 +15,7 @@ from deep_ep.errors import NotifyWaitAborted
 
 from ._native import get_native_class, load_native_module
 from ._lifecycle import BufferLifecycle, exclusive, raise_if_notify_aborted, remember_init
-from .config import Config, _MAX_NUM_AIV
+from .config import Config, _MAX_NUM_AIV, _validate_nonnegative_int, _validate_num_sms
 from .event import EventHandle, EventOverlap
 from deep_ep.token_layout import PermuteHandle
 from .resources import Handle, Slot, SlotState
@@ -813,8 +813,16 @@ class Buffer(BufferLifecycle):
         previous_event: Optional[EventOverlap] = None,
         async_finish: bool = False,
         allocate_on_comm_stream: bool = False,
+        *,
+        combine_num_sms: int = 0,
+        reduce_num_sms: int = 0,
     ) -> Tuple[Any, Optional[Any], EventOverlap]:
-        """Combine tokens using the V1 fused communication/reduction kernel."""
+        """Submit communication and reduction on the same stream and return one completion event.
+
+        On UDMA, combine_num_sms and reduce_num_sms independently override the
+        communication and reduction AIV counts. Zero inherits the V1 Config
+        for that stage. Dispatch channels and the original handle stay unchanged.
+        """
 
         self._ensure_alive()
         _validate_operation_flags(async_finish, allocate_on_comm_stream)
@@ -829,9 +837,18 @@ class Buffer(BufferLifecycle):
         elif config is None:
             config = self.get_combine_config(self.group_size)
         num_aiv, nvl_send, nvl_recv = _config_to_native_args(config)
+        _validate_nonnegative_int("combine_num_sms", combine_num_sms)
+        _validate_nonnegative_int("reduce_num_sms", reduce_num_sms)
+        default_aiv = num_aiv or 32
+        comm_aiv = combine_num_sms or default_aiv
+        reduce_aiv = reduce_num_sms or default_aiv
+        _validate_num_sms(comm_aiv)
+        _validate_num_sms(reduce_aiv, communication=False)
+        if self.transport != "udma" and (comm_aiv != default_aiv or reduce_aiv != default_aiv):
+            raise ValueError("independent combine/reduce core counts require UDMA")
         launch_policy = (
             self._udma_auto_policy.for_launch(
-                num_aiv,
+                comm_aiv,
                 int(x.size(1)) * x.element_size(),
                 "weighted" if topk_weights is not None else "combine",
                 v2=False,
@@ -880,16 +897,17 @@ class Buffer(BufferLifecycle):
                 rank_prefix_matrix,
                 channel_prefix_matrix,
                 send_head,
-                num_aiv,
+                comm_aiv,
                 nvl_send,
                 nvl_recv,
                 allocation_stream_id,
                 self.num_max_tokens_per_rank,
-                config.udma_peers_per_worker,
-                config.udma_wqes_per_visit,
+                launch_policy.peers_per_worker if launch_policy else config.udma_peers_per_worker,
+                launch_policy.wqes_per_visit if launch_policy else config.udma_wqes_per_visit,
                 launch_policy.native_plan() if launch_policy else [],
                 getattr(handle, "_combine_plan", None),
                 getattr(handle, "_route_topk", 0),
+                reduce_aiv,
             )
         _record_recv_outputs_on_current_stream(recv_x, recv_topk_weights)
         event = self._finish_comm_event(async_finish, (recv_x, recv_topk_weights))

@@ -123,15 +123,13 @@ LIMITS = [
     "Repeated fixed routing/input, caller allocation, independent GM outputs. "
     "A bandwidth comparison also requires matching routing, caching, hardware and library versions.",
 ]
-V1_LIMITS = [s for s in LIMITS if not s.startswith(("combine_stage_us", "For early single-source"))] + [
+V1_LIMITS = [s for s in LIMITS if not s.startswith("For early single-source")] + [
     "V1 uses public Buffer APIs: fresh dispatch includes get_dispatch_layout; expanded "
     "dispatch adds Buffer.permute; expanded combine adds unweighted Buffer.unpermute. "
     "Top-k weights are returned metadata (expanded_values), not payload multipliers.",
-    "Public V1 combine fuses transfer and final rank reduction. fused_combine_us measures "
-    "that entire kernel; comm_us/reduce_us/combine_stage_us and their bandwidths are null, "
-    "not zero. logical_fused_combine_GBps uses the official logical numerator but INCLUDES "
-    "reduce, so it is not the official communication bandwidth. combine_with_reduce_us "
-    "adds unpermute to that fused kernel; notify is still separate.",
+    "V1 communication bandwidth uses comm_us. combine_with_reduce_us adds unpermute, "
+    "communication and reduction, excluding notify. For legacy fused captures the "
+    "combined kernel is reported in fused_combine_us and the separate timers are unavailable.",
 ]
 
 
@@ -508,6 +506,7 @@ def parse_profile(
     notify_aiv=0,
     permute_aiv=0,
     unpermute_aiv=0,
+    combine_aiv=None,
     reduce_aiv=0,
 ):
     """A list of ops denotes equal consecutive blocks with their own guards."""
@@ -579,6 +578,7 @@ def parse_profile(
                 notify_aiv,
                 permute_aiv,
                 unpermute_aiv,
+                combine_aiv,
                 reduce_aiv,
                 block,
                 artifacts,
@@ -605,6 +605,7 @@ def _validate_block(
     notify_aiv,
     permute_aiv,
     unpermute_aiv,
+    combine_aiv,
     reduce_aiv,
     rows,
     artifacts,
@@ -617,8 +618,17 @@ def _validate_block(
     sample_markers = bool(sample_intervals)
     flush_l2_cache = bool(flush_intervals)
     combine = op.startswith("combine")
-    fused = api == "v1" and combine
     counts = Counter(r["Name"] for r in rows)
+    # Pre-split V1 bundles have no combine_aiv field. Never silently accept
+    # a stale fused binary from a new run, even when stage counts are equal.
+    fused = (
+        api == "v1"
+        and combine
+        and bool(counts["direct_combine_udma_kernel"] or counts["direct_combine_udma_indexed_kernel"])
+    )
+    if fused and (combine_aiv is not None or reduce_aiv):
+        raise ValueError("expected separate V1 communication and reduction kernels")
+    comm_aiv = (combine_aiv or aiv) if combine else aiv
     layout = "dispatch_layout_simt_kernel" if counts["dispatch_layout_simt_kernel"] else "dispatch_layout_kernel"
     if api != "v2" and counts["dispatch_layout_simt_kernel"]:
         raise ValueError("SIMT layout is only supported by V2")
@@ -759,7 +769,7 @@ def _validate_block(
                 STAGES.get(name) in ("early_submit", "comm", "reduce", "fused_combine")
                 or name
                 in ("cached_notify_combine_kernel", "cached_notify_dispatch_kernel", "dispatch_layout_simt_kernel")
-            ) and int(row["Block Num"]) != ((reduce_aiv or aiv) if STAGES.get(name) == "reduce" else aiv):
+            ) and int(row["Block Num"]) != ((reduce_aiv or aiv) if STAGES.get(name) == "reduce" else comm_aiv):
                 raise ValueError("unexpected launch AIV count")
             times[STAGES.get(name, "other") + "_us"] += duration
             kernels.append(
@@ -791,6 +801,9 @@ def _validate_block(
             else None
         )
         times["combine_with_reduce_us"] = times["unpermute_us"] + times["fused_combine_us"] if fused else None
+        if api == "v1" and combine and not fused:
+            times["combine_with_reduce_us"] = times["combine_stage_us"] + times["reduce_us"]
+            times["fused_combine_us"] = None
         if fused:
             for key in ("comm_us", "late_comm_us", "reduce_us", "combine_stage_us", "combine_stage_span_us"):
                 times[key] = None

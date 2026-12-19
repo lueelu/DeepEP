@@ -115,6 +115,8 @@ def check_combine_events(buffer, owned, handle, recv_weights, bias0, bias1, rank
                 kwargs = dict(
                     topk_weights=pending_weights,
                     bias=pending_bias,
+                    combine_num_sms=args.combine_num_sms,
+                    reduce_num_sms=args.reduce_num_sms,
                     previous_event=input_event if allocation else None,
                     allocate_on_comm_stream=allocation,
                 )
@@ -123,15 +125,12 @@ def check_combine_events(buffer, owned, handle, recv_weights, bias0, bias1, rank
                         pending_x,
                         handle,
                         num_sms=args.num_aiv,
-                        combine_num_sms=args.combine_num_sms,
-                        reduce_num_sms=args.reduce_num_sms,
                         previous_event_before_epilogue=bias_event,
                         async_with_compute_stream=asynchronous,
                         **kwargs,
                     )
                 else:
-                    # V1 has no epilogue event: both dependencies precede the
-                    # fused communication/reduce operation.
+                    # V1 waits for both inputs before submitting the two kernels.
                     input_event.current_stream_wait()
                     bias_event.current_stream_wait()
                     kwargs["previous_event"] = EventOverlap(EventHandle()) if allocation else None
@@ -281,15 +280,19 @@ def run_rank(rank, args):
         return out[0], out[1], out[2], out[4], out[-1]
 
     def combine(value, handle, route_weights=None, bias=None):
-        kwargs = dict(topk_weights=route_weights, bias=bias, allocate_on_comm_stream=args.allocate_on_comm_stream)
+        kwargs = dict(
+            topk_weights=route_weights,
+            bias=bias,
+            allocate_on_comm_stream=args.allocate_on_comm_stream,
+            combine_num_sms=args.combine_num_sms,
+            reduce_num_sms=args.reduce_num_sms,
+        )
         if args.api == "v1":
             return buffer.combine(value, handle, config=config, async_finish=True, **kwargs)
         return buffer.combine(
             value,
             handle,
             num_sms=args.num_aiv,
-            combine_num_sms=args.combine_num_sms,
-            reduce_num_sms=args.reduce_num_sms,
             async_with_compute_stream=True,
             **kwargs,
         )
@@ -420,8 +423,8 @@ def main():
     args = p.parse_args()
     if args.check_cached_weight_replay and (args.api != "v2" or args.transport == "mte"):
         p.error("cached weight replay requires V2 peer UDMA")
-    if args.api != "v2" and (args.combine_num_sms or args.reduce_num_sms):
-        p.error("independent combine/reduce cores require --api v2")
+    if args.transport == "mte" and any(n not in (0, args.num_aiv) for n in (args.combine_num_sms, args.reduce_num_sms)):
+        p.error("independent combine/reduce cores require UDMA")
     if (args.public_auto or args.public_clos) and args.transport is not None:
         p.error("--public-auto selects the engine from topology; omit --transport")
     args.dtype, args.expert_alignment = "bf16", 1

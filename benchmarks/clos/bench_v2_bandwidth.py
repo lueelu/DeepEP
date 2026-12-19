@@ -91,6 +91,20 @@ def arguments(argv=None, *, description=None):
         default=[32],
     )
     p.add_argument(
+        "--combine-aiv",
+        type=int,
+        choices=[0, *range(8, 65, 2)],
+        default=0,
+        help="Combine communication and notify cores, 0 inherits each case's --aiv",
+    )
+    p.add_argument(
+        "--reduce-aiv",
+        type=int,
+        choices=range(0, 65, 2),
+        default=0,
+        help="Final reduction cores, 0 inherits each case's --aiv independently",
+    )
+    p.add_argument(
         "--notify-aiv",
         type=int,
         choices=[0, *range(8, 65, 2)],
@@ -228,6 +242,7 @@ def worker_command(args, case, path, *, entrypoint=None):
             command += ["--" + key.replace("_", "-"), str(value)]
     if hasattr(args, "notify_aiv"):
         command += ["--notify-aiv", str(args.notify_aiv)]
+    command += ["--combine-aiv", str(args.combine_aiv), "--reduce-aiv", str(args.reduce_aiv)]
     if args.nnodes > 1:
         command += ["--master-addr", args.master_addr, "--run-id", args.run_id]
     if args.huge_pages:
@@ -299,7 +314,16 @@ def check_idle(text, first_device, ep_size):
 
 
 def effective_udma_config(
-    buffer, config=None, *, num_aiv=None, row_bytes=None, bf16=False, expanded=False, v2=True, combine_row_bytes=None
+    buffer,
+    config=None,
+    *,
+    num_aiv=None,
+    row_bytes=None,
+    bf16=False,
+    expanded=False,
+    v2=True,
+    combine_row_bytes=None,
+    combine_aiv=0,
 ):
     """Report resolved runtime values rather than caller defaults (V1 uses Config)."""
     result = {
@@ -324,7 +348,7 @@ def effective_udma_config(
         else:
             plans = {
                 op: policy.for_launch(
-                    num_aiv,
+                    num_aiv if op == "dispatch" else (combine_aiv or num_aiv),
                     row_bytes if op == "dispatch" else (combine_row_bytes or row_bytes),
                     op,
                     element_bytes=1 if op == "dispatch" and not bf16 else 2,
@@ -448,6 +472,7 @@ def worker(args):
         args.effective_udma_config = effective_udma_config(
             buffer,
             num_aiv=args.num_aiv,
+            combine_aiv=args.combine_aiv,
             row_bytes=args.hidden * (1 if args.dtype == "fp8" else 2),
             bf16=args.dtype == "bf16",
             expanded=expanded,
@@ -575,6 +600,8 @@ def worker(args):
                 topk_weights=recv_weights if weighted else None,
                 bias=bias if weighted else None,
                 num_sms=args.num_aiv,
+                combine_num_sms=args.combine_aiv,
+                reduce_num_sms=args.reduce_aiv,
                 async_with_compute_stream=True,
             )
 
@@ -670,6 +697,8 @@ def worker(args):
                 notify_aiv=args.notify_aiv,
                 permute_aiv=args.permute_aiv,
                 unpermute_aiv=args.unpermute_aiv,
+                combine_aiv=args.combine_aiv,
+                reduce_aiv=args.reduce_aiv,
             )
             # Independent caller-stream samples; do not subtract from profiler kernel times.
             profile["sampling"]["host_sync_each_iteration"] = True
@@ -836,6 +865,8 @@ def report(root):
                 ("udma_auto_policy", False),
                 ("flush_l2_cache", False),
                 ("combine_bias", "two"),
+                ("combine_aiv", 0),
+                ("reduce_aiv", 0),
                 ("profile_sample_markers", False),
                 ("combine_notify", False),
                 ("all_rank_sync_each_iteration", False),
@@ -912,6 +943,8 @@ def report(root):
                     notify_aiv=config["notify_aiv"] if api == "v2" else case["aiv"],
                     permute_aiv=config["permute_aiv"] if api == "v2" else case["aiv"],
                     unpermute_aiv=config["unpermute_aiv"] if api == "v2" else case["aiv"],
+                    combine_aiv=config.get("combine_aiv"),
+                    reduce_aiv=config.get("reduce_aiv", 0),
                     all_rank_sync_each_iteration=config["all_rank_sync_each_iteration"] if api == "v2" else False,
                 )
                 import_size = plan["topk_idx_bytes"]
@@ -934,10 +967,23 @@ def report(root):
             status = json.loads((launcher / "launcher_exit.json").read_text(encoding="utf-8"))
             if status["code"] != 0 or status.get("suite_aborted"):
                 raise ValueError("nonzero launcher exit")
+        fused_modes = {
+            bool(record["operators"][op]["profile"]["unseparated_stages"])
+            for record in records
+            for op in ("combine_unweighted", "combine_weighted")
+        }
+        if len(fused_modes) != 1:
+            raise ValueError("mixed fused and separate Combine captures")
+        fused = fused_modes.pop()
+        combine_aiv = plan["arguments"].get("combine_aiv") or case["aiv"]
+        reduce_aiv = None if fused else (plan["arguments"].get("reduce_aiv") or case["aiv"])
+        print(f"AIV {case['name']} dispatch={case['aiv']} combine={combine_aiv} reduce={reduce_aiv or 'fused'}")
         rows.extend(
             dict(
                 case=case["name"],
                 aiv=case["aiv"],
+                combine_aiv=combine_aiv,
+                reduce_aiv=reduce_aiv,
                 dtype=case["dtype"],
                 expanded=case["expand"],
                 flush_l2_cache=plan["arguments"].get("flush_l2_cache", False),
@@ -1006,11 +1052,9 @@ def report(root):
         "Numerator: DeepEP-Ascend logical receive bytes INCLUDING self. "
         "Denominator: this implementation comm kernel (not identical official profiling)."
     )
-    if api == "v1":
-        print(
-            "V1 combine uses a fused transfer+reduce kernel. Its comm/reduce-only fields are N/A; "
-            "logical-fused GB/s INCLUDES reduce and is not official communication bandwidth."
-        )
+    legacy_fused = any(row["fused_combine_us"] for row in rows)
+    if legacy_fused:
+        print("Legacy V1 fused captures include reduction. Communication-only bandwidth is unavailable.")
     columns = [
         "comm_us",
         "notify_us",
@@ -1023,7 +1067,9 @@ def report(root):
         "algorithm_device_sum_GBps",
     ]
     if api == "v1":
-        columns += ["layout_us", "fused_combine_us", "combine_with_reduce_us", "logical_fused_combine_GBps"]
+        columns += ["layout_us", "combine_with_reduce_us"]
+    if legacy_fused:
+        columns += ["fused_combine_us", "logical_fused_combine_GBps"]
     print("rank (0=single rank, all=whole EP group) / case / operator / " + " / ".join(columns))
     for row in rows:
         if row["rank"] in (0, "all"):
@@ -1032,12 +1078,12 @@ def report(root):
                 + " / ".join("N/A" if row[k] is None else f"{row[k]:.3f}" for k in columns)
             )
     if policies:
-        print_auto_summary(rows, plan["arguments"]["ep_size"], policies)
+        print_auto_summary(rows, plan["arguments"]["ep_size"], policies, api)
     print(f"REPORT_PASSED {root / 'report.json'}")
 
 
-def print_auto_summary(rows, ep_size, policies):
-    print("\nAUTO V2: logical GB/s per rank equivalent = whole-EP logical GB/s / EP; includes self.")
+def print_auto_summary(rows, ep_size, policies, api="v2"):
+    print(f"\nAUTO {api.upper()}: logical GB/s per rank equivalent = whole-EP logical GB/s / EP; includes self.")
     print(
         "Bandwidth denominator is comm_us only; notify/reduce are separate. "
         "Times are mean of per-sample max-rank durations, in us; absent stages = 0."

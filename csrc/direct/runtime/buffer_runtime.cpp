@@ -489,21 +489,16 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> BufferRuntime::Intranode
     int64_t num_max_nvl_chunked_send_tokens, int64_t num_max_nvl_chunked_recv_tokens,
     c10::optional<int64_t> allocation_stream_id, c10::optional<int64_t> num_max_tokens_per_rank,
     int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit, const std::vector<int64_t>& launch_plan,
-    c10::optional<torch::Tensor> combine_plan, int64_t route_topk)
+    c10::optional<torch::Tensor> combine_plan, int64_t route_topk, int64_t reduce_num_aiv)
 {
-    TORCH_CHECK((num_aiv == 0 || num_aiv >= 8) && num_aiv <= num_device_aiv_,
-                "combine communication num_aiv must be zero or >=8 and must not exceed the device AIV core count ",
-                num_device_aiv_, ", got ", num_aiv);
-    auto result = ascend_deepep::ops::Combine(
-        x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head, num_aiv,
-        num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, static_cast<int>(rank_),
-        static_cast<int>(num_ranks_), static_cast<std::size_t>(num_bytes_ > 0 ? num_bytes_ : kCommMetaBytes),
-        notify_workspace_bytes_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(), KernelWorkspace(),
-        allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit, nullptr,
-        c10::nullopt, c10::nullopt, {}, c10::nullopt, c10::nullopt, 0, 0, launch_plan, c10::nullopt,
-        kernel_trace_.get(), combine_plan, route_topk);
-    symmetric_workspace_active_ = true;
-    return result;
+    // V1 consumes the same continuation as V2 immediately, on the same stream.
+    // The caller records its completion event only after both launches.
+    auto epilogue =
+        BeginCombine(x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
+                     num_aiv, num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, allocation_stream_id,
+                     num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit, c10::nullopt, c10::nullopt,
+                     c10::nullopt, 0, reduce_num_aiv, launch_plan, c10::nullopt, combine_plan, route_topk);
+    return epilogue->Run();
 }
 
 c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BufferRuntime::BeginCombine(
@@ -545,14 +540,13 @@ c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BufferRuntime::BeginComb
         topk_weights = plan.values;
         if (!pipeline_chunk_tokens) unpermute = std::move(plan.launch);
     }
-    c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> epilogue;
-    ascend_deepep::ops::Combine(
+    auto epilogue = ascend_deepep::ops::Combine(
         x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head, num_aiv,
         num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, static_cast<int>(rank_),
         static_cast<int>(num_ranks_), static_cast<std::size_t>(num_bytes_ > 0 ? num_bytes_ : kCommMetaBytes),
         notify_workspace_bytes_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(), KernelWorkspace(),
-        allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit, &epilogue,
-        expanded_x, single_source_slots, unpermute, pipeline_chunk_tokens ? early_unpermute_map : c10::nullopt,
+        allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit, expanded_x,
+        single_source_slots, unpermute, pipeline_chunk_tokens ? early_unpermute_map : c10::nullopt,
         pipeline_chunk_tokens ? original_values : c10::nullopt, pipeline_chunk_tokens, reduce_num_aiv, launch_plan,
         send_channel_prefix_matrix, kernel_trace_.get(), combine_plan, route_topk);
     symmetric_workspace_active_ = true;

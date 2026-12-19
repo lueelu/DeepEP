@@ -166,7 +166,8 @@ static auto buffer_runtime_registry =
               torch::arg("num_max_nvl_chunked_recv_tokens"), torch::arg("allocation_stream_id") = c10::IValue(),
               torch::arg("num_max_tokens_per_rank") = c10::IValue(), torch::arg("udma_peers_per_worker") = 4,
               torch::arg("udma_wqes_per_visit") = 8, torch::arg("launch_plan") = std::vector<int64_t>{},
-              torch::arg("combine_plan") = c10::IValue(), torch::arg("route_topk") = int64_t(0)})
+              torch::arg("combine_plan") = c10::IValue(), torch::arg("route_topk") = int64_t(0),
+              torch::arg("reduce_num_aiv") = int64_t(0)})
         .def("_intranode_combine_begin", &BufferRuntime::BeginCombine, "",
              {torch::arg("x"),
               torch::arg("topk_weights"),

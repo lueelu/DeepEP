@@ -86,7 +86,7 @@ __aicore__ inline uint64_t CombineLocalInputRow(const ascend_deepep::CombineTili
     return self_input_base + channel_starts.GetValue(td.rank * td.num_channels + channel) + ordinal;
 }
 
-template <typename T, bool DoCommunication = true, bool DoReduction = true, uint32_t Phase = 0,
+template <typename T, bool DoCommunication, bool DoReduction, uint32_t Phase = 0,
           class Trace = ascend_deepep::udma::DisabledDispatchDeviceTrace, bool Compact = false>
 __aicore__ inline void CombineUdmaImpl(
     GM_ADDR x, GM_ADDR topk_weights, GM_ADDR bias_0, GM_ADDR bias_1, GM_ADDR src_idx, GM_ADDR rank_prefix_matrix,
@@ -399,7 +399,7 @@ __aicore__ inline void CombineUdmaImpl(
 // Host launchers select the specialization once. The ordinary peer
 // kernels keep their profiler names. Token schedules and legacy callers
 // without a return plan use the indexed entry points.
-enum class CombineWork { Fused, Communication, Reduction };
+enum class CombineWork { Communication, Reduction };
 
 template <bool Compact, CombineWork Work, class Trace = ascend_deepep::udma::DisabledDispatchDeviceTrace>
 __aicore__ inline void RunCombine(
@@ -407,8 +407,8 @@ __aicore__ inline void RunCombine(
     GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
     GM_ADDR recv_topk_weights, const ascend_deepep::CombineTilingData& tiling, uint64_t ffts_addr)
 {
-    constexpr bool communicate = Work != CombineWork::Reduction;
-    constexpr bool reduce = Work != CombineWork::Communication;
+    constexpr bool communicate = Work == CombineWork::Communication;
+    constexpr bool reduce = Work == CombineWork::Reduction;
     const uint64_t trace_start = tiling.kernel_trace_slot ? AscendC::GetSystemCycle() : 0;
     aclshmemx_instance_ctx_set(tiling.instance_id);
     util_set_ffts_config(ffts_addr);
@@ -427,43 +427,6 @@ __aicore__ inline void RunCombine(
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     }
     ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim);
-}
-
-extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void direct_combine_udma_kernel(
-    GM_ADDR x, GM_ADDR topk_weights, GM_ADDR bias_0, GM_ADDR bias_1, GM_ADDR src_idx, GM_ADDR rank_prefix_matrix,
-    GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
-    GM_ADDR recv_topk_weights, ascend_deepep::CombineTilingData tiling, uint64_t ffts_addr)
-{
-    RunCombine<true, CombineWork::Fused>(
-        x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
-        symmetric_buffer, recv_x, recv_topk_weights, tiling, ffts_addr);
-}
-
-extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void direct_combine_udma_indexed_kernel(
-    GM_ADDR x, GM_ADDR topk_weights, GM_ADDR bias_0, GM_ADDR bias_1, GM_ADDR src_idx, GM_ADDR rank_prefix_matrix,
-    GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
-    GM_ADDR recv_topk_weights, ascend_deepep::CombineTilingData tiling, uint64_t ffts_addr)
-{
-    RunCombine<false, CombineWork::Fused>(
-        x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
-        symmetric_buffer, recv_x, recv_topk_weights, tiling, ffts_addr);
-}
-
-extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_udma_kernel_do(
-    uint32_t block_dim, void* stream, uint8_t* x, uint8_t* topk_weights, uint8_t* bias_0, uint8_t* bias_1,
-    uint8_t* src_idx, uint8_t* rank_prefix_matrix, uint8_t* channel_prefix_matrix, uint8_t* send_head,
-    uint8_t* symmetric_buffer, uint8_t* recv_x, uint8_t* recv_topk_weights, uint8_t* tiling_host, uint64_t ffts_addr)
-{
-    auto* td = reinterpret_cast<ascend_deepep::CombineTilingData*>(tiling_host);
-    if (td->combine_tx_bases) {
-        direct_combine_udma_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kCombineUbBytes), stream>>>(
-            x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
-            symmetric_buffer, recv_x, recv_topk_weights, *td, ffts_addr);
-    } else {
-        direct_combine_udma_indexed_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kCombineUbBytes), stream>>>(
-            x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
-            symmetric_buffer, recv_x, recv_topk_weights, *td, ffts_addr);
-    }
 }
 
 extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void direct_combine_udma_comm_kernel(

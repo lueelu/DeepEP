@@ -135,7 +135,7 @@ public:
         c10::optional<int64_t> allocation_stream_id = c10::nullopt,
         c10::optional<int64_t> num_max_tokens_per_rank = c10::nullopt, int64_t udma_peers_per_worker = 4,
         int64_t udma_wqes_per_visit = 8, const std::vector<int64_t>& launch_plan = {},
-        c10::optional<torch::Tensor> combine_plan = c10::nullopt, int64_t route_topk = 0);
+        c10::optional<torch::Tensor> combine_plan = c10::nullopt, int64_t route_topk = 0, int64_t reduce_num_aiv = 0);
 
     c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BeginCombine(
         torch::Tensor x, c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> bias_0,

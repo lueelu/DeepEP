@@ -87,7 +87,8 @@ def test_serial_unpermute_self_copy_native_gate(tmp_path):
     source = (root / "csrc/direct/ops/combine.cpp").read_text()
     begin = source.index("    tiling.udma_self_copy_after_submit = use_udma;")
     end = source.index("    tiling.udma_weight_mode", begin)
-    gate = source[begin:end]
+    eligibility = next(line for line in source.splitlines() if "const bool full_peer_reduce =" in line)
+    gate = eligibility + "\n" + source[begin:end]
     harness = (
         r"""
 #include <cassert>
@@ -111,18 +112,18 @@ int main() {
     for (int pipeline_chunk_tokens : {0,32})
     for (bool topk_weights : {false,true})
     for (bool use_udma : {false,true})
-    for (bool epilogue : {false,true})
     for (bool token : {false,true})
     for (int mode : {0,1,2}) {
         std::function<void()> unpermute;
         if (run_unpermute) unpermute = [] {};
         Tiling tiling;
         tiling.udma_token_schedule = token;
+        const bool peer_udma = use_udma && !token;
         struct { int self_copy; } udma_launch{mode};
 """
         + gate
         + r"""
-        bool serial_peer = use_udma && epilogue && !token && !run_unpermute && !pipeline_chunk_tokens;
+        bool serial_peer = use_udma && !token && !run_unpermute && !pipeline_chunk_tokens;
         assert(tiling.udma_self_copy_after_submit == use_udma);
         assert(tiling.udma_self_copy_first_aiv ==
                (serial_peer && mode == 1 && !topk_weights ? 6 : 0));
