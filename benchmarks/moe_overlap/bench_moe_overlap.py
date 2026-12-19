@@ -2,7 +2,7 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import timedelta
 import json
 import math
@@ -19,7 +19,7 @@ from .config import (
     REPLAY_MODES,
     REPLAY_OUTPUTS,
     build_test_plan,
-    load_config,
+    Config,
     selected_cases,
 )
 
@@ -40,15 +40,46 @@ else:
 
     RUNTIME_ERROR = None
 
-PRESETS = {path.stem: path for path in (Path(__file__).parent / "configs").glob("*.json")}
 DEFAULT_WORKSPACE = Path(__file__).resolve().parents[2] / "benchmark-runs" / "moe-overlap"
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    source = parser.add_mutually_exclusive_group()
-    source.add_argument("--config", type=Path, help="Path to a benchmark JSON file")
-    source.add_argument("--preset", choices=sorted(PRESETS), default="v1_ep4_smoke")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    model = parser.add_argument_group("MoE dimensions and computation")
+    for key in ("tokens", "hidden", "experts", "topk", "width", "shared_width", "seed"):
+        model.add_argument(
+            "--" + key.replace("_", "-"), type=int, default=getattr(Config, key), help=key.replace("_", " ")
+        )
+    model.add_argument("--recompute-experts", action="store_true", help="Rebuild expert activations during backward")
+    model.add_argument("--clamp", type=float, default=Config.clamp, help="SwiGLU clamp limit, zero disables clipping")
+    model.add_argument(
+        "--weight-init-std", type=float, default=Config.weight_init_std, help="Weight standard deviation"
+    )
+
+    comm = parser.add_argument_group("Communication and stream limits")
+    comm.add_argument("--api", choices=("v1_global_clos", "v2_elastic"), default=Config.api, help="DeepEP interface")
+    comm.add_argument("--ep", type=int, default=Config.ep, help="Expert parallel group size")
+    comm.add_argument("--compact", dest="do_expand", action="store_false", help="Use compact V2 dispatch")
+    comm.add_argument("--num-sms", type=int, help="V1 shared core count (32 for V1, 0 for V2)")
+    for op in ("dispatch", "combine", "reduce"):
+        comm.add_argument(f"--{op}-num-sms", type=int, default=getattr(Config, f"{op}_num_sms"), help=f"V2 {op} cores")
+    comm.add_argument("--compute-vector-cores", type=int, help="Compute stream vector cores, zero for uncapped control")
+
+    sampling = parser.add_argument_group("Sampling, accuracy and attention replay")
+    for key in (
+        "warmup",
+        "iterations",
+        "repeats",
+        "profile_iterations",
+        "attention_tokens",
+        "attention_heads",
+        "attention_head_dim",
+    ):
+        sampling.add_argument(
+            "--" + key.replace("_", "-"), type=int, default=getattr(Config, key), help=key.replace("_", " ")
+        )
+    sampling.add_argument("--precision-rtol", type=float, default=Config.precision_rtol, help="Relative tolerance")
+    sampling.add_argument("--precision-atol", type=float, default=Config.precision_atol, help="Serial RMS multiplier")
     parser.add_argument(
         "--case", choices=CASES, default="layer", help="Run the layer, dispatch replay or both in order"
     )
@@ -56,9 +87,11 @@ def main(argv=None):
     parser.add_argument("--workspace", type=Path, default=DEFAULT_WORKSPACE)
     parser.add_argument("--out", type=Path, help="New run directory inside --workspace")
     args = parser.parse_args(argv)
+    if args.num_sms is None:
+        args.num_sms = Config.num_sms if args.api == "v1_global_clos" else 0
     try:
-        config = load_config(args.config or PRESETS[args.preset])
-    except (OSError, TypeError, ValueError) as exc:
+        config = Config(**{field.name: getattr(args, field.name) for field in fields(Config)})
+    except ValueError as exc:
         parser.error(str(exc))
     if not args.execute:
         print(json.dumps(build_test_plan(config, args.case), indent=2))

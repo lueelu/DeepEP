@@ -1,9 +1,7 @@
 """MoE benchmark configuration shared by the command line and NPU schedules."""
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass
 import math
-
-from .._config import load_config as load_json
 
 CASES = ("layer", "recompute_dispatch", "all")
 LAYER_MODES = {"serial": False, "parallel": True}
@@ -16,19 +14,19 @@ REPLAY_OUTPUTS = ("communication_output", "compute_output")
 
 @dataclass(frozen=True)
 class Config:
-    tokens: int = 4096
-    hidden: int = 2816
-    experts: int = 256
-    topk: int = 8
-    width: int = 768
-    shared_width: int = 768
+    tokens: int = 32
+    hidden: int = 256
+    experts: int = 8
+    topk: int = 2
+    width: int = 64
+    shared_width: int = 64
     ep: int = 4
     api: str = "v1_global_clos"
     num_sms: int = 32
     seed: int = 20260823
-    warmup: int = 5
-    iterations: int = 30
-    repeats: int = 3
+    warmup: int = 1
+    iterations: int = 2
+    repeats: int = 2
     profile_iterations: int = 0
     clamp: float = 0.0
     precision_rtol: float = 0.02
@@ -90,16 +88,6 @@ class Config:
                 raise ValueError("do_expand=False requires V2")
             if self.dispatch_num_sms or self.combine_num_sms or self.reduce_num_sms:
                 raise ValueError("Independent communication core controls require V2")
-
-
-def load_config(path):
-    raw = load_json(path)
-    if not isinstance(raw, dict):
-        raise ValueError("Configuration must be a JSON object")
-    unknown = set(raw) - {field.name for field in fields(Config)}
-    if unknown:
-        raise ValueError("Unknown configuration fields: " + ", ".join(sorted(unknown)))
-    return Config(**raw)
 
 
 def selected_cases(case):
