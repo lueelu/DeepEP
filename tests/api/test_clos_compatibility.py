@@ -444,6 +444,9 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
             assert counts[-1] == (requested or 32)
             assert vars(handle) == snapshot
         assert len(submitted) == 4
+        # The last call inherits 32 AIVs and reuses the previous resolved Config.
+        assert m._dispatch_config.cache_info().hits == 1
+        assert m._dispatch_config.cache_info().misses == 3
         if {expanded}:
             handle._permute_layout = (object(), object(), object(), [200])
             handle.num_expanded_tokens = 200
@@ -701,7 +704,7 @@ def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
         b._communication_stream = None
         b._validate_handle = lambda h: None
         b._unpack_bias = lambda bias: (None, None)
-        b._finish_comm_event = lambda *a: "event"
+        b._finish_comm_event = lambda *a, **kw: "event"
         m._validate_combine_tensors = lambda *a: None
         m._get_allocation_stream_id = lambda *a: None
         m._try_record_event = lambda *a: None
@@ -818,7 +821,7 @@ def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
         b._communication_stream = None
         b._validate_handle = lambda h: None
         b._unpack_bias = lambda bias: (None,None)
-        b._finish_comm_event = lambda *a: None
+        b._finish_comm_event = lambda *a, **kw: None
         x = SimpleNamespace(size=lambda dim: (128,2816)[dim],element_size=lambda:2,dtype='torch.bfloat16')
         h = SimpleNamespace(num_sms=32,do_expand=True,num_max_tokens_per_rank=128,
             _combine_plan=object(),_route_topk=2,
@@ -878,6 +881,22 @@ def test_theoretical_communication_count_can_be_launched():
                 else:
                     _validate_num_sms(result,available)
                     assert result == (8 if overlap else available - available % 2)
+    """)
+
+
+def test_dispatch_config_cache_keys_include_both_tuning_values():
+    run_host("""
+        from deep_ep.backends.direct.elastic import _dispatch_config
+        first = _dispatch_config(32, 1, 16)
+        assert _dispatch_config(32, 4, 16).udma_peers_per_worker == 4
+        assert _dispatch_config(32, 1, 8).udma_wqes_per_visit == 8
+        assert _dispatch_config(32, 1, 16) is first
+        try:
+            _dispatch_config(32, True, 16)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("bool must not reuse the cached integer key")
     """)
 
 
@@ -1670,7 +1689,7 @@ def test_v1_simt_layout_and_notify_channels_follow_independent_budgets():
         policy = resolve_udma_policy(True,512,'udma',None,None,None,None,None)
         buf = SimpleNamespace(_ensure_alive=lambda: None,_communication_stream=None,
             num_device_aiv=64,transport='udma',udma_schedule='peer',num_max_tokens_per_rank=17,
-            rank=0,_finish_comm_event=lambda *_: None,_udma_auto_policy=policy,
+            rank=0,_finish_comm_event=lambda *_, **kw: None,_udma_auto_policy=policy,
             _native=SimpleNamespace(get_dispatch_layout_v2_simt=layout,intranode_dispatch_with_plan=dispatch))
         cfg = v1.Config(8)
         v1.Buffer.get_dispatch_layout(buf,idx,1024,config=cfg)
@@ -1724,7 +1743,7 @@ def test_v1_zero_copy_values_use_the_same_native_dispatch():
         prefix = SimpleNamespace(size=lambda d: (8,32)[d])
         buf = SimpleNamespace(_ensure_alive=lambda: None, _communication_stream=None,
             num_device_aiv=64, transport='udma', udma_schedule='peer',
-            num_max_tokens_per_rank=16, rank=0, _finish_comm_event=lambda *_: None,
+            num_max_tokens_per_rank=16, rank=0, _finish_comm_event=lambda *_, **kw: None,
             _udma_auto_policy=resolve_udma_policy(True, 8, 'udma', None, None, None, None, None),
             _native=SimpleNamespace(intranode_dispatch_with_plan=native))
         layout = dict(num_tokens_per_rank=object(), num_tokens_per_expert=object(), is_token_in_rank=object())
@@ -1768,13 +1787,16 @@ def test_v1_split_combine_uses_original_private_plan_after_cached_dispatch():
             plan = combine_plan if args[2] is idx else None
             prefix = SimpleNamespace(size=lambda d: (8,32)[d])
             return x, None, None, received if args[3] is changed else None, [], object(), prefix, prefix, x, x, dispatch_plan, plan
+        def finish(_, refs, *, dispatch_consumers=()):
+            events.extend(refs)
+            recorded.extend(dispatch_consumers)
         def combine(*args):
             calls.append(args)
             return x, args[1]
         buf = SimpleNamespace(_ensure_alive=lambda: None, _communication_stream=None,
             num_max_tokens_per_rank=16, rank=0, transport='udma', _unpack_bias=v1.Buffer._unpack_bias,
             num_device_aiv=64, udma_schedule='peer',
-            _finish_comm_event=lambda _, refs: events.extend(refs),
+            _finish_comm_event=finish,
             _udma_auto_policy=resolve_udma_policy(True, 8, 'udma', None, None, None, None, None),
             _native=SimpleNamespace(intranode_dispatch_with_plan=dispatch, intranode_combine=combine))
         layout = dict(num_tokens_per_rank=object(), num_tokens_per_expert=object(), is_token_in_rank=mask)

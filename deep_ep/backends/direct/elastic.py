@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 from contextlib import contextmanager, nullcontext
+from functools import lru_cache
 from typing import Any, List, Optional, Tuple, Union
 
 from deep_ep.errors import NotifyWaitAborted
@@ -17,6 +18,7 @@ from .buffer import (
     _bootstrap_all_gather,
     _cached_metadata_args,
     _compact_extra_tensors,
+    _dispatch_route_tensors,
     get_global_comm_stream,
     _get_allocation_stream_id,
     _normalize_transport,
@@ -67,6 +69,12 @@ def _v2_size_hint(
     )
 
 
+@lru_cache(maxsize=128, typed=True)
+def _dispatch_config(num_aiv: int, peers_per_worker: int, wqes_per_visit: int) -> Config:
+    """Reuse the frozen Config for resolved launch values across dispatches."""
+    return Config(num_aiv=num_aiv, udma_peers_per_worker=peers_per_worker, udma_wqes_per_visit=wqes_per_visit)
+
+
 class EPHandle:
     """Routing metadata returned by DeepEP-compatible dispatch APIs."""
 
@@ -112,6 +120,38 @@ class EPHandle:
     def num_compute_units(self):
         """Platform-neutral alias for the retained public AIV-count field."""
         return self.num_sms
+
+    def _routing_tensors(self):
+        return (
+            self.topk_idx,
+            self.psum_num_recv_tokens_per_scaleup_rank,
+            self.psum_num_recv_tokens_per_expert,
+            self.num_unaligned_recv_tokens_per_expert,
+            *_dispatch_route_tensors(self._dispatch_layout, self._dispatch_plan, self._combine_plan),
+            *(self._permute_layout[:3] if self._permute_layout is not None else ()),
+        )
+
+
+def _register_dispatch_consumers(outputs, handle, *, cached, allocate_on_comm_stream, asynchronous):
+    streams = {}
+    _record_recv_outputs_on_current_stream(*outputs, streams=streams)
+    caller = streams.get(outputs[0].device)
+    # Fresh native tensors follow the requested allocation stream. Cached
+    # dispatch returns the original handle, possibly to a different caller.
+    register_routes = caller != handle._initial_consumer_stream if cached else allocate_on_comm_stream
+    routes = handle._routing_tensors() if register_routes or asynchronous else ()
+    if register_routes:
+        _record_recv_outputs_on_current_stream(*routes, streams=streams)
+    elif not cached:
+        # The routing indices are a Layout snapshot on the communication stream or borrowed.
+        _record_recv_outputs_on_current_stream(handle.topk_idx, streams=streams)
+    if not cached:
+        handle._initial_consumer_stream = caller
+
+    # An async wait can move consumption to a third stream. EventOverlap
+    # registers it before releasing owners and skips the caller registered above.
+    consumers = (*outputs, *routes) if asynchronous else outputs
+    return consumers, tuple(streams.values())
 
 
 class ElasticBuffer(BufferLifecycle):
@@ -953,12 +993,10 @@ class ElasticBuffer(BufferLifecycle):
                     channel_prefix_matrix = None
                 if probe is not None:
                     probe.mark("layout_end")
-                config = Config(
-                    num_aiv=resolved_num_sms,
-                    udma_peers_per_worker=policy.peers_per_worker
-                    if policy
-                    else self._udma_config.udma_peers_per_worker,
-                    udma_wqes_per_visit=policy.wqes_per_visit if policy else self._udma_config.udma_wqes_per_visit,
+                config = _dispatch_config(
+                    resolved_num_sms,
+                    policy.peers_per_worker if policy else self._udma_config.udma_peers_per_worker,
+                    policy.wqes_per_visit if policy else self._udma_config.udma_wqes_per_visit,
                 )
                 if not host_entry:
                     dispatch_args = (
@@ -1158,12 +1196,13 @@ class ElasticBuffer(BufferLifecycle):
 
         if probe is not None:
             probe.mark("handle_end")
-        # Only returned data is registered on the caller/consumer stream.
-        # Handle metadata remains owned and protected for communication-stream use.
-        # Expert counts are a Python list; FP8 scales are part of returned recv_x.
-        consumer_tensors = (recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights)
-        consumer_streams = {}
-        _record_recv_outputs_on_current_stream(*consumer_tensors, streams=consumer_streams)
+        consumer_tensors, consumer_streams = _register_dispatch_consumers(
+            (recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights),
+            handle,
+            cached=cached_mode,
+            allocate_on_comm_stream=allocate_on_comm_stream,
+            asynchronous=async_with_compute_stream,
+        )
         if probe is not None:
             probe.mark("outputs_recorded")
 
@@ -1178,18 +1217,19 @@ class ElasticBuffer(BufferLifecycle):
                 recv_x,
                 recv_topk_idx,
                 recv_topk_weights,
-                dispatch_plan,
                 x_tensor,
                 x_scales,
                 topk_weights,
-                handle,
             ),
+            # The consumer list holds the public tensors and one view per
+            # shared storage. Keep the other views without retaining the Buffer.
+            retain_only=(handle._dispatch_layout, handle._dispatch_plan, handle._combine_plan),
             consumer_tensors=consumer_tensors,
             # Native input Record() and StreamAllocator.Empty() already protect
             # communication use, including cached and cross-stream allocations.
-            # Keep the same owners without registering them again in Python.
+            # Avoid registering them again in Python.
             producer_tensors=(),
-            consumer_streams=tuple(consumer_streams.values()),
+            consumer_streams=consumer_streams,
         )
         if probe is not None:
             probe.mark("finish_event_end")
@@ -1312,6 +1352,7 @@ class ElasticBuffer(BufferLifecycle):
         )
         with trace_call, _use_stream_after_event(self._communication_stream, dependency):
             combine_x, combine_topk_weights = x, topk_weights
+            recv_to_expanded_idx = None
             if handle.do_expand:
                 _, _, recv_to_expanded_idx, _ = handle._permute_layout
                 # Preserve combine's separate weight output. Passing these as
@@ -1369,9 +1410,10 @@ class ElasticBuffer(BufferLifecycle):
                 x,
                 topk_weights,
                 bias,
-                handle,
-                epilogue,
             ),
+            # The consumed epilogue owns BufferRuntime. Native code already
+            # recorded the routing tensors used by unpermute and combine.
+            retain_only=(handle._dispatch_layout, recv_to_expanded_idx, handle._combine_plan),
         )
         return combined_x, combined_topk_weights, event
 
@@ -1380,6 +1422,7 @@ class ElasticBuffer(BufferLifecycle):
         async_with_compute_stream: bool,
         extra_tensors: Tuple[Any, ...],
         *,
+        retain_only: Tuple[Any, ...] = (),
         consumer_tensors: Optional[Tuple[Any, ...]] = None,
         producer_tensors: Optional[Tuple[Any, ...]] = None,
         consumer_streams: Optional[Tuple[Any, ...]] = None,
@@ -1389,6 +1432,7 @@ class ElasticBuffer(BufferLifecycle):
             return EventOverlap._from_resources(
                 event,
                 _compact_extra_tensors(extra_tensors),
+                retain_only=retain_only,
                 consumer_tensors=consumer_tensors,
                 producer_tensors=producer_tensors,
                 consumer_streams=consumer_streams,

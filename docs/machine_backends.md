@@ -217,8 +217,9 @@ EP512 默认在非图捕获的 fresh Dispatch 和持有完整路由计划的带�
 分配的临时张量，带权 cached 使用 SHMEM 尾部。EP512、每 rank 16384 个 token、H=7168、
 K=8、int64 索引时，`ElasticBuffer.get_buffer_size_hint()` 给出的 BF16 和 FP8 容量
 分别为每 rank 1800 MiB 和 5700 MiB。FP8 估算按最多 128 列 scale 预留。
-上述容量仅统计 SHMEM。同一配置下，32 个通道的带权 fresh Dispatch 还会临时分配
-512 MiB 索引和 256 MiB 权重用于打包。
+上述容量仅统计 SHMEM。同一配置下，32 个通道的带权 fresh Dispatch 在通信流上
+临时申请一块 768 MiB 的打包空间，索引占 512 MiB，权重占 256 MiB。合并分配减少了
+分配次数，打包数据的总字节数不变。Handle 不持有这块临时空间。
 手动指定容量时应重新核对，尤其是带权 cached 调用。
 
 带宽测试使用 `--ep-size 512 --aiv 8 16 32` 可依次覆盖三档核数。EP512 默认 32 台、

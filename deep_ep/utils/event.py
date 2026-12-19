@@ -85,31 +85,42 @@ class EventOverlap:
         event: EventHandle,
         resources: Tuple[Any, ...],
         *,
+        retain_only: Tuple[Any, ...] = (),
         consumer_tensors: Optional[Tuple[Any, ...]] = None,
         producer_tensors: Optional[Tuple[Any, ...]] = None,
         consumer_streams: Optional[Tuple[Any, ...]] = None,
     ) -> "EventOverlap":
         """Own backend resources without changing public extra_tensors semantics."""
         overlap = cls(event)
-        overlap._retained_objects = resources
-        overlap._track_tensors(resources, producer_tensors)
-        if consumer_tensors is not None:
-            overlap._consumer_tensors = overlap._filter_tensors(consumer_tensors)
+        # Keep owners of shared views alive without extra stream registrations.
+        overlap._retained_objects = resources + retain_only
+        # Native dispatch already protects producer use and supplies its own
+        # consumer list. Avoid walking all the retained views on this path.
+        if consumer_tensors is None or producer_tensors != ():
+            overlap._track_tensors(resources, producer_tensors)
         if consumer_streams is not None:
             overlap._consumer_streams = list(consumer_streams)
+        if consumer_tensors is not None:
+            # Dispatch already registered its caller. Defer per-tensor device
+            # checks until a different stream actually consumes the result.
+            overlap._consumer_tensors = (
+                consumer_tensors if consumer_streams else overlap._filter_tensors(consumer_tensors)
+            )
         return overlap
 
     def current_stream_wait(self, release_handle: bool = False) -> Any:
         assert self.event is not None
         self.event.current_stream_wait()
         # Enqueuing a wait is not host completion. Register consumer use before
-        # dropping the internal owners, including CLOS handles and epilogues.
+        # dropping the internal tensor references.
         tensors = self._stream_tensors if self._consumer_tensors is None else self._consumer_tensors
         if tensors:
             stream = npu_api().current_stream(self.event._device)
             # Dispatch already registers returned outputs before returning.
             # Compare stream values: current_stream() can return a new wrapper.
             if self._consumer_streams is None or stream not in self._consumer_streams:
+                if self._consumer_streams is not None and self._consumer_tensors is not None:
+                    tensors = self._filter_tensors(tensors)
                 for tensor in tensors:
                     tensor.record_stream(stream)
                 # A failed registration must remain retryable with all owners.

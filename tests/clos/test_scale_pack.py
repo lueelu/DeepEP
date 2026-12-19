@@ -11,7 +11,7 @@ from tests.utils.cpp import cpp_functions
 
 @pytest.mark.parametrize("index_bits", [32, 64])
 def test_cached_pack_requires_sufficient_workspace(tmp_path, index_bits):
-    """Check the native EP64 T1 TopK16 layout with a legacy capacity and an exact fit."""
+    """Check fresh route and pack offsets plus legacy and exact-fit cached workspace limits."""
     compiler = shutil.which("g++") or shutil.which("clang++")
     if compiler is None:
         pytest.skip("a C++17 compiler is required")
@@ -22,6 +22,8 @@ def test_cached_pack_requires_sufficient_workspace(tmp_path, index_bits):
         "CheckedAddInt64",
         "AlignUpInt64",
         "AppendWorkspaceRegion",
+        "MakeDispatchRouteLayout",
+        "MakePackedChannelLayout",
         "MakeDispatchWorkspaceLayout",
     )
     path = tmp_path / "cached_workspace.cpp"
@@ -37,6 +39,23 @@ constexpr int64_t kDispatchLayoutAlignElems = 8, kDispatchWorkspaceAlignment = 3
         + layout
         + "".join("constexpr " + cpp_functions(source, name) for name in functions)
         + r"""
+// Odd EP and T, ten logical channels. Padding separates matrices, never rows.
+constexpr auto routes = MakeDispatchRouteLayout(3, 10, 13, 3*10*8, 8+3*10);
+static_assert(routes.channel_prefix_offset == 16 && routes.recv_channel_prefix_offset == 48);
+static_assert(routes.head_offset == 80 && routes.plan_offset == 120 && routes.combine_plan_offset == 360);
+static_assert(routes.elements == 398);
+constexpr auto large = MakeDispatchRouteLayout(512, 32, 16384, 512*32*512, 512*33);
+static_assert(large.combine_plan_offset == 512*(512+2*32+2*16384));
+static_assert(large.elements == large.combine_plan_offset + 512*33);
+constexpr auto empty = MakeDispatchRouteLayout(2, 8, 0, 0, 0);
+static_assert(empty.head_offset == 40 && empty.plan_offset == 40 && empty.elements == 40);
+constexpr auto idx_bytes = 3*10*8*7*sizeof(INDEX_TYPE);
+constexpr auto packed = MakePackedChannelLayout(3*10*8, 7, true);
+static_assert(packed.weights_offset == idx_bytes && packed.bytes == idx_bytes + 3*10*8*7*4);
+static_assert(MakePackedChannelLayout(3*10*8, 7, false).bytes == idx_bytes);
+static_assert(MakePackedChannelLayout(0, 7, true).bytes == 0);
+static_assert(MakePackedChannelLayout(1, 3, true).weights_offset == 32);
+
 constexpr int64_t base = 64*512 + 34304; // control + aligned fresh notify for 256 experts
 constexpr auto layout(int64_t bytes, bool pack) {
     return MakeDispatchWorkspaceLayout(base, 64, 32, 64, 3072, 16, true, true, 0, 0, true, pack, bytes);

@@ -79,3 +79,41 @@ def test_dispatch_releases_receive_indices_while_handle_lives(monkeypatch, expan
     assert not hasattr(handle, "dst_buffer_slot_idx")
     assert not hasattr(handle, "cached_recv_src_metadata_before_sort")
     assert not hasattr(handle, "_recv_topk_idx") and not hasattr(handle, "_recv_topk_version")
+
+
+@pytest.mark.parametrize("tokens", [0, 13])
+@pytest.mark.parametrize("api", ["v1", "v2"])
+def test_peer_dispatch_route_views(tokens, api):
+    torch = pytest.importorskip("torch")
+    from deep_ep.backends.direct.buffer import _dispatch_route_tensors
+    from tests.clos.common import _assert_dispatch_route_storage
+
+    class V1Handle(tuple):
+        pass
+
+    args = SimpleNamespace(ep_size=3, num_channels=10, num_tokens=tokens)
+    # Rank and channel prefixes end at int32 offsets 9, 46 and 78.
+    plan_start, combine_start = (120, 360) if tokens else (80, 80)
+    storage = torch.empty(combine_start + 38, dtype=torch.int32)
+    layout = (
+        storage[:9].view(3, 3),
+        storage[16:46].view(3, 10),
+        storage[48:78].view(3, 10),
+        torch.empty(2, dtype=torch.int32),
+        torch.empty((tokens, 3), dtype=torch.bool),
+        storage[80 : 80 + 3 * tokens].view(tokens, 3),
+    )
+    handle = V1Handle(layout) if api == "v1" else SimpleNamespace(_dispatch_layout=layout)
+    handle._dispatch_plan = storage[plan_start:combine_start].view(3, 10, 8 if tokens else 0)
+    handle._combine_plan = storage[combine_start:]
+    assert _assert_dispatch_route_storage(handle, args) == storage.data_ptr()
+    # One registration covers all six views. An independent legacy Combine
+    # plan still needs its own registration on every new consumer stream.
+    views = _dispatch_route_tensors(layout, handle._dispatch_plan, handle._combine_plan)
+    assert views == (layout[0], layout[3], layout[4])
+    separate = handle._combine_plan.clone()
+    assert _dispatch_route_tensors(layout, handle._dispatch_plan, separate) == (*views, separate)
+    for invalid in (separate, storage[:38]):
+        handle._combine_plan = invalid
+        with pytest.raises(AssertionError, match="combine plan"):
+            _assert_dispatch_route_storage(handle, args)

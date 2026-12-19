@@ -34,7 +34,7 @@ def wait(result):
     return result
 
 
-def dispatch(buffer, args, rank, delta=0.0, handle=None):
+def submit_dispatch(buffer, args, rank, delta, handle=None, reuse_bytes=0):
     x = golden._to_npu(golden._make_dispatch_x(rank, args, delta))
     kwargs = dict(allocate_on_comm_stream=args.allocate_on_comm_stream)
     if args.api == "v1":
@@ -42,8 +42,7 @@ def dispatch(buffer, args, rank, delta=0.0, handle=None):
     else:
         kwargs.update(num_sms=args.num_aiv, async_with_compute_stream=True, do_expand=args.expand)
     if handle is not None:
-        out = wait(buffer.dispatch(x, handle=handle, **kwargs))
-        return out[0], out[1], out[2], handle
+        return buffer.dispatch(x, handle=handle, **kwargs)
     idx = golden._make_topk_idx(rank, args).to("npu")
     weights = golden._make_weights(rank, args).to("npu")
     experts = args.ep_size * args.experts_per_rank
@@ -56,6 +55,9 @@ def dispatch(buffer, args, rank, delta=0.0, handle=None):
             async_finish=True,
             allocate_on_comm_stream=args.allocate_on_comm_stream,
         )
+        if reuse_bytes:
+            # This caller-stream work is newer than the explicit layout event.
+            overwrite_blocks(reuse_bytes)
         kwargs.update(
             num_tokens_per_rank=counts,
             num_tokens_per_expert=per_expert,
@@ -65,8 +67,62 @@ def dispatch(buffer, args, rank, delta=0.0, handle=None):
         )
     else:
         kwargs.update(num_experts=experts)
-    out = wait(buffer.dispatch(x, **kwargs))
+    return buffer.dispatch(x, **kwargs)
+
+
+def dispatch(buffer, args, rank, delta=0.0, handle=None):
+    out = wait(submit_dispatch(buffer, args, rank, delta, handle))
+    if handle is not None:
+        return out[0], out[1], out[2], handle
     return out[0], out[1], out[2], out[4] if args.api == "v1" else out[3]
+
+
+def overwrite_blocks(nbytes):
+    # Keep several matching allocations live to exercise more than one free block.
+    blocks = [torch.empty(nbytes, dtype=torch.uint8, device="npu") for _ in range(3)]
+    for block in blocks:
+        block.fill_(0xA5)
+
+
+def check_early_release(buffer, args, rank, caller, consumer, reference_handle):
+    layout = reference_handle if args.api == "v1" else reference_handle._dispatch_layout
+    route_bytes = layout[0].untyped_storage().nbytes()
+    indices = golden._make_topk_idx(rank, args)
+    packed_bytes = reference_handle._dispatch_plan.numel() * args.num_topk * (indices.element_size() + 4)
+    comm = buffer.get_comm_stream()
+    shape = copy(args)
+    for on_comm in (False, True):
+        shape.allocate_on_comm_stream = on_comm
+        for read_handle in (False, True):
+            with torch.npu.stream(caller):
+                out = submit_dispatch(buffer, shape, rank, 12.0, reuse_bytes=0 if on_comm else route_bytes)
+            data = (*out[:3], None)
+            if read_handle:
+                with torch.npu.stream(consumer):
+                    out[-1].current_stream_wait(release_handle=True)
+                    handle = out[4] if args.api == "v1" else out[3]
+                    rows = handle if args.api == "v1" else handle._dispatch_layout
+                    saved_head = rows[5].clone()
+                    saved_src = rows[3].clone()
+                    if args.api == "v2":
+                        saved_idx = handle.topk_idx.clone()
+                    del rows, handle
+            # Drop the only new handle and completion wrapper before any host
+            # wait. In the abandoned case even the consumer wait is omitted.
+            del out
+            with torch.npu.stream(comm if on_comm else caller):
+                overwrite_blocks(route_bytes)
+            # Packed send sources are always allocated on the execution stream.
+            with torch.npu.stream(comm):
+                overwrite_blocks(packed_bytes)
+            (consumer if read_handle else comm).synchronize()
+            check_dispatch(data, shape, rank, 12.0, check_handle=False)
+            if read_handle:
+                ref = golden._dispatch_reference_plan(rank, shape)
+                golden._assert_equal("released handle head", saved_head, ref["send_head"])
+                golden._assert_equal("released handle src", saved_src, ref["recv_src_idx"])
+                if args.api == "v2":
+                    golden._assert_equal("released handle indices", saved_idx, indices)
 
 
 def check_dispatch(out, args, rank, delta=0.0, cached=False, *, check_handle=True):
@@ -220,6 +276,7 @@ def run_rank(local_rank, args):
     stream_ids = [stream.npu_stream for stream in compute_streams]
     assert stream_ids[0] != stream_ids[1]
     assert all(stream_id != comm_stream.npu_stream for stream_id in stream_ids)
+    check_early_release(cached_buffer, small, rank, *compute_streams, pending[3])
     owners = [("old", cached_buffer, small, 16.0), ("new", buffer, args, 32.0)]
     first_outputs = []
     print(
@@ -251,6 +308,13 @@ def run_rank(local_rank, args):
                 trace(name, stream, "dispatch_returned", cycle_name)
         if cycle == 0:
             first_outputs = outputs
+            # Two fresh handles per Buffer are live before replaying the first cycle.
+            bases = {
+                golden._assert_dispatch_route_storage(pending[3], small),
+                golden._assert_dispatch_route_storage(newer[3], args),
+            }
+            bases.update(golden._assert_dispatch_route_storage(out[3], owner[2]) for out, owner in zip(outputs, owners))
+            assert len(bases) == 4, "fresh dispatches must not share routing storage"
         for i, ((name, owner, shape, offset), stream) in enumerate(zip(owners, compute_streams)):
             with torch.npu.stream(stream):
                 check_dispatch(outputs[i], shape, rank, offset + cycle, cached=cycle != 0)

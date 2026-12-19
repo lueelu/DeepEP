@@ -152,6 +152,16 @@ buffer.destroy()
 
 V1 路由 handle 和 V2 `EPHandle` 都会保留所属 Buffer 的引用。handle 只能交回其原 Buffer，显式 `destroy()` 会使旧 handle 失效。Direct V1/V2 的 fresh 和 cached dispatch 输出拥有独立 GM 存储。通信完成后，只要保留输出 Tensor 的引用，复用或销毁原 Buffer 都不会覆盖输出。
 
+Direct V1/V2 的异步 Dispatch 和 Combine 事件只保留所需的 Tensor。调用方应保留 Buffer 直到相关通信完成，再按各 rank 一致的顺序销毁。调用 `event.current_stream_wait(release_handle=True)` 只释放事件内部引用，调用方持有的路由 handle 仍绑定原 Buffer。
+
+Global Clos 每次 fresh UDMA dispatch 都有独立的路由存储。三张前缀表、`send_head`、Dispatch 计划以及可用时的紧凑 Combine 计划共享这块存储。各字段按 32 字节对齐，数据区互不重叠，行内没有额外填充。`recv_src_idx` 和 `is_token_in_rank` 仍各自独立。请勿原地修改路由字段。保留任一共享字段会保留整块存储，若只需长期保存其中一个小字段，可在通信完成后对它调用 `clone()`。
+
+`allocate_on_comm_stream` 仍控制输出和路由的分配流。Layout 临时工作区、融合 Notify 的临时计数和 fresh 按通道打包的发送数据仅在通信流上使用和分配。打包的索引和权重使用同一块临时存储，路由 handle 不持有它。带权 cached dispatch 继续复用 SHMEM 尾部。
+
+Direct V1 允许同时传入 `previous_event` 和 `allocate_on_comm_stream=False`。当调用流和通信流不同时，通信流还会等待调用流在本次调用前提交的工作，避免过早写入刚被复用的显存。Direct V2 传入 `previous_event` 时仍须使用 `allocate_on_comm_stream=True`。
+
+异步 dispatch 后，在实际消费输出和路由的流上调用 `event.current_stream_wait()`。V1/V2 会在该流上登记返回数据及路由存储，再按 `release_handle` 释放事件保留的引用。多条流消费时，最后一次等待才设置 `release_handle=True`。该等待只建立流间依赖。若自行切换到未通过此事件等待的流，需要自行建立依赖，并为所使用的 Tensor 调用 `record_stream()` 或保留引用直到该流完成。
+
 V1 保留布尔参数 `zero_copy` 以兼容已有调用。省略、传 `True` 或传 `False` 都走同一实现。Global Clos UDMA 把 payload 直接写入接收方的输出 Tensor，Mesh+PCIe MTE 使用中转区。
 
 Global Clos V1 的 `get_dispatch_layout` 直接复用 V2 的 SIMT Layout。把同一份 `config` 传给 Layout 和 Dispatch，即可让两者使用相同核数。单独调用 Layout 且省略 `config` 时，采用 `Buffer.set_num_sms()` 设置的核数，默认 32。
@@ -216,7 +226,9 @@ python tests/clos/source/test_multi_buffer.py \
     --hidden 6144 --num-aiv 32 --cycles 20 --allocate-on-comm-stream
 ```
 
-`--api v1` 验证 V1；V2 可加 `--expand` 覆盖专家展开与 unpermute/combine，`--dtype fp8` 覆盖量化 payload 和 scale。每项会逐 rank 输出 `MULTI_BUFFER_PASSED`，同时要求整个命令退出码为 0。`--trace-workers` 保存各阶段及计算/通信 stream ID；旧 `--serialize-streams` 参数保留兼容，当前始终按一致顺序提交。
+`--api v1` 验证 V1。V2 可加 `--expand` 覆盖专家展开与 unpermute/combine，`--dtype fp8` 覆盖量化 payload 和 scale。每项会逐 rank 输出 `MULTI_BUFFER_PASSED`，同时要求整个命令退出码为 0。`--trace-workers` 保存各阶段及计算/通信 stream ID。旧 `--serialize-streams` 参数保留兼容，当前始终按一致顺序提交。
+
+提前释放用例会分别在计算流和通信流上分配显存。第一种场景直接丢弃异步返回的 handle 和事件，第二种场景先在第三条流上排队读取路由，再丢弃引用。两种场景都会在 Host 等待前申请同尺寸显存并写入，随后校验结果。其余轮次按 `--allocate-on-comm-stream` 选择分配流。
 
 多机 EP64 在 8 台节点上分别执行同一命令；`NODE_RANK` 取 0～7，
 `MASTER_ADDR` 为 0 号节点的可达 IP，`MASTER_PORT` 为该作业独占的空闲端口。

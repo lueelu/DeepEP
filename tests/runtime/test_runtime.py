@@ -284,6 +284,312 @@ def test_selected_consumers_preserve_producer_protection_and_ownership(
     assert all(ref() is None for ref in refs)
 
 
+@pytest.mark.parametrize("comm_allocation", [False, True])
+@pytest.mark.parametrize("transport", ["udma", "mte"])
+def test_direct_v1_layout_dispatch_streams(event_backend, monkeypatch, comm_allocation, transport):
+    import weakref
+    from collections import namedtuple
+    from contextlib import contextmanager
+
+    from deep_ep.backends.direct import buffer
+
+    log, npu = event_backend
+    device = namedtuple("Device", "type index")("npu", 0)
+    caller, comm, third = (SimpleNamespace(stream_id=i, device=device) for i in range(3))
+    current = caller
+    storage = object()
+    shared = transport == "udma"
+
+    @contextmanager
+    def switch(stream):
+        nonlocal current
+        previous, current = current, stream
+        try:
+            yield
+        finally:
+            current = previous
+
+    class Tensor:
+        def __init__(self, name, owner=None):
+            self.device, self.name, self.owner = device, name, owner
+
+        def untyped_storage(self):
+            return self.owner if self.owner is not None else self
+
+        def record_stream(self, stream):
+            log.append((self.name, stream))
+
+        def size(self, dim):
+            return 32 if self.name in ("cp", "rcp") and dim == 1 else 8
+
+    def dispatch(*args):
+        assert current is comm
+        if args[8] is not None:
+            plan = args[20] if args[20] is not None or not shared else Tensor("rebuilt")
+            return (Tensor("cached"), None, None, None, [], None, None, None, None, None, plan, None)
+        rp, cp, rcp, head = (Tensor(name, storage if shared else None) for name in ("rp", "cp", "rcp", "head"))
+        plan = Tensor("plan", storage) if shared else None
+        return (
+            Tensor("x"),
+            None,
+            Tensor("idx"),
+            Tensor("w"),
+            [],
+            rp,
+            cp,
+            rcp,
+            Tensor("src"),
+            head,
+            plan,
+            Tensor("combine", storage) if shared else None,
+        )
+
+    npu.current_stream = lambda device=None: current
+    npu.stream = switch
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(Tensor=Tensor, npu=npu))
+    buf = object.__new__(buffer.Buffer)
+    buf._destroyed = False
+    buf._udma_auto_policy = buf._num_max_tokens_per_rank = buf._failed_event_tensors = None
+    buf.transport, buf._udma_schedule = transport, "peer"
+    buf.num_device_aiv = 64
+    buf._udma_dispatch_peer_order = buf._udma_combine_peer_order = "rank"
+    buf._communication_stream = comm
+    buf._native = SimpleNamespace(
+        get_dispatch_layout=lambda *args: (Tensor("rank"), None, Tensor("expert"), Tensor("mask")),
+        get_dispatch_layout_v2_simt=lambda *args: (Tensor("rank"), None, Tensor("expert"), Tensor("mask")),
+        intranode_dispatch_with_plan=dispatch,
+    )
+    config = buffer.Config(32, udma_peers_per_worker=4, udma_wqes_per_visit=8)
+    flags = dict(async_finish=True, allocate_on_comm_stream=comm_allocation)
+    topk = Tensor("topk")
+    rank, _, expert, mask, layout = buf.get_dispatch_layout(topk, 128, **flags)
+    result = buf.dispatch(
+        Tensor("input"),
+        topk_idx=topk,
+        topk_weights=Tensor("weights"),
+        config=config,
+        num_tokens_per_rank=rank,
+        num_tokens_per_expert=expert,
+        is_token_in_rank=mask,
+        previous_event=layout,
+        **flags,
+    )
+    handle, event = result[-2:]
+    event.current_stream_wait()
+    data = ("x", "idx", "w")
+    fields = ("rp", "cp", "rcp", "src", "mask", "head")
+    routes = ("rp", "src", "mask") if shared else fields
+    assert [(name, s) for name, s in log if name not in ("record", "wait")] == [
+        (name, caller) for name in ("rank", "expert", "mask") + data + routes
+    ]
+    assert [s for name, s in log if name == "record"] == [caller, comm] + ([] if comm_allocation else [caller]) + [comm]
+    assert [s for name, s in log if name == "wait"] == [comm] * (2 if comm_allocation else 3) + [caller]
+    log.clear()
+    with switch(third):
+        layout.current_stream_wait(release_handle=True)
+        assert log == [("wait", third)] + [(name, third) for name in ("rank", "expert", "mask")]
+        for cached_handle in (handle, tuple(handle)):
+            cached = buf.dispatch(Tensor("input"), handle=cached_handle, config=config, **flags)[-1]
+            log.clear()
+            with switch(caller):
+                cached.current_stream_wait(release_handle=True)
+            expected = fields + ("rebuilt",) if shared and type(cached_handle) is tuple else routes
+            assert log == [("wait", caller)] + [(name, caller) for name in ("cached",) + expected]
+        buffer_ref = weakref.ref(buf)
+        head_ref = weakref.ref(handle[5])
+        del buf
+        assert buffer_ref() is not None
+        del handle, result, cached_handle
+        assert buffer_ref() is None
+        assert head_ref() is not None
+        log.clear()
+        event.current_stream_wait()
+        event.current_stream_wait(release_handle=True)
+        assert log == [("wait", third)] + [(name, third) for name in data + routes] + [("wait", third)]
+        assert head_ref() is None
+
+
+@pytest.mark.parametrize("comm_allocation", [False, True])
+@pytest.mark.parametrize("expanded", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+def test_direct_dispatch_handle_consumer_lifetime(event_backend, monkeypatch, comm_allocation, expanded, shared):
+    import weakref
+    from typing import NamedTuple
+
+    from deep_ep.backends.direct import elastic
+
+    log, npu = event_backend
+    device_queries = []
+    route_storage = object()
+    failure_field = "rp" if shared else "head"
+
+    class Device(NamedTuple):
+        type: str
+        index: int
+
+    class Tensor:
+        @property
+        def device(self):
+            device_queries.append(self.name)
+            return Device("npu", 0)
+
+        def __init__(self, name):
+            self.name = name
+
+        def untyped_storage(self):
+            if shared and self.name in ("rp", "cp", "rcp", "head", "plan", "combine"):
+                return route_storage
+            return self
+
+        def record_stream(self, stream):
+            log.append((self.name, stream))
+            if self.name == failure_field and stream == "broken":
+                raise RuntimeError("route registration failed")
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(Tensor=Tensor, npu=npu))
+    instance = elastic.ElasticBuffer.__new__(elastic.ElasticBuffer)
+    instance._communication_stream = SimpleNamespace(device=0)
+    public = ("idx", "ranks", "experts", "counts")
+    layout = ("rp", "cp", "rcp", "recv", "membership", "head")
+    permute = ("offsets", "actual", "mapping") if expanded else ()
+    routes = ("rp", "recv", "membership") if shared else layout + ("plan", "combine")
+    fields = public + routes + permute
+    handle = elastic.EPHandle(expanded, 8, 1, 16, 32, Tensor("idx"), 8, 0, [], *map(Tensor, public[1:]), None, None)
+    handle._buffer_owner = instance
+    handle._dispatch_layout = tuple(map(Tensor, layout))
+    handle._dispatch_plan = Tensor("plan")
+    handle._combine_plan = Tensor("combine")
+    handle._permute_layout = (*map(Tensor, permute), [8]) if expanded else None
+    outputs = (Tensor("x"), Tensor("scales"), None, None)
+
+    def register(stream, handle, cached=False):
+        npu.current_stream = lambda device: stream
+        log.clear()
+        return elastic._register_dispatch_consumers(
+            outputs, handle, cached=cached, allocate_on_comm_stream=comm_allocation, asynchronous=not cached
+        )
+
+    data = ("x", "scales")
+    consumers, streams = register("caller", handle)
+    assert log == [(name, "caller") for name in data + (fields if comm_allocation else ("idx",))]
+    device_queries.clear()
+    event = instance._finish_comm_event(
+        True,
+        (*outputs, handle._dispatch_plan),
+        retain_only=(handle._dispatch_layout, handle._dispatch_plan, handle._combine_plan),
+        consumer_tensors=consumers,
+        producer_tensors=(),
+        consumer_streams=streams,
+    )
+    assert not device_queries
+    register("caller", handle, cached=True)
+    assert log == [(name, "caller") for name in data]
+    register("other", handle, cached=True)
+    assert log == [(name, "other") for name in data + fields]
+    log.clear()
+    handle_ref, buffer_ref = weakref.ref(handle), weakref.ref(instance)
+    ref = weakref.ref(handle._dispatch_layout[5])
+    del handle, instance, consumers
+    assert handle_ref() is None and buffer_ref() is None
+    device_queries.clear()
+    npu.current_stream = lambda device: "caller"
+    event.current_stream_wait()
+    assert log == [("wait", "caller")]
+    assert "head" not in device_queries
+    npu.current_stream = lambda device: "broken"
+    with pytest.raises(RuntimeError, match="route registration failed"):
+        event.current_stream_wait(release_handle=True)
+    assert event.event is not None and ref() is not None
+    log.clear()
+    npu.current_stream = lambda device: "third"
+    event.current_stream_wait(release_handle=True)
+    assert log == [("wait", "third")] + [(name, "third") for name in data + fields]
+    assert ref() is None
+
+
+@pytest.mark.parametrize("expanded", [False, True])
+def test_direct_v2_events_do_not_retain_buffer(event_backend, monkeypatch, expanded):
+    import weakref
+    from collections import namedtuple
+
+    from deep_ep.backends.direct import elastic
+
+    _, npu = event_backend
+    caller = SimpleNamespace(device=0, stream_id=0)
+    npu.current_stream = lambda device=None: caller
+
+    class Tensor:
+        device = namedtuple("Device", "type index")("npu", 0)
+
+        def size(self, dim):
+            return 8
+
+        def record_stream(self, stream):
+            pass
+
+    class Native:
+        dispatch_host_entry_version = 1
+
+        def intranode_dispatch_from_topk(self, *args):
+            result = (Tensor(), None, Tensor(), None, [8], *(Tensor() for _ in range(6)))
+            return result, tuple(Tensor() for _ in range(4)), Tensor()
+
+        def intranode_dispatch_with_plan(self, *args):
+            return Tensor(), None, None, None, [], None, None, None, None, None, args[20], None
+
+        def permute(self, *args):
+            layout = args[7:10] if args[7] is not None else (Tensor(), Tensor(), Tensor())
+            return Tensor(), None, None, *layout
+
+        def unpermute(self, *args):
+            return Tensor(), None
+
+        def _intranode_combine_begin(self, *args):
+            # The native epilogue keeps BufferRuntime alive even after run().
+            return SimpleNamespace(owner=self, run=lambda: (Tensor(), None))
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(Tensor=Tensor, npu=npu))
+    monkeypatch.setattr(elastic, "load_native_module", lambda: Native)
+    monkeypatch.setattr(elastic, "_validate_dispatch_tensors", lambda *args: None)
+    monkeypatch.setattr(elastic, "_validate_combine_tensors", lambda *args: None)
+    monkeypatch.setenv("DEEPEP_CLOS_DISPATCH_HOST_ENTRY", "1")
+    monkeypatch.setenv("DEEPEP_CLOS_DISPATCH_HOST_TIMING", "0")
+    buf = object.__new__(elastic.ElasticBuffer)
+    buf._destroyed = buf._fused_layout_notify = buf._use_early_single_source_combine = False
+    buf._unpermute_pipeline_chunk_tokens = 0
+    buf._communication_stream = SimpleNamespace(device=0, stream_id=1)
+    buf._native, buf._handle_token = Native(), object()
+    buf.transport, buf._udma_schedule = "udma", "peer"
+    buf._udma_auto_policy, buf._udma_config = None, elastic.Config(32)
+    buf.group, buf.num_ranks, buf.num_device_aiv = None, 2, 64
+    buf.num_max_tokens_per_rank, buf.hidden, buf.num_topk = 8, 8, 8
+    buf.use_fp8_dispatch = buf.allow_hybrid_mode = False
+    buf.num_bytes = 128 << 20
+
+    flags = dict(async_with_compute_stream=True, allocate_on_comm_stream=True)
+    recv, _, _, handle, fresh = buf.dispatch(
+        Tensor(), topk_idx=Tensor(), num_experts=8, do_expand=expanded, do_handle_copy=False, **flags
+    )
+    cached = buf.dispatch(Tensor(), handle=handle, do_expand=expanded, **flags)[-1]
+    combined = buf.combine(recv, handle, **flags)[-1]
+    buffer_ref, native_ref, handle_ref = weakref.ref(buf), weakref.ref(buf._native), weakref.ref(handle)
+    topk = weakref.ref(handle.topk_idx)
+    routes = [weakref.ref(handle._dispatch_layout[5]), weakref.ref(handle._combine_plan)]
+    if expanded:
+        routes.append(weakref.ref(handle._permute_layout[2]))
+    del buf
+    assert buffer_ref() is not None and native_ref() is not None
+    del handle
+    assert handle_ref() is None and buffer_ref() is None and native_ref() is None
+
+    fresh.current_stream_wait(release_handle=True)
+    assert topk() is not None
+    cached.current_stream_wait(release_handle=True)
+    assert topk() is None and all(ref() is not None for ref in routes)
+    combined.current_stream_wait(release_handle=True)
+    assert all(ref() is None for ref in routes)
+
+
 def test_dispatch_wait_reuses_registered_stream_and_protects_new_consumers(event_backend, monkeypatch):
     import gc
     import weakref

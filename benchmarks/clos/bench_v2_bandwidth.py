@@ -688,6 +688,7 @@ def worker(args):
             raise AssertionError("notify cores changed the communication core budget")
         expert_ref = check_dispatch(fresh)
         recv_weights, handle = fresh[2:4]
+        golden._assert_dispatch_route_storage(handle, args)
         owned = golden._dequantize_x(fresh[0], torch.bfloat16).clone()
         golden._assert_equal("expert input", owned, expert_ref)
         # The validated receive indices need not stay live through sampling.

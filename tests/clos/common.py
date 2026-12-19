@@ -336,6 +336,36 @@ def _assert_equal(name: str, actual: Any, expected: Any) -> None:
         )
 
 
+def _assert_dispatch_route_storage(handle, args) -> int:
+    """Check a fresh peer UDMA handle before timing. Return the base for cross-handle checks."""
+    layout = getattr(handle, "_dispatch_layout", handle)
+    ranks, channels, tokens = args.ep_size, args.num_channels, args.num_tokens
+    stride = (tokens + 8 * channels - 1) // (8 * channels) * 8
+    rank_stride = (ranks + 7) // 8 * 8
+    fields = (
+        ("rank prefix", layout[0], (ranks, ranks)),
+        ("channel prefix", layout[1], (ranks, channels)),
+        ("receive prefix", layout[2], (ranks, channels)),
+        ("send head", layout[5], (tokens, ranks)),
+        ("dispatch plan", handle._dispatch_plan, (ranks, channels, stride)),
+        ("combine plan", handle._combine_plan, (rank_stride + ranks * channels,)),
+    )
+    storage = layout[0].untyped_storage()
+    end = 0
+    for name, field, shape in fields:
+        if field is None or field.shape != shape or field.dtype != torch.int32 or not field.is_contiguous():
+            raise AssertionError(f"unexpected {name} layout, expected contiguous int32 {shape}")
+        if field.untyped_storage().data_ptr() != storage.data_ptr() or field.storage_offset() != (end + 7) // 8 * 8:
+            raise AssertionError(f"{name} must use its aligned region in the shared routing storage")
+        end = field.storage_offset() + field.numel()
+    if end * layout[0].element_size() != storage.nbytes():
+        raise AssertionError("unexpected routing storage size")
+    for independent in (layout[3], layout[4]):
+        if independent.untyped_storage().data_ptr() == storage.data_ptr():
+            raise AssertionError("source indices and membership must remain independent of the routing storage")
+    return storage.data_ptr()
+
+
 def _assert_recv_storage(name: str, tensor: DispatchX, buffer: Buffer) -> None:
     if isinstance(tensor, tuple):
         _assert_recv_storage(f"{name}.x", tensor[0], buffer)

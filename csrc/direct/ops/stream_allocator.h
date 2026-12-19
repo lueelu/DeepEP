@@ -31,18 +31,31 @@ public:
         }
     }
 
+    // Requests borrow their shapes and options for the duration of EmptyBatch.
+    // A null output skips an optional allocation without touching cached storage.
+    struct EmptyRequest {
+        torch::Tensor* output;
+        at::IntArrayRef sizes;
+        const torch::TensorOptions& options;
+    };
+
+    void EmptyBatch(std::initializer_list<EmptyRequest> requests) const
+    {
+        EmptyBatchOn(allocation_, requests);
+    }
+
+    // Only for temporaries whose last use is ordered on the execution stream.
+    torch::Tensor EmptyOnExecutionStream(at::IntArrayRef sizes, const torch::TensorOptions& options) const
+    {
+        torch::Tensor tensor;
+        EmptyBatchOn(execution_, {{&tensor, sizes, options}});
+        return tensor;
+    }
+
     torch::Tensor Empty(at::IntArrayRef sizes, const torch::TensorOptions& options) const
     {
-        TORCH_CHECK(options.device() == execution_.device(), "allocation must be on the current NPU device");
-        auto tensor = [&] {
-            c10_npu::NPUStreamGuard guard(allocation_);
-            return torch::empty(sizes, options);
-        }();
-        // Only this freshly allocated storage has known allocation provenance.
-        // Reuse on its allocation stream is ordered without allocator events.
-        // Record() for incoming/cached tensors must remain unconditional: the
-        // caller's allocation setting says nothing about their storage owner.
-        if (allocation_ != execution_) Record({tensor});
+        torch::Tensor tensor;
+        EmptyBatch({{&tensor, sizes, options}});
         return tensor;
     }
 
@@ -61,6 +74,31 @@ public:
     }
 
 private:
+    void EmptyBatchOn(const c10_npu::NPUStream& stream, std::initializer_list<EmptyRequest> requests) const
+    {
+        const auto allocate = [&] {
+            for (const auto& request : requests) {
+                if (!request.output) continue;
+                TORCH_CHECK(request.options.device() == execution_.device(),
+                            "allocation must be on the current NPU device");
+                *request.output = torch::empty(request.sizes, request.options);
+            }
+        };
+        if (stream != c10_npu::getCurrentNPUStream()) {
+            c10_npu::NPUStreamGuard guard(stream);
+            allocate();
+        } else {
+            allocate();
+        }
+        // Only new storage on its execution stream can skip registration.
+        // Incoming and cached tensors still require unconditional Record().
+        if (stream != execution_) {
+            for (const auto& request : requests) {
+                if (request.output) Record({*request.output});
+            }
+        }
+    }
+
     c10_npu::NPUStream execution_;
     c10_npu::NPUStream allocation_;
 };
