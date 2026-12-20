@@ -755,6 +755,20 @@ def summarize_bandwidth(records):
     return result
 
 
+def split_plan_timer(buffer):
+    """Split the UrmaPlan allocation (phase counters followed by engine traces)."""
+    # allocate_urma_timer reserves the maximum 65536 event records per engine.
+    counter_words = 8 * 16
+    words_per_engine = counter_words + HEADER_WORDS + 65536 * RECORD_WORDS
+    engines, remainder = divmod(buffer.size, words_per_engine)
+    if buffer.ndim != 1 or remainder or not engines or engines % 3:
+        raise ValueError("Invalid UrmaPlan timer allocation")
+    offset = engines * counter_words
+    if int(buffer[offset + 1]) != 65536:
+        raise ValueError("Invalid UrmaPlan trace capacity")
+    return buffer[:offset], buffer[offset:]
+
+
 def export_diagnostics(group, trace, directory, *, timer_ranks):
     """Export selected ranks, then propagate failures through every rank."""
     from .validation import collective_check

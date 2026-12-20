@@ -35,7 +35,7 @@ struct MxStageTileCopy : Base {
 
 // Adapter for the stage's tensor-API views. Slices already carry their byte
 // offsets; reconstruct TLA views with the parent strides, never compact a tile.
-template <class Config>
+template <class Config, bool NativeFP4 = false>
 class CatlassMxMatmul {
     using A = typename Config::ElementAType;
     using B = typename Config::ElementBType;
@@ -51,9 +51,29 @@ class CatlassMxMatmul {
     using SBLayout = decltype(tla::MakeMxScaleLayout<SB, Col, true>(uint32_t{}, uint32_t{}));
     using TileCopy = MxStageTileCopy<
         Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, A, Row, B, BLayout, SA, SALayout, SB, SBLayout, C, Row, void>>;
-    using Policy = Catlass::Gemm::MmadMx<Arch, true, 2, 1, false, 2, 2, 2, 2>;
-    using L1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<256>>;
-    using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
+public:
+    // Packed ND FP4 doubles K at the same operand footprint. Reserve the remaining
+    // L1 space for complete E8M0 strips in both stages (DeepEP 07276f14).
+    static_assert(!NativeFP4 || (!Config::IS_WEIGHT_NZ && Catlass::SizeOfBits<A>::value == 4 &&
+                                 Catlass::SizeOfBits<B>::value == 4), "Native A4W4 requires packed ND operands");
+    static constexpr uint32_t L1K = NativeFP4 ? 512U : 256U;
+    static constexpr uint32_t L0K = L1K / 2U;
+    static constexpr uint32_t ScaleStrips()
+    {
+        if constexpr (NativeFP4) {
+            constexpr uint32_t data = 2U * (256U + 256U) * L1K / 2U;
+            constexpr uint32_t scales = 2U * 256U * (sizeof(SA) + sizeof(SB)) * (L1K / Catlass::MX_SCALE_GROUP_NUM);
+            static_assert(Arch::L1_SIZE >= data + scales, "A4W4 data and scales must fit L1");
+            return (Arch::L1_SIZE - data) / scales;
+        }
+        return 2U;
+    }
+    static constexpr uint32_t SCALE_STRIPS = ScaleStrips();
+
+private:
+    using Policy = Catlass::Gemm::MmadMx<Arch, !NativeFP4, SCALE_STRIPS, 1, false, 2, 2, 2, 2>;
+    using L1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<L1K>>;
+    using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<L0K>>;
     using Block = Catlass::Gemm::Block::MegaMoeBlockMmadMx<Policy, L1, L0, A, B, C, void, TileCopy>;
     Catlass::Gemm::Block::MegaMoeResource resource_;
     Block block_;
@@ -83,8 +103,10 @@ public:
     __aicore__ inline CatlassMxMatmul() : block_(resource_) {}
     __aicore__ inline ~CatlassMxMatmul()
     {
-        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        if constexpr (!NativeFP4) {
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        }
     }
     __aicore__ inline void Init(const ProblemShape& shape, const BlockShape&, const L1Params&, bool, bool)
     {

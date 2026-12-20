@@ -48,6 +48,10 @@ public:
         } else {
             coreId_ = blockId * coresPerGroup;
         }
+        countersBase_ = coreId_ * OptimizedAscendTimer::N_TIMING_COUNTER_PER_CORE_ALIGN;
+        wavesBase_ = OptimizedAscendTimer::WAVE_ID_OFFSET + coreId_ * OptimizedAscendTimer::WAVE_ID_PER_CORE_ALIGN;
+        metadataBase_ = OptimizedAscendTimer::TASK_METADATA_OFFSET +
+                        coreId_ * OptimizedAscendTimer::DYNAMIC_TYPE_COUNT * OptimizedAscendTimer::MAX_DYNAMIC_ITER * 2;
         for (int typeId = 0; typeId < OptimizedAscendTimer::DYNAMIC_TYPE_COUNT; ++typeId) {
             dynamicCounts_[typeId] = 0;
         }
@@ -105,7 +109,8 @@ public:
         nTile_ = n == static_cast<uint32_t>(-1) ? -1 : static_cast<int>(n / tileN);
         activeType_ = static_cast<int>(type);
         activeWaveId_ = waveId_;
-        activeIndex_ = BeginRaw(activeType_, AscendC::GetSystemCycle());
+        tileStart_ = AscendC::GetSystemCycle();
+        activeIndex_ = BeginRaw<false>(activeType_, tileStart_, activeWaveId_);
         return true;
     }
 
@@ -114,7 +119,12 @@ public:
         if (!Enabled() || !tileActive_) {
             return;
         }
-        EndRaw(activeType_, activeIndex_, AscendC::GetSystemCycle());
+        if (activeIndex_ >= 0) {
+            const int64_t end = AscendC::GetSystemCycle();
+            const int slot = DynamicTimingIndex(activeType_, activeIndex_);
+            WriteStart(slot, tileStart_);
+            WriteEnd(slot, end);
+        }
         activeType_ = activeIndex_ = -1;
         tileActive_ = false;
     }
@@ -138,17 +148,29 @@ public:
         WriteEnd(timingId, AscendC::GetSystemCycle());
     }
 
+    __aicore__ inline void Start(OptimizedAscendTimer::TailTiming type)
+    {
+        if (!Enabled()) return;
+        WriteWave(type, OptimizedAscendTimer::NO_WAVE);
+        WriteStart(type, AscendC::GetSystemCycle());
+    }
+
+    __aicore__ inline void End(OptimizedAscendTimer::TailTiming type, uint32_t completedRows = 0U)
+    {
+        if (!Enabled()) return;
+        WriteEnd(type, AscendC::GetSystemCycle());
+        if (type == OptimizedAscendTimer::AIV_EARLY_REDUCE) {
+            WriteValue(countersBase_ + OptimizedAscendTimer::EARLY_REDUCED_ROWS, completedRows);
+        }
+    }
+
     // 旁路观察已有生命周期边界，不改变活动tile状态，不增加任何流水同步。
     __aicore__ inline int BeginBoundary(OptimizedAscendTimer::DynamicTimingType type)
     {
         if (!DynamicEnabled()) {
             return -1;
         }
-        int index = BeginRaw(static_cast<int>(type), AscendC::GetSystemCycle());
-        if (index >= 0) {
-            WriteWave(DynamicTimingIndex(static_cast<int>(type), index), waveId_);
-        }
-        return index;
+        return BeginRaw(static_cast<int>(type), AscendC::GetSystemCycle(), waveId_);
     }
     __aicore__ inline void EndBoundary(OptimizedAscendTimer::DynamicTimingType type, int index)
     {
@@ -165,7 +187,7 @@ public:
         }
         activeType_ = static_cast<int>(type);
         activeWaveId_ = waveId_;
-        activeIndex_ = BeginRaw(activeType_, AscendC::GetSystemCycle());
+        activeIndex_ = BeginRaw(activeType_, AscendC::GetSystemCycle(), activeWaveId_);
     }
 
     __aicore__ inline void EndSpan(OptimizedAscendTimer::DynamicTimingType type)
@@ -198,7 +220,7 @@ public:
             }
         } else {
             EndRaw(activeType_, activeIndex_, cycle);
-            waitIndex_ = BeginRaw(waitType_, cycle);
+            waitIndex_ = BeginRaw(waitType_, cycle, activeWaveId_);
         }
         return true;
     }
@@ -213,12 +235,10 @@ public:
         waitType_ = -1;
         waitIndex_ = -1;
         if (tileActive_) {
-            // 覆盖等待前的起点，不生成“准备工作冒充 tile”的区间。
-            if (activeIndex_ >= 0) {
-                WriteStart(DynamicTimingIndex(activeType_, activeIndex_), cycle);
-            }
+            // The tile starts when its input wait ends. Emit its pair at retirement.
+            tileStart_ = cycle;
         } else {
-            activeIndex_ = BeginRaw(activeType_, cycle);
+            activeIndex_ = BeginRaw(activeType_, cycle, activeWaveId_);
         }
     }
 
@@ -237,14 +257,18 @@ public:
 private:
     GM_ADDR timerAddr_ = nullptr;
     int coreId_ = -1;
+    int countersBase_;
+    int wavesBase_;
+    int metadataBase_;
     int64_t waveId_ = OptimizedAscendTimer::NO_WAVE;
     int64_t activeWaveId_ = OptimizedAscendTimer::NO_WAVE;
-    int dynamicCounts_[OptimizedAscendTimer::DYNAMIC_TYPE_COUNT]{};
+    int dynamicCounts_[OptimizedAscendTimer::DYNAMIC_TYPE_COUNT];
     int activeType_ = -1;
     int activeIndex_ = -1;
     int waitType_ = -1;
     int waitIndex_ = -1;
     bool tileActive_ = false;
+    int64_t tileStart_;
     int expert_ = -1;
     int nTile_ = -1;
     uint32_t sliceRow_ = 0;
@@ -256,16 +280,13 @@ private:
         if (expert_ < 0) {
             return;
         }
-        int offset =
-            OptimizedAscendTimer::TASK_METADATA_OFFSET +
-            ((coreId_ * OptimizedAscendTimer::DYNAMIC_TYPE_COUNT + typeId) * OptimizedAscendTimer::MAX_DYNAMIC_ITER +
-             index) *
-                2;
+        const int offset = metadataBase_ + (typeId * OptimizedAscendTimer::MAX_DYNAMIC_ITER + index) * 2;
         WriteValue(offset, static_cast<int64_t>((static_cast<uint64_t>(expert_ + 1) << 32) | rowStart_));
         WriteValue(offset + 1, static_cast<int64_t>((static_cast<uint64_t>(nTile_ + 1) << 32) | rows_));
     }
 
-    __aicore__ inline int BeginRaw(int typeId, int64_t cycle)
+    template <bool WriteInitialTime = true>
+    __aicore__ inline int BeginRaw(int typeId, int64_t cycle, int64_t wave)
     {
         int index = dynamicCounts_[typeId]++;
         // 即使溢出也保留实际计数，主机必须报错，不能静默输出截断流水。
@@ -273,8 +294,8 @@ private:
             return -1;
         }
         WriteMetadata(typeId, index);
-        WriteWave(DynamicTimingIndex(typeId, index), activeWaveId_);
-        WriteStart(DynamicTimingIndex(typeId, index), cycle);
+        WriteWave(DynamicTimingIndex(typeId, index), wave);
+        if constexpr (WriteInitialTime) WriteStart(DynamicTimingIndex(typeId, index), cycle);
         return index;
     }
 
@@ -292,7 +313,7 @@ private:
 
     __aicore__ inline int32_t BufferIndex(int timingId) const
     {
-        return coreId_ * OptimizedAscendTimer::N_TIMING_COUNTER_PER_CORE_ALIGN + timingId * 2;
+        return countersBase_ + timingId * 2;
     }
 
     __aicore__ inline void WriteValue(int32_t index, int64_t value) const
@@ -304,25 +325,19 @@ private:
 
     __aicore__ inline void WriteWave(int timingId, int64_t waveId)
     {
-        WriteValue(
-            OptimizedAscendTimer::WAVE_ID_OFFSET + coreId_ * OptimizedAscendTimer::WAVE_ID_PER_CORE_ALIGN + timingId,
-            waveId);
+        WriteValue(wavesBase_ + timingId, waveId);
     }
 
     __aicore__ inline void WriteStart(int timingId, int64_t cycle)
     {
-        int32_t index = BufferIndex(timingId);
-        if (index >= 0 && index + 1 < OptimizedAscendTimer::N_TIMING_COUNTER) {
-            WriteValue(index, cycle);
-        }
+        // Fixed IDs and dynamic slots have already been checked by the caller.
+        WriteValue(BufferIndex(timingId), cycle);
     }
 
     __aicore__ inline void WriteEnd(int timingId, int64_t cycle)
     {
-        int32_t index = BufferIndex(timingId);
-        if (index >= 0 && index + 1 < OptimizedAscendTimer::N_TIMING_COUNTER) {
-            WriteValue(index + 1, cycle);
-        }
+        // Fixed IDs and dynamic slots have already been checked by the caller.
+        WriteValue(BufferIndex(timingId) + 1, cycle);
     }
 };
 

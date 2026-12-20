@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from deep_ep._runtime import Runtime, integer, warn_unclosed
 from deep_ep._native import npu_api, require_native
 from deep_ep._store import StoreGroup
+from .hybrid_schedule import ALL as HYBRID_ALL
 from .validation import check_routing, collective_check
 
 if TYPE_CHECKING:
@@ -33,7 +34,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 9:
+    if getattr(extension, "api_protocol", None) != 10:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     if getattr(extension, "jit_enabled", False):
         import os
@@ -102,6 +103,23 @@ class SymmBuffer:
     Differentiable BF16 forwards retain independent states for their backwards.
     """
 
+    _ll_view = False
+    _ll_heap_offset = 0
+
+    @staticmethod
+    def mixed_ll(group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+                 num_shared_experts=1, *, ranks_per_node=8, timeout=120):
+        """Create EP64 .a4w4/.a8w4 Hybrid LL (S1) and .a8w8 MTE (S0) layer buffers.
+
+        All ranks must prepare and submit the same modes and sizes in the same
+        order. Use the matching public forward with each view. Call destroy()
+        on the owner before tearing down the HCCL group.
+        """
+        from .mixed_ll import MixedLL
+
+        return MixedLL(group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+                       num_shared_experts, ranks_per_node, timeout)
+
     def __init__(
         self,
         group: ProcessGroup | StoreGroup,
@@ -123,6 +141,13 @@ class SymmBuffer:
         save_dispatched_x: bool = True,
         route_weight_before_quant: bool = False,
         variable_token_counts: bool = False,
+        combine_transport: str = "auto",
+        early_reduce: bool = False,
+        wave_groups: int = 0,
+        dispatch_slots: int = 0,
+        a4_mte_schedule: int = 0,
+        hybrid_schedule: int = 0,
+        hybrid_ll: bool = False,
     ):
         import torch
         import torch.distributed as dist
@@ -135,6 +160,8 @@ class SymmBuffer:
         mte_capable = True
         urma_capable = False
         urma_clos = False
+        peer_put = False
+        ht_a4 = False
         error = None
         try:
             integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
@@ -146,8 +173,53 @@ class SymmBuffer:
             integer("world_size", size, 2, 1024 if bf16 else 128)
             integer("ranks_per_node", ranks_per_node, 0, size)
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
-            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
-                raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
+            integer("wave_groups", wave_groups, 0, 16)
+            integer("dispatch_slots", dispatch_slots, 0, 6)
+            if dispatch_slots == 1:
+                raise ValueError("dispatch_slots must be 0 (automatic) or 2..6")
+            integer("a4_mte_schedule", a4_mte_schedule, 0, 7)
+            integer("hybrid_schedule", hybrid_schedule, 0, HYBRID_ALL)
+            if type(hybrid_ll) is not bool or (hybrid_ll and not (
+                    combine_transport == "hybrid" and size == 64 and ranks_per_node == 8 and
+                    mma_type in ("fp8xfp4", "fp4xfp4") and num_experts in (384, 448) and hidden == 5120 and
+                    intermediate_hidden == 2304 and num_shared_experts == 1 and num_topk == 6 and
+                    route_weight_before_quant and not variable_token_counts and num_max_tokens_per_rank <= 1024
+                    and not (wave_groups or dispatch_slots or hybrid_schedule or early_reduce or a4_mte_schedule))):
+                raise ValueError("hybrid_ll requires fixed EP64 W4 E384/E448 S1 Hybrid without legacy tuning")
+            if hybrid_ll and (not hasattr(_extension(), "ll_a8_forward") or not dist.is_initialized()):
+                raise RuntimeError("hybrid_ll requires an LL-enabled wheel and initialized HCCL process group")
+            if hybrid_schedule and (size != 64 or ranks_per_node != 8 or combine_transport != "hybrid"
+                                    or num_shared_experts != 1 or a4_mte_schedule or wave_groups == 1):
+                raise ValueError("hybrid_schedule requires EP64 Hybrid, eight ranks/node, S1 and multi-group waves")
+            # Select before workspace sizing. Each AIV0 needs a completion
+            # slot when AIV1 can start dispatch during the shared projection.
+            if (not a4_mte_schedule and mma_type == "fp4xfp4" and size == 8 and num_experts == 384
+                    and num_shared_experts == 1 and num_max_tokens_per_rank == 1024
+                    and hidden == 5120 and intermediate_hidden == 2304 and num_topk == 6
+                    and route_weight_before_quant and not variable_token_counts and activation == "swiglu"
+                    and combine_transport != "hybrid"):
+                a4_mte_schedule = 4
+                # Keep custom wave/dispatch settings on the configurable plan.
+                ht_a4 = (not wave_groups and not dispatch_slots and not early_reduce
+                         and hasattr(_extension(), "ht_a4_init") and hasattr(_extension(), "ht_a4_forward"))
+            if a4_mte_schedule and (
+                mma_type != "fp4xfp4" or size not in (8, 16, 32) or combine_transport == "hybrid"
+                or (a4_mte_schedule & 4 and num_shared_experts != 1)
+            ):
+                raise ValueError("a4_mte_schedule requires EP8/16/32 A4W4 MTE, shared overlap also requires S1")
+            tune = early_reduce or wave_groups or dispatch_slots or a4_mte_schedule or hybrid_schedule
+            if type(early_reduce) is not bool or (tune and not (
+                    num_experts in (384, 448) and num_topk == 6
+                    and num_max_tokens_per_rank <= 1024 and hidden == 5120 and intermediate_hidden == 2304
+                    and mma_type in ("fp8xfp4", "fp4xfp4") and num_shared_experts <= 1
+                    and route_weight_before_quant and not variable_token_counts and activation == "swiglu")):
+                raise ValueError("Tuning requires the fixed-length DeepGEMM Flash preset")
+            if combine_transport not in ("auto", "mte", "hybrid"):
+                raise ValueError("combine_transport must be auto, mte or hybrid")
+            if mma_type not in {"fp8xfp4", "fp4xfp4", "fp8xfp8", "bf16xbf16"}:
+                raise ValueError("Only SwiGLU with fp8xfp4, fp4xfp4, fp8xfp8 or bf16xbf16 is supported")
+            if activation != "swiglu" and (activation != "swiglu_soft_clamp" or mma_type != "fp8xfp4"):
+                raise ValueError("Expected swiglu, or swiglu_soft_clamp with fp8xfp4")
             if bf16:
                 if hidden % 256 or intermediate_hidden % 256:
                     raise ValueError("hidden must be divisible by 256; intermediate_hidden by 256")
@@ -178,6 +250,10 @@ class SymmBuffer:
                 )
                 if hidden % 64 or intermediate_hidden % 128:
                     raise ValueError("hidden must be divisible by 64; intermediate_hidden by 128")
+                if mma_type == "fp4xfp4" and (not mte_capable or not route_weight_before_quant):
+                    raise ValueError("A4W4 requires E384/448 evenly sharded (1-128 experts per rank), "
+                                     "H5120 I2304 K6 S0/1, fixed BS <= 1024 "
+                                     "and route_weight_before_quant=True")
                 if not mte_capable and not urma_ok:
                     if hidden < 1024 or intermediate_hidden > 4096:
                         raise ValueError("Shape outside MTE bounds [H>=1024, I<=4096] and unsupported by URMA")
@@ -192,6 +268,27 @@ class SymmBuffer:
                     mma_type,
                     num_shared_experts,
                 )
+                if combine_transport != "auto" or tune:
+                    if not mte_capable:
+                        raise ValueError("Explicit Combine transport requires an MTE compute plan")
+                    session_backend = "mte"
+                # Do not enable peer puts based only on the presence of a global QP table.
+                # Legacy post-weighted callers must keep the mainline MTE session even
+                # for a matching shape. Auto only reserves queues for Flash layouts.
+                if (size == 64 and hidden == 5120 and intermediate_hidden == 2304
+                        and num_topk == 6 and num_experts in (384, 448) and num_shared_experts in (0, 1)
+                        and mma_type in ("fp8xfp4", "fp4xfp4") and not variable_token_counts and not need_grad
+                        and activation == "swiglu" and session_backend == "mte" and combine_transport != "mte"
+                        and ranks_per_node == 8 and num_max_tokens_per_rank <= 1024
+                        and (route_weight_before_quant or combine_transport == "hybrid")):
+                    import os
+                    from .backend import _board_supports_udma, get_backend_override
+                    eligible = num_shared_experts == 1 or mma_type == "fp4xfp4" or combine_transport == "hybrid"
+                    peer_put = (eligible and get_backend_override() is None and _board_supports_udma()
+                                and os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") in ("", "dedicated"))
+                if combine_transport == "hybrid" and not peer_put:
+                    raise ValueError("Hybrid Combine requires EP64, BS <= 1024, 8 consecutive ranks per node, "
+                                     "auto backend and dedicated UDMA queues")
                 urma_capable = session_backend == "urma"
                 if urma_capable:
                     import os
@@ -200,13 +297,13 @@ class SymmBuffer:
                     if raw_urma_clos not in ("", "0", "1"):
                         raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS must be 0 or 1")
                     urma_clos = raw_urma_clos == "1"
-            if mma_type != "fp8xfp4" and num_shared_experts:
+            if mma_type not in ("fp8xfp4", "fp4xfp4") and num_shared_experts:
                 raise ValueError("Shared experts currently require FP8xFP4 weights")
             if type(route_weight_before_quant) is not bool or type(variable_token_counts) is not bool:
                 raise TypeError("route_weight_before_quant and variable_token_counts must be bool")
             if variable_token_counts and mma_type != "fp8xfp4":
                 raise ValueError("Variable token counts require FP8xFP4")
-            if route_weight_before_quant and (mma_type != "fp8xfp4" or num_topk > 8):
+            if route_weight_before_quant and (mma_type not in ("fp8xfp4", "fp4xfp4") or num_topk > 8):
                 raise ValueError("Pre-quantization route weighting requires FP8xFP4 with TopK <= 8")
             if num_experts % size or num_experts // size > (32 if bf16 else 128):
                 raise ValueError(f"Experts must divide EP, with at most {32 if bf16 else 128} local experts")
@@ -249,9 +346,22 @@ class SymmBuffer:
             save_dispatched_x,
             route_weight_before_quant,
             variable_token_counts,
+            combine_transport,
+            early_reduce,
+            wave_groups,
+            dispatch_slots,
+            a4_mte_schedule,
+            hybrid_schedule,
+            peer_put,
             session_backend,
             urma_clos,
         )
+        if self._ll_view:
+            config += ("mixed_ll",)
+        if hybrid_ll:
+            config += ("hybrid_ll",)
+        if ht_a4:
+            config += ("ht_a4",)
         collective_check(group, "configuration", error, config)
         ext = _extension()
         mte_symm_bytes = 0
@@ -279,7 +389,9 @@ class SymmBuffer:
                 req_opt = route_weight_before_quant or variable_token_counts
                 try:
                     mte_symm_bytes = int(
-                        ext.buffer_size(size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, req_opt)
+                        ext.buffer_size(size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, req_opt,
+                                        **({"is_a4w4": True} if mma_type == "fp4xfp4" else {}),
+                                        **({"early_reduce": True} if early_reduce else {}))
                     )
                 except RuntimeError:
                     if not urma_capable:
@@ -310,7 +422,15 @@ class SymmBuffer:
                         route_weight_before_quant,
                     )
                 )
-            capacity = mte_symm_bytes + urma_symm_bytes
+            if ht_a4:
+                from .ht_a4 import HT_LAYOUT, HtA4
+
+                # The first window retains the original plan and clock mailbox.
+                alignment = 2 << 20
+                mte_symm_bytes = (mte_symm_bytes + alignment - 1) // alignment * alignment
+            capacity = mte_symm_bytes + urma_symm_bytes + (HT_LAYOUT["capacity"] if ht_a4 else 0)
+        self._ht_a4 = None
+        self._ht_a4_active = False
         self._lock = threading.Lock()
         self._device = torch.device(f"npu:{npu_api().current_device()}")
         self._plan = self._plan_bs = None
@@ -351,13 +471,16 @@ class SymmBuffer:
                         num_experts // size,
                         size,
                         num_max_tokens_per_rank,
-                        mma_type == "fp8xfp4",
+                        mma_type in ("fp8xfp4", "fp4xfp4"),
                         num_shared_experts,
                         ranks_per_node,
                         route_weight_before_quant,
                         variable_token_counts,
                         False,
                         0,
+                        **({"is_a4w4": True} if mma_type == "fp4xfp4" else {}),
+                        **({"a4_mte_schedule": a4_mte_schedule} if a4_mte_schedule else {}),
+                        **({"hybrid_schedule": hybrid_schedule} if hybrid_schedule else {}),
                     )
                 )
                 if ws_bytes > 0:
@@ -369,9 +492,59 @@ class SymmBuffer:
         runtime_kwargs = dict(bf16=bf16, debug_collectives=debug_collectives)
         if session_backend != "mte":
             runtime_kwargs["backend"] = session_backend
+        self._wave_groups = wave_groups
+        self._dispatch_slots = dispatch_slots
+        self._a4_mte_schedule = a4_mte_schedule
+        self._hybrid_schedule = hybrid_schedule
+        self.early_reduce = early_reduce
+        self.peer_queues_reserved = peer_put
+        # CTP owns its queue pairs. Keep SHMEM for clock exchange only.
+        self._ll_a8 = None
+        if self._ll_view:
+            return  # The mixed owner partitions one shared heap after all sizes are known.
+        if peer_put and not hybrid_ll:
+            runtime_kwargs["backend"] = "hybrid"
         self._runtime = _MegaRuntime(group, capacity, timeout, **runtime_kwargs)
+        if hybrid_ll:
+            from .ll_a8 import LlA8
+            try:
+                self._ll_a8 = LlA8(self, ext)
+            except BaseException:
+                self._runtime.close()
+                raise
+        if early_reduce or ht_a4:
+            error = None
+            try:
+                address = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
+                if ht_a4:
+                    self._ht_a4 = HtA4(self, ext, address + mte_symm_bytes)
+                    self._ht_a4_active = True
+                else:
+                    ext._init_combine_banks(address, capacity, size, num_experts // size,
+                                            num_max_tokens_per_rank, mma_type == "fp4xfp4")
+            except Exception as failure:
+                error = str(failure) or type(failure).__name__
+            try:
+                collective_check(group, "initialize BF16 combine banks", error)
+                if ht_a4:
+                    self._runtime.barrier()
+            except BaseException:
+                # A failed constructor leaves nobody to call destroy(). Every
+                # rank sees the same failure and must release the session.
+                self._runtime.close()
+                raise
         if bf16:
             self._runtime.barrier()
+
+    def mhc_outputs(self, num_tokens, *, use_a4=None):
+        """Borrow direct MegaMHC output views for the next routed and shared call."""
+        from .mhc import mhc_outputs
+        return mhc_outputs(self, num_tokens, use_a4=use_a4)
+
+    def quantize_mhc_input(self, y_bf16):
+        """Quantize a common normalized BF16 source into independent buffered MX inputs."""
+        from .mhc import quantize_mhc_input
+        return quantize_mhc_input(self, y_bf16)
 
     def allocate_inputs(self):
         """Legacy idempotent helper. Inputs are already allocated by the constructor."""
@@ -393,6 +566,12 @@ class SymmBuffer:
                 (self.num_max_tokens_per_rank, self.hidden // 32), dtype=torch.float8_e8m0fnu, device=self._device
             )
         )
+        self.x_fp4 = self.x_fp4_sf = None
+        if self.mma_type == "fp4xfp4":
+            self.x_fp4 = torch.empty((self.num_max_tokens_per_rank, self.hidden // 2),
+                                     device=self._device, dtype=torch.uint8)
+            self.x_fp4_sf = torch.empty((self.num_max_tokens_per_rank, self.hidden // 32),
+                                        device=self._device, dtype=torch.float8_e8m0fnu)
         self.topk_idx = torch.empty(
             (self.num_max_tokens_per_rank, self.num_topk), dtype=torch.int32, device=self._device
         )
@@ -464,7 +643,7 @@ class SymmBuffer:
                         self.num_experts // self.group.size(),
                         self.group.size(),
                         self.num_max_tokens_per_rank,
-                        self.mma_type == "fp8xfp4",
+                        self.mma_type in ("fp8xfp4", "fp4xfp4"),
                         self.num_shared_experts,
                         self.ranks_per_node,
                         self.route_weight_before_quant,
@@ -492,18 +671,39 @@ class SymmBuffer:
                 symm_bytes = self._urma_symm_bytes
                 plan_max_tokens = self.num_max_tokens_per_rank
             else:
-                symm_addr = base_address
-                symm_bytes = self._mte_symm_bytes if self._urma_capable else runtime.native.capacity
+                symm_addr = base_address + self._ll_heap_offset
+                symm_bytes = (self._mte_symm_bytes if self._ll_view or self._urma_capable or self._ht_a4 is not None
+                              else runtime.native.capacity)
                 plan_max_tokens = min(
                     self.num_max_tokens_per_rank, getattr(self, "_mte_max_tokens", self.num_max_tokens_per_rank)
                 )
             extra_kwargs = {}
+            wave_groups = self._wave_groups
+            if (not wave_groups and bs == 1024 and self._a4_mte_schedule == 4
+                    and self.group.size() == 8 and self.num_experts == 384):
+                # 14 experts produce 126 paired tiles, close to four full AIC rounds.
+                wave_groups = 14
+            if wave_groups or self._dispatch_slots:
+                extra_kwargs.update(wave_groups=wave_groups, dispatch_slots=self._dispatch_slots)
+            if self._hybrid_schedule:
+                extra_kwargs["hybrid_schedule"] = self._hybrid_schedule
+            if self._a4_mte_schedule:
+                extra_kwargs["a4_mte_schedule"] = self._a4_mte_schedule
+            if self.early_reduce:
+                extra_kwargs["early_reduce"] = True
+            if self.peer_queues_reserved and self._ll_a8 is None and bs <= 1024:
+                extra_kwargs["peer_put"] = True
+            if self.mma_type == "fp4xfp4":
+                extra_kwargs["is_a4w4"] = True
             if call_backend != "mte":
                 extra_kwargs["backend"] = call_backend
                 if shared_intermediate > 0:
                     extra_kwargs["shared_intermediate"] = shared_intermediate
             if call_backend == "mte" and self._mte_context is not None:
                 extra_kwargs["context_hint"] = self._mte_context
+            if force_s0_mte:
+                # Match the group's input protocol even when BF16 shared math runs in Torch.
+                extra_kwargs["external_shared_experts"] = self.num_shared_experts
             effective_shared = 0 if force_s0_mte else self.num_shared_experts
             plan = ext.Plan(
                 self.x[:bs],
@@ -512,7 +712,7 @@ class SymmBuffer:
                 self.num_experts // self.group.size(),
                 self.group.size(),
                 plan_max_tokens,
-                self.mma_type == "fp8xfp4",
+                self.mma_type in ("fp8xfp4", "fp4xfp4"),
                 effective_shared,
                 self.ranks_per_node,
                 ext.ffts_config(),
@@ -555,7 +755,8 @@ class SymmBuffer:
                 integer("BS", bs, 1, self.num_max_tokens_per_rank)
             except Exception as failure:
                 error = str(failure)
-            collective_check(self.group, "prepare", error, None if self.variable_token_counts else bs)
+            signature = (self.mma_type, bs) if self._ll_view else bs
+            collective_check(self.group, "prepare", error, None if self.variable_token_counts else signature)
             try:
                 runtime = self._runtime
                 if self.mma_type == "bf16xbf16":
@@ -579,6 +780,8 @@ class SymmBuffer:
         """Keep a prepared quantized plan alive for graph replay on its work stream."""
         with self._lock:
             self._runtime.ensure_alive()
+            if self._ll_a8 is not None:
+                raise RuntimeError("The LL transport does not support compute replay")
             if self.mma_type == "bf16xbf16" or self._plan is None:
                 raise RuntimeError("Prepare a quantized MegaMoE plan before retaining it")
             retained_ws = getattr(self._plan, "workspace_tensor", None)
@@ -619,17 +822,42 @@ class SymmBuffer:
 
     @property
     def symmetric_buffer_bytes(self) -> int:
-        return self._runtime.native.capacity
+        extra = self._ll_a8.transport.buffer.numel() if self._ll_a8 is not None else 0
+        return self._runtime.native.capacity + extra
 
     @property
     def last_launched_backend(self) -> str:
+        if self._ll_a8 is not None and self._ll_a8.packed is not None:
+            return "hybrid_ll"
+        if self._ht_a4_active and self._ht_a4.packed is not None:
+            return "mte_optimized"
         if self._plan is None or not hasattr(self._plan, "last_launched_backend"):
             return ""
         return self._plan.last_launched_backend
 
     @property
+    def flash_schedule(self):
+        if self._ll_a8 is not None:
+            return dict(peer_put=1, combine_banks=2, combine_bank_bytes=60 << 20,
+                        routed_bits=4 if self.mma_type == "fp4xfp4" else 8,
+                        hybrid_schedule=0, hybrid_effective=0, hybrid_leading=0, hybrid_progress=0,
+                        hybrid_ll=1, ctp_owners=32, ctp_planes=2)
+        return dict(getattr(self._plan, "flash_schedule", {}))
+
+    @property
+    def routed_mode(self) -> str:
+        """Read the native plan selection, including the packed ND specialization."""
+        if self._plan is None:
+            raise RuntimeError("Call prepare before querying the routed mode")
+        if self.mma_type == "fp8xfp8":
+            return "a8w8"
+        if self.mma_type == "bf16xbf16":
+            return "bf16"
+        return "a4w4" if getattr(self._plan, "is_a4w4", False) else "a8w4"
+
+    @property
     def timer_enabled(self) -> bool:
-        return bool(_extension().timer_enabled and self.mma_type == "fp8xfp4")
+        return bool(_extension().timer_enabled and self.mma_type in ("fp8xfp4", "fp4xfp4"))
 
     def allocate_timer(self, *, bs: int | None = None) -> Tensor:
         """Fresh zeroed device trace; pass only to a separate diagnostic invocation."""
@@ -683,6 +911,14 @@ class SymmBuffer:
             ):
                 if tensor.device != self._device or tensor.dtype != dtype or tuple(tensor.shape) != shape:
                     raise ValueError(f"{name} must retain its buffer dtype/device/shape")
+            if self.mma_type == "fp4xfp4":
+                if x is not None:
+                    raise ValueError("Native A4W4 requires buffered packed input")
+                for value, dtype, width in ((self.x_fp4, torch.uint8, self.hidden // 2),
+                                             (self.x_fp4_sf, torch.float8_e8m0fnu, self.hidden // 32)):
+                    if (value.device != self._device or value.dtype != dtype or not value.is_contiguous()
+                            or tuple(value.shape) != (self.num_max_tokens_per_rank, width)):
+                        raise ValueError("Invalid packed FP4 input or scale")
             if x is None:
                 for name, tensor, dtype, shape in (
                     ("x", self.x, torch.float8_e4m3fn, (self.num_max_tokens_per_rank, self.hidden)),
@@ -730,17 +966,24 @@ class SymmBuffer:
                     seen.add(id(p))
                     if hasattr(p, "release_urma_channels"):
                         p.release_urma_channels()
-            self._plan = self._plan_bs = self._plan_key = None
-            if hasattr(self, "_plans_by_key"):
-                self._plans_by_key.clear()
-            if hasattr(self, "_retained_replay_bs"):
-                self._retained_replay_bs.clear()
-            if hasattr(self, "_graph_plans"):
-                self._graph_plans.clear()
+            self._clear_layer_resources()
+
+    def _clear_layer_resources(self):
+        self._plan = self._plan_bs = self._plan_key = None
+        if hasattr(self, "_plans_by_key"):
+            self._plans_by_key.clear()
+        if hasattr(self, "_retained_replay_bs"):
+            self._retained_replay_bs.clear()
+        if hasattr(self, "_graph_plans"):
+            self._graph_plans.clear()
+        if not self._ll_view:
             self._runtime.close()
-            self._shared_workspace = None
-            self._mte_context = None
-            self.x = self.x_sf = self.topk_idx = self.topk_weights = None
+        self._ll_a8 = None
+        self._ht_a4 = None
+        self._ht_a4_active = False
+        self._shared_workspace = None
+        self._mte_context = None
+        self.x = self.x_sf = self.x_fp4 = self.x_fp4_sf = self.topk_idx = self.topk_weights = None
 
     def __del__(self):
         warn_unclosed(self)
@@ -903,6 +1146,31 @@ def _deinterleave_gate_up_128(tensor):
     )
 
 
+class _NativeNDPair(tuple):
+    """Planar GMM weights. Keep them distinguishable from packed NZ weights."""
+
+
+def _native_nd_pair(pair, shared):
+    import torch
+    import torch_npu
+
+    weight, scale = _pair(pair, "A4W4 ND projection")
+    dtype = torch.float8_e4m3fn if shared else torch.uint8
+    if weight.ndim != 3 or weight.dtype != dtype or scale.dtype != torch.float8_e8m0fnu:
+        raise TypeError("Expected ND packed FP4 routed or FP8 shared weights with E8M0 scales")
+    # torch_npu can label a contiguous [E,N,K/64,2] upload as NCHW.
+    # Cast the underlying bytes before reinterpreting the E8M0 exponents.
+    if scale.ndim == 4 and scale.is_contiguous() and torch_npu.get_npu_format(scale) == 0:
+        scale = torch_npu.npu_format_cast(scale.view(torch.uint8), 2).view(torch.float8_e8m0fnu)
+    if any(not t.is_contiguous() or torch_npu.get_npu_format(t) != 2 for t in (weight, scale)):
+        raise ValueError("Native ND weights and scales must be contiguous ND tensors")
+    e, n, width = weight.shape
+    k = width if shared else width * 2
+    if k % 64 or tuple(scale.shape) not in ((e, n, k // 32), (e, n, k // 64, 2)):
+        raise ValueError("Native ND scales must have one E8M0 value per 32 logical channels")
+    return _NativeNDPair((weight, scale.reshape((e, n, k // 64, 2))))
+
+
 def transform_weights_for_mega_moe(
     l1_weights: WeightPair,
     l2_weights: WeightPair,
@@ -926,8 +1194,10 @@ def transform_weights_for_mega_moe(
     import torch
     import torch_npu
 
-    if activation != "swiglu":
-        raise NotImplementedError("Only SwiGLU is supported")
+    if activation not in ("swiglu", "swiglu_soft_clamp"):
+        raise NotImplementedError(f"Unsupported activation: {activation}")
+    if layout == "a4w4_nd":
+        return _native_nd_pair(l1_weights, shared), _native_nd_pair(l2_weights, shared)
     if layout not in ("auto", "tiled", "legacy") or type(keep_planar) is not bool:
         raise ValueError("layout must be auto, tiled or legacy and keep_planar must be bool")
     integer("legacy_batch_size", legacy_batch_size, 1, 65536)
@@ -1102,6 +1372,7 @@ def mega_moe(
         out=out,
         timer=timer,
         activation_clamp=activation_clamp,
+        return_counts=True,
     )
 
 
@@ -1118,7 +1389,12 @@ def _run(
     out=None,
     timer=None,
     cumulative_stats=None,
+    return_counts=False,
     activation_clamp=None,
+    soft_clamp=False,
+    native_a4=False,
+    rms_weight=None,
+    rms_eps=1e-6,
 ):
     import torch
 
@@ -1133,10 +1409,33 @@ def _run(
         ):
             raise ValueError("activation_clamp must be None or finite positive FP32")
         activation_clamp = float(activation_clamp)
+    if soft_clamp:
+        if sym_buffer.mma_type != "fp8xfp4":
+            raise ValueError("swiglu_soft_clamp requires fp8xfp4")
+        if activation_clamp is None:
+            raise ValueError("swiglu_soft_clamp requires activation_clamp")
+    # The private tiling scalar encodes soft bounds by sign, leaving the device ABI unchanged.
+    encoded_clamp = -activation_clamp if soft_clamp else activation_clamp
     from .backend import select_call_backend
     from .weights import WeightHandle
 
     b = sym_buffer
+    if rms_weight is not None:
+        if (not b.route_weight_before_quant or b.variable_token_counts or b.hidden != 5120
+                or b.num_topk != 6 or b.num_shared_experts > 1 or b._urma_capable or soft_clamp):
+            raise ValueError("RMSNorm requires a fixed-length Flash plan with pre-quantization weighting")
+        if (rms_weight.dtype != torch.bfloat16 or rms_weight.device != b._device or rms_weight.requires_grad
+                or tuple(rms_weight.shape) != (b.hidden,) or not rms_weight.is_contiguous()):
+            raise ValueError("rms_weight must be contiguous BF16 [H] on the buffer device")
+        if (isinstance(rms_eps, bool) or not isinstance(rms_eps, numbers.Real)
+                or not 1.17549435e-38 <= rms_eps <= 3.4028234663852886e38):
+            raise ValueError("rms_eps must be finite and positive in FP32")
+    if native_a4 != (b.mma_type == "fp4xfp4"):
+        raise ValueError("Use fp4_fp4_mega_moe with an fp4xfp4 buffer")
+    if native_a4:
+        for pair in (l1_weights, l2_weights, shared_l1_weights, shared_l2_weights):
+            if pair is not None and not isinstance(pair, _NativeNDPair):
+                raise ValueError("A4W4 requires transform_weights_for_mega_moe(..., layout='a4w4_nd')")
     data, scales = _pair(x, "x") if isinstance(x, tuple) else (x, None)
     real_torch = hasattr(torch, "Tensor") and isinstance(getattr(torch, "Tensor", None), type)
     if (
@@ -1212,7 +1511,7 @@ def _run(
 
     routed_table = None
     shared_table = None
-    prepared_inputs = ()
+    prepared_inputs = (b.x_fp4, b.x_fp4_sf) if native_a4 else ()
     tiled = False
 
     if routed_owner is not None:
@@ -1222,7 +1521,7 @@ def _run(
     else:
         w1, s1 = _pair(l1_weights, "l1_weights")
         w2, s2 = _pair(l2_weights, "l2_weights")
-        if w1.dtype == torch.uint8:
+        if w1.dtype == torch.uint8 and not native_a4:
             tiled = isinstance(l1_weights, _RoutedWeightPair) and l1_weights.tiled
             if tiled != (isinstance(l2_weights, _RoutedWeightPair) and l2_weights.tiled):
                 raise ValueError("Prepare both routed FP4 projections with the same layout")
@@ -1270,7 +1569,7 @@ def _run(
     elif b.num_shared_experts != 0:
         raise ValueError("Shared expert count does not match the buffer configuration")
 
-    expected_dtype = torch.uint8 if b.mma_type == "fp8xfp4" else torch.float8_e4m3fn
+    expected_dtype = torch.uint8 if b.mma_type in ("fp8xfp4", "fp4xfp4") else torch.float8_e4m3fn
     if w1.dtype != expected_dtype:
         raise TypeError("Weight dtype differs from buffer mma_type")
     if any(t is not None and t.requires_grad for t in (data, scales, topk_weights, w1, s1, w2, s2, out, *shared)):
@@ -1283,7 +1582,7 @@ def _run(
         out.untyped_storage().data_ptr() in owner_bases
         or any(
             out.untyped_storage().data_ptr() == tensor.untyped_storage().data_ptr()
-            for tensor in (data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, *prepared_inputs)
+            for tensor in (data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, rms_weight, *shared, *prepared_inputs)
             if tensor is not None
         )
     ):
@@ -1293,7 +1592,7 @@ def _run(
             raise TypeError("URMA topk_idx must be int32 or int64")
     elif topk_idx.dtype != torch.int32:
         raise TypeError("topk_idx must be int32; convert explicitly before timing")
-    if w1.dtype == torch.uint8:
+    if w1.dtype == torch.uint8 and not native_a4:
         _check_fp4_weight_format(w1, "l1_weights")
         _check_fp4_weight_format(w2, "l2_weights")
 
@@ -1305,7 +1604,10 @@ def _run(
         sw1, sw2 = shared[:2]
         if sw1.dtype != sw2.dtype:
             raise TypeError("Shared L1 and L2 weights must use the same dtype")
-        if real_torch and sw1.dtype == torch.bfloat16:
+        if native_a4:
+            if sw1.dtype != torch.float8_e4m3fn:
+                raise TypeError("Native A4W4 requires A8W8 shared experts")
+        elif real_torch and sw1.dtype == torch.bfloat16:
             shared_is_bf16 = True
             if shared[2] is not None or shared[3] is not None:
                 raise ValueError("BF16 shared weights must not carry scales")
@@ -1337,7 +1639,7 @@ def _run(
             raise ValueError("Cumulative stats must be contiguous local-expert int32 on the buffer device")
         if stats.untyped_storage().data_ptr() in owner_bases or any(
             stats.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
-            for t in (data, scales, topk_idx, topk_weights, w1, w2, s1, s2, out, timer, *shared, *prepared_inputs)
+            for t in (data, scales, topk_idx, topk_weights, w1, w2, s1, s2, out, timer, rms_weight, *shared, *prepared_inputs)
             if t is not None
         ):
             raise ValueError("Cumulative stats must not alias inputs, output or timer")
@@ -1361,7 +1663,25 @@ def _run(
                 force_s0_mte=force_s0_mte,
                 shared_intermediate=call_shared_i,
             )
-            if urma:
+            b._ht_a4_active = (native_a4 and b._ht_a4 is not None and not urma and not replay_active
+                               and rms_weight is None and activation_clamp is not None)
+            if b._ll_a8 is not None:
+                if ((not native_a4 and not tiled) or routed_owner is not None or shared_owner is not None or shared_is_bf16 or
+                        sw1.dtype != torch.float8_e4m3fn or rms_weight is not None or soft_clamp or
+                        activation_clamp is None or scales is None or replay_active or urma or
+                        any(a.data_ptr() != v.data_ptr() for a, v in zip(
+                            (data, scales, topk_idx, topk_weights), b._ll_a8.inputs))):
+                    raise ValueError("LL requires buffered MX inputs, prepared W4 weights, A8W8 shared and hard clamp")
+                result = b._ll_a8.forward(
+                    b, data.shape[0], (w1, s1, w2, s2, sw1, ss1, sw2, ss2),
+                    out, timer, encoded_clamp, capturing, return_counts=return_counts,
+                )
+            elif b._ht_a4_active:
+                result = b._ht_a4.forward(
+                    b, data.shape[0], (w1, s1, w2, s2, sw1, ss1, sw2, ss2),
+                    out, timer, encoded_clamp, capturing,
+                )
+            elif urma:
                 if tiled and routed_owner is None:
                     w1, s1 = l1_weights.select_legacy(True, runtime.stream, capturing=capturing)
                     w2, s2 = l2_weights.select_legacy(True, runtime.stream, capturing=capturing)
@@ -1378,7 +1698,7 @@ def _run(
                     *shared,
                     out,
                     False,
-                    activation_clamp,
+                    encoded_clamp,
                     routed_table,
                     shared_table,
                     shared_is_nz,
@@ -1412,12 +1732,25 @@ def _run(
                 ):
                     (w1, s1), (w2, s2), routed_table = routed_owner.select_for_call("fused" if fused else "planar")
                     tiled = False
-                use_optimized = optimized and (tiled or w1.dtype == torch.float8_e4m3fn)
+                use_optimized = optimized and (native_a4 or tiled or w1.dtype == torch.float8_e4m3fn)
                 call_shared = (None, None, None, None) if force_s0_mte else shared
-                if routed_table is not None or shared_table is not None:
-                    native_args = (use_optimized, activation_clamp, routed_table, shared_table)
+                if (b.early_reduce or b._wave_groups or b._dispatch_slots or b._hybrid_schedule) and (not use_optimized or force_s0_mte):
+                    raise ValueError("Tuning requires optimized routed weights and FP8 shared experts")
+                if native_a4:
+                    if not use_optimized or b.routed_mode != "a4w4":
+                        raise RuntimeError("Native A4W4 kernel unavailable in the active wheel")
+                    bs = data.shape[0]
+                    native_args = (True, encoded_clamp, None, None, False, b.x_fp4[:bs], b.x_fp4_sf[:bs])
+                elif routed_table is not None or shared_table is not None:
+                    native_args = (use_optimized, encoded_clamp, routed_table, shared_table)
                 elif use_optimized or activation_clamp is not None:
-                    native_args = (use_optimized, activation_clamp)
+                    native_args = (use_optimized, encoded_clamp)
+                if rms_weight is not None:
+                    if not use_optimized or force_s0_mte:
+                        raise ValueError("Fused RMSNorm requires optimized weights and A8W8 shared experts")
+                    if not native_a4:
+                        native_args = (True, encoded_clamp, routed_table, shared_table, False, None, None)
+                    native_args += (rms_weight, float(rms_eps))
                 result = b._plan.forward(
                     data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *call_shared, out, *native_args
                 )
@@ -1436,7 +1769,9 @@ def _run(
                     proj1 = torch.matmul(bf16_in, sw1_2d.t()).float()
                     half_i = proj1.shape[1] // 2
                     gate, up = proj1[:, :half_i], proj1[:, half_i:]
-                    if activation_clamp is not None:
+                    if soft_clamp:
+                        gate, up = (activation_clamp * torch.tanh(proj1 / activation_clamp)).chunk(2, dim=-1)
+                    elif activation_clamp is not None:
                         gate = torch.clamp(gate, max=activation_clamp)
                         up = torch.clamp(up, min=-activation_clamp, max=activation_clamp)
                     act = F.silu(gate) * up
@@ -1454,6 +1789,26 @@ def _run(
         return result
 
 
+def fp4_fp4_mega_moe(
+    y: Tensor, l1_weights: WeightPair, l2_weights: WeightPair, sym_buffer: SymmBuffer,
+    shared_l1_weights: WeightPair | None = None, shared_l2_weights: WeightPair | None = None,
+    cumulative_local_expert_recv_stats: Tensor | None = None, recipe=(1, 1, 32),
+    activation="swiglu", activation_clamp=10.0, fast_math=True, *, x=None, timer=None, rms_weight=None, rms_eps=1e-6,
+) -> None:
+    """Launch both routed GMMs in MXFP4. Shared GMMs consume independent FP8 data."""
+    import torch
+
+    if x is not None or recipe != (1, 1, 32) or activation != "swiglu" or fast_math is not True:
+        raise ValueError("Native A4W4 requires buffered MX inputs and hard-clamped SwiGLU")
+    if y.ndim != 2 or y.dtype != torch.bfloat16 or not 0 < y.shape[0] <= sym_buffer.num_max_tokens_per_rank:
+        raise ValueError("y must be BF16 [BS,H] within the buffer capacity")
+    bs = y.shape[0]
+    _run((sym_buffer.x[:bs], sym_buffer.x_sf[:bs]), sym_buffer.topk_idx[:bs], sym_buffer.topk_weights[:bs],
+         l1_weights, l2_weights, sym_buffer, shared_l1_weights=shared_l1_weights, shared_l2_weights=shared_l2_weights,
+         out=y, timer=timer, cumulative_stats=cumulative_local_expert_recv_stats,
+         activation_clamp=activation_clamp, native_a4=True, rms_weight=rms_weight, rms_eps=rms_eps)
+
+
 def fp8_fp4_mega_moe(
     y: Tensor,
     l1_weights: WeightPair,
@@ -1469,6 +1824,8 @@ def fp8_fp4_mega_moe(
     *,
     x: Tensor | None = None,
     timer: Tensor | None = None,
+    rms_weight: Tensor | None = None,
+    rms_eps: float = 1e-6,
 ) -> None:
     """Write BF16 y in place, return None; accumulate stats if supplied.
 
@@ -1477,7 +1834,7 @@ def fp8_fp4_mega_moe(
     timer is a fresh buffer.allocate_timer() for a separate diagnostic call.
     Routed weights are applied after GMM2; see README numerical compatibility.
     """
-    if recipe != (1, 1, 32) or activation != "swiglu" or fast_math is not True:
+    if recipe != (1, 1, 32) or activation not in ("swiglu", "swiglu_soft_clamp") or fast_math is not True:
         raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU and default math only")
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
@@ -1502,6 +1859,9 @@ def fp8_fp4_mega_moe(
         timer=timer,
         cumulative_stats=cumulative_local_expert_recv_stats,
         activation_clamp=activation_clamp,
+        soft_clamp=activation == "swiglu_soft_clamp",
+        rms_weight=rms_weight,
+        rms_eps=rms_eps,
     )
 
 

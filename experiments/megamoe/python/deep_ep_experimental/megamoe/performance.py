@@ -39,7 +39,9 @@ def read_kernel_samples(directory, iterations):
             for index, row in enumerate(reader):
                 row = {key.strip(): value for key, value in row.items() if key is not None}
                 name = " ".join(row.get(key, "") for key in ("Name", "Type", "Kernel Name"))
-                if "megamoe" not in name.replace("_", "").lower():
+                # The clock kernels can include the deepep::megamoe namespace in profiler exports.
+                canonical = name.replace("_", "").lower()
+                if "megamoe" not in canonical or "epclockexchange" in canonical or "epclockrelease" in canonical:
                     continue
                 try:
                     start, duration = (float(row[key]) for key in ("Start Time(us)", "Duration(us)"))
@@ -115,7 +117,7 @@ def summarize_rounds(per_rank, ranks_per_node=None):
     return report
 
 
-def collect_profile(call, group, torch, config, prefix, directory, bs):
+def collect_profile(call, group, torch, config, prefix, directory, bs, *, clock=None):
     import torch_npu
 
     profiler = torch_npu.profiler
@@ -126,6 +128,8 @@ def collect_profile(call, group, torch, config, prefix, directory, bs):
         l2_cache=False,
         data_simplification=False,
     )
+    align = aligned_forward(call, torch, torch.distributed.group.WORLD, clock.device, clock=clock) if clock else None
+    releases = []
     with profiler.profile(
         activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
         schedule=profiler.schedule(wait=0, warmup=0, active=1, repeat=1),
@@ -136,11 +140,116 @@ def collect_profile(call, group, torch, config, prefix, directory, bs):
         with_modules=False,
         experimental_config=experimental,
     ) as prof:
-        # profiler 本身可能初始化很慢，必须在进入后对齐；不能逐轮打断设备队列。
+        # The default path keeps the eager batch queued without host barriers.
         torch.npu.synchronize()
         group.barrier(f"profiler ready BS={bs}")
-        enqueue_batch(call, torch, prefix, config["alignment"], config["iters"])
+        if align is None:
+            enqueue_batch(call, torch, prefix, config["alignment"], config["iters"])
+        else:
+            releases = [align(None) for _ in range(config["iters"])]
         torch.npu.synchronize()
         print(f"[PROFILE] BS={bs} batch complete; exporting {directory}", flush=True)
         prof.step()
-    return read_kernel_samples(directory, config["iters"])
+    samples = read_kernel_samples(directory, config["iters"])
+    for sample, release in zip(samples, releases):
+        sample["clock_alignment"] = release
+    return samples
+
+
+def aligned_forward(call, torch, device_group, device, *, clock=None):
+    """Apply the same cold-cache and device alignment to native profiling and trace export."""
+    import ctypes
+
+    flush = ctypes.CDLL("libascendcl.so").aclrtDeviceL2CacheFlush
+    flush.argtypes = [ctypes.c_void_p]
+    flush.restype = ctypes.c_int
+    token = torch.zeros(1, dtype=torch.float32, device=device)
+
+    def invoke(timer):
+        torch.npu.synchronize()
+        status = flush(None)
+        if status:
+            raise RuntimeError(f"aclrtDeviceL2CacheFlush failed with status {status}")
+        torch.npu._sleep(20_000_000)
+        # The profiler barrier and the forward preamble each perform a device collective.
+        torch.distributed.all_reduce(token, group=device_group)
+        torch.distributed.all_reduce(token, group=device_group)
+        if clock is not None:
+            return clock.invoke(call, timer)
+        call(timer)
+
+    return invoke
+
+
+def measure_timer_pair(call, timer, torch, device_group, directory, *, warmups=10, rounds=30, clock=None):
+    """Return native kernel durations in off/on/on/off order, aligned on device."""
+    import torch_npu
+
+    if timer is None or warmups < 1 or rounds < 1:
+        raise ValueError("paired profiling requires a timer and positive warmup/sample counts")
+    profiler = torch_npu.profiler
+    phases = (False, True, True, False)
+    aligned_call = aligned_forward(call, torch, device_group, timer.device, clock=clock)
+    releases = []
+    # Prime JIT, HCCL and both template paths outside the profiler.
+    for enabled in (False, True):
+        aligned_call(timer if enabled else None)
+    torch.npu.synchronize()
+    with profiler.profile(
+        activities=[profiler.ProfilerActivity.NPU],
+        on_trace_ready=profiler.tensorboard_trace_handler(str(directory)),
+        experimental_config=profiler._ExperimentalConfig(
+            profiler_level=profiler.ProfilerLevel.Level0,
+            aic_metrics=profiler.AiCMetrics.AiCoreNone,
+            export_type=profiler.ExportType.Text,
+        ),
+    ):
+        for enabled in phases:
+            for _ in range(warmups + rounds):
+                releases.append(aligned_call(timer if enabled else None))
+        torch.npu.synchronize()
+    width = warmups + rounds
+    samples = read_kernel_samples(directory, len(phases) * width)
+    blocks = []
+    for i, enabled in enumerate(phases):
+        selected = slice(i * width + warmups, (i + 1) * width)
+        block = dict(timer=enabled, duration_us=[s["duration_us"] for s in samples[selected]])
+        if clock is not None:
+            block["clock_alignment"] = releases[selected]
+        blocks.append(block)
+    return blocks
+
+
+def summarize_timer_pair(ranks):
+    """First take the slowest rank in each launch, then compute quantiles."""
+    expected = [False, True, True, False]
+    if not ranks or any([b["timer"] for b in rank] != expected for rank in ranks):
+        raise ValueError("missing or unexpected timer phases")
+    count = len(ranks[0][0]["duration_us"])
+    if not count or any(len(b["duration_us"]) != count for rank in ranks for b in rank):
+        raise ValueError("mismatched timer sample counts")
+    modes = {False: [], True: []}
+    calibrated = any("clock_alignment" in block for rank in ranks for block in rank)
+    if calibrated:
+        from .clock_align import calibrated_bases
+
+        if any(len(b.get("clock_alignment", ())) != count for rank in ranks for b in rank):
+            raise ValueError("Incomplete clock alignment for paired timer")
+        for phase in range(len(expected)):
+            for iteration in range(count):
+                calibrated_bases({i: rank[phase]["clock_alignment"][iteration] for i, rank in enumerate(ranks)})
+    for i, mode in enumerate(expected):
+        for values in zip(*(rank[i]["duration_us"] for rank in ranks)):
+            if any(not math.isfinite(v) or v <= 0 for v in values):
+                raise ValueError("invalid duration")
+            modes[mode].append(max(values))
+    def quantiles(values):
+        ordered = sorted(values)
+        def percentile(p):
+            index = (len(ordered) - 1) * p
+            a = math.floor(index)
+            return ordered[a] + (index - a) * (ordered[math.ceil(index)] - ordered[a])
+        return {k: percentile(p) for k, p in (("p50_us", .50), ("p95_us", .95), ("p99_us", .99))}
+    off, on = (quantiles(modes[m]) for m in (False, True))
+    return dict(ranks=len(ranks), samples_per_mode=2 * count, timer0=off, timer1=on, clock_align=calibrated,
+                overhead_pct=100 * (on["p50_us"] / off["p50_us"] - 1))

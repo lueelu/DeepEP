@@ -11,6 +11,8 @@
 
 // peermem 窗口的布局与尺寸（含 HOST_DEVICE / GM_ADDR 宏与基础 include）。
 #include "mega_moe_peermem.hpp"
+#include "mega_moe_a4_mte_schedule.hpp"
+#include "mega_moe_hybrid_schedule.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
@@ -64,8 +66,9 @@ private:
                                                uint32_t serverNum)
     {
         workspaceSize = 0;
+        const int64_t packing = tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ? 2 : 1;
         dispatchRevDataPtr = base;
-        workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->maxOutputSize * tilingData->h, ALIGN_512);
+        workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->maxOutputSize * tilingData->h / packing, ALIGN_512);
         dispatchRevScalePtr = base + workspaceSize;
 
         int64_t dispatchScaleElementsPerToken =
@@ -76,7 +79,7 @@ private:
 
         activationQuantDataPtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(
-            SIZE_INT_8 * tilingData->maxOutputSize * tilingData->hiddenDim / ACTIVATION_N_HALF, ALIGN_512);
+            SIZE_INT_8 * tilingData->maxOutputSize * tilingData->hiddenDim / ACTIVATION_N_HALF / packing, ALIGN_512);
 
         activationQuantScalePtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(
@@ -122,13 +125,17 @@ private:
             workspaceSize += static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE * SIZE_INT_32;
         }
 
-        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4) {
-            // A8W4 非量化 Combine：每个 slice 按首 M-group 独占一个 64B 计数槽。
+        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 ||
+            tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4) {
+            // 两种 W4 路径的整行 Combine 每个 slice 按首 M-group 独占一个 64B 计数槽。
+            // 预留大小不依赖队列选择，保证 max_workspace_bytes 和实际发射使用同一布局。
             // 用最大 M-group 数预留地址，避免跨 wave 复用槽而让快核提前放行旧 slice。
             // 本区位于连续 flag reset 范围内，每次算子调用统一清零。
             gmm2ReadyPtr = base + workspaceSize;
             int64_t readySlotsPerExpert = waveFlagSlotsPerExpert;
             workspaceSize += SIZE_INT_32 * moeExpertCount * readySlotsPerExpert;
+        }
+        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4) {
             // 每个 AIC 独占 cache line；仅为提交序号，不能替代 FIX 完成。纳入原连续 reset 区。
             flagGmm2IssuedPtr = base + workspaceSize;
             workspaceSize += SIZE_INT_32 * INT_CACHELINE * static_cast<int64_t>(tilingData->aicNum);
@@ -143,7 +150,7 @@ private:
             workspaceSize +=
                 SIZE_INT_32 * tokenGroupCount * static_cast<int64_t>(tilingData->sharedExpertNum) * INT_CACHELINE;
         }
-        if (useMteWaveCombine && tilingData->sharedExpertNum > 0 &&
+        if (useMteWaveCombine && MegaMoeCountEpoch::RouteSharedExperts(*tilingData) > 0 &&
             tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4) {
             // Independent protocols: input AIV1 subgroup, routed AIC completion, shared activation, shared AIC GMM1
             // completion.
@@ -156,6 +163,15 @@ private:
             workspaceSize += coreFlagBytes;
             flagSharedGmm1DonePtr = base + workspaceSize;
             workspaceSize += coreFlagBytes;
+        }
+        if ((SelectA4MteSchedule(*tilingData) & A4_MTE_SHARED_OVERLAP) != 0U ||
+            (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 &&
+             (tilingData->hybridSchedule & HYBRID_LEADING) != 0U)) {
+            // Reserve at session capacity too, even when only a smaller call uses overlap.
+            // One cache line for each AIV0, including lanes with no shared
+            // gate/up tile. Reset with the other per-launch flags.
+            flagSharedActivationDonePtr = base + workspaceSize;
+            workspaceSize += static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE * SIZE_INT_32;
         }
         flagResetElementCount = (workspaceSize - flagRegionBeginOffset) / SIZE_INT_32;
 

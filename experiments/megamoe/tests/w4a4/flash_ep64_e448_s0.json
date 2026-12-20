@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "model": {
+    "hidden": 5120,
+    "intermediate_hidden": 2304,
+    "num_experts": 448,
+    "num_topk": 6,
+    "num_shared_experts": 0
+  },
+  "numerics": "deepgemm-a4w4",
+  "shared_weight_bits": 8,
+  "bs_values": [32, 64, 128, 256, 512, 1024],
+  "warmup": 10,
+  "iters": 30,
+  "seed": 1234
+}

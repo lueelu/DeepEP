@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <vector>
 #include <string>
 #include <tuple>
@@ -39,7 +40,9 @@ public:
          int64_t symmetric_bytes, int64_t local_rank = -1, bool route_weight_before_quant = false,
          bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
          const std::string& backend = "mte", c10::optional<torch::Tensor> context_hint = c10::nullopt,
-         int64_t shared_intermediate = 0);
+         int64_t shared_intermediate = 0, bool is_a4w4 = false, bool peer_put = false, bool early_reduce = false,
+         uint32_t wave_groups = 0, uint32_t dispatch_slots = 0, uint32_t external_shared_experts = 0,
+         uint32_t a4_mte_schedule = 0, uint32_t hybrid_schedule = 0);
     ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
@@ -50,9 +53,15 @@ public:
         c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out,
         bool use_optimized = false, c10::optional<double> activation_clamp = c10::nullopt,
         c10::optional<torch::Tensor> routed_table = c10::nullopt,
-        c10::optional<torch::Tensor> shared_table = c10::nullopt, bool shared_is_nz = false);
+        c10::optional<torch::Tensor> shared_table = c10::nullopt, bool shared_is_nz = false,
+        c10::optional<torch::Tensor> x_fp4 = c10::nullopt, c10::optional<torch::Tensor> x_fp4_sf = c10::nullopt,
+        c10::optional<torch::Tensor> rms_weight = c10::nullopt, double rms_eps = 1e-6);
 
+    std::map<std::string, int64_t> flash_schedule() const;
+    bool is_a4w4() const { return is_a4w4_; }
     void warmup_jit(uint32_t shared_mode = 0);
+    torch::Tensor clock_sample(bool reset) const;
+    torch::Tensor clock_wait(int64_t deadline) const;
     void release_urma_channels() noexcept;
 
     void enable_compute_replay();
@@ -98,6 +107,7 @@ private:
     PlatformInfo platform_;
     MegaMoeTilingData tiling_{};
     std::shared_ptr<const MegaMoeOptimized::MegaMoeOptimizedTilingData> optimized_tiling_;
+    uint32_t hybrid_schedule_{0};
     std::unique_ptr<UrmaPlan> urma_plan_;
     torch::Tensor workspace_;
     torch::Tensor context_;
@@ -107,18 +117,21 @@ private:
     std::string last_launched_backend_;
     uint64_t ffts_;
     int64_t local_rows_ = 0;
+    bool is_a4w4_ = false;
     bool requires_optimized_ = false;
     bool compute_replay_ = false;
 };
 
+void init_combine_banks(uint64_t address, int64_t bytes, int64_t world, int64_t experts, int64_t tokens, bool is_a4w4);
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
                     bool require_optimized = false, const std::string& backend = "mte",
-                    bool route_weight_before_quant = false);
+                    bool route_weight_before_quant = false, bool is_a4w4 = false, bool early_reduce = false);
 
 int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
                             int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
                             bool route_weight_before_quant = false, bool variable_token_counts = false,
-                            bool include_urma = false, int64_t shared_intermediate = 0, bool include_mte = true);
+                            bool include_urma = false, int64_t shared_intermediate = 0, bool include_mte = true,
+                            bool is_a4w4 = false, uint32_t a4_mte_schedule = 0, uint32_t hybrid_schedule = 0);
 
 torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend = "mte");
 

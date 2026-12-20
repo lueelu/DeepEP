@@ -28,6 +28,11 @@ def test_device_schema_and_extended_size():
 
     assert names("FixedTiming", "FIXED_TIMING_COUNT") == p.FIXED_NAMES
     assert names("DynamicTimingType", "DYNAMIC_TYPE_COUNT_ENUM") == p.DYNAMIC_NAMES
+    assert names("TailTiming", "TAIL_TIMING_END") == [name for name, _ in p.TAIL_EVENTS]
+    assert p.EARLY_REDUCE_SLOT == 126986
+    assert p.EARLY_REDUCED_ROWS == 253976 < p.COUNTERS_PER_CORE
+    assert p.TAIL_EVENTS[-1][1] < p.WAVE_ID_PER_CORE
+    assert (p.TOTAL_BUFFER_SIZE, p.LEGACY_LAYOUT.total) == (60956160, 31463424)
     for name in ("MAX_DYNAMIC_ITER", "N_CORE_COUNT"):
         assert int(re.search(rf"{name}\s*=\s*(\d+)", header)[1]) == getattr(p, name)
     assert p.TOTAL_BUFFER_SIZE == p.WAVE_ID_OFFSET + p.WAVE_ID_PER_CORE * p.N_CORE_COUNT

@@ -106,6 +106,19 @@ WAVE_ID_OFFSET = LAYOUT.wave_id_offset
 WAVE_ID_PER_CORE = LAYOUT.wave_id_per_core
 TOTAL_BUFFER_SIZE = LAYOUT.total
 
+# Optional intervals in the alignment padding. Do not extend FIXED_NAMES:
+# it is also the first dynamic slot in both existing archive formats.
+EARLY_REDUCE_SLOT = len(FIXED_NAMES) + len(DYNAMIC_NAMES) * MAX_DYNAMIC_ITER
+TAIL_EVENTS = (("AIV_EARLY_REDUCE", EARLY_REDUCE_SLOT), ("AIV_COMBINE_RECYCLE", EARLY_REDUCE_SLOT + 1))
+EARLY_REDUCED_ROWS = (EARLY_REDUCE_SLOT + len(TAIL_EVENTS)) * 2
+
+
+def tail_events(raw, layout):
+    """Old archives and calls without early reduction keep their original CSV columns."""
+    if layout == LAYOUT and any(raw[core * COUNTERS_PER_CORE + EARLY_REDUCE_SLOT * 2] for core in range(N_CORE_COUNT)):
+        return TAIL_EVENTS
+    return ()
+
 
 def layout_for_size(size):
     if size == LAYOUT.total:
@@ -117,8 +130,13 @@ def layout_for_size(size):
 
 def task_metadata(raw, core_id, logical_index, layout=LAYOUT):
     """坐标直接来自设备，不根据 shape 或耗时猜测任务身份。"""
+    if layout == LAYOUT and logical_index == EARLY_REDUCE_SLOT:
+        rows = int(raw[core_id * layout.counters_per_core + EARLY_REDUCED_ROWS])
+        if not 0 <= rows <= 1024:
+            raise ValueError(f"invalid early reduction count: core={core_id}, rows={rows}")
+        return {"early_reduced_rows": rows}
     dynamic_index = logical_index - len(FIXED_NAMES)
-    if dynamic_index < 0:
+    if not 0 <= dynamic_index < len(layout.names) * MAX_DYNAMIC_ITER:
         return {}
     offset = layout.metadata_offset + (core_id * len(layout.names) * MAX_DYNAMIC_ITER + dynamic_index) * 2
     first, second = raw[offset : offset + 2]

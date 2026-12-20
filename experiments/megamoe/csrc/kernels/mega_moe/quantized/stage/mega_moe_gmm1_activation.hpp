@@ -78,15 +78,23 @@ __aicore__ inline void Gmm1AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
                                                         : OptimizedAscendTimer::AIC_GMM1),
             mLoc, nLoc, Get<M_VALUE>(actualShape), config.tileN);
         uint32_t waveIdx = mLoc / config.tileM;
-        if (waveIdx != lastWaveWaited) {
+        const bool waitNow = waveIdx != lastWaveWaited;
+        if (waitNow && !gmmAddrInfo.prefetchWeightScale) {
             WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
-            lastWaveWaited = waveIdx;
         }
+        lastWaveWaited = waveIdx;
 
         if (gmmAddrInfo.gmm1AsyncCompletion) {
             Gmm1AsyncCompletion::AcquireProducer(gmm1TileReadySequence);
         }
-        blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
+        if (gmmAddrInfo.prefetchWeightScale) {
+            blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
+                [&]() __aicore__ {
+                    if (waitNow) WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+                });
+        } else {
+            blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
+        }
 
         if (gmmAddrInfo.gmm1AsyncCompletion) {
             Gmm1AsyncCompletion::PublishCompleted(gmm1TileReadySequence);
@@ -305,6 +313,13 @@ __aicore__ inline void RunGmm1A8W4(
     using GmmConfig = GmmKernel::Config<true, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB, false,
                                         IsShared, false, IsWaveFlagGrained, FuseGateUp>;
     auto config = GmmConfig::BuildGmm1ProblemConfig(problemShape, blockJob, Gmm1TileM);
+    if constexpr (IsShared) {
+        // Schedule each planar N256 projection separately. Activation still consumes a Gate/Up pair.
+        if (gmmAddrInfo.ep8SharedPrefill) {
+            config.sharedPolicy.useSmallBatchTiles = true;
+            config.schedulerN = config.n;
+        }
+    }
 
     if constexpr (g_coreType == AIV) {
         activationQuantOp.UpdateNextProblem({config.m, config.outputN, config.k, 0});

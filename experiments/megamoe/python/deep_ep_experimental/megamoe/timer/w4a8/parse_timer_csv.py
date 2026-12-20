@@ -13,7 +13,9 @@ import sys
 
 from deep_ep._timer import core_info, validate_event_lane
 
-from .protocol import CYCLE_TO_US, FIXED_NAMES, LAYOUT, MAX_DYNAMIC_ITER, N_CORE_COUNT, layout_for_size, task_metadata
+from .protocol import (
+    CYCLE_TO_US, FIXED_NAMES, LAYOUT, MAX_DYNAMIC_ITER, N_CORE_COUNT, layout_for_size, tail_events, task_metadata,
+)
 
 
 def load_raw(path: Path):
@@ -67,6 +69,7 @@ def decode(raw_path: Path, output_path: Path) -> None:
             if not 0 <= count <= MAX_DYNAMIC_ITER:
                 raise ValueError(f"{raw_path}: core={core} {name} count={count}; rebuild/increase timer capacity")
     names = event_names(dynamic_counts, layout)
+    names.extend(tail_events(raw, layout))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)

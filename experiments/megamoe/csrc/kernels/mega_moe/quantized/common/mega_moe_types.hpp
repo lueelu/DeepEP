@@ -56,6 +56,9 @@ struct GMMAddrInfo {
     OptimizedAscendTimerDevice* timer = nullptr;
     // 仅非量化、非prefetch的routed Wave启用；GM计数此时表示issued而非completed。
     bool gmm1AsyncCompletion = false;
+    bool prefetchWeightScale = false;
+    bool ep8SharedPrefill = false;
+    bool a4TileEvents = false;
     // 完整专家行数，不是当前wave/slice的M；0表示未知，缓存策略保持默认。
     uint32_t expertTokenCount = 0U;
 };
@@ -86,6 +89,8 @@ struct Params {
     WorkspaceInfo workspaceInfo;
     PeermemInfo peermemInfo;
     MegaMoeOptimizedTilingData* tilingData;
+    GM_ADDR rmsWeight = nullptr;  // Optional BF16 [5120], applied after the routed and shared sum.
+    float rmsEps = 1.0e-6f;
 };
 
 enum class AddrUpdateMode : int32_t { GMM1, GMM2 };

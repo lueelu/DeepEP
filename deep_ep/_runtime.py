@@ -216,8 +216,10 @@ class Runtime:
                     + 4 * int(dense_qps)
                     + 8 * int(use_1g_huge_pages)
                     + 16 * int(debug_collectives)
+                    # Bits 5-6 distinguish MTE, BF16, URMA and hybrid sessions.
                     + 32 * int(self._megamoe_train)
                     + 64 * int(self._megamoe and megamoe_backend == "urma")
+                    + 96 * int(self._megamoe and megamoe_backend == "hybrid")
                 )
                 if store_group:
                     values = group.all_gather(local_values, "runtime configuration")

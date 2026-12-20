@@ -12,6 +12,7 @@ from .parse_timer_csv import decode
 from .breakdown import rank_breakdown, write_breakdown
 from .trace_parser import (
     apply_wait_mode,
+    clock_bases,
     first_start_cycle,
     raw_events_for_rank,
     synchronized_rank_bases,
@@ -32,9 +33,9 @@ def main():
     parser.add_argument("--merge", action="store_true", help="Additionally merge the selected ranks only")
     parser.add_argument(
         "--time-origin",
-        choices=("rank", "sync"),
+        choices=("rank", "sync", "calibrated"),
         default="rank",
-        help="sync is an approximate barrier-anchor alignment, NOT absolute time",
+        help="calibrated uses rank-zero release timestamps. sync uses an approximate barrier anchor",
     )
     args = parser.parse_args()
     events = {}
@@ -55,6 +56,8 @@ def main():
     if args.time_origin == "sync":
         bases, _ = synchronized_rank_bases(events)
         print("[TIMER] Approximate sync-anchor alignment; not a global latency measurement.")
+    elif args.time_origin == "calibrated":
+        bases = clock_bases(args.directory, args.ranks)
     merged = []
     for rank, raw in events.items():
         trace = trace_events(raw, "keep", bases[rank], args.include_wait, args.time_origin)

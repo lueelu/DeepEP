@@ -41,9 +41,14 @@ __aicore__ inline CombineTokenRoute LoadCombineTokenRoute(const LocalTensor<int3
                                                           uint32_t recordIdx)
 {
     uint32_t recordBase = recordIdx * META_INFO_SIZE;
-    return {static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + RANK_ID)),
-            static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + TOKEN_ID)),
-            static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + TOPK_INDEX))};
+    const auto rank = static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + RANK_ID));
+    if ((rank >> 31U) != 0U) {
+        const uint32_t flat = rank & 0xffffU;
+        return {(rank >> 16U) & 63U, flat / 6U, flat % 6U};
+    }
+    const auto token = static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + TOKEN_ID));
+    if ((token >> 31U) != 0U) return {rank, (token & 0x7fffffffU) >> 3U, token & 7U};
+    return {rank, token, static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + TOPK_INDEX))};
 }
 
 // wave发送通常每核只有少量行；直接读取三个路由字段，避免为小metadata额外排入MTE2->Scalar完成边界。
@@ -51,9 +56,21 @@ __aicore__ inline CombineTokenRoute LoadCombineTokenRoute(const LocalTensor<int3
 __aicore__ inline CombineTokenRoute LoadGmCombineTokenRoute(const Params& params, uint64_t row)
 {
     auto record = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) + row * META_INFO_SIZE;
-    return {static_cast<uint32_t>(ReadGmByPassDCache(record + RANK_ID)),
-            static_cast<uint32_t>(ReadGmByPassDCache(record + TOKEN_ID)),
-            static_cast<uint32_t>(ReadGmByPassDCache(record + TOPK_INDEX))};
+    // Post-weighted dispatch always writes three independent words. Do
+    // not serialize their GM reads behind the Flash route-tag checks.
+    if (params.tilingData->topkWeightsPrefetch == 0U) {
+        return {static_cast<uint32_t>(ReadGmByPassDCache(record + RANK_ID)),
+                static_cast<uint32_t>(ReadGmByPassDCache(record + TOKEN_ID)),
+                static_cast<uint32_t>(ReadGmByPassDCache(record + TOPK_INDEX))};
+    }
+    const auto rank = static_cast<uint32_t>(ReadGmByPassDCache(record + RANK_ID));
+    if ((rank >> 31U) != 0U) {
+        const uint32_t flat = rank & 0xffffU;
+        return {(rank >> 16U) & 63U, flat / 6U, flat % 6U};
+    }
+    const auto token = static_cast<uint32_t>(ReadGmByPassDCache(record + TOKEN_ID));
+    if ((token >> 31U) != 0U) return {rank, (token & 0x7fffffffU) >> 3U, token & 7U};
+    return {rank, token, static_cast<uint32_t>(ReadGmByPassDCache(record + TOPK_INDEX))};
 }
 
 // 目标卡 combine 接收区按 (token, topk) 展开的紧凑行号。
@@ -360,7 +377,11 @@ __aicore__ inline void CombineTokenRange(Scheduler& scheduler, TensorC& l0cOutGm
         int32_t expectedReadySequence = gmTileSequence + 1;
         {
             OptimizedAscendTimerWaitScope wait(gmmAddrInfo.timer, OptimizedAscendTimer::AIV_COMBINE_WAIT);
-            WaitUntilGmFlagAtLeast(gmmAddrInfo.gmmToEpilogueFlag, expectedReadySequence);
+            if (gmmAddrInfo.a4TileEvents) {
+                A4Gmm2Completion::Consume(gmTileSequence);
+            } else {
+                WaitUntilGmFlagAtLeast(gmmAddrInfo.gmmToEpilogueFlag, expectedReadySequence);
+            }
         }
         auto tensorBlockGm = l0cOutGm.Slice(Te::MakeCoord(mLoc, nLoc),
                                             Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
@@ -410,9 +431,11 @@ __aicore__ inline void Gmm2AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
                      : (TokenCombine ? OptimizedAscendTimer::AIC_GMM2_ISSUE : OptimizedAscendTimer::AIC_GMM2),
             mLoc, nLoc, Get<M_VALUE>(actualShape), config.tileN);
 
+        const bool deferInput = TokenCombine && gmmAddrInfo.prefetchWeightScale;
+        const bool firstTile = mLoc / L1_TILE_M_256 != lastWaveWaited;
         if constexpr (Config::IS_WAVE_FLAG_GRAINED) {
             uint32_t waveIdx = mLoc / L1_TILE_M_256;
-            if (waveIdx != lastWaveWaited) {
+            if (firstTile && !deferInput) {
                 WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
                 lastWaveWaited = waveIdx;
             }
@@ -424,7 +447,15 @@ __aicore__ inline void Gmm2AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
             // Both halves of the short-M FIX output must wait before touching the single UB tile.
             SharedGmm2AivCompletion::WaitProducerSlot();
         }
-        blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
+        if (deferInput) {
+            blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
+                [&]() __aicore__ {
+                    if (firstTile) WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+                });
+            lastWaveWaited = mLoc / L1_TILE_M_256;
+        } else {
+            blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
+        }
         if constexpr (AivWriteback) {
             SharedGmm2AivCompletion::PublishProducerSlot();
         } else if constexpr (NotifyCombineTileReady && !IsShared) {
@@ -774,7 +805,10 @@ __aicore__ inline void RunTokenCombineSlice(const MoeStageCommonConfig& common, 
         count = count < WAVE_COMBINE_META_INFO_TOKEN_CAPACITY ? count : WAVE_COMBINE_META_INFO_TOKEN_CAPACITY;
         OptimizedAscendTimerTileScope rows(
             timer.Enabled() ? &timer : nullptr,
-            persistentSequence != nullptr ? OptimizedAscendTimer::AIV_COMBINE_ISSUE : OptimizedAscendTimer::AIV_COMBINE,
+            // When dedicated queues were requested, reserve ISSUE for rows
+            // actually posted via UDMA. A missing QP table falls back here.
+            persistentSequence != nullptr && params.tilingData->peerPutMode == 0U
+                ? OptimizedAscendTimer::AIV_COMBINE_ISSUE : OptimizedAscendTimer::AIV_COMBINE,
             owned.start + done, static_cast<uint32_t>(-1), count);
         if constexpr (!InputReadyChecked) {
             if (done == 0U) {

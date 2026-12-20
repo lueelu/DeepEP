@@ -14,6 +14,7 @@ from deep_ep_experimental.megamoe.reference import (
     fp8_decode,
     fp8_encode,
     local_reference,
+    quantize_deepgemm,
     quantize_input,
     unpack_weight,
 )
@@ -52,6 +53,48 @@ def test_fp4_nibble_and_scale_order():
     np.testing.assert_array_equal(result[:32:2], FP4)
     np.testing.assert_array_equal(result[1:32:2], FP4[::-1])
     np.testing.assert_array_equal(result[32:], result[:32] * 2)
+
+
+def test_deepgemm_mx_scales_and_rounding():
+    values = np.zeros((1, 96), np.float32)
+    values[0, :10] = [0.25, -0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 7.25, -6, 0.5]
+    values[0, 32] = np.nextafter(np.float32(7.25), np.float32(8))
+    codes, scales = quantize_deepgemm(values, fp4=True)
+    np.testing.assert_array_equal(scales, [[127, 128, 0]])
+    np.testing.assert_array_equal(codes[0, :5], [0xA0, 0x42, 0x64, 0x76, 0x1F])
+    np.testing.assert_array_equal(unpack_weight((codes, scales))[0, :10], [0, -1, 1, 2, 2, 4, 4, 6, -6, 0.5])
+
+    values[0, 0] = 448
+    values[0, 32] = np.nextafter(np.float32(448), np.float32(449))
+    codes, scales = quantize_deepgemm(values)
+    np.testing.assert_array_equal(scales, [[127, 128, 105]])
+    np.testing.assert_array_equal(codes[0, ::32], [126, 118, 0])
+    with pytest.raises(ValueError, match="Finite"):
+        quantize_deepgemm(np.full((1, 32), np.inf), fp4=True)
+
+
+@pytest.mark.parametrize("mode", ["a8w4", "a4w4"])
+def test_deepgemm_clamp_pre_quant_weights_and_shared(mode):
+    # Identity GMM2 exposes the quantized activation, including negative and zero routes.
+    x = np.eye(3, dtype=np.float32)
+    w1 = np.tile(np.array([14, -12, 2, 3, 4, -1, 0, 5], np.float32), (3, 8))
+    w1[:, 32:] *= 5
+    w2 = np.eye(32, dtype=np.float32)
+    gate = np.minimum(w1[:, :32], 10)
+    up = np.clip(w1[:, 32:], -10, 10)
+    swiglu = gate / (1 + np.exp(-gate)) * up
+    kwargs = dict(route_weight_before_quant=True, activation_clamp=10.0, routed_mode=mode)
+    weights = np.array([-0.37, 0, 0.91], np.float32)
+    result = expert_forward(x, w1.T, w2, route_weight=weights, **kwargs)
+    weighted = swiglu * weights[:, None]
+    if mode == "a4w4":
+        expected = unpack_weight(quantize_deepgemm(weighted, fp4=True))
+    else:
+        expected = dequantize_input(*quantize_deepgemm(weighted))
+    np.testing.assert_array_equal(result, expected)
+    shared = expert_forward(x, w1.T, w2, **kwargs)
+    np.testing.assert_array_equal(shared, dequantize_input(*quantize_deepgemm(swiglu)))
+    assert not np.array_equal(result, shared * weights[:, None])
 
 
 def test_local_moe_decomposition_and_empty_expert():

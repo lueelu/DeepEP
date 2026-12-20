@@ -26,7 +26,7 @@ def token_indices(bs, check_tokens):
 
 def contract(config, world, bs, input_kind, routing, check_tokens):
     from . import reference
-    from .benchmark import inputs
+    from .benchmark import inputs, numerical_settings
 
     if world <= 0 or config["model"]["num_experts"] % world:
         raise ValueError("Global experts must divide positive EP size")
@@ -45,7 +45,7 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         input=input_kind,
         routing=routing,
         check_tokens=check_tokens,
-        numerical_contract="ascend_post_gmm2_route_weight_v1",
+        **numerical_settings(config),
         weight_storage=dict(
             routed="FP4_E2M1", shared="FP8_E4M3" if config.get("shared_weight_bits", 8) == 8 else "FP4_E2M1"
         ),
@@ -125,7 +125,15 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     """Compute a node's source ranks together; bound dense weights by worker count."""
     import numpy as np
     from .benchmark import inputs
-    from .reference import bf16, dequantize_input, expert_forward, make_weights, quantize_input, unpack_weight
+    from .reference import (
+        bf16,
+        dequantize_input,
+        expert_forward,
+        make_weights,
+        quantize_deepgemm,
+        quantize_input,
+        unpack_weight,
+    )
 
     if workers < 1 or chunk_tokens < 1 or not ranks or len(set(ranks)) != len(ranks):
         raise ValueError("Need positive workers/chunk_tokens and distinct source ranks")
@@ -133,20 +141,33 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
         raise ValueError("Golden source rank exceeds EP size")
     model, bs, world = spec["model"], spec["bs"], spec["world"]
     local = model["num_experts"] // world
+    pre = spec["route_weight_before_quant"]
+    a4 = spec["routed_mode"] == "a4w4"
+    # BF16 input is quantized by DeepEP on device. Prequantized Flash inputs
+    # follow MegaMHC, with independent FP4 and FP8 scales from the same source.
+    fp8_quantize = quantize_deepgemm if a4 or (pre and spec["input"] == "fp8") else quantize_input
     selected = token_indices(bs, spec["check_tokens"])
     counts = np.zeros(model["num_experts"], dtype=np.int64)
-    sources = {}
+    sources, shared_inputs = {}, {}
     for source in range(world):
         x, ids, weights = inputs(config, source, bs, spec["routing"], world=world)
         counts += np.bincount(ids.ravel(), minlength=len(counts))
         if source in ranks:
-            sources[source] = (dequantize_input(*quantize_input(x[selected])), ids[selected], weights[selected])
+            rows = x[selected]
+            if a4:
+                routed = unpack_weight(quantize_deepgemm(rows, fp4=True))
+                if model["num_shared_experts"]:
+                    shared_inputs[source] = dequantize_input(*fp8_quantize(rows))
+            else:
+                routed = dequantize_input(*fp8_quantize(rows))
+            sources[source] = (routed, ids[selected], weights[selected])
         if source == 0 or (source + 1) % 8 == 0:
             print(f"[GOLDEN] BS={bs} input/counts source={source + 1}/{world}", flush=True)
     x = np.concatenate([sources[rank][0] for rank in ranks])
     ids = np.concatenate([sources[rank][1] for rank in ranks])
     weights = np.concatenate([sources[rank][2] for rank in ranks])
-    del sources
+    shared_x = np.concatenate([shared_inputs[rank] for rank in ranks]) if shared_inputs else x
+    del sources, shared_inputs
     output = np.zeros_like(x)
 
     def jobs():
@@ -176,12 +197,19 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
         token, route_weight, pair = job
         bits = config.get("shared_weight_bits", 8) if route_weight is None else 4
         w1, w2 = (unpack_weight(projection, weight_bits=bits) for projection in pair)
+        activation = shared_x if route_weight is None else x
         result = np.empty((len(token), model["hidden"]), dtype=np.float32)
         for start in range(0, len(token), chunk_tokens):
             stop = start + chunk_tokens
-            result[start:stop] = expert_forward(x[token[start:stop]], w1, w2)
-        if route_weight is not None:
-            result *= route_weight[:, None]
+            result[start:stop] = expert_forward(
+                activation[token[start:stop]],
+                w1,
+                w2,
+                route_weight=None if route_weight is None else route_weight[start:stop],
+                activation_clamp=spec["activation_clamp"],
+                route_weight_before_quant=pre,
+                routed_mode=spec["routed_mode"],
+            )
         return token, result
 
     # 有界提交、按专家顺序累加：避免一次展开全部专家，避免线程完成次序改变归约。
@@ -201,6 +229,9 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
             if completed == 1 or completed % 16 == 0:
                 print(f"[GOLDEN] BS={bs} ranks={ranks} experts_done={completed}", flush=True)
     output = bf16(output)
+    if "rms_eps" in spec:
+        from .reference import combine_rms_norm, rms_weight_data
+        output = combine_rms_norm(output, rms_weight_data(model["hidden"], spec["seed"]), spec["rms_eps"])
     return {
         rank: (
             output[index * len(selected) : (index + 1) * len(selected)],
@@ -274,13 +305,16 @@ def compare(actual, expected, *, diff_thd=0.01, pct_thd=0.05, max_diff=0.1):
 
 
 def main():
+    from .benchmark import NUMERICS, load_config, resolve_input
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="smoke")
+    parser.add_argument("--numerics", choices=NUMERICS, help="Override the numerical preset in the model JSON")
     parser.add_argument("--bs-values")
     parser.add_argument("--ep-size", type=int, required=True)
     parser.add_argument("--ranks", required=True, help="Source ranks on this host, e.g. 0-7")
     parser.add_argument("--golden-dir", type=Path, default=Path("benchmark-golden"))
-    parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument("--input", choices=("bf16", "fp8"), help="Default bf16, except fp8 for prequantized A4W4")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--check-tokens", type=int, default=0)
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
@@ -293,10 +327,11 @@ def main():
     threads = max(1, cpus // args.workers)
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS"):
         os.environ[name] = str(threads)
-    from .benchmark import load_config
     from .timer.__main__ import parse_ranks
 
-    config, ranks = load_config(args.config, args.bs_values), parse_ranks(args.ranks)
+    config = load_config(args.config, args.bs_values, numerics=args.numerics)
+    args.input = resolve_input(config, args.input)
+    ranks = parse_ranks(args.ranks)
     if args.ep_size <= 0 or any(rank >= args.ep_size for rank in ranks):
         parser.error("ranks must be within EP size")
     print(f"[GOLDEN] workers={args.workers} BLAS_threads={threads} chunk_tokens={args.chunk_tokens}", flush=True)

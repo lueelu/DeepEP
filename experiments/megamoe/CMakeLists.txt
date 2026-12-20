@@ -85,6 +85,8 @@ endif()
 file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS
     "csrc/kernels/mega_moe/*.hpp" "csrc/*.hpp" "${PROJECT_SOURCE_DIR}/csrc/kernels/common/*.hpp")
 list(FILTER megamoe_headers EXCLUDE REGEX "csrc/kernels/mega_moe_urma/|csrc/kernels/mega_moe_common/")
+# Both static MTE kernels also consume this shared JIT header.
+list(APPEND megamoe_headers "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_common/epilogue/activation/soft_bound.hpp")
 set(megamoe_objects)
 set(entry_source "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe.cpp")
 set(object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe.o")
@@ -100,6 +102,40 @@ add_custom_command(OUTPUT "${optimized_object}"
         -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1 -c "${optimized_entry}" -o "${optimized_object}"
     DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
 list(APPEND megamoe_objects "${optimized_object}")
+
+set(clock_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/clock_align.cpp")
+set(clock_object "${CMAKE_CURRENT_BINARY_DIR}/clock_align.o")
+add_custom_command(OUTPUT "${clock_object}"
+    COMMAND "${BISHENG}" ${megamoe_device_flags} -c "${clock_entry}" -o "${clock_object}"
+    DEPENDS "${clock_entry}" ${megamoe_headers} VERBATIM)
+list(APPEND megamoe_objects "${clock_object}")
+
+# The native FP4 HT kernel uses the Ascend SIMD/SIMT C API and C++20.
+# Keep its compiler and UB reservation settings separate from CATLASS.
+set(ht_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_ht/ht.cpp")
+set(ht_object "${CMAKE_CURRENT_BINARY_DIR}/megamoe_ht_a4.o")
+add_custom_command(OUTPUT "${ht_object}"
+    COMMAND "${BISHENG}" -O2 -std=c++20 -fPIC -xasc --npu-arch=dav-3510
+        --cce-auto-infer-kernel-type=false --cce-auto-sync=off --cce-disable-vf-stack-reserved-ubuf
+        -mllvm -enable-hiipu-vf-loop-unroll -mllvm -cce-aicore-dcpreload-args=false
+        "-I${ASCEND_HOME_PATH}/aarch64-linux/asc/include/adv_api" -c "${ht_entry}" -o "${ht_object}"
+    DEPENDS "${ht_entry}" ${megamoe_headers} VERBATIM)
+list(APPEND megamoe_objects "${ht_object}")
+
+# The EP64 hybrid LL kernel uses the CTP device API (C++17 Hcomm headers).
+foreach(ll_unit IN ITEMS ll ll_a4)
+set(ll_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_ht/${ll_unit}.cpp")
+set(ll_object "${CMAKE_CURRENT_BINARY_DIR}/megamoe_${ll_unit}.o")
+add_custom_command(OUTPUT "${ll_object}"
+    COMMAND "${BISHENG}" -O2 -std=c++17 -fPIC -xasc --npu-arch=dav-3510
+        --cce-auto-infer-kernel-type=false --cce-auto-sync=off --cce-disable-vf-stack-reserved-ubuf
+        -mllvm -enable-hiipu-vf-loop-unroll -mllvm -cce-aicore-dcpreload-args=false
+        "-I${ASCEND_HOME_PATH}/aarch64-linux/asc/include/adv_api"
+        "-I${ASCEND_HOME_PATH}/include" "-I${ASCEND_HOME_PATH}/pkg_inc"
+        -c "${ll_entry}" -o "${ll_object}"
+    DEPENDS "${ll_entry}" ${megamoe_headers} VERBATIM)
+list(APPEND megamoe_objects "${ll_object}")
+endforeach()
 
 set(kernel_library "${CMAKE_CURRENT_BINARY_DIR}/libmegamoe_kernel.so")
 add_custom_command(OUTPUT "${kernel_library}"
@@ -151,14 +187,14 @@ target_include_directories(megamoe_ext PRIVATE ${quantized_include_dirs} ${bf16_
     ${TORCH_INCLUDE_DIRS} "${torch_npu_root}/include" "${torch_npu_root}/..")
 separate_arguments(torch_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 target_compile_options(megamoe_ext PRIVATE ${torch_flags} -O2 -fstack-protector-strong)
-target_compile_definitions(megamoe_ext PRIVATE ${megamoe_definitions} ${bf16_definitions}
+target_compile_definitions(megamoe_ext PRIVATE DEEPEP_MEGAMOE_HT_A4=1 ${megamoe_definitions} ${bf16_definitions}
     "DEEPEP_MEGAMOE_PI_ON_CHIP=${_mega_pi_on_chip}"
     "DEEPEP_MEGAMOE_JIT_SIGNATURE=\"${DEEPEP_MEGAMOE_JIT_SIGNATURE}\"")
 deepep_apply_deepjit(megamoe_ext)
 target_link_libraries(megamoe_ext PRIVATE ${TORCH_LIBRARIES} "${TORCH_PYTHON_LIBRARY}"
     "${TORCH_NPU_LIBRARY}" megamoe_kernel shmem ascendcl ascend_runtime ${CMAKE_DL_LIBS})
 target_link_directories(megamoe_ext PRIVATE "${ASCEND_HOME_PATH}/lib64")
-target_link_libraries(megamoe_ext PRIVATE platform tiling_api hcomm c_sec)
+target_link_libraries(megamoe_ext PRIVATE platform tiling_api hccl_fwk hccl hcomm c_sec)
 target_link_options(megamoe_ext PRIVATE -Wl,-z,relro,-z,now,-z,noexecstack)
 add_dependencies(megamoe_ext megamoe_device)
 

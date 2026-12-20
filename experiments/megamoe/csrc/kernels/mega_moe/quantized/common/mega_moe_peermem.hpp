@@ -25,6 +25,8 @@
 #endif
 #include "../mega_moe_tiling.hpp"
 #include "mega_moe_constants.hpp"
+#include "mega_moe_dispatch_record.hpp"
+#include "../../common/mega_moe_count_epoch.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
@@ -46,12 +48,6 @@ HOST_DEVICE int64_t CalcDispatchRouteIndexAlignSize(const MegaMoeOptimizedTiling
 HOST_DEVICE int64_t CalcRouteIndexRecvSize(int64_t routeIndexAlignSize, int64_t moeExpertPerRank, int64_t epWorldSize)
 {
     return Ops::Base::CeilAlign(moeExpertPerRank * epWorldSize * routeIndexAlignSize, ALIGN_512);
-}
-
-// 独立 raw count 表按 [localExpert][sourceRank] 排列，供接收端一次搬入并做前缀和。
-HOST_DEVICE int64_t CalcExpertCountRecvSize(int64_t moeExpertPerRank, int64_t epWorldSize)
-{
-    return Ops::Base::CeilAlign(moeExpertPerRank * epWorldSize * static_cast<int64_t>(sizeof(int32_t)), ALIGN_512);
 }
 
 // MTE count 按 [sourceRank][localExpert] 排列，每个 source 段 32B 对齐。
@@ -115,6 +111,49 @@ HOST_DEVICE bool UseDecodeRailRouting(const MegaMoeOptimizedTilingData* t)
            t->blockAivNum > CalcServerNum(t->epWorldSize);
 }
 
+// On one server with a single expert per rank, the source itself is the
+// only relay. Each active route job owns one complete destination.
+HOST_DEVICE bool UseLocalSingleExpertDecode(const MegaMoeOptimizedTilingData* t)
+{
+    return t->epWorldSize == 8U && t->moeExpertPerRank == 1U && t->blockAivNum >= 8U &&
+           t->topkWeightsPrefetch == 0U && t->peerPutMode == 0U && t->bs > 0U &&
+           MegaMoeCountEpoch::RouteSharedExperts(*t) == 0U && UseDecodeRailRouting(t);
+}
+
+HOST_DEVICE bool IsFlashCountShape(const MegaMoeOptimizedTilingData* t)
+{
+    // Only the pre-quant weighting contract requires optimized MTE on every
+    // rank. Otherwise a peer with legacy weights still uses rail / direct.
+    return t->topkWeightsPrefetch != 0 && t->topoType == TOPO_TYPE_MTE && t->epWorldSize == 64U &&
+           t->aicNum == 32U && t->blockAivNum == 64U &&
+           t->h == 5120U && t->hiddenDim == 4608U && t->topK == 6U &&
+           MegaMoeCountEpoch::RouteSharedExperts(*t) == 1U &&
+           (t->moeExpertPerRank == 6U || t->moeExpertPerRank == 7U) && t->variableTokenCounts == 0U &&
+           t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4;
+}
+
+// Only Flash EP64 changes the count layout and the number of destinations per job.
+HOST_DEVICE bool FlashDenseCounts(const MegaMoeOptimizedTilingData* t)
+{
+    return IsFlashCountShape(t) && t->bs > SHARED_DECODE_MAX_BS && t->bs <= MegaMoeCountEpoch::PREFILL_MAX_BS;
+}
+
+// AIV1 still routes after WaitForLocalInput. Only the subsequent handshake
+// is replaced by the receiver's per-slot epoch check.
+HOST_DEVICE bool UsePrefillCountEpoch(const MegaMoeOptimizedTilingData* t)
+{
+    if (FlashDenseCounts(t)) return true;
+    return MegaMoeCountEpoch::DirectPrefillWorld(t->epWorldSize) && t->topoType == TOPO_TYPE_MTE &&
+           t->bs <= MegaMoeCountEpoch::PREFILL_MAX_BS &&
+           SelectInputPreparationMode(t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, MegaMoeCountEpoch::RouteSharedExperts(*t),
+                                      t->bs, t->variableTokenCounts != 0U) == InputPreparationMode::Aiv1RouteOverlap;
+}
+
+HOST_DEVICE bool FlashCompactPair(const MegaMoeOptimizedTilingData* t)
+{
+    return IsFlashCountShape(t) && t->bs > 0U && UseDecodeRailRouting(t);
+}
+
 // Host buffer budgeting and device UB binding must use the same relay bound.
 HOST_DEVICE uint32_t CalcSendMaskExpertCapacity(const MegaMoeOptimizedTilingData* t, uint32_t routeCores)
 {
@@ -127,17 +166,10 @@ HOST_DEVICE uint32_t CalcSendMaskExpertCapacity(const MegaMoeOptimizedTilingData
     return capacity;
 }
 
-// 单 token 的通信记录 = 量化数据 + MX scale，按 32B 对齐。
-HOST_DEVICE int64_t CalcQuantTokenScaleBytes(int64_t h, uint32_t elemsPerByte)
+// 对称窗口中的行步长必须与 Dispatch 拷贝槽一致。
+HOST_DEVICE int64_t CalcQuantTokenScaleBytes(int64_t h, uint32_t elemsPerByte, bool withWeights = true)
 {
-    uint32_t mxScaleNum = Ops::Base::CeilDiv(static_cast<uint32_t>(h), static_cast<uint32_t>(ALIGN_32));
-    uint32_t dataBytes =
-        Ops::Base::CeilAlign(static_cast<uint32_t>(h) / elemsPerByte, static_cast<uint32_t>(ALIGN_256)) *
-        static_cast<uint32_t>(sizeof(int8_t));
-    uint32_t scaleBytes = mxScaleNum * static_cast<uint32_t>(sizeof(int8_t));
-    uint32_t tokenScaleBytes = Ops::Base::CeilAlign(dataBytes + scaleBytes, static_cast<uint32_t>(ALIGN_32));
-    // 协议11始终保留一行32B路由权重；是否消费由跨rank一致的tiling标记决定。
-    return static_cast<int64_t>(tokenScaleBytes + ALIGN_32);
+    return MakeMxDispatchRecord(static_cast<uint32_t>(h), elemsPerByte, withWeights).quantTokenScaleAlignBytes;
 }
 
 // Combine 回传一行 BF16，不附带量化 scale。
@@ -155,12 +187,11 @@ struct PeermemSizeParams {
     int64_t epWorldSize;
     int64_t yDtypeSize;
     uint32_t elemsPerByte;
-    bool reserveDecodeRail = false;
 };
 
 /*
  * MTE 路径下 peermem 窗口所需的最小字节数，逐段与下方 PeermemInfo 构造函数的偏移推进同源：
- *   同步区(PEERMEM_DATA_OFFSET) + mask 接收区 + count 接收区 + 量化 token 接收区 + combine 接收区。
+ *   同步区 + route 接收区 + 对齐的 count 区 + rail 区 + 量化 token 区 + combine 区。
  * host 侧 tiling 用它校验用户传入的 cclBufferSize，不再各自手写一份布局公式。
  */
 HOST_DEVICE int64_t CalcPeermemLeastSize(const PeermemSizeParams& params)
@@ -169,12 +200,9 @@ HOST_DEVICE int64_t CalcPeermemLeastSize(const PeermemSizeParams& params)
         Ops::Base::CeilAlign(params.numMaxTokensPerRank * static_cast<int64_t>(sizeof(int32_t)), ALIGN_32);
     const int64_t routeRecvSize =
         CalcRouteIndexRecvSize(routeIndexAlignSize, params.moeExpertPerRank, params.epWorldSize);
-    const bool rail = params.reserveDecodeRail;
-    int64_t expertCountRecvSize = rail ? CalcMteExpertCountRecvSize(params.moeExpertPerRank, params.epWorldSize)
-                                       : CalcExpertCountRecvSize(params.moeExpertPerRank, params.epWorldSize);
-    int64_t railBytes =
-        rail ? CalcServerNum(params.epWorldSize) * CalcRailTopkIdsSlotDataBytes(params.numMaxTokensPerRank, params.topK)
-             : 0;
+    const int64_t expertCountRecvSize = CalcMteExpertCountRecvSize(params.moeExpertPerRank, params.epWorldSize);
+    const int64_t railBytes =
+        CalcServerNum(params.epWorldSize) * CalcRailTopkIdsSlotDataBytes(params.numMaxTokensPerRank, params.topK);
 
     int64_t tokenScaleBytes = CalcQuantTokenScaleBytes(params.h, params.elemsPerByte);
     int64_t quantTokenScaleSize = Ops::Base::CeilAlign(params.numMaxTokensPerRank * tokenScaleBytes, ALIGN_512);
@@ -185,8 +213,7 @@ HOST_DEVICE int64_t CalcPeermemLeastSize(const PeermemSizeParams& params)
            combineSendSize;
 }
 
-#if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
-// device 侧窗口各区基址；偏移推进顺序即上方 CalcPeermemLeastSize 的分段顺序。
+// Keep the same window offsets across launches sharing a SymmBuffer.
 struct PeermemInfo {
     GM_ADDR rankSyncInWorldPtr;
     GM_ADDR maskRecvPtr;
@@ -195,9 +222,9 @@ struct PeermemInfo {
     GM_ADDR quantTokenScalePtr;
     GM_ADDR combineSendPtr;
 
-    __aicore__ inline PeermemInfo() = default;
-    __aicore__ inline PeermemInfo(GM_ADDR base, const MegaMoeOptimizedTilingData* tilingData, uint32_t elemsPerByte = 1,
-                                  uint32_t serverNum = 1)
+    HOST_DEVICE PeermemInfo() = default;
+    HOST_DEVICE PeermemInfo(GM_ADDR base, const MegaMoeOptimizedTilingData* tilingData, uint32_t elemsPerByte = 1,
+                            uint32_t serverNum = 1)
     {
         rankSyncInWorldPtr = base;
         int64_t offset = PEERMEM_DATA_OFFSET;
@@ -209,15 +236,16 @@ struct PeermemInfo {
         }
 
         expertCountRecvPtr = base + offset;
+        // Dense prefill writes fewer words. Never put FP8 bytes in the unused
+        // decode count slots or rail markers, where they could mimic an epoch.
+        offset += CalcMteExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
         if (UseDecodeRailRouting(tilingData)) {
-            offset += CalcMteExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
             railTopkIdsRecvPtr = base + offset;
-            offset += CalcRailTopkIdsRecvSize(tilingData);
-        } else {
-            offset += CalcExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
         }
+        offset += CalcRailTopkIdsRecvSize(tilingData);
 
-        int64_t tokenScaleBytes = CalcQuantTokenScaleBytes(static_cast<int64_t>(tilingData->h), elemsPerByte);
+        const int64_t tokenScaleBytes =
+            CalcQuantTokenScaleBytes(tilingData->h, elemsPerByte, tilingData->topkWeightsPrefetch != 0);
         {
             quantTokenScalePtr = base + offset;
             offset += Ops::Base::CeilAlign(static_cast<int64_t>(tilingData->numMaxTokensPerRank) * tokenScaleBytes,
@@ -226,7 +254,6 @@ struct PeermemInfo {
         combineSendPtr = base + offset;
     }
 };
-#endif
 
 }  // namespace MegaMoeOptimizedImpl
 
