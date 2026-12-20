@@ -38,6 +38,12 @@ struct RoutedFixChannel {
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(static_cast<AscendC::TEventID>(0U));
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(static_cast<AscendC::TEventID>(0U));
     }
+    // Non-blocking vector-pipe wait: stalls only PIPE_V (never PIPE_MTE2 or PIPE_S)
+    // until AIC's FIX->UB mailbox write finishes.
+    __aicore__ static inline void WaitPipeV(uint32_t sequence)
+    {
+        asc_sync_intra_wait(PIPE_V, Full + sequence % Slots);
+    }
     __aicore__ static inline void Release(uint32_t sequence)
     {
         asc_sync_intra_arrive(PIPE_MTE3, Aiv1Target | (Empty + sequence % Slots));
@@ -75,8 +81,13 @@ public:
     {
         skipGmm2_ = skip;
     }
+    URMA_CURSOR_INLINE void SetOwnerPlan(const TileOwnerPlan& ownerPlan)
+    {
+        ownerPlan_ = ownerPlan;
+    }
     URMA_CURSOR_INLINE bool Next(RoutedCompletionItem& item)
     {
+        const bool contiguous = ownerPlan_.IsContiguousWave();
         while (step_ < plan_.TaskCount()) {
             if (!active_) {
                 const auto task = plan_.Task(step_);
@@ -93,11 +104,38 @@ public:
                     ++step_;
                     continue;
                 }
-                const auto first = plan_.Group(begin_);
-                base_ = gmm1_ ? first.gmm1TileBegin : first.gmm2TileBegin;
-                group_ = begin_;
-                tile_ = FirstOwnedGroupTile(base_, group_, gmm1_, core_, CubeCores, CommCores, tiles_);
-                active_ = true;
+                if (contiguous) {
+                    const uint32_t waveTiles = (end_ - begin_) * tiles_;
+                    uint64_t& cumTiles = gmm1_ ? cumGmm1_ : cumGmm2_;
+                    ownerPlan_.SliceWave(waveTiles, task.batchIndex, cumTiles, waveCursor_, waveEnd_);
+                    if (waveCursor_ >= waveEnd_) {
+                        ++step_;
+                        continue;
+                    }
+                    active_ = true;
+                } else {
+                    const auto first = plan_.Group(begin_);
+                    base_ = gmm1_ ? first.gmm1TileBegin : first.gmm2TileBegin;
+                    group_ = begin_;
+                    tile_ = FirstOwnedGroupTile(base_, group_, gmm1_, core_, CubeCores, CommCores, tiles_);
+                    active_ = true;
+                }
+            }
+            if (contiguous) {
+                if (waveCursor_ < waveEnd_) {
+                    const uint32_t rel = waveCursor_++;
+                    const uint32_t g = begin_ + rel / tiles_;
+                    const uint32_t t = rel % tiles_;
+                    item.gmm1 = gmm1_;
+                    item.group = g;
+                    item.tile = t;
+                    item.fragment = plan_.Group(g);
+                    item.logicalTile = (gmm1_ ? item.fragment.gmm1TileBegin : item.fragment.gmm2TileBegin) + t;
+                    return true;
+                }
+                active_ = false;
+                ++step_;
+                continue;
             }
             while (group_ < end_) {
                 if (tile_ < tiles_) {
@@ -124,8 +162,10 @@ public:
 private:
     const Plan& plan_;
     uint32_t core_, step_ = 0U, begin_ = 0U, end_ = 0U, group_ = 0U, tile_ = 0U, tiles_ = 0U;
-    uint64_t base_ = 0U;
+    uint32_t waveCursor_ = 0U, waveEnd_ = 0U;
+    uint64_t base_ = 0U, cumGmm1_ = 0U, cumGmm2_ = 0U;
     bool active_ = false, gmm1_ = false, skipGmm2_ = false;
+    TileOwnerPlan ownerPlan_{};
 };
 }  // namespace MegaMoeUrma
 #undef URMA_CURSOR_INLINE
@@ -260,6 +300,10 @@ public:
     {
         sequence_.SetSkipGmm2(skip);
     }
+    __aicore__ inline void SetOwnerPlan(const TileOwnerPlan& ownerPlan)
+    {
+        sequence_.SetOwnerPlan(ownerPlan);
+    }
     __aicore__ inline bool Next(RoutedCompletionItem& item)
     {
         return sequence_.Next(item);
@@ -329,6 +373,10 @@ public:
     __aicore__ inline void SetSkipGmm2(bool skip)
     {
         cursor_.SetSkipGmm2(skip);
+    }
+    __aicore__ inline void SetOwnerPlan(const TileOwnerPlan& ownerPlan)
+    {
+        cursor_.SetOwnerPlan(ownerPlan);
     }
     __aicore__ inline void Init()
     {

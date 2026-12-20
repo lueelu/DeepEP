@@ -53,7 +53,7 @@ __aicore__ inline void PrepareReduceMetadata(const Arguments& args, uint64_t fir
     SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
     auto words = raw.ReinterpretCast<uint32_t>();
-    const auto* info = RouteInfo(args);
+    const auto* info = reinterpret_cast<const __gm__ DeviceRouteInfo*>(args.routeInfo);
     const uint32_t wordStride = args.topkIdBytes / sizeof(uint32_t);
     for (uint32_t i = 0U; i < routes; ++i) {
         const uint32_t expert = words.GetValue(i * wordStride);
@@ -929,7 +929,7 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
         auto words = rawIds.ReinterpretCast<uint32_t>();
-        const auto* info = RouteInfo(args);
+        const auto* info = reinterpret_cast<const __gm__ DeviceRouteInfo*>(args.routeInfo);
         const uint32_t wordStride = args.topkIdBytes / sizeof(uint32_t);
         const uint32_t totalRoutes = owned * TopK;
         const uint32_t cvRows = args.config.cvRows;

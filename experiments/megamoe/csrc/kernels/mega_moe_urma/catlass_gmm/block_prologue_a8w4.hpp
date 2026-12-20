@@ -53,45 +53,56 @@ public:
                   "Single-AIV weight output exceeds its UB stage");
     static_assert(L1B_STAGES == Buffers::BStages, "AIC/AIV0 B stages must match");
 
+    struct NoMidKHook {
+        CATLASS_DEVICE void operator()() const {}
+    };
+
     CATLASS_DEVICE
-    MegaMoeBlockPrologueA8W4(const Params& params, bool activate = true)
+    MegaMoeBlockPrologueA8W4(const Params& params, bool activate = true) : resource_(&params.resource)
     {
-        // Persistent GMM1 contexts also exist on AIV1, which owns no prologue resources.
-        if (AscendC::GetSubBlockIdx() != 0) {
-            return;
-        }
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
             // Assign L1/L0A/L0B space for each stages
             l1BTensorList[i] =
                 params.resource.l1Buf.template GetBufferByByte<ElementOut>(Buffers::BBase + i * Buffers::BBytes);
         }
-        // Four16KiB FP4 inputs and three32KiB FP8 outputs use independent
-        // cursors/credits. The output banks interleave256B vectors, total160KiB.
+        // Four 16KiB FP4 inputs and three 32KiB FP8 outputs use independent
+        // cursors/credits. Contiguous 32KiB output stages enable single-burst UB->L1 DMA.
         for (uint32_t i = 0; i < UB_INPUT_STAGES; ++i) {
             ubCastInTensor[i] = params.resource.ubBuf.template GetBufferByByte<ElementIn>(i * UB_INPUT_BYTES);
             ubInputEventList[i] = i;
         }
         for (uint32_t i = 0; i < UB_OUTPUT_STAGES; ++i) {
-            ubCastOutTensor[i] =
-                params.resource.ubBuf.template GetBufferByByte<ElementOut>(UB_INPUT_STAGES * UB_INPUT_BYTES + i * 256U);
+            ubCastOutTensor[i] = params.resource.ubBuf.template GetBufferByByte<ElementOut>(
+                UB_INPUT_STAGES * UB_INPUT_BYTES + i * UB_OUTPUT_BYTES);
             ubOutputEventList[i] = i;
         }
         if (activate) {
-            Activate();
+            Activate(false, false);
         }
     }
 
     CATLASS_DEVICE
-    void Activate()
+    void Activate(bool dualAiv = false, bool highUb = false)
     {
-        if (active_ || AscendC::GetSubBlockIdx() != 0) {
+        if (active_ || (!dualAiv && AscendC::GetSubBlockIdx() != 0)) {
             return;
         }
         l1BListId = ubInputListId = ubOutputListId = 0;
-        for (uint32_t i = 0; i < UB_INPUT_STAGES; ++i)
+        const uint32_t ubBase = highUb ? (128U * 1024U) : 0U;
+        ubInputStages_ = highUb ? 3U : UB_INPUT_STAGES;
+        ubOutputStages_ = highUb ? 2U : UB_OUTPUT_STAGES;
+        const int32_t evBase = highUb ? 4 : 0;
+        for (uint32_t i = 0; i < ubInputStages_; ++i) {
+            ubCastInTensor[i] = resource_->ubBuf.template GetBufferByByte<ElementIn>(ubBase + i * UB_INPUT_BYTES);
+            ubInputEventList[i] = evBase + static_cast<int32_t>(i);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[i]);
-        for (uint32_t i = 0; i < UB_OUTPUT_STAGES; ++i)
+        }
+        const uint32_t outBase = ubBase + ubInputStages_ * UB_INPUT_BYTES;
+        for (uint32_t i = 0; i < ubOutputStages_; ++i) {
+            ubCastOutTensor[i] = resource_->ubBuf.template GetBufferByByte<ElementOut>(outBase + i * UB_OUTPUT_BYTES);
+            ubOutputEventList[i] = evBase + static_cast<int32_t>(i);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[i]);
+        }
         active_ = true;
     }
 
@@ -101,9 +112,9 @@ public:
         if (!active_) {
             return;
         }
-        for (uint32_t i = 0; i < UB_INPUT_STAGES; ++i)
+        for (uint32_t i = 0; i < ubInputStages_; ++i)
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[i]);
-        for (uint32_t i = 0; i < UB_OUTPUT_STAGES; ++i)
+        for (uint32_t i = 0; i < ubOutputStages_; ++i)
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[i]);
         active_ = false;
     }
@@ -114,9 +125,10 @@ public:
         Deactivate();
     }
 
-    template <class TensorBIn, class ActualBlockShape>
+    template <class TensorBIn, class ActualBlockShape, class MidKSubmit = NoMidKHook, class MidKComplete = NoMidKHook>
     CATLASS_DEVICE void operator()(const TensorBIn& bGlobal, const ActualBlockShape& actualBlockShape,
-                                   const Params& params, bool allowDynamicB = false)
+                                   const Params& params, bool allowDynamicB = false, bool dualAiv = false,
+                                   MidKSubmit&& midKSubmit = NoMidKHook{}, MidKComplete&& midKComplete = NoMidKHook{})
     {
         uint32_t kSize = tla::get<0>(params.layoutPrologueB.originShape());
         const auto kPlan =
@@ -125,27 +137,54 @@ public:
         const uint32_t halfK = kL1Size / 2U;
         const uint32_t kGmLoop = CeilDiv(kSize, kL1Size);
 
-        // AIV1 runs dispatch/epilogue concurrently and must never enter this pipeline.
-        if (AscendC::GetSubBlockIdx() != 0) {
+        const uint32_t sub = AscendC::GetSubBlockIdx();
+        if (!dualAiv && sub != 0U) {
             return;
         }
         for (uint32_t kLoopIdx = 0; kLoopIdx < kGmLoop; ++kLoopIdx) {
             uint32_t actualK = Min(kL1Size, kSize - kLoopIdx * kL1Size);
             auto layout = tla::MakeLayout<ElementOut, LayoutOut>(kL1Size, actualBlockShape.n());
             auto tensorL1B = tla::MakeTensor(l1BTensorList[l1BListId], layout, Arch::PositionL1{});
-            for (uint32_t offset = 0; offset < actualK; offset += halfK) {
-                const uint32_t count = Min(halfK, actualK - offset);
-                auto gmTile = GetTile(bGlobal, tla::MakeCoord(kLoopIdx * kL1Size + offset, 0),
-                                      tla::MakeShape(count, actualBlockShape.n()));
-                auto l1Tile =
-                    GetTile(tensorL1B, tla::MakeCoord(offset, 0), tla::MakeShape(count, actualBlockShape.n()));
-                ProcessL1Nz(l1Tile, gmTile, offset == 0U);
-                ubInputListId = (ubInputListId + 1U) % UB_INPUT_STAGES;
-                ubOutputListId = (ubOutputListId + 1U) % UB_OUTPUT_STAGES;
+            if (dualAiv) {
+                const uint32_t offset = sub * halfK;
+                if (offset < actualK) {
+                    const uint32_t count = Min(halfK, actualK - offset);
+                    auto gmTile = GetTile(bGlobal, tla::MakeCoord(kLoopIdx * kL1Size + offset, 0),
+                                          tla::MakeShape(count, actualBlockShape.n()));
+                    auto l1Tile =
+                        GetTile(tensorL1B, tla::MakeCoord(offset, 0), tla::MakeShape(count, actualBlockShape.n()));
+                    ProcessL1Nz(l1Tile, gmTile, true);
+                    ubInputListId = (ubInputListId + 1U) % ubInputStages_;
+                    ubOutputListId = (ubOutputListId + 1U) % ubOutputStages_;
+                } else {
+                    AscendC::CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(AIC_SYNC_AIV_FLAG + l1BListId);
+                }
+                AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + l1BListId);
+                l1BListId = (l1BListId + 1U) % L1B_STAGES;
+                if (kLoopIdx == 6U) {
+                    midKSubmit();
+                } else if (kLoopIdx == 14U) {
+                    midKComplete();
+                }
+            } else {
+                for (uint32_t offset = 0; offset < actualK; offset += halfK) {
+                    const uint32_t count = Min(halfK, actualK - offset);
+                    auto gmTile = GetTile(bGlobal, tla::MakeCoord(kLoopIdx * kL1Size + offset, 0),
+                                          tla::MakeShape(count, actualBlockShape.n()));
+                    auto l1Tile =
+                        GetTile(tensorL1B, tla::MakeCoord(offset, 0), tla::MakeShape(count, actualBlockShape.n()));
+                    ProcessL1Nz(l1Tile, gmTile, offset == 0U);
+                    ubInputListId = (ubInputListId + 1U) % ubInputStages_;
+                    ubOutputListId = (ubOutputListId + 1U) % ubOutputStages_;
+                }
+                // Publish only after both halves are stored in the same L1 B slot.
+                AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + l1BListId);
+                l1BListId = (l1BListId + 1U) % L1B_STAGES;
             }
-            // Publish only after both halves are stored in the same L1 B slot.
-            AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + l1BListId);
-            l1BListId = (l1BListId + 1) % L1B_STAGES;
+        }
+        if (dualAiv) {
+            if (kGmLoop <= 6U) midKSubmit();
+            if (kGmLoop <= 14U) midKComplete();
         }
     }
 
@@ -193,15 +232,14 @@ public:
     {
         uint32_t blockCount = tla::get<0, 1>(srcTensor.shape());
         uint32_t blockLen = tla::get<0, 1>(dstTensor.stride()) >> 1;
-        AscendC::DataCopyExtParams repeatParams;
-
-        repeatParams.blockCount = blockCount;
-        repeatParams.blockLen = blockLen;
-        repeatParams.srcStride = (tla::get<0, 1>(srcTensor.stride()) - tla::get<0, 1>(dstTensor.stride())) >> 1;
-        repeatParams.dstStride = 0;
-
+        uint32_t srcStrideBytes = (tla::get<0, 1>(srcTensor.stride()) - tla::get<0, 1>(dstTensor.stride())) >> 1;
         auto dstOffset = dstTensor.layout()(dstTensor.coord());
         auto srcOffset = srcTensor.layout()(srcTensor.coord());
+        AscendC::DataCopyExtParams repeatParams;
+        repeatParams.blockCount = blockCount;
+        repeatParams.blockLen = blockLen;
+        repeatParams.srcStride = srcStrideBytes;
+        repeatParams.dstStride = 0;
         AscendC::DataCopyPadExtParams<typename TensorDst::Element> padParams;
         AscendC::DataCopyPad(dstTensor.data()[dstOffset], srcTensor.data()[srcOffset], repeatParams, padParams);
     }
@@ -215,7 +253,7 @@ public:
 
         params.loopKNum = tla::get<0, 1>(tensorCastIn.shape());
         params.nRealSizeAlign = tla::get<1, 1>(tensorCastIn.shape()) * AscendC::BLOCK_CUBE;
-        params.innerDstStride = AscendC::GetVecLen() * UB_OUTPUT_STAGES;
+        params.innerDstStride = AscendC::GetVecLen();
         params.innerLoopNum = (params.nRealSizeAlign * tla::get<0, 0>(tensorCastIn.shape())) /
                               static_cast<uint64_t>(AscendC::GetVecLen());
         params.loopKDstStride = params.innerLoopNum * params.innerDstStride;
@@ -271,13 +309,11 @@ public:
     template <class TensorDst, class TensorSrc>
     __aicore__ inline void CopyUb2L1(TensorDst const& dstTensor, TensorSrc const& srcTensor)
     {
-        // Gather this output bank's interleaved256B vectors into contiguous NZ L1.
-        constexpr uint32_t VECTOR_BYTES = 256U;
+        // Single contiguous burst from UB stage to NZ L1 slot.
         constexpr uint32_t BLOCK_BYTES = 32U;
         const uint32_t elements = tla::get<0, 1>(srcTensor.shape()) * C0_SIZE_B8 * tla::get<1, 0>(srcTensor.shape()) *
                                   tla::get<1, 1>(srcTensor.shape());
-        AscendC::DataCopyParams dataCopyParams(elements / VECTOR_BYTES, VECTOR_BYTES / BLOCK_BYTES,
-                                               (UB_OUTPUT_STAGES - 1U) * VECTOR_BYTES / BLOCK_BYTES, 0);
+        AscendC::DataCopyParams dataCopyParams(1U, elements / BLOCK_BYTES, 0U, 0U);
         auto dstOffset = dstTensor.layout()(dstTensor.coord());
         AscendC::DataCopy(dstTensor.data()[dstOffset], srcTensor.data(), dataCopyParams);
     }
@@ -295,7 +331,10 @@ public:
     static constexpr uint32_t UB_INPUT_STAGES = 4U, UB_OUTPUT_STAGES = 3U;
     static constexpr uint32_t UB_INPUT_BYTES = 16U * 1024U, UB_OUTPUT_BYTES = 32U * 1024U;
     static_assert(UB_INPUT_STAGES * UB_INPUT_BYTES + UB_OUTPUT_STAGES * UB_OUTPUT_BYTES <= 192U * 1024U);
+    static_assert(128U * 1024U + 3U * UB_INPUT_BYTES + 2U * UB_OUTPUT_BYTES <= 240U * 1024U);
+    MegaMoeResource* resource_ = nullptr;
     bool active_ = false;
+    uint32_t ubInputStages_ = UB_INPUT_STAGES, ubOutputStages_ = UB_OUTPUT_STAGES;
     uint32_t l1BListId{0}, ubInputListId{0}, ubOutputListId{0};
     int32_t ubInputEventList[UB_INPUT_STAGES], ubOutputEventList[UB_OUTPUT_STAGES];
     AscendC::LocalTensor<ElementIn> ubCastInTensor[UB_INPUT_STAGES];

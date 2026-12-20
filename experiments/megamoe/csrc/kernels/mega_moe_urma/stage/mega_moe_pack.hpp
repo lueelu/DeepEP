@@ -148,7 +148,8 @@ public:
         routes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(args.expertRoutes));
         inverse.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(args.reduceIndex));
         LocalTensor<int32_t> routeIndices(TPosition::VECCALC, kPackUbBase + kPackOrderOffset, kPackMetadataRows);
-        const auto* info = RouteInfo(args);
+        // outgoing[0..E] is immutable and D-cache flushed by RouteLocalConfig before Pack runs.
+        const auto* info = reinterpret_cast<const __gm__ DeviceRouteInfo*>(args.routeInfo);
         if (!active_) {
             for (uint32_t slot = 0U; slot < kPackPipelineSlots; ++slot)
                 SetFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(slot));

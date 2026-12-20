@@ -306,7 +306,8 @@ public:
     CATLASS_DEVICE void operator()(TensorA& tensorA, TensorC& tensorC, GemmCoord const& actualShape,
                                    TensorMxScaleA const& tensorMxScaleA = {}, TensorMxScaleB const& tensorMxScaleB = {},
                                    bool allowDynamicB = false, TensorBias const& tensorBias = {},
-                                   RowIO const& rowIO = {}, uint32_t rowBegin = 0, uint32_t columnBegin = 0)
+                                   RowIO const& rowIO = {}, uint32_t rowBegin = 0, uint32_t columnBegin = 0,
+                                   bool dualAiv = false)
     {
         // Check L1TileShape
         if constexpr (HAS_BIAS) {
@@ -404,15 +405,25 @@ public:
             // Aligned blocks wait on MTE1, leaving MTE2 free to prefetch A/scales.
             if (kL1Actual % MX_BASEK_FACTOR != 0U) {
                 AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE2>(AIV_SYNC_AIC_FLAG + l1BListId);
+                if (dualAiv) {
+                    AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE2>(AIV_SYNC_AIC_FLAG +
+                                                                             Buffers::Aiv1FlagOffset + l1BListId);
+                }
                 InitZeroInL1B(tensorL1B, tla::MakeShape(kL1Actual, nL1Actual));
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(L1A_STAGES + L1B_STAGES);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(L1A_STAGES + L1B_STAGES);
             } else {
                 AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIV_SYNC_AIC_FLAG + l1BListId);
+                if (dualAiv) {
+                    AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIV_SYNC_AIC_FLAG +
+                                                                             Buffers::Aiv1FlagOffset + l1BListId);
+                }
             }
-            // One fence covers scale and A transfers at each K-window boundary.
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(0);
+            // Wait for A/scales MTE2 loads ONLY when this K-window starts a new A or scale tile.
+            if (kOffset == aStart || kOffset == scaleStart) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(0);
+            }
             auto tensorL1MxScaleA =
                 tla::MakeTensor(l1MxScaleATensorList[l1MxScaleAListId], scaleLayoutA, Arch::PositionL1{});
             auto tensorL1MxScaleB =
@@ -537,6 +548,10 @@ public:
                 l1AListId = (l1AListId + 1) % L1A_STAGES;
             }
             AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG + l1BListId);
+            if (dualAiv) {
+                AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG + Buffers::Aiv1FlagOffset +
+                                                                        l1BListId);
+            }
             l1BListId = (l1BListId + 1) % L1B_STAGES;
             if (nextK == kBlockActual || nextK % l1ScaleTileK == 0U) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1MxScaleAListId]);

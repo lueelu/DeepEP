@@ -14,14 +14,16 @@ namespace MegaMoeUrma {
 // Persistent per-peer send/self-ready counters use high UB only after this
 // owner's Pack is finished. Paired tile Reorder uses low 128KiB temporarily.
 struct CooperativeUb {
-    // Comm AIV1s do not run Pack or InputScaleGather in Zero-Pack mode, so
-    // [kPackUbBase, kAiv1PersistentUbBase) (112 KiB) is private scratch/state.
-    static constexpr uint32_t commWqe = kPackUbBase;                         // 8 KiB (128 x 64B WQEBBs)
+    // Comm AIV1s place WQE/index scratch at [208..224.25 KiB), completely disjoint
+    // from Dual-AIV Prologue UB [0..160 KiB), Routed Activation UB [0..128 KiB),
+    // and persistent per-peer counters at [240..248 KiB).
+    static constexpr uint32_t commWqe = 208U * 1024U;                        // 8 KiB (128 x 64B WQEBBs)
     static constexpr uint32_t commIdxStage = commWqe + 8U * 1024U;           // 8 KiB (64 x 128B aligned slots)
     static constexpr uint32_t commIdxCompact = commIdxStage + 8U * 1024U;    // 256 B (64 x int32 flats)
     static constexpr uint32_t submitted = kAiv1PersistentUbBase;
     static constexpr uint32_t selfCounts = submitted + kMaxPeerChunks * 4U;
 };
+static_assert(CooperativeUb::commWqe >= 160U * 1024U);
 static_assert(CooperativeUb::commWqe % 128U == 0U && CooperativeUb::commIdxStage % 128U == 0U &&
               CooperativeUb::commIdxCompact % 32U == 0U);
 static_assert(CooperativeUb::commIdxCompact + 256U <= kAiv1PersistentUbBase);
@@ -104,19 +106,7 @@ __aicore__ inline TraceMeta CooperativeChunkMeta(const Chunk& c, uint32_t offset
     return m;
 }
 
-template <class S>
-__aicore__ inline constexpr uint32_t Ep4DirectQpsPerPeer()
-{
-    return 2U;  // QP0 = 6-port CLOS (2/3 traffic) + QP1 = FullMesh P2P (1/3 traffic)
-}
-
-template <class S>
-__aicore__ inline bool UseMultiQp(const Arguments& a)
-{
-    if constexpr (S::kEp != 4U) return false;
-    if (a.directUrmaChannels == 0U) return false;
-    return asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(a.directUrmaChannels) + a.config.rank) != 0ULL;
-}
+// Ep4DirectQpsPerPeer / UseMultiQp / ActiveCommWorkers live in mega_moe_transport.hpp.
 
 // One QP owner advances at most one Dispatch CV or one remote/self reorder CV
 // per turn. No blocking PeerStart/PackReady wait and no per-CV quiet.
@@ -306,16 +296,17 @@ public:
             return true;
         }
 
-        // Adaptive merged doorbell batch: 32 rows for tiny BS <= 256 (low first-packet latency),
-        // 64 rows for BS >= 512 (halves MTE2/MTE3/DSB/doorbell overhead inside 128-WQEBB commWqe).
+        // Adaptive merged doorbell batch from per-peer row volume: 32 rows when a peer sends
+        // <= 384 rows (low first-CV latency), 64 rows above that (halves doorbell/MTE overhead).
         constexpr uint32_t kZeroPackBatchRows = 64U;
-        const uint32_t bsCap = (a_.config.bs <= 256U) ? 32U : kZeroPackBatchRows;
+        const uint32_t rowsPerPeer = (a_.config.bs * S::kTopK + S::kEp - 1U) / S::kEp;
+        const uint32_t bsCap = (rowsPerPeer <= 384U) ? 32U : kZeroPackBatchRows;
         const uint32_t sqCap = (lane_.sqDepth >= 512U) ? kZeroPackBatchRows : ((lane_.sqDepth >= 256U) ? 32U : 16U);
         const uint32_t maxRows = bsCap < sqCap ? bsCap : sqCap;
         const uint32_t remInCv = c.rows - dispInCvSent_;
         const uint32_t n = remInCv < maxRows ? remInCv : maxRows;
 
-        const auto* info = RouteInfo(a_);
+        const auto* info = reinterpret_cast<const __gm__ DeviceRouteInfo*>(a_.routeInfo);
         const uint32_t le = S::kLocalExperts;
         const uint64_t batchLocalBegin = c.localRow + dispInCvSent_;
         if (dispInCvSent_ == 0U) {
@@ -634,7 +625,7 @@ private:
         if (!remaining_) return false;
         constexpr uint32_t kCombineMaxBatchSpans = 16U;
         constexpr uint64_t kCombineMaxBatchBytes = 512ULL * 1024ULL;
-        const auto* info = RouteInfo(a_);
+        const auto* info = reinterpret_cast<const __gm__ DeviceRouteInfo*>(a_.routeInfo);
         const int32_t required = static_cast<int32_t>(S::kHidden / kComputeTileN);
         const uint64_t rowBytes = static_cast<uint64_t>(S::kHidden) * sizeof(bfloat16_t);
         LocalTensor<uint8_t> wqeBytes(TPosition::VECCALC, CooperativeUb::commWqe, 8U * 1024U);
@@ -852,28 +843,65 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
 {
     incoming.dispatch.Init(timer);
     RoutedCompletionConsumer<S> completion(a, core);
-    completion.Init();  // even zero-task AICs need the single credit
     PackBatch<S> pack(a, timer);
     CooperativePeer<S> peer(a, core, timer, incoming.dispatch);
     SharedActivationState<S> shared(a, core, timer);
     if (!peer.Active()) timer.CoarseBegin(CoarsePhase::Activation);
     UbRoutedActivation activation;
-    activation.template Init<S>(a);
     const uint32_t comm = CommunicationWorkers<S>();
-    const bool multiQp = UseMultiQp<S>(a);
-    const uint32_t activeComm = multiQp ? (Ep4DirectQpsPerPeer<S>() * comm) : comm;
+    const uint32_t activeComm = ActiveCommWorkers<S>(a);
     const uint32_t helpers = S::kCubeCores - activeComm;
     const bool zeroPack = ZeroPackActive(a) && (helpers > 0U);
     const bool offloadCommPack = zeroPack || ((a.sharedExperts != 0U) && (helpers >= comm));
     uint32_t nextPack = (offloadCommPack && peer.Active()) ? UINT32_MAX : (zeroPack ? 0U : kPackStartupRounds);
     uint32_t nextGather = peer.Active() ? UINT32_MAX : core - activeComm;
+    uint32_t gatherStride = helpers;
     bool ready = false, packDone = false;
     DirectReorderWork<S> directReorder{a, pack, core, activation};
     while (true) {
         bool progress = false;
         if (!ready && RouteSummaryReady(a)) {
             AcquireRouteSummary(a, S::kExperts <= 1984U);
+            const bool streamingDual = StreamingDualAivActive<S>(a) && (helpers > 0U);
+            if (streamingDual && !peer.Active()) {
+                // Streaming Helper Dual-AIV: finish lightweight Zero-Pack mini-scale/self/inverse,
+                // then join paired AIC+AIV0 in lockstep Dual-AIV Prologue (UB [128..224 KiB)) +
+                // pipelined UbRoutedActivation (UB [0..128 KiB)).
+                const bool packRemoteScale = !ZeroPackUseMultiSge<S>(a);
+                while (!packDone && nextPack < a.config.packRoundCount) {
+                    PackOneRoundZeroPack<S>(a, nextPack++, core - activeComm, helpers, pack, packRemoteScale);
+                    pack.FlushReady();
+                }
+                if (!packDone) {
+                    pack.Close();
+                    MarkPackWorkerComplete(a);
+                    packDone = true;
+                }
+                PipeBarrier<PIPE_ALL>();
+                RoutedFixChannel::InitConsumer();
+                if (a.coarseTrace || (!a.trace && !a.timer)) {
+                    NoopTimer t;
+                    RunCubeAndPrologue<S>(a, core, t);
+                } else {
+                    RunCubeAndPrologue<S>(a, core, timer);
+                }
+                PipeBarrier<PIPE_ALL>();
+                timer.CoarseEnd(CoarsePhase::Activation);
+                return;
+            }
+            completion.Init();  // even zero-task AICs need the single credit
+            activation.template Init<S>(a);
             completion.SetSkipGmm2(ZeroReorderActive(a));
+            if (streamingDual || ContiguousWaveActive<S>(a)) {
+                completion.SetOwnerPlan(MakeTileOwnerPlan<S>(a, core, activeComm));
+            }
+            if (streamingDual) {
+                // Comm AIV1 stays dedicated to Dispatch, Combine, GatherInputScale, SharedActivation,
+                // and UbRoutedActivation for its reduced Single-AIV tile share.
+                nextGather = core;
+                gatherStride = activeComm;
+                shared.ResetWorkers(core, activeComm);
+            }
             ready = true;
             progress = true;
         }
@@ -903,12 +931,12 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
             packDone = true;
             progress = true;
         }
-        if (!peer.Active() && ready && nextGather < a.config.fragmentCount) {
+        if (ready && nextGather < a.config.fragmentCount) {
             const auto f = LoadFragment<S>(a, nextGather);
             if (AreGroupInputsReady<S>(a, f) && IsGatherRingSlotFree<S>(a, nextGather)) {
                 pack.Close();
                 GatherInputScale<S>(a, f, nextGather, timer);
-                nextGather += helpers;
+                nextGather += gatherStride;
                 progress = true;
             }
         }

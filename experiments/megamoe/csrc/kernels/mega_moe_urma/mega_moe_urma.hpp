@@ -194,9 +194,10 @@ __aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T&
     }
     RunCubeAndPrologue<S>(a, block, timer);
     if constexpr (g_coreType == AIC) MarkCubeComplete(a);  // routed self-return is ready before Shared GMM2
-    // AIV0 must finish/release routed B slots before the W8 AIC context
+    // AIV0 (and helper AIV1 in dual-AIV mode) must release routed B slots before the W8 AIC context
     // initializes those same L1 addresses. AIV0 then proceeds to Reduce.
     WaitComputeFlag(a.localFlags, LocalFlagRoutedPrologueReleased(S::kCubeCores) + block, 1);
+    PipeBarrier<PIPE_ALL>();
     RunSharedGmm<S, false>(a, block, timer);
 }
 

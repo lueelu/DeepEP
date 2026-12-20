@@ -11,9 +11,9 @@
 namespace MegaMoeUrma {
 // Outgoing prefixes are immutable after local preparation. The receive portion
 // is published later on separate cache lines and must be acquired before use.
-__aicore__ inline const volatile __gm__ DeviceRouteInfo* RouteInfo(const Arguments& a)
+__aicore__ inline const __gm__ DeviceRouteInfo* RouteInfo(const Arguments& a)
 {
-    return reinterpret_cast<const volatile __gm__ DeviceRouteInfo*>(a.routeInfo);
+    return reinterpret_cast<const __gm__ DeviceRouteInfo*>(a.routeInfo);
 }
 template <class S>
 __aicore__ inline uint32_t RuntimeExpertForExpandedRow(const Arguments& a, uint64_t row)
@@ -36,7 +36,7 @@ namespace MegaMoeUrma {
 // 当前 M-group 的行段按 source、CV 单调推进。只保存几个游标，不占用
 // GMM/反量化正在使用的 UB，也不在 RoutePrepare 生成整张 Segment 表。
 struct RuntimeGroupSegments {
-    const volatile __gm__ DeviceRouteInfo* info = nullptr;
+    const __gm__ DeviceRouteInfo* info = nullptr;
     uint32_t expert = 0U;
     uint32_t first = 0U;
     uint32_t last = 0U;
@@ -46,7 +46,7 @@ struct RuntimeGroupSegments {
     uint64_t sourcePitch = 0U;
 
     struct Cursor {
-        const volatile __gm__ DeviceRouteInfo* info;
+        const __gm__ DeviceRouteInfo* info;
         uint32_t expert, first, last, world, cvRows, maxPeerChunks;
         uint64_t sourcePitch;
         uint32_t source = 0U;
@@ -260,7 +260,7 @@ __aicore__ inline Chunk RuntimeReceiveChunkByIndex(const Arguments& a, uint32_t 
 // one M-group crosses several CVs, and fits the existing one-bit-per-row bound.
 template <class S>
 struct RuntimePeerSpans {
-    const volatile __gm__ DeviceRouteInfo* info;
+    const __gm__ DeviceRouteInfo* info;
     uint32_t peer, rank, row, end, expert;
     uint64_t sourcePitch;
     __aicore__ RuntimePeerSpans(const Arguments& a, const Chunk& chunk)

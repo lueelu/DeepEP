@@ -62,11 +62,15 @@ class A8W4MatmulPipeline {
 
     struct Cube : Mmad {
         __aicore__ inline Cube(Resource& resource) : Mmad(resource, 0, false) {}
-        __aicore__ inline void Begin()
+        __aicore__ inline void Begin(bool dualAiv = false, bool /*highUb*/ = false)
         {
             this->Activate();
             for (uint16_t i = 0; i < A8W4BDeepResources::BStages; ++i) {
                 AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(A8W4BDeepResources::BEmpty + i);
+                if (dualAiv) {
+                    AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(A8W4BDeepResources::BEmpty +
+                                                            A8W4BDeepResources::Aiv1FlagOffset + i);
+                }
             }
         }
         __aicore__ inline void End(bool outputDrained)
@@ -86,9 +90,9 @@ class A8W4MatmulPipeline {
             : params{L1{}, tla::MakeLayout<W, LayoutB>(uint32_t{}, uint32_t{}), false, resource}, op(params, false)
         {
         }
-        __aicore__ inline void Begin()
+        __aicore__ inline void Begin(bool dualAiv = false, bool highUb = false)
         {
-            op.Activate();
+            op.Activate(dualAiv, highUb);
         }
         __aicore__ inline void End(bool /*outputDrained*/)
         {
@@ -110,6 +114,8 @@ class A8W4MatmulPipeline {
     } addr_;
     GM_ADDR output_ = nullptr;
     bool active_ = false;
+    bool dualAiv_ = false;
+    bool bypassWeightL2_ = false;
     RowIO rowIO_{};
 
     template <class Element, class Layout>
@@ -127,6 +133,11 @@ public:
     __aicore__ inline void SetRowIO(const RowIO& rowIO)
     {
         rowIO_ = rowIO;
+    }
+
+    __aicore__ inline void SetBypassWeightL2(bool bypass)
+    {
+        bypassWeightL2_ = bypass;
     }
 
     // Construct fixed buffer views once, without touching shared hardware events.
@@ -167,15 +178,16 @@ public:
         }
     }
 
-    __aicore__ inline void Begin()
+    __aicore__ inline void Begin(bool dualAiv = false, bool highUb = false)
     {
         if constexpr (g_coreType == AscendC::AIV) {
-            if (AscendC::GetSubBlockIdx() != 0) {
+            if (!dualAiv && AscendC::GetSubBlockIdx() != 0) {
                 return;
             }
         }
         if (!active_) {
-            block_.Begin();
+            dualAiv_ = dualAiv;
+            block_.Begin(dualAiv, highUb);
             active_ = true;
         }
     }
@@ -197,22 +209,27 @@ protected:
         auto a = Tensor<A>(addr_.aGlobal, tla::MakeLayout<A, LayoutA>(config_.m, config_.k), BypassInputL2);
         auto sa = Tensor<SA>(addr_.aScaleGlobal,
                              tla::MakeMxScaleLayout<SA, LayoutScaleA, false>(config_.m, config_.scaleK), BypassInputL2);
-        auto sb =
-            Tensor<SB>(addr_.bScaleGlobal, tla::MakeMxScaleLayout<SB, LayoutScaleB, true>(config_.scaleK, config_.n));
+        auto sb = Tensor<SB>(addr_.bScaleGlobal,
+                             tla::MakeMxScaleLayout<SB, LayoutScaleB, true>(config_.scaleK, config_.n),
+                             bypassWeightL2_);
         auto c = Tensor<Out>(output_, tla::MakeLayout<Out, LayoutC>(config_.m, config_.n));
         auto tileA = tla::GetTile(a, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.k));
         auto tileSA = tla::GetTile(sa, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.scaleK));
         auto tileSB = tla::GetTile(sb, tla::MakeCoord(0, weightN), tla::MakeShape(config_.scaleK, cols));
         auto tileC = tla::GetTile(c, tla::MakeCoord(m, outputN), tla::MakeShape(rows, cols));
         block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
-               Catlass::EmptyClass{}, rowIO_, m, outputN);
+               Catlass::EmptyClass{}, rowIO_, m, outputN, dualAiv_);
     }
 
-    __aicore__ inline void DequantizeWeight(uint32_t weightN, uint32_t rows, uint32_t cols)
+    template <class MidKSubmit = typename Prologue::NoMidKHook, class MidKComplete = typename Prologue::NoMidKHook>
+    __aicore__ inline void DequantizeWeight(uint32_t weightN, uint32_t rows, uint32_t cols,
+                                            MidKSubmit&& midKSubmit = typename Prologue::NoMidKHook{},
+                                            MidKComplete&& midKComplete = typename Prologue::NoMidKHook{})
     {
-        auto b = Tensor<W>(addr_.bGlobal, block_.params.layoutPrologueB);
+        auto b = Tensor<W>(addr_.bGlobal, block_.params.layoutPrologueB, bypassWeightL2_);
         auto tileB = tla::GetTile(b, tla::MakeCoord(0, weightN), tla::MakeShape(config_.k, cols));
-        block_.op(tileB, Catlass::GemmCoord{rows, cols, config_.k}, block_.params, config_.m < 256U);
+        block_.op(tileB, Catlass::GemmCoord{rows, cols, config_.k}, block_.params, config_.m < 256U, dualAiv_,
+                  midKSubmit, midKComplete);
     }
 };
 
@@ -232,6 +249,7 @@ public:
     __aicore__ inline CatlassGmm1() = default;
     using Pipeline::Begin;
     using Pipeline::End;
+    using Pipeline::SetBypassWeightL2;
     using Pipeline::SetRowIO;
 
     template <class ProblemConfig>
@@ -276,6 +294,7 @@ public:
     __aicore__ inline CatlassGmm2() = default;
     using Pipeline::Begin;
     using Pipeline::End;
+    using Pipeline::SetBypassWeightL2;
     using Pipeline::SetRowIO;
     __aicore__ inline CatlassGmm2(const Config& config, const GMMAddrInfo& addr)
         : Pipeline(config, addr, addr.gmm2OutGlobal)

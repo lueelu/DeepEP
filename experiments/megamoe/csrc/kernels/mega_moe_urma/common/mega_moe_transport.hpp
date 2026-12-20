@@ -367,6 +367,27 @@ __aicore__ inline void BuildZeroPackScaleMultiSge(
     }
 }
 
+template <class S>
+__aicore__ inline constexpr uint32_t Ep4DirectQpsPerPeer()
+{
+    return 2U;  // QP0 = 6-port CLOS (2/3 traffic) + QP1 = FullMesh P2P (1/3 traffic)
+}
+
+template <class S>
+__aicore__ inline bool UseMultiQp(const Arguments& a)
+{
+    if constexpr (S::kEp != 4U) return false;
+    if (a.directUrmaChannels == 0U) return false;
+    return asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(a.directUrmaChannels) + a.config.rank) != 0ULL;
+}
+
+template <class S>
+__aicore__ inline uint32_t ActiveCommWorkers(const Arguments& a)
+{
+    const uint32_t comm = CommunicationWorkers<S>();
+    return UseMultiQp<S>(a) ? (Ep4DirectQpsPerPeer<S>() * comm) : comm;
+}
+
 __aicore__ inline void DirectUrmaQuiet(const Arguments& a, uint32_t owner, uint32_t qpIdx = 0U)
 {
     const uint32_t peer = PeerForOwner(a.config.rank, owner);

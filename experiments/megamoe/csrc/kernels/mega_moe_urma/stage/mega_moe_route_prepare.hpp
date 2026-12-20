@@ -373,9 +373,11 @@ __aicore__ inline void RouteExpertPrefix(const Arguments& a)
     }
     r->outgoing[experts] = total;
     exportOffsets.SetValue(experts, uint64_t(total));
-    RouteSave(a.routeCounts, 8192U, experts * 8U);
-    RouteSave(a.routeOffsets, 24576U, (experts + 1U) * 8U);
-    RouteSave(a.routeInfo, kRouteInfoUb, (experts + 1U) * 4U);
+    RouteFence<HardEvent::S_MTE3>();
+    RouteEnqueueSaveUncached(a.routeCounts, 8192U, experts * 8U);
+    RouteEnqueueSaveUncached(a.routeOffsets, 24576U, (experts + 1U) * 8U);
+    RouteEnqueueSaveUncached(a.routeInfo, kRouteInfoUb, (experts + 1U) * 4U);
+    RouteFence<HardEvent::MTE3_S>();
 }
 
 template <class S>
@@ -437,9 +439,9 @@ __aicore__ inline void RouteSummary(Arguments& a)
         r->returnBase[s] = uint64_t(inbox.GetValue(at)) | (uint64_t(inbox.GetValue(at + 1U)) << 32U);
         for (uint32_t e = 0; e <= S::kLocalExperts; ++e) r->incoming[s][e] = inbox.GetValue(at + 2U + e);
     }
-    const bool wave12 = (S::kEp == 4U && a.sharedExperts != 0U) ||
-                        ((a.zeroPackFlags & kZeroPackFlagWave12) != 0U && a.config.bs <= 1024U);
-    BuildRouteSummary<S>(a.config, *r, wave12);
+    const bool wave12 = (S::kEp == 4U && a.sharedExperts != 0U) || WaveScheduleActive<S>(a);
+    const uint32_t waveGroups = WaveScheduleActive<S>(a) ? ResolveWaveGroups<S>(a) : 12U;
+    BuildRouteSummary<S>(a.config, *r, wave12, waveGroups);
     // There is no materialized Segment/Link table in this protocol.
     a.config.routeSegmentCount = 0U;
     a.config.routeLinkCount = 0U;
@@ -447,7 +449,7 @@ __aicore__ inline void RouteSummary(Arguments& a)
     constexpr uint32_t receiveOffset = offsetof(DeviceRouteInfo, incoming);
     RouteSave(a.routeInfo + receiveOffset, kRouteInfoUb + receiveOffset, sizeof(DeviceRouteInfo) - receiveOffset);
     RouteScheduleOutput out(a);
-    EmitRouteTasks<S>(a.config, *r, out, wave12);
+    EmitRouteTasks<S>(a.config, *r, out, wave12, waveGroups);
     out.Finish();
     RoutePublishDynamicConfig(a);
 }
@@ -647,9 +649,12 @@ __aicore__ inline void ReadRouteSource(const Arguments& a, uint32_t source)
     LocalTensor<uint64_t> base(TPosition::VECCALC, 4096U, 4U);
     for (uint32_t e = 0; e <= S::kLocalExperts; ++e) prefix.SetValue(e, inbox.GetValue(e + 2U));
     base.SetValue(0, uint64_t(inbox.GetValue(0)) | (uint64_t(inbox.GetValue(1)) << 32U));
-    RouteSave(a.routeInfo + offsetof(DeviceRouteInfo, incoming) + uint64_t(source) * (kMaxLocalExperts + 1U) * 4U,
-              2048U, (S::kLocalExperts + 1U) * 4U);
-    RouteSave(a.routeInfo + offsetof(DeviceRouteInfo, returnBase) + uint64_t(source) * 8U, 4096U, 8U);
+    RouteFence<HardEvent::S_MTE3>();
+    RouteEnqueueSaveUncached(
+        a.routeInfo + offsetof(DeviceRouteInfo, incoming) + uint64_t(source) * (kMaxLocalExperts + 1U) * 4U, 2048U,
+        (S::kLocalExperts + 1U) * 4U);
+    RouteEnqueueSaveUncached(a.routeInfo + offsetof(DeviceRouteInfo, returnBase) + uint64_t(source) * 8U, 4096U, 8U);
+    RouteFence<HardEvent::MTE3_S>();
     AscendC::AtomicAdd(RoutePhaseFlag(a, kLocalFlagRouteSourcesDone), 1);
 }
 
@@ -677,14 +682,16 @@ __aicore__ inline void BuildOwnedRouteExperts(const Arguments& a, uint32_t core)
             rows.SetValue(e - begin, r->compactBase[e + 1U]);
             tiles.SetValue(e - begin, r->gmm1Base[e + 1U]);
         }
-        RouteSave(a.routeInfo + offsetof(DeviceRouteInfo, sources) + uint64_t(begin) * (kWorld + 1U) * 4U, 0U,
-                  (end - begin) * (kWorld + 1U) * 4U);
-        RouteSave(a.routeInfo + offsetof(DeviceRouteInfo, groupBase) + uint64_t(begin + 1U) * 4U, 4096U,
-                  (end - begin) * 4U);
-        RouteSave(a.routeInfo + offsetof(DeviceRouteInfo, compactBase) + uint64_t(begin + 1U) * 4U, 6144U,
-                  (end - begin) * 4U);
-        RouteSave(a.routeInfo + offsetof(DeviceRouteInfo, gmm1Base) + uint64_t(begin + 1U) * 8U, 8192U,
-                  (end - begin) * 8U);
+        RouteFence<HardEvent::S_MTE3>();
+        RouteEnqueueSaveUncached(a.routeInfo + offsetof(DeviceRouteInfo, sources) + uint64_t(begin) * (kWorld + 1U) * 4U,
+                                 0U, (end - begin) * (kWorld + 1U) * 4U);
+        RouteEnqueueSaveUncached(a.routeInfo + offsetof(DeviceRouteInfo, groupBase) + uint64_t(begin + 1U) * 4U, 4096U,
+                                 (end - begin) * 4U);
+        RouteEnqueueSaveUncached(a.routeInfo + offsetof(DeviceRouteInfo, compactBase) + uint64_t(begin + 1U) * 4U, 6144U,
+                                 (end - begin) * 4U);
+        RouteEnqueueSaveUncached(a.routeInfo + offsetof(DeviceRouteInfo, gmm1Base) + uint64_t(begin + 1U) * 8U, 8192U,
+                                 (end - begin) * 8U);
+        RouteFence<HardEvent::MTE3_S>();
     }
     AscendC::AtomicAdd(RoutePhaseFlag(a, kLocalFlagRouteExpertsDone), 1);
 }
@@ -695,16 +702,17 @@ __aicore__ inline void FinishParallelRouteSummary(Arguments& a)
 {
     RouteLoad(a.routeInfo, kRouteInfoUb, sizeof(DeviceRouteInfo));
     auto* r = reinterpret_cast<__ubuf__ DeviceRouteInfo*>(static_cast<uint64_t>(kRouteInfoUb));
-    const bool wave12 = (S::kEp == 4U && (!MEGAMOE_URMA_ROUTE_REORDER || a.sharedExperts != 0U)) ||
-                        ((a.zeroPackFlags & kZeroPackFlagWave12) != 0U && a.config.bs <= 1024U);
-    FinishRouteSummaryPrefix<S>(a.config, *r, wave12);
+    const bool wave12 =
+        (S::kEp == 4U && (!MEGAMOE_URMA_ROUTE_REORDER || a.sharedExperts != 0U)) || WaveScheduleActive<S>(a);
+    const uint32_t waveGroups = WaveScheduleActive<S>(a) ? ResolveWaveGroups<S>(a) : 12U;
+    FinishRouteSummaryPrefix<S>(a.config, *r, wave12, waveGroups);
     LocalTensor<int32_t> exported(TPosition::VECCALC, 0U, kMaxLocalExperts);
     for (uint32_t e = 0; e < S::kLocalExperts; ++e) exported.SetValue(e, static_cast<int32_t>(r->sources[e][S::kEp]));
     RouteSave(a.expertCountsOutput, 0U, S::kLocalExperts * sizeof(int32_t));
     constexpr uint32_t receiveOffset = offsetof(DeviceRouteInfo, incoming);
     RouteSave(a.routeInfo + receiveOffset, kRouteInfoUb + receiveOffset, sizeof(DeviceRouteInfo) - receiveOffset);
     RouteScheduleOutput out(a);
-    EmitRouteTasks<S>(a.config, *r, out, wave12);
+    EmitRouteTasks<S>(a.config, *r, out, wave12, waveGroups);
     out.Finish();
     RoutePublishDynamicConfig(a);
     AscendC::PipeBarrier<PIPE_ALL>();

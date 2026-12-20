@@ -351,7 +351,7 @@ struct Arguments {
     uint32_t zeroPackMode;          // 0=mainline Pack, 1=Zero-Pack + scale mini-pack, 2=Zero-Pack + 13-SGE scale
     uint32_t zeroReorderMode;       // 0=mainline Reorder, 1=Zero-Reorder when receiveRows <= gmm2CapacityRows
     uint32_t gmm2CapacityRows;      // Linear row capacity of gmm2Output for runtime Zero-Reorder guard
-    uint32_t zeroPackFlags;         // bit0=relax sharedHeadReady gate, bit1=EP4 small-BS dual-QP dispatch
+    uint32_t zeroPackFlags;         // bit0=relaxHead,1=dualQP,2=wave12,3=dualAiv,4=contigWave,5..7=wMode,8=w16,9=w8,10=dualSmallOnly
 };
 #if defined(__NPU_DEVICE__)
 #define MEGAMOE_URMA_MODE_INLINE __aicore__ inline
@@ -361,6 +361,11 @@ struct Arguments {
 constexpr uint32_t kZeroPackFlagRelaxSharedHead = 1U << 0;
 constexpr uint32_t kZeroPackFlagSmallBsDualQp = 1U << 1;
 constexpr uint32_t kZeroPackFlagWave12 = 1U << 2;
+constexpr uint32_t kZeroPackFlagDualAiv = 1U << 3;
+constexpr uint32_t kZeroPackFlagContiguousWave = 1U << 4;
+constexpr uint32_t kZeroPackFlagWave16 = 1U << 8;
+constexpr uint32_t kZeroPackFlagWave8 = 1U << 9;
+constexpr uint32_t kZeroPackFlagDualAivSmallOnly = 1U << 10;
 
 MEGAMOE_URMA_MODE_INLINE bool ZeroPackActive(const Arguments& a)
 {
@@ -376,6 +381,54 @@ MEGAMOE_URMA_MODE_INLINE bool ZeroPackUseMultiSge(const Arguments& a)
 MEGAMOE_URMA_MODE_INLINE bool ZeroReorderActive(const Arguments& a)
 {
     return a.zeroReorderMode != 0U && a.directUrmaChannels != 0U && a.config.receiveRows <= a.gmm2CapacityRows;
+}
+
+template <class S>
+MEGAMOE_URMA_MODE_INLINE uint32_t AvgRowsPerLocalExpert(const Arguments& a)
+{
+    return (a.config.bs * S::kTopK + S::kLocalExperts - 1U) / S::kLocalExperts;
+}
+
+template <class S>
+MEGAMOE_URMA_MODE_INLINE bool WaveScheduleActive(const Arguments& a)
+{
+    // Wave batching activates when each local expert has at most half a compute M256 tile
+    // (M_e <= kComputeTileM/2 = 128), so single-group experts benefit from cross-expert waves.
+    return ((a.zeroPackFlags & kZeroPackFlagWave12) != 0U && AvgRowsPerLocalExpert<S>(a) <= 128U &&
+            a.config.bs * S::kTopK <= 6144U);
+}
+
+template <class S>
+MEGAMOE_URMA_MODE_INLINE bool StreamingDualAivActive(const Arguments& a)
+{
+    // Roofline Dual-AIV crossover: helper AIV1 shares PIPE_V/MTE3 between W4 weight prologue
+    // and mid-K UbRoutedActivation(M_e). When M_e <= 40 (well below the ~104-row Single-AIV
+    // ridge point), activation fits inside the 4-stage L1B buffer slack and Dual-AIV boosts MBU.
+    const uint32_t avgRows = AvgRowsPerLocalExpert<S>(a);
+    const bool forceWide = (a.zeroPackFlags & kZeroPackFlagDualAivSmallOnly) != 0U;
+    const bool inRegime = forceWide ? (avgRows <= 128U) : (avgRows <= 40U);
+    return (a.zeroPackFlags & kZeroPackFlagDualAiv) != 0U && a.sharedExperts != 0U && S::kWeightsType == 0U &&
+           ZeroPackActive(a) && ZeroReorderActive(a) && inRegime;
+}
+
+template <class S>
+MEGAMOE_URMA_MODE_INLINE bool ContiguousWaveActive(const Arguments& a)
+{
+    return (a.zeroPackFlags & kZeroPackFlagContiguousWave) != 0U && ZeroReorderActive(a) &&
+           AvgRowsPerLocalExpert<S>(a) <= 128U && a.config.bs * S::kTopK <= 6144U;
+}
+
+template <class S>
+MEGAMOE_URMA_MODE_INLINE uint32_t ResolveWaveGroups(const Arguments& a)
+{
+    if ((a.zeroPackFlags & kZeroPackFlagWave16) != 0U) return 16U;
+    if ((a.zeroPackFlags & kZeroPackFlagWave8) != 0U) return 8U;
+    // Closed-form wave sizing: partition local experts into ~6 balanced waves,
+    // aligned to a multiple of 4 in [4, 16] (e.g. L_e=48 -> 8, L_e=96 -> 16, L_e=64 -> 12).
+    constexpr uint32_t kTargetWaves = 6U;
+    constexpr uint32_t raw = (S::kLocalExperts + kTargetWaves - 1U) / kTargetWaves;
+    constexpr uint32_t aligned = ((raw + 3U) / 4U) * 4U;
+    return aligned < 4U ? 4U : (aligned > 16U ? 16U : aligned);
 }
 #undef MEGAMOE_URMA_MODE_INLINE
 static_assert(sizeof(Fragment) == 40);

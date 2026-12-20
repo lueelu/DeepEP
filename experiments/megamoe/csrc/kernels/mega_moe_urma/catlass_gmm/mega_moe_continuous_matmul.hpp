@@ -117,6 +117,7 @@ class ContinuousMatmul
 public:
     using Pipeline::Begin;
     using Pipeline::End;
+    using Pipeline::SetBypassWeightL2;
     using Pipeline::SetRowIO;
 
     template <class Problem>
@@ -146,6 +147,18 @@ public:
             Pipeline::DequantizeWeight(n * 2U, rows, columns * 2U);
         else {
             Pipeline::DequantizeWeight(n, rows, columns);
+            if (gateUp_) Pipeline::DequantizeWeight(n + halfN_, rows, columns);
+        }
+    }
+
+    template <class MidKSubmit, class MidKComplete>
+    __aicore__ inline void Dequantize(uint32_t n, uint32_t rows, uint32_t columns, MidKSubmit&& midKSubmit,
+                                      MidKComplete&& midKComplete)
+    {
+        if (fused_)
+            Pipeline::DequantizeWeight(n * 2U, rows, columns * 2U, midKSubmit, midKComplete);
+        else {
+            Pipeline::DequantizeWeight(n, rows, columns, midKSubmit, midKComplete);
             if (gateUp_) Pipeline::DequantizeWeight(n + halfN_, rows, columns);
         }
     }

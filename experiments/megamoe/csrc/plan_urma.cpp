@@ -66,23 +66,29 @@ int64_t ParsePositiveIntEnv(const char* name, int64_t default_val)
     return static_cast<int64_t>(val);
 }
 
-uint32_t ResolveZeroPackMode(int64_t bs, bool use_direct_urma)
+uint32_t ResolveZeroPackMode(int64_t bs, int64_t topk, bool use_direct_urma)
 {
     if (!use_direct_urma) return 0U;
     const AutoToggle toggle = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ZERO_PACK", AutoToggle::Auto);
-    const int64_t max_bs = ParsePositiveIntEnv("DEEPEP_MEGAMOE_URMA_ZERO_PACK_MAX_BS", 1024);
-    const bool enable = (toggle == AutoToggle::On) || (toggle == AutoToggle::Auto && bs <= max_bs);
+    const char* raw_max_bs = std::getenv("DEEPEP_MEGAMOE_URMA_ZERO_PACK_MAX_BS");
+    const bool within_budget = (raw_max_bs != nullptr && *raw_max_bs != '\0')
+                                   ? (bs <= ParsePositiveIntEnv("DEEPEP_MEGAMOE_URMA_ZERO_PACK_MAX_BS", 1024))
+                                   : (bs * topk <= 6144);
+    const bool enable = (toggle == AutoToggle::On) || (toggle == AutoToggle::Auto && within_budget);
     if (!enable) return 0U;
     const AutoToggle multi_sge = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_SCALE_MULTI_SGE", AutoToggle::Off);
     return (multi_sge == AutoToggle::On) ? 2U : 1U;
 }
 
-uint32_t ResolveZeroReorderMode(int64_t bs, bool use_direct_urma)
+uint32_t ResolveZeroReorderMode(int64_t bs, int64_t topk, bool use_direct_urma)
 {
     if (!use_direct_urma) return 0U;
     const AutoToggle toggle = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER", AutoToggle::Auto);
-    const int64_t max_bs = ParsePositiveIntEnv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER_MAX_BS", 2048);
-    const bool enable = (toggle == AutoToggle::On) || (toggle == AutoToggle::Auto && bs <= max_bs);
+    const char* raw_max_bs = std::getenv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER_MAX_BS");
+    const bool within_budget = (raw_max_bs != nullptr && *raw_max_bs != '\0')
+                                   ? (bs <= ParsePositiveIntEnv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER_MAX_BS", 2048))
+                                   : (bs * topk <= 12288);
+    const bool enable = (toggle == AutoToggle::On) || (toggle == AutoToggle::Auto && within_budget);
     return enable ? 1U : 0U;
 }
 
@@ -97,7 +103,8 @@ uint32_t ResolveZeroPackFlags()
     const char* raw = std::getenv("DEEPEP_MEGAMOE_URMA_ZERO_PACK_FLAGS");
     if (raw == nullptr || *raw == '\0') {
         return MegaMoeUrma::kZeroPackFlagRelaxSharedHead | MegaMoeUrma::kZeroPackFlagSmallBsDualQp |
-               MegaMoeUrma::kZeroPackFlagWave12;
+               MegaMoeUrma::kZeroPackFlagWave12 | MegaMoeUrma::kZeroPackFlagDualAiv |
+               MegaMoeUrma::kZeroPackFlagContiguousWave;
     }
     char* end = nullptr;
     const unsigned long val = std::strtoul(raw, &end, 0);
@@ -501,8 +508,8 @@ void UrmaPlan::bind_workspace_regions(int64_t shared_intermediate)
     base_args_.symmetric = symmetric_address_;
     base_args_.ffts = ffts_;
     base_args_.directUrmaChannels = direct_urma_channels_;
-    base_args_.zeroPackMode = ResolveZeroPackMode(bs_, direct_urma_channels_ != 0U);
-    base_args_.zeroReorderMode = ResolveZeroReorderMode(bs_, direct_urma_channels_ != 0U);
+    base_args_.zeroPackMode = ResolveZeroPackMode(bs_, topk_, direct_urma_channels_ != 0U);
+    base_args_.zeroReorderMode = ResolveZeroReorderMode(bs_, topk_, direct_urma_channels_ != 0U);
     base_args_.zeroPackFlags = ResolveZeroPackFlags();
 }
 

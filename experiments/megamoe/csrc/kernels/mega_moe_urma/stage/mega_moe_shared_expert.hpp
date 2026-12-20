@@ -496,13 +496,17 @@ __aicore__ inline void RunSharedGmm(const Arguments& a, uint32_t core, T& timer,
             }
         }
     } else {
-        // Right-aligned wave LPT SharedGmm2: preserves exact LPT per-core quotas while
-        // completing group 0, 1, ... wave-by-wave so Reduce fuses SharedAdd concurrently.
+        // Right-aligned wave LPT SharedGmm2: when SharedGmm1's per-core row work fits within
+        // one M256 tile (maxG1TilesPerCore * stm <= kComputeTileM), SharedGmm1 finishes before
+        // RouteSummaryReady so all CubeCores resync at WaitRouteSummary (r1=0 avoids G2 tail).
+        // Otherwise cores 0..r1-1 enter routed compute later, so balance SharedGmm2 against g1Total.
+        const uint32_t maxG1TilesPerCore = (g1Total + S::kCubeCores - 1U) / S::kCubeCores;
+        const uint32_t g1ForBalance = (maxG1TilesPerCore * stm <= kComputeTileM) ? 0U : g1Total;
         const uint32_t myCount =
-            SharedGmm2MyCount(core, S::kCubeCores, g1Total, g2Total, S::kHidden, a.sharedIntermediate);
+            SharedGmm2MyCount(core, S::kCubeCores, g1ForBalance, g2Total, S::kHidden, a.sharedIntermediate);
         for (uint32_t idx = 0U; idx < myCount; ++idx) {
             const uint32_t task =
-                SharedGmm2WaveTask(core, idx, S::kCubeCores, g1Total, g2Total, S::kHidden, a.sharedIntermediate);
+                SharedGmm2WaveTask(core, idx, S::kCubeCores, g1ForBalance, g2Total, S::kHidden, a.sharedIntermediate);
             const uint32_t group = task / g2PerGroup;
             const uint32_t tile = task % g2PerGroup;
             const uint32_t m256Group = (stm == 128U) ? (group >> 1U) : group;
@@ -570,11 +574,21 @@ struct SharedWaitScope {
 template <class S>
 class SharedActivationState {
 public:
-    __aicore__ inline SharedActivationState(const Arguments& a, uint32_t worker, Timer& t)
-        : a_(a), worker_(worker), timer_(t)
+    __aicore__ inline SharedActivationState(const Arguments& a, uint32_t worker, Timer& t,
+                                            uint32_t workers = S::kCubeCores)
+        : a_(a), worker_(worker), workers_(workers), timer_(t)
     {
         total_ = SharedTaskCount(a.config.bs, a.sharedIntermediate);
-        owned_ = SharedOwnedTasks(total_, worker, S::kCubeCores);
+        owned_ = SharedOwnedTasks(total_, worker_, workers_);
+    }
+    __aicore__ inline void ResetWorkers(uint32_t worker, uint32_t workers)
+    {
+        worker_ = worker;
+        workers_ = workers;
+        owned_ = SharedOwnedTasks(total_, worker_, workers_);
+        finished_ = 0U;
+        cursor_ = 0U;
+        for (uint32_t w = 0U; w < kSharedDoneWords; ++w) done_[w] = 0ULL;
     }
     __aicore__ inline bool Done() const
     {
@@ -586,7 +600,7 @@ public:
         for (uint32_t j = 0; j < owned_; ++j) {
             const uint32_t local = (cursor_ + j) % owned_;
             if (done_[local / 64] & (uint64_t{1} << (local % 64))) continue;
-            const uint32_t task = worker_ + local * S::kCubeCores;
+            const uint32_t task = worker_ + local * workers_;
             const auto assignment = SharedTaskAt(task, a_.sharedIntermediate);
             const uint32_t group = assignment.group, tile = assignment.tile, slice = assignment.slice;
             const auto f = SharedFragment<S>(a_, group);
@@ -713,6 +727,7 @@ private:
     }
     const Arguments& a_;
     uint32_t worker_;
+    uint32_t workers_;
     Timer& timer_;
     uint64_t done_[kSharedDoneWords]{};  // BS16384/I16384: at most293 tasks per AIV1
     uint32_t total_ = 0, owned_ = 0, finished_ = 0, cursor_ = 0;

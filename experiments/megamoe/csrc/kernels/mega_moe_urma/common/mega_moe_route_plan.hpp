@@ -290,7 +290,8 @@ URMA_ROUTE_INLINE uint32_t PlanExpertForPeerRow(uint32_t peer, uint32_t row, con
 }
 
 template <class S>
-URMA_ROUTE_INLINE void BuildRouteSummary(Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, bool wave12)
+URMA_ROUTE_INLINE void BuildRouteSummary(Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, bool wave12,
+                                         uint32_t waveGroups = 12U)
 {
     const uint32_t le = S::kLocalExperts;
     r.groupBase[0] = r.compactBase[0] = 0U;
@@ -329,7 +330,8 @@ URMA_ROUTE_INLINE void BuildRouteSummary(Config& c, URMA_ROUTE_UB DeviceRouteInf
         const uint32_t cnt = r.groupBase[e + 1U] - r.groupBase[e];
         nonWaveBatches += (cnt == 0U) ? 1U : ((cnt + kMaxExpertBatchGroups - 1U) / kMaxExpertBatchGroups);
     }
-    c.computeTaskCount = 2U * (wave12 ? (c.fragmentCount + 11U) / 12U : nonWaveBatches);
+    const uint32_t wg = waveGroups ? waveGroups : 12U;
+    c.computeTaskCount = 2U * (wave12 ? (c.fragmentCount + wg - 1U) / wg : nonWaveBatches);
     c.routeSegmentCount = c.routeLinkCount = 0U;
 }
 
@@ -467,13 +469,15 @@ URMA_ROUTE_INLINE void EmitRoutePack(const Config& c, URMA_ROUTE_UB DeviceRouteI
     }
 }
 template <class S, class Output>
-URMA_ROUTE_INLINE void EmitRouteTasks(const Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, Output& out, bool wave12)
+URMA_ROUTE_INLINE void EmitRouteTasks(const Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, Output& out, bool wave12,
+                                      uint32_t waveGroups = 12U)
 {
     uint32_t task = 0U;
     if (wave12) {
+        const uint32_t wg = waveGroups ? waveGroups : 12U;
         uint32_t waves = 0U;
-        for (uint32_t first = 0U; first < c.fragmentCount; first += 12U, ++waves) {
-            out.Batch(waves, ComputeBatch{first, RouteMin(12U, c.fragmentCount - first)});
+        for (uint32_t first = 0U; first < c.fragmentCount; first += wg, ++waves) {
+            out.Batch(waves, ComputeBatch{first, RouteMin(wg, c.fragmentCount - first)});
         }
         if (waves > 0U) {
             out.Task(task++, ComputeBatchTask{ComputeBatchStage::Gmm1, 0U});
@@ -531,7 +535,8 @@ URMA_ROUTE_INLINE void SummarizeRouteExperts(const Config& c, URMA_ROUTE_UB Devi
 }
 
 template <class S>
-URMA_ROUTE_INLINE void FinishRouteSummaryPrefix(Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, bool wave12)
+URMA_ROUTE_INLINE void FinishRouteSummaryPrefix(Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, bool wave12,
+                                                uint32_t waveGroups = 12U)
 {
     const uint32_t le = S::kLocalExperts;
     r.groupBase[0] = r.compactBase[0] = 0U;
@@ -564,7 +569,8 @@ URMA_ROUTE_INLINE void FinishRouteSummaryPrefix(Config& c, URMA_ROUTE_UB DeviceR
         const uint32_t cnt = r.groupBase[e + 1U] - r.groupBase[e];
         nonWaveBatches += (cnt == 0U) ? 1U : ((cnt + kMaxExpertBatchGroups - 1U) / kMaxExpertBatchGroups);
     }
-    c.computeTaskCount = 2U * (wave12 ? (c.fragmentCount + 11U) / 12U : nonWaveBatches);
+    const uint32_t wg = waveGroups ? waveGroups : 12U;
+    c.computeTaskCount = 2U * (wave12 ? (c.fragmentCount + wg - 1U) / wg : nonWaveBatches);
     c.routeSegmentCount = c.routeLinkCount = 0U;
 }
 }  // namespace MegaMoeUrma

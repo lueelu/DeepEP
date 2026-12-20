@@ -13,7 +13,7 @@ struct A8W4BDeepResources {
     static constexpr uint32_t ABase = 0U, BBase = AStages * ABytes;
     static constexpr uint32_t ScaleABase = BBase + BStages * BBytes;
     static constexpr uint32_t ScaleBBase = ScaleABase + ScaleStages * ScaleBytes;
-    static constexpr uint16_t BFull = 4U, BEmpty = 8U, ContextEnd = 2U;
+    static constexpr uint16_t BFull = 4U, BEmpty = 8U, ContextEnd = 2U, Aiv1FlagOffset = 16U;
     static_assert(ScaleBBase + ScaleStages * ScaleBytes == 512U * 1024U);
     static_assert(ContextEnd < BFull && BFull + BStages <= BEmpty && BEmpty + BStages <= 12U);
 };

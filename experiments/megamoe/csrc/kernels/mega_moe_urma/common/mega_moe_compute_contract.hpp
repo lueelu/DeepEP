@@ -236,6 +236,116 @@ MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t FirstOwnedGroupTile(uint64_t grou
     return FirstOwnedComputeTile(shifted, RoutedOwnerResidue(gmm1, core, cubeCores), cubeCores);
 }
 
+// Per-wave contiguous tile partitioning for small-BS & Streaming Helper Dual-AIV:
+// partitions each wave's W = (range.end - range.begin) * tilesPerGroup tiles into
+// 32 disjoint contiguous ranges [outBegin, outEnd) with zero per-tile modulos.
+// Alternating forward/reverse core order across steps cancels rounding remainders.
+struct TileOwnerPlan {
+    uint32_t core = 0U;
+    uint32_t cubeCores = kAic;
+    uint32_t activeComm = 0U;
+    uint32_t wComm = 1U;
+    uint32_t wHelper = 1U;
+    uint32_t totalWeight = kAic;
+    uint32_t prefixBegin = 0U;
+    uint32_t prefixEnd = 1U;
+    bool contiguousWave = false;
+
+    MEGAMOE_URMA_COMPUTE_INLINE bool IsUniform() const
+    {
+        return !contiguousWave && (wComm == wHelper || activeComm == 0U || activeComm >= cubeCores);
+    }
+
+    MEGAMOE_URMA_COMPUTE_INLINE bool IsContiguousWave() const
+    {
+        return contiguousWave;
+    }
+
+    MEGAMOE_URMA_COMPUTE_INLINE void SliceWave(uint32_t waveTiles, uint32_t batchIndex, uint64_t& stageCumTiles,
+                                               uint32_t& outBegin, uint32_t& outEnd) const
+    {
+        if (waveTiles == 0U || totalWeight == 0U) {
+            outBegin = 0U;
+            outEnd = 0U;
+            return;
+        }
+        const uint32_t minW = wComm < wHelper ? wComm : wHelper;
+        if (static_cast<uint64_t>(waveTiles) * minW >= totalWeight) {
+            // Exact telescoping cumulative partition: guarantees disjoint complete coverage
+            // of [0, waveTiles) AND global per-core spread <= 1 tile across all waves.
+            const uint64_t s0 = stageCumTiles;
+            const uint64_t s1 = s0 + waveTiles;
+            stageCumTiles = s1;
+            outBegin = static_cast<uint32_t>((s1 * prefixBegin) / totalWeight - (s0 * prefixBegin) / totalWeight);
+            outEnd = static_cast<uint32_t>((s1 * prefixEnd) / totalWeight - (s0 * prefixEnd) / totalWeight);
+            return;
+        }
+        const bool rev = (batchIndex & 1U) != 0U;
+        const uint32_t p0 = rev ? (totalWeight - prefixEnd) : prefixBegin;
+        const uint32_t p1 = rev ? (totalWeight - prefixBegin) : prefixEnd;
+        outBegin = static_cast<uint32_t>((static_cast<uint64_t>(waveTiles) * p0) / totalWeight);
+        outEnd = static_cast<uint32_t>((static_cast<uint64_t>(waveTiles) * p1) / totalWeight);
+    }
+};
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE TileOwnerPlan MakeTileOwnerPlan(const Arguments& a, uint32_t core, uint32_t activeComm)
+{
+    TileOwnerPlan p{};
+    p.core = core;
+    p.cubeCores = S::kCubeCores;
+    p.activeComm = activeComm;
+    const uint32_t helpers = activeComm < S::kCubeCores ? (S::kCubeCores - activeComm) : 0U;
+    const bool streamingDual = StreamingDualAivActive<S>(a) && activeComm > 0U && helpers > 0U;
+    p.contiguousWave = ContiguousWaveActive<S>(a) || streamingDual;
+    if (streamingDual) {
+        const uint32_t mode = (a.zeroPackFlags >> 5U) & 7U;
+        if (mode == 1U) {
+            p.wComm = 1U;
+            p.wHelper = 1U;
+        } else if (mode == 2U) {
+            p.wComm = 3U;
+            p.wHelper = 4U;
+        } else if (mode == 3U) {
+            p.wComm = 4U;
+            p.wHelper = 5U;
+        } else if (mode == 4U) {
+            p.wComm = 5U;
+            p.wHelper = 6U;
+        } else if (mode == 5U) {
+            p.wComm = 2U;
+            p.wHelper = 3U;
+        } else if (mode == 6U) {
+            p.wComm = 1U;
+            p.wHelper = 2U;
+        } else {
+            // Closed-form Roofline Comm:Helper tile-weight formula (base wHelper = 20):
+            //   - Pure weight-BW limit gives Helper Dual-AIV ~1.33x throughput over Single-AIV Comm (15/20 = 3/4).
+            //   - Growing M_e adds Cube + mid-K UbRoutedActivation(M_e) work on Helper AIV1 (+ (M_e+8)/16).
+            //   - Growing GatherInputScale share per Comm core (L_e / activeComm) shifts tiles off Comm (- L_e/(16*activeComm)).
+            const uint32_t avgRows = AvgRowsPerLocalExpert<S>(a);
+            const uint32_t mTerm = (avgRows + 8U) / 16U;
+            const uint32_t gatherPenalty = S::kLocalExperts / (activeComm * 16U);
+            const uint32_t rawW = (15U + mTerm > gatherPenalty) ? (15U + mTerm - gatherPenalty) : 14U;
+            p.wComm = rawW < 14U ? 14U : (rawW > 20U ? 20U : rawW);
+            p.wHelper = 20U;
+        }
+    } else {
+        p.wComm = 1U;
+        p.wHelper = 1U;
+    }
+    const uint32_t commSlots = activeComm * p.wComm;
+    p.totalWeight = commSlots + helpers * p.wHelper;
+    if (core < activeComm) {
+        p.prefixBegin = core * p.wComm;
+        p.prefixEnd = p.prefixBegin + p.wComm;
+    } else {
+        p.prefixBegin = commSlots + (core - activeComm) * p.wHelper;
+        p.prefixEnd = p.prefixBegin + p.wHelper;
+    }
+    return p;
+}
+
 struct OwnedComputeGroup {
     uint32_t group;
     uint32_t firstTile;
