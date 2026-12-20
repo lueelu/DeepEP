@@ -7,9 +7,6 @@
 #include "kernel_operator.h"
 #include "shmem.h"
 #include <c_api/asc_simd.h>
-#if defined(__NPU_DEVICE__)
-#include <simt_api/common_functions.h>
-#endif
 #include <hcomm/hcomm.h>
 #include "kernels/mega_moe_urma/mega_moe_urma_tiling.hpp"
 #include "kernels/mega_moe_urma/common/mega_moe_compute_contract.hpp"
@@ -299,57 +296,51 @@ struct DirectUrmaLane {
     }
 };
 
-#if defined(__NPU_DEVICE__)
-// SIMT 32-thread builder: builds `count` (<=32) 64B Direct-WQE WRITE entries in UB
+// Scalar AIV1 WQE builder: builds `count` (<=32) 64B Direct-WQE WRITE entries in UB
 // reading discrete local x[flat[i]/topk] and writing contiguous peer receiveX[remoteRow+i].
-__simt_vf__ __launch_bounds__(32) inline void BuildZeroPackXWqeVF(
+// Kept scalar (no __simt_vf__) so the mix kernel does not reserve static SIMT UB
+// out of the 248 KiB UB budget required by Activation/Reduce/Persistent counters.
+__aicore__ inline void BuildZeroPackXWqe(
     __ubuf__ uint64_t* wqes, __ubuf__ const int32_t* flats, uint32_t count, uint32_t baseHead, uint32_t sqDepth,
     uint64_t tpToken, uint64_t eid0, uint64_t eid1, uint64_t tokenValue, uint64_t remoteDstBase, uint64_t localXBase,
     uint32_t hiddenBytes, uint32_t topk, uint32_t cqeIdx)
 {
-    const uint32_t i = threadIdx.x;
-    if (i >= count) return;
-    const uint32_t tokenRow = static_cast<uint32_t>(flats[i]) / topk;
-    const uint32_t curHead = baseHead + i;
-    const uint32_t slotIdx = curHead & (sqDepth - 1U);
-    const uint64_t owner = static_cast<uint64_t>((curHead & sqDepth) == 0U) << 31;
-    uint64_t w0 = DirectUrmaLane::kWriteHeaderBase | DirectUrmaLane::kFlagOdrRo | owner | slotIdx;
-    if (i == cqeIdx) w0 |= DirectUrmaLane::kFlagCqe;
-    auto* wqe = wqes + static_cast<uint64_t>(i) * 8U;
-    wqe[0] = w0;
-    wqe[1] = tpToken;
-    wqe[2] = eid0;
-    wqe[3] = eid1;
-    wqe[4] = tokenValue;
-    wqe[5] = remoteDstBase + static_cast<uint64_t>(i) * hiddenBytes;
-    wqe[6] = static_cast<uint64_t>(hiddenBytes);
-    wqe[7] = localXBase + static_cast<uint64_t>(tokenRow) * hiddenBytes;
+    const uint32_t mask = sqDepth - 1U;
+    for (uint32_t i = 0U; i < count; ++i) {
+        const uint32_t tokenRow = static_cast<uint32_t>(flats[i]) / topk;
+        const uint32_t curHead = baseHead + i;
+        const uint32_t slotIdx = curHead & mask;
+        const uint64_t owner = static_cast<uint64_t>((curHead & sqDepth) == 0U) << 31;
+        uint64_t w0 = DirectUrmaLane::kWriteHeaderBase | DirectUrmaLane::kFlagOdrRo | owner | slotIdx;
+        if (i == cqeIdx) w0 |= DirectUrmaLane::kFlagCqe;
+        auto* wqe = wqes + static_cast<uint64_t>(i) * 8U;
+        wqe[0] = w0;
+        wqe[1] = tpToken;
+        wqe[2] = eid0;
+        wqe[3] = eid1;
+        wqe[4] = tokenValue;
+        wqe[5] = remoteDstBase + static_cast<uint64_t>(i) * hiddenBytes;
+        wqe[6] = static_cast<uint64_t>(hiddenBytes);
+        wqe[7] = localXBase + static_cast<uint64_t>(tokenRow) * hiddenBytes;
+    }
 }
 
-// SIMT 32-thread builder: builds ceil(count/13) Multi-SGE WRITE WQEs (each up to 13 SGEs = 4 WQEBBs)
+// Scalar AIV1 Multi-SGE builder: builds ceil(count/13) Multi-SGE WRITE WQEs (each up to 13 SGEs = 4 WQEBBs)
 // gathering discrete local xScale[flat[t]/topk] into contiguous peer receiveScale[remoteRow..+count].
 // Caller guarantees count in [1, 32] and scaleBytes > 0 (no zero-length SGE is ever emitted).
-__simt_vf__ __launch_bounds__(32) inline void BuildZeroPackScaleMultiSgeVF(
+__aicore__ inline void BuildZeroPackScaleMultiSge(
     __ubuf__ uint64_t* wqes, __ubuf__ const int32_t* flats, uint32_t count, uint32_t baseHead, uint32_t sqDepth,
     uint64_t tpTokenNoSge, uint64_t eid0, uint64_t eid1, uint64_t tokenValue, uint64_t remoteScaleBase,
     uint64_t localScaleBase, uint32_t scaleBytes, uint32_t topk, bool cqeOnLast)
 {
-    const uint32_t t = threadIdx.x;
+    const uint32_t mask = sqDepth - 1U;
     const uint32_t numGroups = (count + DirectUrmaLane::kMaxSgePerWrite - 1U) / DirectUrmaLane::kMaxSgePerWrite;
-    if (t < count) {
-        const uint32_t g = t / DirectUrmaLane::kMaxSgePerWrite;
-        const uint32_t k = t % DirectUrmaLane::kMaxSgePerWrite;
-        const uint32_t tokenRow = static_cast<uint32_t>(flats[t]) / topk;
-        auto* wqe = wqes + static_cast<uint64_t>(g) * DirectUrmaLane::kMaxSgeWriteBbs * 8U;
-        wqe[6U + 2U * k] = static_cast<uint64_t>(scaleBytes);
-        wqe[7U + 2U * k] = localScaleBase + static_cast<uint64_t>(tokenRow) * scaleBytes;
-    }
-    if (t < numGroups) {
-        const uint32_t g = t;
-        const uint32_t rem = count - g * DirectUrmaLane::kMaxSgePerWrite;
+    uint32_t t = 0U;
+    for (uint32_t g = 0U; g < numGroups; ++g) {
+        const uint32_t rem = count - t;
         const uint32_t sgeNum = rem < DirectUrmaLane::kMaxSgePerWrite ? rem : DirectUrmaLane::kMaxSgePerWrite;
         const uint32_t curHead = baseHead + g * DirectUrmaLane::kMaxSgeWriteBbs;
-        const uint32_t slotIdx = curHead & (sqDepth - 1U);
+        const uint32_t slotIdx = curHead & mask;
         const uint64_t owner = static_cast<uint64_t>((curHead & sqDepth) == 0U) << 31;
         uint64_t w0 = DirectUrmaLane::kWriteHeaderBase | DirectUrmaLane::kFlagOdrRo | owner | slotIdx;
         if (cqeOnLast && (g + 1U == numGroups)) w0 |= DirectUrmaLane::kFlagCqe;
@@ -359,7 +350,12 @@ __simt_vf__ __launch_bounds__(32) inline void BuildZeroPackScaleMultiSgeVF(
         wqe[2] = eid0;
         wqe[3] = eid1;
         wqe[4] = tokenValue;
-        wqe[5] = remoteScaleBase + static_cast<uint64_t>(g) * DirectUrmaLane::kMaxSgePerWrite * scaleBytes;
+        wqe[5] = remoteScaleBase + static_cast<uint64_t>(t) * scaleBytes;
+        for (uint32_t k = 0U; k < sgeNum; ++k, ++t) {
+            const uint32_t tokenRow = static_cast<uint32_t>(flats[t]) / topk;
+            wqe[6U + 2U * k] = static_cast<uint64_t>(scaleBytes);
+            wqe[7U + 2U * k] = localScaleBase + static_cast<uint64_t>(tokenRow) * scaleBytes;
+        }
         if (g + 1U == numGroups) {
             const uint32_t lastBbs = DirectUrmaLane::WriteBbCountForSges(sgeNum);
             const uint32_t maxSlots = lastBbs * 4U - 3U;
@@ -370,7 +366,6 @@ __simt_vf__ __launch_bounds__(32) inline void BuildZeroPackScaleMultiSgeVF(
         }
     }
 }
-#endif
 
 __aicore__ inline void DirectUrmaQuiet(const Arguments& a, uint32_t owner, uint32_t qpIdx = 0U)
 {

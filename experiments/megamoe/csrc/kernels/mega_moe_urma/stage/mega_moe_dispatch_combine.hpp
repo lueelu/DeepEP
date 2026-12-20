@@ -395,11 +395,9 @@ public:
         m.bytes = uint64_t(n) * S::kHidden;
         auto start = timer_.TraceBegin();
 
-        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
         const uint32_t xCqeIdx = (needMidCqe && !zeroPackMultiSge_) ? (n - 1U) : UINT32_MAX;
-        asc_vf_call<BuildZeroPackXWqeVF>(
-            dim3(32), wqeUb, flatUbPtr, n, baseHead, lane_.sqDepth, lane_.tpToken, lane_.eid0, lane_.eid1,
+        BuildZeroPackXWqe(
+            wqeUb, flatUbPtr, n, baseHead, lane_.sqDepth, lane_.tpToken, lane_.eid0, lane_.eid1,
             lane_.tokenValue, lane_.remoteBase + a_.config.receiveXOffset + (c.remoteRow + dispInCvSent_) * S::kHidden,
             a_.x, S::kHidden, S::kTopK, xCqeIdx);
         timer_.TraceEnd(TraceEvent::DispatchPutX, start, m);
@@ -407,15 +405,13 @@ public:
         if (zeroPackMultiSge_) {
             m.bytes = uint64_t(n) * (S::kHidden / 32U);
             start = timer_.TraceBegin();
-            asc_vf_call<BuildZeroPackScaleMultiSgeVF>(
-                dim3(32), wqeUb + static_cast<uint64_t>(n) * 8U, flatUbPtr, n, baseHead + n, lane_.sqDepth,
+            BuildZeroPackScaleMultiSge(
+                wqeUb + static_cast<uint64_t>(n) * 8U, flatUbPtr, n, baseHead + n, lane_.sqDepth,
                 lane_.tpToken & ~(0xFFULL << 24), lane_.eid0, lane_.eid1, lane_.tokenValue,
                 lane_.remoteBase + a_.config.receiveScaleOffset + (c.remoteRow + dispInCvSent_) * wireScales, a_.xScale,
                 S::kHidden / 32U, S::kTopK, needMidCqe);
             timer_.TraceEnd(TraceEvent::DispatchPutScale, start, m);
         }
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
 
         if (miniScaleReady) {
             auto sm = CooperativeChunkMeta(c, 0U, c.rows);
