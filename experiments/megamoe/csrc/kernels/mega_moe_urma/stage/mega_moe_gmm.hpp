@@ -241,13 +241,13 @@ using UrmaContinuousGmm = ContinuousMatmul<UrmaProblemConfig>;
 
 template <class S, class TimerT>
 __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block, uint32_t fragmentIndex,
-                                          uint32_t firstTile, bool gmm1, UrmaContinuousGmm& pipeline,
+                                          const Fragment& fragment, uint32_t expertRowBegin, uint32_t firstTile,
+                                          bool gmm1, UrmaContinuousGmm& pipeline,
                                           RoutedCompletionProducer& completion,
                                           DeferredOutput<RoutedGmm2OutputBackend<TimerT>>& deferredGmm2,
                                           bool zeroReorder, TimerT& timer)
 {
     const UrmaMegaMoeImpl::BlockJobContext job{block, S::kCubeCores};
-    const Fragment fragment = LoadFragment<S>(args, fragmentIndex);
     const auto fragmentMeta = FragmentTraceMeta(fragment, fragmentIndex);
     const auto shape = FragmentShape<S>(args, fragment, S::kIntermediate);
     auto config = gmm1 ? UrmaRoutedGmmConfig::BuildGmm1ProblemConfig(shape, job, kComputeTileM)
@@ -265,7 +265,6 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block,
         // In particular, never retain the last GMM1 flag while blocking on
         // its activation: that would prevent the helper from making progress.
         // Earlier ready publications are progressed independently by paired AIV1.
-        const uint64_t wait = 0U;
         if (!ready) WaitComputeFlag(flags, fragmentIndex, expected);
         if (!gmm1 && !zeroReorder && args.gmm2RingCvs != 0U) {
             WaitGmm2RingSlots<S>(args, fragment);
@@ -276,15 +275,38 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block,
     const auto addresses =
         gmm1 ? Gmm1Addresses<S>(args, fragment, S::kIntermediate) : Gmm2Addresses<S>(args, fragment, S::kIntermediate);
     pipeline.UpdateProblem(config, addresses, gmm1);
-    ContinuousComputeRows rowIO;
-    static_cast<UrmaInputRows&>(rowIO) = FragmentRowIO<S, UrmaInputRows>(args, fragment);
-    rowIO.gather = gmm1;
-    rowIO.storeToUb = gmm1 || !zeroReorder;
-    if (!gmm1) {
-        rowIO.inputX = addresses.aGlobal;
-        rowIO.inputStride = S::kIntermediate;
+    if constexpr (g_coreType == AIC) {
+        ContinuousComputeRows rowIO;
+        rowIO.gather = gmm1;
+        rowIO.storeToUb = gmm1 || !zeroReorder;
+        if (gmm1) {
+            rowIO.inputX = reinterpret_cast<GM_ADDR>(args.symmetric + args.config.receiveXOffset);
+            rowIO.inputStride = S::kHidden;
+            // Precompute merged peer-contiguous receiveX segments once per fragment
+            // (no CV splitting, zero volatile GM reads or divisions inside the K-loop).
+            const auto* info = RouteInfo(args);
+            const uint32_t expert = fragment.expert;
+            const uint32_t lastRow = expertRowBegin + fragment.rows;
+            uint32_t segCnt = 0U;
+            uint32_t sb = info->sources[expert][0U];
+            for (uint32_t s = 0U; s < S::kEp; ++s) {
+                const uint32_t se = info->sources[expert][s + 1U];
+                const uint32_t lo = expertRowBegin > sb ? expertRowBegin : sb;
+                const uint32_t hi = lastRow < se ? lastRow : se;
+                if (lo < hi) {
+                    const uint32_t peerRow = info->incoming[s][expert] + (lo - sb);
+                    rowIO.gatherSegs[segCnt++] = {static_cast<uint64_t>(s) * S::kSourceRowCapacity + peerRow,
+                                                  lo - expertRowBegin, hi - lo};
+                }
+                sb = se;
+            }
+            rowIO.gatherSegCount = segCnt;
+        } else {
+            rowIO.inputX = addresses.aGlobal;
+            rowIO.inputStride = S::kIntermediate;
+        }
+        pipeline.SetRowIO(rowIO);
     }
-    pipeline.SetRowIO(rowIO);
     pipeline.Begin();  // Idempotent; only the invocation's first owned tile opens events.
     const uint32_t count = schedule.GetTileNum();
     for (uint32_t tile = firstTile; tile < count; tile += S::kCubeCores) {
@@ -344,24 +366,58 @@ __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block,
     RoutedGmm2OutputBackend<TimerT> gmm2Backend{args, timer};
     DeferredOutput<RoutedGmm2OutputBackend<TimerT>> deferredGmm2(gmm2Backend);
     const bool zeroReorder = ZeroReorderActive(args);
+    // Snapshot immutable per-expert prefixes once into local stack to eliminate
+    // repeated volatile GM binary searches across all compute steps and fragments.
+    const auto* info = RouteInfo(args);
+    uint32_t groupBase[S::kLocalExperts + 1U];
+    uint32_t compactBase[S::kLocalExperts + 1U];
+    uint64_t gmm1Base[S::kLocalExperts + 1U];
+    uint32_t expertRows[S::kLocalExperts];
+    for (uint32_t e = 0U; e <= S::kLocalExperts; ++e) {
+        groupBase[e] = info->groupBase[e];
+        compactBase[e] = info->compactBase[e];
+        gmm1Base[e] = info->gmm1Base[e];
+        if (e < S::kLocalExperts) expertRows[e] = info->sources[e][S::kEp];
+    }
+    constexpr uint32_t kGmm1TilesPerGroup = Gmm1ComputeTileCount<S>(kComputeTileM);
+    constexpr uint32_t kGmm2TilesPerGroup = S::kHidden / kComputeTileN;
     bool hasWork = false;
     for (uint32_t step = 0U; step < args.config.computeTaskCount; ++step) {
         const auto task = LoadComputeTask(args, step);
         const auto range = LoadComputeBatch(args, task.batchIndex);
         if (range.begin == range.end) continue;
-        const auto first = LoadFragment<S>(args, range.begin);
         const bool isGmm1 = task.stage == ComputeBatchStage::Gmm1;
-        const uint64_t tileBegin = isGmm1 ? first.gmm1TileBegin : first.gmm2TileBegin;
-        const uint32_t tilesPerGroup = isGmm1 ? FragmentGmm1Tiles<S>(args, first) : FragmentGmm2Tiles<S>(args, first);
-        // Rotate group ownership by +group to break gcd(tilesPerGroup, kCubeCores)
-        // resonance so full M=256 and tail M<256 groups balance across all AICs.
+        const uint32_t tilesPerGroup = isGmm1 ? kGmm1TilesPerGroup : kGmm2TilesPerGroup;
+        // Locate starting expert in stack-cached groupBase (zero GM latency).
+        uint32_t lo = 0U, hi = S::kLocalExperts;
+        while (lo < hi) {
+            const uint32_t mid = (lo + hi) >> 1U;
+            if (groupBase[mid + 1U] <= range.begin)
+                lo = mid + 1U;
+            else
+                hi = mid;
+        }
+        uint32_t expert = lo;
         for (uint32_t group = range.begin; group < range.end; ++group) {
-            const uint64_t groupTileBegin = tileBegin + static_cast<uint64_t>(group - range.begin) * tilesPerGroup;
+            while (groupBase[expert + 1U] <= group) ++expert;
+            const uint32_t groupInExpert = group - groupBase[expert];
+            const uint64_t groupTileBegin =
+                isGmm1 ? (gmm1Base[expert] + static_cast<uint64_t>(groupInExpert) * kGmm1TilesPerGroup)
+                       : (static_cast<uint64_t>(group) * kGmm2TilesPerGroup);
             const uint32_t firstTile = FirstOwnedGroupTile(groupTileBegin, group, isGmm1, block, S::kCubeCores,
                                                            CommunicationWorkers<S>(), tilesPerGroup);
             if (firstTile >= tilesPerGroup) continue;
-            RunComputeFragment<S>(args, block, group, firstTile, isGmm1, pipeline, completion, deferredGmm2,
-                                  zeroReorder, timer);
+            const uint32_t expertRowBegin = groupInExpert * kComputeTileM;
+            const uint32_t rows = RouteMin(kComputeTileM, expertRows[expert] - expertRowBegin);
+            const Fragment fragment{expert,
+                                    group,
+                                    static_cast<uint64_t>(compactBase[expert]) + expertRowBegin,
+                                    rows,
+                                    0U,
+                                    gmm1Base[expert] + static_cast<uint64_t>(groupInExpert) * kGmm1TilesPerGroup,
+                                    static_cast<uint64_t>(group) * kGmm2TilesPerGroup};
+            RunComputeFragment<S>(args, block, group, fragment, expertRowBegin, firstTile, isGmm1, pipeline, completion,
+                                  deferredGmm2, zeroReorder, timer);
             hasWork = true;
         }
     }

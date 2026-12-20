@@ -103,8 +103,19 @@ __aicore__ inline void RouteSave(uint64_t gm, uint32_t ub, uint32_t bytes)
     DataCopyPad(dst, src, {1U, bytes, 0U, 0U, 0U});
     RouteFence<HardEvent::MTE3_S>();
 }
+__aicore__ inline void RouteEnqueueSaveUncached(uint64_t gm, uint32_t ub, uint32_t bytes)
+{
+    if (!bytes) return;
+    GlobalTensor<uint8_t> dst;
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(gm));
+    dst.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    LocalTensor<uint8_t> src(TPosition::VECCALC, ub, bytes);
+    DataCopyPad(dst, src, {1U, bytes, 0U, 0U, 0U});
+}
 // Startup-only scratch at UB offset 0 is retired before RouteOwnedExperts
 // reuses it. Assign whole 128B slots so AIV workers never share a cache line.
+// All resets read the same immutable zero UB[0..4096) and write disjoint GM
+// regions, so caller brackets all ResetFlagRegion calls with one single MTE3 fence.
 template <class S>
 __aicore__ inline void ResetFlagRegion(uint64_t address, uint64_t bytes, uint32_t worker)
 {
@@ -113,7 +124,7 @@ __aicore__ inline void ResetFlagRegion(uint64_t address, uint64_t bytes, uint32_
     const uint64_t end = (slots * (worker + 1U) / S::kVectorCores) * kFlagBytes;
     while (offset < end) {
         const uint32_t size = static_cast<uint32_t>(end - offset < 4096U ? end - offset : 4096U);
-        RouteSave(address + offset, 0U, size);
+        RouteEnqueueSaveUncached(address + offset, 0U, size);
         offset += size;
     }
 }
@@ -153,7 +164,8 @@ __aicore__ inline void ResetInvocationFlags(const Arguments& a, uint32_t worker)
     if (a.sharedExperts) {
         const uint64_t maxTokens = S::kSourceRowCapacity / S::kTopK;
         const uint64_t sharedGroups = (maxTokens + 255U) / 256U;
-        const uint64_t tileBytes = sharedGroups * (a.sharedIntermediate / 256U) * kFlagBytes;
+        const uint64_t sharedM128Groups = (maxTokens + 127U) / 128U;
+        const uint64_t tileBytes = sharedM128Groups * (a.sharedIntermediate / 256U) * kFlagBytes;
         const uint64_t activationBytes = sharedGroups * kFlagBytes;
         const uint64_t sharedFlagBytes = activationBytes < 512U ? 512U : activationBytes;
         ResetFlagRegion<S>(a.sharedGmm1Done, tileBytes < 512U ? 512U : tileBytes, worker);
@@ -161,8 +173,9 @@ __aicore__ inline void ResetInvocationFlags(const Arguments& a, uint32_t worker)
         // Reuse the head of sharedRoutedOutput as per-group SharedGmm2 completion flags for fused Reduce+SharedAdd.
         ResetFlagRegion<S>(a.sharedRoutedOutput, sharedFlagBytes, worker);
     }
-    // Workers with zero assigned ResetFlagRegion slots never called RouteSave;
-    // drain Duplicate on PIPE_V before RouteOwnedExperts reuses UB[0..4096].
+    // Drain all pipelined MTE3 flag resets before RouteOwnedExperts reuses UB[0..4096].
+    RouteFence<HardEvent::MTE3_S>();
+    RouteFence<HardEvent::MTE3_MTE2>();
     RouteFence<HardEvent::V_MTE2>();
     RouteFence<HardEvent::V_S>();
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
@@ -424,7 +437,8 @@ __aicore__ inline void RouteSummary(Arguments& a)
         r->returnBase[s] = uint64_t(inbox.GetValue(at)) | (uint64_t(inbox.GetValue(at + 1U)) << 32U);
         for (uint32_t e = 0; e <= S::kLocalExperts; ++e) r->incoming[s][e] = inbox.GetValue(at + 2U + e);
     }
-    const bool wave12 = S::kEp == 4U && a.sharedExperts != 0U;
+    const bool wave12 = (S::kEp == 4U && a.sharedExperts != 0U) ||
+                        ((a.zeroPackFlags & kZeroPackFlagWave12) != 0U && a.config.bs <= 1024U);
     BuildRouteSummary<S>(a.config, *r, wave12);
     // There is no materialized Segment/Link table in this protocol.
     a.config.routeSegmentCount = 0U;
@@ -681,7 +695,8 @@ __aicore__ inline void FinishParallelRouteSummary(Arguments& a)
 {
     RouteLoad(a.routeInfo, kRouteInfoUb, sizeof(DeviceRouteInfo));
     auto* r = reinterpret_cast<__ubuf__ DeviceRouteInfo*>(static_cast<uint64_t>(kRouteInfoUb));
-    const bool wave12 = S::kEp == 4U && (!MEGAMOE_URMA_ROUTE_REORDER || a.sharedExperts != 0U);
+    const bool wave12 = (S::kEp == 4U && (!MEGAMOE_URMA_ROUTE_REORDER || a.sharedExperts != 0U)) ||
+                        ((a.zeroPackFlags & kZeroPackFlagWave12) != 0U && a.config.bs <= 1024U);
     FinishRouteSummaryPrefix<S>(a.config, *r, wave12);
     LocalTensor<int32_t> exported(TPosition::VECCALC, 0U, kMaxLocalExperts);
     for (uint32_t e = 0; e < S::kLocalExperts; ++e) exported.SetValue(e, static_cast<int32_t>(r->sources[e][S::kEp]));

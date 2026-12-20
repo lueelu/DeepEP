@@ -28,9 +28,9 @@ __aicore__ constexpr inline A8W4KPlan MakeA8W4KPlan(uint32_t m, uint32_t n, bool
     if (alignedM == 0U || m >= n) {
         return {kb, kb};
     }
-    const uint32_t balancedDepth = (n + 2U * alignedM - 1U) / (2U * alignedM);
     const uint32_t capacityDepth = A8W4BDeepResources::ABytes / (alignedM * kb);
-    const uint32_t depth = balancedDepth < capacityDepth ? balancedDepth : capacityDepth;
+    const uint32_t cappedDepth = capacityDepth < 4U ? capacityDepth : 4U;
+    const uint32_t depth = cappedDepth > 0U ? cappedDepth : 1U;
     return {depth * kb, kb};
 }
 }  // namespace UrmaMegaMoeImpl::GmmKernel

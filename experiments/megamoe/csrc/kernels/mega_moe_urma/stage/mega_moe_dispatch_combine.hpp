@@ -17,8 +17,8 @@ struct CooperativeUb {
     // Comm AIV1s do not run Pack or InputScaleGather in Zero-Pack mode, so
     // [kPackUbBase, kAiv1PersistentUbBase) (112 KiB) is private scratch/state.
     static constexpr uint32_t commWqe = kPackUbBase;                         // 8 KiB (128 x 64B WQEBBs)
-    static constexpr uint32_t commIdxStage = commWqe + 8U * 1024U;           // 4 KiB (32 x 128B aligned slots)
-    static constexpr uint32_t commIdxCompact = commIdxStage + 4U * 1024U;    // 256 B (32 x int32 flats)
+    static constexpr uint32_t commIdxStage = commWqe + 8U * 1024U;           // 8 KiB (64 x 128B aligned slots)
+    static constexpr uint32_t commIdxCompact = commIdxStage + 8U * 1024U;    // 256 B (64 x int32 flats)
     static constexpr uint32_t submitted = kAiv1PersistentUbBase;
     static constexpr uint32_t selfCounts = submitted + kMaxPeerChunks * 4U;
 };
@@ -306,9 +306,12 @@ public:
             return true;
         }
 
-        // Batch up to B_db=32 rows (1 SIMT warp) per doorbell, clamped safely to sqDepth/4.
-        constexpr uint32_t kZeroPackBatchRows = 32U;
-        const uint32_t maxRows = (lane_.sqDepth <= 128U) ? 16U : kZeroPackBatchRows;
+        // Adaptive merged doorbell batch: 32 rows for tiny BS <= 256 (low first-packet latency),
+        // 64 rows for BS >= 512 (halves MTE2/MTE3/DSB/doorbell overhead inside 128-WQEBB commWqe).
+        constexpr uint32_t kZeroPackBatchRows = 64U;
+        const uint32_t bsCap = (a_.config.bs <= 256U) ? 32U : kZeroPackBatchRows;
+        const uint32_t sqCap = (lane_.sqDepth >= 512U) ? kZeroPackBatchRows : ((lane_.sqDepth >= 256U) ? 32U : 16U);
+        const uint32_t maxRows = bsCap < sqCap ? bsCap : sqCap;
         const uint32_t remInCv = c.rows - dispInCvSent_;
         const uint32_t n = remInCv < maxRows ? remInCv : maxRows;
 
@@ -332,12 +335,14 @@ public:
         // behind a single MTE2_S fence (zero unaligned DataCopyPad and zero stale D-cache).
         AscendC::GlobalTensor<int32_t> routes;
         routes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a_.expertRoutes));
-        AscendC::LocalTensor<int32_t> stageUb(TPosition::VECCALC, CooperativeUb::commIdxStage, 32U * 32U);
+        AscendC::LocalTensor<int32_t> stageUb(TPosition::VECCALC, CooperativeUb::commIdxStage, 64U * 32U);
         AscendC::LocalTensor<int32_t> compactUb(TPosition::VECCALC, CooperativeUb::commIdxCompact, 64U);
         AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
         uint32_t segLens[kZeroPackBatchRows];
+        uint32_t segOffs[kZeroPackBatchRows];
         uint32_t segCount = 0U;
+        uint32_t stagePos = 0U;
         uint32_t loaded = 0U;
         uint64_t curLocalRow = batchLocalBegin;
         while (loaded < n) {
@@ -346,10 +351,12 @@ public:
             const uint32_t segRows = (n - loaded < avail) ? (n - loaded) : avail;
             const uint64_t bucketRow =
                 static_cast<uint64_t>(dispExpert_) * S::kSourceRowCapacity + (curLocalRow - info->outgoing[dispExpert_]);
-            AscendC::DataCopyPad(stageUb[segCount * 32U], routes[bucketRow],
+            AscendC::DataCopyPad(stageUb[stagePos], routes[bucketRow],
                                  {1U, static_cast<uint32_t>(segRows * sizeof(int32_t)), 0U, 0U, 0U},
                                  {false, 0U, 0U, 0U});
+            segOffs[segCount] = stagePos;
             segLens[segCount++] = segRows;
+            stagePos += (segRows + 31U) & ~31U;
             curLocalRow += segRows;
             loaded += segRows;
         }
@@ -362,7 +369,7 @@ public:
         } else {
             uint32_t dstPos = 0U;
             for (uint32_t s = 0U; s < segCount; ++s) {
-                const uint32_t segBase = s * 32U;
+                const uint32_t segBase = segOffs[s];
                 const uint32_t len = segLens[s];
                 for (uint32_t k = 0U; k < len; ++k) {
                     compactUb.SetValue(dstPos++, stageUb.GetValue(segBase + k));

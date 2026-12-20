@@ -216,16 +216,24 @@ MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t RoutedOwnerResidue(bool gmm1, uin
     return gmm1 ? cubeCores - 1U - core : core;
 }
 
-// Per-group coprime phase shift (+ group) breaks gcd(tilesPerGroup, cubeCores)
-// resonance (e.g. tilesPerGroup=12 or 16 on 32 AICs), evenly distributing full
-// M=256 groups and partial tail groups across all CubeCores.
+// Break exact divisor resonance (e.g. tilesPerGroup=16 on 32 AICs) at full-cycle
+// boundaries while preserving exact global tile-count balance across all CubeCores
+// (spread == 0 whenever totalTiles is divisible by cubeCores).
 MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t FirstOwnedGroupTile(uint64_t groupTileBegin, uint32_t group, bool gmm1,
                                                                    uint32_t core, uint32_t cubeCores = kAic,
                                                                    uint32_t commCores = 0U, uint32_t tilesPerGroup = 0U)
 {
     (void)commCores;
-    (void)tilesPerGroup;
-    return FirstOwnedComputeTile(groupTileBegin + group, RoutedOwnerResidue(gmm1, core, cubeCores), cubeCores);
+    uint64_t shifted = groupTileBegin;
+    if (tilesPerGroup != 0U && tilesPerGroup < cubeCores && (cubeCores % tilesPerGroup) == 0U) {
+        const uint32_t groupsPerCycle = cubeCores / tilesPerGroup;
+        if (groupsPerCycle == 2U) {
+            shifted += static_cast<uint64_t>((group >> 1U) & 1U) * tilesPerGroup;
+        } else {
+            shifted += group;
+        }
+    }
+    return FirstOwnedComputeTile(shifted, RoutedOwnerResidue(gmm1, core, cubeCores), cubeCores);
 }
 
 struct OwnedComputeGroup {

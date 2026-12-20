@@ -48,8 +48,15 @@ namespace MegaMoeUrma {
 struct ContinuousComputeRows
     : UrmaMegaMoeImpl::GmmKernel::SegmentedRowIO<RowSegment, true, false, RuntimeGroupSegments> {
     static constexpr bool kMayOutputToUb = true;
+    struct CachedGatherSeg {
+        uint64_t receiveRow;
+        uint32_t tileRow;
+        uint32_t rows;
+    };
     bool gather = true;
     bool storeToUb = false;
+    uint32_t gatherSegCount = 0U;
+    CachedGatherSeg gatherSegs[kWorld]{};
     template <class TensorL0C>
     __aicore__ inline void StoreUb(const TensorL0C& source, uint32_t rows, uint32_t columns) const
     {
@@ -61,8 +68,28 @@ struct ContinuousComputeRows
                                   uint32_t columns) const
     {
         if (gather) {
-            UrmaMegaMoeImpl::GmmKernel::SegmentedRowIO<RowSegment, true, false, RuntimeGroupSegments>::Gather(
-                dst, tileBegin, tileRows, columnBegin, columns);
+            AscendC::GlobalTensor<uint8_t> input;
+            input.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(inputX));
+            auto output = dst.data().template ReinterpretCast<uint8_t>();
+            const uint32_t c0Stride = tla::get<1, 1>(dst.stride()) / 32U;
+            for (uint32_t i = 0U; i < gatherSegCount; ++i) {
+                const auto& seg = gatherSegs[i];
+                const auto part =
+                    UrmaMegaMoeImpl::GmmKernel::SegmentedRows::Intersect(seg.tileRow, seg.rows, tileBegin, tileRows);
+                if (part.rows == 0U) continue;
+                AscendC::Nd2NzParams params{};
+                params.ndNum = 1;
+                params.nValue = part.rows;
+                params.dValue = columns;
+                params.srcNdMatrixStride = 0;
+                params.srcDValue = inputStride;
+                params.dstNzC0Stride = c0Stride;
+                params.dstNzNStride = 1;
+                params.dstNzMatrixStride = 0;
+                const auto offset = UrmaMegaMoeImpl::GmmKernel::SegmentedRows::AOffset(part.tileRow, 0U, tileRows);
+                const uint64_t sourceRow = seg.receiveRow + part.segmentRow;
+                AscendC::DataCopy(output[offset], input[sourceRow * inputStride + columnBegin], params);
+            }
             return;
         }
         AscendC::GlobalTensor<uint8_t> input;

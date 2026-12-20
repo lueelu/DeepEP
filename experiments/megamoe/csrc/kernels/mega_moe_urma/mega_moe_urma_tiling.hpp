@@ -360,6 +360,7 @@ struct Arguments {
 #endif
 constexpr uint32_t kZeroPackFlagRelaxSharedHead = 1U << 0;
 constexpr uint32_t kZeroPackFlagSmallBsDualQp = 1U << 1;
+constexpr uint32_t kZeroPackFlagWave12 = 1U << 2;
 
 MEGAMOE_URMA_MODE_INLINE bool ZeroPackActive(const Arguments& a)
 {

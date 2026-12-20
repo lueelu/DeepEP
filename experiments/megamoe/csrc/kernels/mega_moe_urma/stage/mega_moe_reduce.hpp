@@ -1004,7 +1004,13 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
                 if ((sharedReadyMask & (uint64_t{1} << sharedGroup)) == 0U) {
                     auto* sharedFlag = reinterpret_cast<__gm__ int32_t*>(
                         args.sharedRoutedOutput + static_cast<uint64_t>(sharedGroup) * kFlagBytes);
-                    if (ReadGmByPassDCache(sharedFlag) < kSharedGmm2TilesPerGroup) {
+                    const uint32_t sharedGroupRows =
+                        args.config.bs - sharedGroup * 256U < 256U ? args.config.bs - sharedGroup * 256U : 256U;
+                    const int32_t expectedSharedGmm2 =
+                        (args.config.bs <= 256U)
+                            ? static_cast<int32_t>(kSharedGmm2TilesPerGroup * ((sharedGroupRows + 127U) / 128U))
+                            : kSharedGmm2TilesPerGroup;
+                    if (ReadGmByPassDCache(sharedFlag) < expectedSharedGmm2) {
                         if (pipeline.HasPending()) pipeline.ConsumeOne();
                         continue;
                     }

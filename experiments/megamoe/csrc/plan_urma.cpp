@@ -81,7 +81,7 @@ uint32_t ResolveZeroReorderMode(int64_t bs, bool use_direct_urma)
 {
     if (!use_direct_urma) return 0U;
     const AutoToggle toggle = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER", AutoToggle::Auto);
-    const int64_t max_bs = ParsePositiveIntEnv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER_MAX_BS", 1024);
+    const int64_t max_bs = ParsePositiveIntEnv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER_MAX_BS", 2048);
     const bool enable = (toggle == AutoToggle::On) || (toggle == AutoToggle::Auto && bs <= max_bs);
     return enable ? 1U : 0U;
 }
@@ -96,7 +96,8 @@ uint32_t ResolveZeroPackFlags()
 {
     const char* raw = std::getenv("DEEPEP_MEGAMOE_URMA_ZERO_PACK_FLAGS");
     if (raw == nullptr || *raw == '\0') {
-        return MegaMoeUrma::kZeroPackFlagRelaxSharedHead | MegaMoeUrma::kZeroPackFlagSmallBsDualQp;
+        return MegaMoeUrma::kZeroPackFlagRelaxSharedHead | MegaMoeUrma::kZeroPackFlagSmallBsDualQp |
+               MegaMoeUrma::kZeroPackFlagWave12;
     }
     char* end = nullptr;
     const unsigned long val = std::strtoul(raw, &end, 0);
@@ -235,6 +236,7 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
     if (shared_experts > 0) {
         const uint64_t si = static_cast<uint64_t>(shared_intermediate);
         const uint64_t shared_groups = (static_cast<uint64_t>(max_tokens) + 255U) / 256U;
+        const uint64_t shared_m128_groups = (static_cast<uint64_t>(max_tokens) + 127U) / 128U;
         reserve_reusable(args.sharedOutput, static_cast<uint64_t>(max_tokens) * static_cast<uint64_t>(hidden) * 2ULL);
         reserve_reusable(args.sharedGmm1, static_cast<uint64_t>(max_tokens) * si * 4ULL);
         // Allocate 2 bytes per element so both FP8 (1B) and BF16 (2B) shared activations fit.
@@ -242,7 +244,7 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
         reserve_reusable(args.sharedActivationScale, static_cast<uint64_t>(max_tokens) * (si / 32ULL));
         // Fused Reduce+SharedAdd only uses per-M256-group completion flags at the head of sharedRoutedOutput.
         reserve_reusable(args.sharedRoutedOutput, shared_groups * MegaMoeUrma::kFlagBytes);
-        reserve_reusable(args.sharedGmm1Done, shared_groups * (si / 256ULL) * MegaMoeUrma::kFlagBytes);
+        reserve_reusable(args.sharedGmm1Done, shared_m128_groups * (si / 256ULL) * MegaMoeUrma::kFlagBytes);
         reserve_reusable(args.sharedActivationDone, shared_groups * MegaMoeUrma::kFlagBytes);
     }
     reserve_reusable(args.quantX, static_cast<uint64_t>(max_tokens) * static_cast<uint64_t>(hidden));
