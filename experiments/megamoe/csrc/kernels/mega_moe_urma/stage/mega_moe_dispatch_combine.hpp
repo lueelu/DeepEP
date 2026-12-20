@@ -19,15 +19,12 @@ struct CooperativeUb {
     static constexpr uint32_t commWqe = kPackUbBase;                         // 8 KiB (128 x 64B WQEBBs)
     static constexpr uint32_t commIdxStage = commWqe + 8U * 1024U;           // 4 KiB (32 x 128B aligned slots)
     static constexpr uint32_t commIdxCompact = commIdxStage + 4U * 1024U;    // 256 B (32 x int32 flats)
-    static constexpr uint32_t commCombineCurRow = commWqe + 16U * 1024U;     // 4 KiB (1024 x uint32)
-    static constexpr uint32_t commCombineCurEnd = commCombineCurRow + 4096U; // 4 KiB (1024 x uint32)
-    static constexpr uint32_t commCombineCurExp = commCombineCurEnd + 4096U; // 4 KiB (1024 x uint32)
     static constexpr uint32_t submitted = kAiv1PersistentUbBase;
     static constexpr uint32_t selfCounts = submitted + kMaxPeerChunks * 4U;
 };
 static_assert(CooperativeUb::commWqe % 128U == 0U && CooperativeUb::commIdxStage % 128U == 0U &&
               CooperativeUb::commIdxCompact % 32U == 0U);
-static_assert(CooperativeUb::commCombineCurExp + kMaxPeerChunks * 4U <= kAiv1PersistentUbBase);
+static_assert(CooperativeUb::commIdxCompact + 256U <= kAiv1PersistentUbBase);
 static_assert(CooperativeUb::selfCounts + kMaxPeerChunks * 4U <= kRequiredUbBytes);
 
 // A contiguous row prefix is safe only after every N tile of each intersecting
@@ -139,10 +136,7 @@ public:
           peerOrd_(active_ ? (core % CommunicationWorkers<S>()) : 0U),
           peer_(active_ ? PeerForOwner(a.config.rank, peerOrd_) : 0U),
           submitted_(TPosition::VECCALC, CooperativeUb::submitted, kMaxPeerChunks),
-          selfCounts_(TPosition::VECCALC, CooperativeUb::selfCounts, kMaxPeerChunks),
-          combineCurRow_(TPosition::VECCALC, CooperativeUb::commCombineCurRow, kMaxPeerChunks),
-          combineCurEnd_(TPosition::VECCALC, CooperativeUb::commCombineCurEnd, kMaxPeerChunks),
-          combineCurExp_(TPosition::VECCALC, CooperativeUb::commCombineCurExp, kMaxPeerChunks)
+          selfCounts_(TPosition::VECCALC, CooperativeUb::selfCounts, kMaxPeerChunks)
     {
         dispatchCount_ = active_ ? RuntimeSendCvCount<S>(a, peer_) : 0U;
         useDirectUrma_ = active_ && a.directUrmaChannels != 0U;
@@ -584,12 +578,15 @@ private:
                 }
             }
             if (owned) {
-                submitted_.SetValue(i, 0U);
                 if (zeroReorder_) {
+                    // Pack persistent Zero-Reorder cursor into submitted_ [240..244 KiB):
+                    // bits [16..31] = curLocalExpert (<= 128), bits [0..15] = sentInCv (<= 256).
+                    // Avoids [128..240 KiB) scratch which SharedActivationState reuses.
                     const uint32_t startRow = c.cv * a_.config.cvRows;
-                    combineCurRow_.SetValue(i, startRow);
-                    combineCurEnd_.SetValue(i, startRow + c.rows);
-                    combineCurExp_.SetValue(i, RuntimePeerRowExpert<S>(a_, peer_, startRow));
+                    const uint32_t exp0 = RuntimePeerRowExpert<S>(a_, peer_, startRow);
+                    submitted_.SetValue(i, exp0 << 16U);
+                } else {
+                    submitted_.SetValue(i, 0U);
                 }
                 ++remaining_;
             } else {
@@ -639,14 +636,17 @@ private:
         for (uint32_t skipped = 0U; skipped < receives_; ++skipped) {
             const uint32_t j = nextRemote_;
             nextRemote_ = (nextRemote_ + 1U) % receives_;
-            if (submitted_.GetValue(j) == kReorderCvSubmitted) continue;
+            const uint32_t state = submitted_.GetValue(j);
+            if (state == kReorderCvSubmitted) continue;
 
-            uint32_t row = combineCurRow_.GetValue(j);
-            const uint32_t end = combineCurEnd_.GetValue(j);
-            uint32_t expert = combineCurExp_.GetValue(j);
             const Chunk c = RuntimeReceiveChunkByIndex<S>(a_, begin_ + j);
+            const uint32_t startRow = c.cv * a_.config.cvRows;
+            const uint32_t end = startRow + c.rows;
+            const uint32_t sentInCv = state & 0xFFFFU;
+            uint32_t row = startRow + sentInCv;
+            uint32_t expert = state >> 16U;
             const uint32_t baseHead = lane_.head;
-            const uint32_t firstOffsetInCv = row - c.cv * a_.config.cvRows;
+            const uint32_t firstOffsetInCv = sentInCv;
             uint32_t batchCount = 0U;
             uint32_t batchRows = 0U;
             uint64_t batchBytes = 0ULL;
@@ -671,9 +671,10 @@ private:
             }
             if (batchCount == 0U) continue;
 
-            combineCurRow_.SetValue(j, row);
-            combineCurExp_.SetValue(j, expert);
             const bool lastOfCv = (row == end);
+            if (!lastOfCv) {
+                submitted_.SetValue(j, (expert << 16U) | (row - startRow));
+            }
             const bool needMidCqe = !lastOfCv && (lane_.sinceCqe + batchCount >= lane_.CqeInterval());
             uint32_t totalBbs = batchCount;
             uint32_t cqeCount = 0U;
@@ -826,7 +827,6 @@ private:
              selfCount_ = 0U;
     uint32_t remaining_ = 0U, selfRemaining_ = 0U, nextRemote_ = 0U, nextSelf_ = 0U;
     LocalTensor<uint32_t> submitted_, selfCounts_;
-    LocalTensor<uint32_t> combineCurRow_, combineCurEnd_, combineCurExp_;
     bool useDirectUrma_ = false;
     bool zeroPack_ = false;
     bool zeroPackMultiSge_ = false;
