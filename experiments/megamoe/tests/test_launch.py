@@ -64,6 +64,23 @@ def test_missing_environment_is_explicit(configuration, monkeypatch):
         launcher.make_plan(launcher.parse_args(configuration))
 
 
+def test_clock_alignment_reaches_worker(configuration, tmp_path):
+    spec = importlib.util.spec_from_file_location("megamoe_batch_node", SCRIPTS / "batch_node.py")
+    node = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(node)
+    base = [*configuration, "--measure-timer", "--clock-align", "1"]
+    plan = launcher.make_plan(launcher.parse_args([*base, "--clock-align-lead-us", "123000"]))
+    command = node.benchmark_command(plan, tmp_path, 1, 32)
+    assert command[command.index("--clock-align") + 1] == "1"
+    assert command[command.index("--clock-align-lead-us") + 1] == "123000"
+    with pytest.raises(ValueError, match="clock-align-lead"):
+        launcher.make_plan(launcher.parse_args([*base, "--clock-align-lead-us", "0"]))
+    with pytest.raises(ValueError, match="profiling or a timer"):
+        launcher.make_plan(
+            launcher.parse_args([*configuration, "--mode", "accuracy", "--no-timer", "--clock-align", "1"])
+        )
+
+
 def test_master_override_and_default(configuration):
     hosts = [f"192.0.2.{i}" for i in range(1, 5)]
     assert launcher.select_hosts({"hosts": hosts}, 32) == hosts

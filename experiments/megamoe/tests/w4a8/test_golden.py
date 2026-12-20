@@ -14,13 +14,14 @@ import numpy as np
 import pytest
 
 from deep_ep_experimental.megamoe import golden
-from deep_ep_experimental.megamoe.benchmark import accuracy, inputs
+from deep_ep_experimental.megamoe.benchmark import accuracy, inputs, load_config, resolve_input
 from deep_ep_experimental.megamoe.reference import (
     bf16,
     dequantize_input,
     expert_forward,
     local_reference,
     make_weights,
+    quantize_deepgemm,
     quantize_input,
     unpack_weight,
 )
@@ -104,6 +105,54 @@ def test_cache_reuse_invalidation_and_corruption(config, tmp_path, monkeypatch):
     np.savez(path, metadata=metadata, output=tampered, counts=original[1], selected=original[2])
     with pytest.raises(ValueError, match="checksum"):
         golden.prepare(config, 2, 7, [0, 1], tmp_path)
+
+
+@pytest.mark.parametrize("routing", ["balanced", "random", "skewed"])
+@pytest.mark.parametrize("numerics", ["deepgemm-a8w4", "deepgemm-a4w4"])
+def test_flash_golden_routed_and_shared(config, routing, numerics):
+    config["numerics"] = numerics
+    spec = golden.contract(config, 2, 7, "fp8", routing, 3)
+    assert spec["activation_clamp"] == 10 and spec["route_weight_before_quant"]
+    actual = golden.generate(config, spec, [1, 0], workers=2, chunk_tokens=2)
+    counts = np.zeros(4, dtype=np.int64)
+    for rank in (0, 1):
+        x, ids, weights = inputs(config, rank, 7, routing, world=2)
+        counts += np.bincount(ids.ravel(), minlength=4)
+        selected = [0, 3, 6]
+        np.testing.assert_array_equal(actual[rank][2], selected)
+        shared_x = dequantize_input(*quantize_deepgemm(x[selected]))
+        a4 = numerics == "deepgemm-a4w4"
+        routed_x = unpack_weight(quantize_deepgemm(x[selected], fp4=True)) if a4 else shared_x
+        expected = np.zeros_like(shared_x)
+        opts = dict(activation_clamp=10.0, route_weight_before_quant=True, routed_mode="a4w4" if a4 else "a8w4")
+        for owner in (0, 1):
+            w1, w2 = map(unpack_weight, make_weights(2, 64, 64, config["seed"] + owner))
+            for expert in (0, 1):
+                token, slot = np.where(ids[selected] == 2 * owner + expert)
+                if len(token):
+                    expected[token] += expert_forward(
+                        routed_x[token], w1[expert], w2[expert], route_weight=weights[selected][token, slot], **opts
+                    )
+        shared = make_weights(1, 64, 64, config["seed"] + 100000, weight_bits=8)
+        s1, s2 = (unpack_weight(p, weight_bits=8)[0] for p in shared)
+        expected += expert_forward(shared_x, s1, s2, **opts)
+        np.testing.assert_array_equal(actual[rank][0], bf16(expected))
+    np.testing.assert_array_equal(np.concatenate([actual[r][1] for r in (0, 1)]), counts)
+
+
+def test_numerics_cache_and_input_defaults(config, tmp_path):
+    paths = set()
+    for preset in ("legacy", "deepgemm-a8w4", "deepgemm-a4w4"):
+        spec = golden.contract(dict(config, numerics=preset), 2, 7, "fp8", "balanced", 0)
+        paths.add(golden.cache_path(tmp_path, spec, 0))
+    assert len(paths) == 3
+    with pytest.raises(ValueError, match="A8W8"):
+        golden.contract(dict(config, numerics="deepgemm-a4w4", shared_weight_bits=4), 2, 7, "fp8", "balanced", 0)
+    with pytest.raises(ValueError, match="Unknown"):
+        load_config("smoke", numerics="typo")
+    assert resolve_input(config, None) == "bf16"
+    assert resolve_input(dict(config, numerics="deepgemm-a8w4"), None) == "bf16"
+    assert resolve_input(dict(config, numerics="deepgemm-a4w4"), None) == "fp8"
 
 
 def test_partial_cache_only_computes_missing_ranks(config, tmp_path, monkeypatch):
@@ -215,7 +264,8 @@ def test_incomplete_atomic_save_is_not_published(config, tmp_path, monkeypatch):
     assert not list(tmp_path.rglob("*.tmp"))
 
 
-def test_cpu_only_cli_cache_is_readable_by_benchmark(config, tmp_path):
+@pytest.mark.parametrize("preset", [None, "deepgemm-a8w4", "deepgemm-a4w4"])
+def test_cpu_only_cli_cache_is_readable_by_benchmark(config, tmp_path, preset):
     case = tmp_path / "case.json"
     case.write_text(json.dumps(config), encoding="utf-8")
     root = Path(__file__).resolve().parents[4]
@@ -245,6 +295,9 @@ def test_cpu_only_cli_cache_is_readable_by_benchmark(config, tmp_path):
         "--chunk-tokens",
         "2",
     ]
+    if preset:
+        command += ["--numerics", preset]
+        config["numerics"] = preset
     for marker in ("saved", "reuse"):
         result = subprocess.run(
             command, capture_output=True, text=True, timeout=60, env=dict(os.environ, OMP_NUM_THREADS="1")
@@ -252,4 +305,9 @@ def test_cpu_only_cli_cache_is_readable_by_benchmark(config, tmp_path):
         assert result.returncode == 0, result.stderr
         assert marker in result.stdout
     spec = golden.contract(config, 2, 7, "fp8", "balanced", 0)
-    np.testing.assert_array_equal(golden.load(tmp_path / "cache", spec, 0)[0], naive(config, 2, 0, 7, "balanced", 0)[0])
+    output = golden.load(tmp_path / "cache", spec, 0)[0]
+    if preset:
+        expected = golden.generate(config, spec, [0], workers=1)[0][0]
+    else:
+        expected = naive(config, 2, 0, 7, "balanced", 0)[0]
+    np.testing.assert_array_equal(output, expected)

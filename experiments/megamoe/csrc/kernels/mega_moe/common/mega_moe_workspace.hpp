@@ -185,7 +185,7 @@ private:
             workspaceSize +=
                 SIZE_INT_32 * tokenGroupCount * static_cast<int64_t>(tilingData->sharedExpertNum) * INT_CACHELINE;
         }
-        if (useMteWaveCombine && tilingData->sharedExpertNum > 0 &&
+        if (useMteWaveCombine && MegaMoeCountEpoch::RouteSharedExperts(*tilingData) > 0 &&
             tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4) {
             // Independent protocols: input AIV1 subgroup, routed AIC completion, shared activation, shared AIC GMM1
             // completion.

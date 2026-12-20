@@ -118,9 +118,23 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<K_VALUE>(actualShape)));
         auto gmBlockScaleA =
             workSet.gmScaleA.Slice(Te::MakeCoord(mLoc, 0), Te::MakeShape(Get<M_VALUE>(actualShape), config.scaleK));
-        uint32_t waveIdx = mLoc / config.tileM;
+        OptimizedAscendTimerTileScope tileTimer(
+            gmmAddrInfo.timer, IsShared ? OptimizedAscendTimer::AIC_SHARED_GMM1 : OptimizedAscendTimer::AIC_GMM1,
+            mLoc, nLoc, Get<M_VALUE>(actualShape));
+        // The dispatch producer publishes *one* count per M256. Both M128 GMM1
+        // tiles must use the same slot and the complete (possibly tail) count.
+        uint32_t waveIdx = mLoc / L1_TILE_M_256;
         if (waveIdx != lastWaveWaited) {
-            WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+            if constexpr (KernelConfig::IS_A4W4) {
+                struct DispatchShape {
+                    uint32_t tileM;
+                    uint32_t m;
+                };
+                WaitForGmm1InputReady<IsShared>(gmmAddrInfo, DispatchShape{L1_TILE_M_256, config.m},
+                                                waveIdx * L1_TILE_M_256);
+            } else {
+                WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+            }
             lastWaveWaited = waveIdx;
         }
         if constexpr (IsGmm1Interleaved) {
@@ -205,6 +219,11 @@ __aicore__ inline void Gmm1Aiv0EpilogueGeneric(WorkSet& workSet, const GMMAddrIn
         auto actualShape = workSet.scheduler.GetBlockShape(blockCoord);
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
+        using KernelConfig = typename Config::KernelConfig;
+        OptimizedAscendTimerTileScope tileTimer(
+            gmmAddrInfo.timer, KernelConfig::IS_SHARED ? OptimizedAscendTimer::AIV_SHARED_SWIGLU
+                                                       : OptimizedAscendTimer::AIV_SWIGLU,
+            mLoc, nLoc, Get<M_VALUE>(actualShape));
         if constexpr (IsGmm1Interleaved) {
             WaitForCube(pingpongIdx);
             Gmm1Aiv0InterleavedEpilogueTileGeneric<IsWaveFlagGrained>(config, activationQuantOp, gmmAddrInfo,
@@ -212,7 +231,19 @@ __aicore__ inline void Gmm1Aiv0EpilogueGeneric(WorkSet& workSet, const GMMAddrIn
             NotifyCube(pingpongIdx);
             pingpongIdx = 1U - pingpongIdx;
         } else {
-            WaitForCube();
+            if constexpr (KernelConfig::IS_A4W4) {
+                // Cube waits for Dispatch, then signals PIPE_V. Chain that signal
+                // to MTE2 before fetching the current rows' route metadata.
+                {
+                    OptimizedAscendTimerWaitScope wait(gmmAddrInfo.timer, OptimizedAscendTimer::AIV_SWIGLU_WAIT);
+                    WaitForCube();
+                    SyncFuncStatic<HardEvent::V_MTE2, SYNC_EVENT_ID2>();
+                }
+                activationQuantOp.LoadRouteWeights(gmmAddrInfo.metaInfoGlobal, mLoc, Get<M_VALUE>(actualShape));
+                SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID2>();
+            } else {
+                WaitForCube();
+            }
             Gmm1Aiv0EpilogueTileGeneric<IsWaveFlagGrained>(config, activationQuantOp, gmmAddrInfo, actualShape, mLoc,
                                                            nLoc);
             NotifyCube();
@@ -364,20 +395,21 @@ __aicore__ inline void RunGmm1A8W8(const GmmExecutionConfig& gmmConfig, const Pa
                                    GmmRuntimeState& runtimeState, uint32_t expertIdx,
                                    void* persistentBlockMmadContext = nullptr, bool allowWeightL2Bypass = false)
 {
-    if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ ||
-        gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ) {
-        RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType, true,
-                       Gmm1TileM, EpilogueTileM, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>(
-            epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx, runtimeState.vecSetSyncCom,
-            gmmConfig.blockJob, globalTokenStartIndex, expertIdx, runtimeState.pingpongIdx, persistentBlockMmadContext,
-            allowWeightL2Bypass);
-    } else {
-        RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType, false,
-                       Gmm1TileM, EpilogueTileM, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>(
-            epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx, runtimeState.vecSetSyncCom,
-            gmmConfig.blockJob, globalTokenStartIndex, expertIdx, runtimeState.pingpongIdx, persistentBlockMmadContext,
-            allowWeightL2Bypass);
+    if constexpr (PackedElementTraits<QuantOutType>::ELEMENTS_PER_BYTE == 1U) {
+        if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ) {
+            RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType,
+                           true, Gmm1TileM, EpilogueTileM, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>(
+                epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx, runtimeState.vecSetSyncCom,
+                gmmConfig.blockJob, globalTokenStartIndex, expertIdx, runtimeState.pingpongIdx,
+                persistentBlockMmadContext, allowWeightL2Bypass);
+            return;
+        }
     }
+    RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType, false,
+                   Gmm1TileM, EpilogueTileM, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>(
+        epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx, runtimeState.vecSetSyncCom,
+        gmmConfig.blockJob, globalTokenStartIndex, expertIdx, runtimeState.pingpongIdx, persistentBlockMmadContext,
+        allowWeightL2Bypass);
 }
 
 template <typename QuantOutType, typename WeightType, typename ActivationOutType, typename QuantScaleType,

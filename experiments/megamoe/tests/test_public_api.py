@@ -228,3 +228,31 @@ def test_urma_clos_env_validation_and_consensus(backend, monkeypatch):
             make_urma_buf()
     finally:
         backend.dist.all_gather_object = orig_gather
+
+
+def test_clamp_encoding_and_validation(backend, monkeypatch):
+    plan = backend.ext.Plan
+    forward = plan.forward
+    launches = []
+
+    def capture(self, *args):
+        launches.append(args[-2:])
+        return forward(self, *args[:-2])
+
+    monkeypatch.setattr(plan, "optimized_available", True, raising=False)
+    monkeypatch.setattr(plan, "forward", capture)
+    raw = weights()
+    for weight, _ in raw:
+        weight.npu_format = 2
+    w1, w2 = api.transform_weights_for_mega_moe(*raw)
+    y = Tensor(np.zeros((17, 1024)), "bfloat16")
+    buf = backend.buffer
+    api.fp8_fp4_mega_moe(y, w1, w2, buf, activation_clamp=10)
+    api.fp8_fp4_mega_moe(y, w1, w2, buf, activation="swiglu_soft_clamp", activation_clamp=10)
+    for limit in (None, 0, -1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="activation_clamp"):
+            api.fp8_fp4_mega_moe(y, w1, w2, buf, activation="swiglu_soft_clamp", activation_clamp=limit)
+    with pytest.raises(ValueError, match="fp8xfp4"):
+        monkeypatch.setattr(buf, "mma_type", "fp8xfp8")
+        api.fp8_fp4_mega_moe(y, w1, w2, buf, activation="swiglu_soft_clamp", activation_clamp=10)
+    assert launches == [(True, 10.0), (True, -10.0)]

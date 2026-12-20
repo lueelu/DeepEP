@@ -9,7 +9,7 @@ import pytest
 from deep_ep_experimental.megamoe.timer.w4a8 import protocol as p
 from deep_ep_experimental.megamoe.timer.w4a8.breakdown import compact_events, rank_breakdown, write_breakdown
 from deep_ep_experimental.megamoe.timer.w4a8.parse_timer_csv import decode
-from deep_ep_experimental.megamoe.timer.w4a8.trace_parser import raw_events_for_rank
+from deep_ep_experimental.megamoe.timer.w4a8.trace_parser import raw_events_for_rank, trace_events
 
 
 def event(name, begin, end, group=0):
@@ -52,27 +52,56 @@ def test_missing_stages_not_zero_and_overlap_rejected():
         rank_breakdown(fixture_events() + [event("AIC_GMM2_1", 5071, 5121)], 0)
 
 
-def test_raw_fast_path_matches_csv_breakdown(tmp_path):
+@pytest.mark.parametrize("layout,early", [(p.LAYOUT, False), (p.LEGACY_LAYOUT, False), (p.LAYOUT, True)])
+def test_raw_fast_path_matches_csv_breakdown(tmp_path, layout, early):
     path = tmp_path / "timer.bin"
     # 稀疏 mmap，使用真实协议偏移，避免为单测分配整个打点区。
-    raw = np.memmap(path, dtype="<i8", mode="w+", shape=(p.TOTAL_BUFFER_SIZE,))
+    raw = np.memmap(path, dtype="<i8", mode="w+", shape=(layout.total,))
     for item in fixture_events():
         family = item["name"].removesuffix("_0")
         core = item["group_id"] * 3 + (0 if family.startswith("AIC") else 2)
         if family in p.FIXED_NAMES:
             slot = p.FIXED_NAMES.index(family)
         else:
-            kind = p.DYNAMIC_NAMES.index(family)
+            kind = layout.names.index(family)
             slot = len(p.FIXED_NAMES) + kind * p.MAX_DYNAMIC_ITER
-            raw[p.N_TIMING_COUNTER + core * p.DYNAMIC_ITER_PER_CORE + kind] = 1
-        offset = core * p.COUNTERS_PER_CORE + slot * 2
+            raw[layout.timing_counters + core * layout.dynamic_iter_per_core + kind] = 1
+        offset = core * layout.counters_per_core + slot * 2
         raw[offset : offset + 2] = item["start_cycle"], item["end_cycle"]
+    if early:
+        for core, rows in ((1, 0), (2, 2), (4, 3)):
+            base = core * layout.counters_per_core + p.EARLY_REDUCE_SLOT * 2
+            raw[base : base + 5] = [5115000, 5116000 + core * 1000, 5131000, 5135000, rows]
+            wave = layout.wave_id_offset + core * layout.wave_id_per_core + p.EARLY_REDUCE_SLOT
+            raw[wave : wave + 2] = p.NO_WAVE
     raw.flush()
     direct = rank_breakdown(compact_events(raw, 0), 0)
     parsed = tmp_path / "parsed.csv"
     decode(path, parsed)
-    assert direct == rank_breakdown(raw_events_for_rank(parsed, 0), 0)
-    raw[p.N_TIMING_COUNTER] = p.MAX_DYNAMIC_ITER + 1
+    events = raw_events_for_rank(parsed, 0)
+    assert direct == rank_breakdown(events, 0)
+    if early:
+        assert direct["early_reduced_rows"] == 5
+        assert direct["early_reduce_max_us"] == 5
+        assert direct["combine_recycle_max_us"] == 4
+        assert direct["tail_us"] == 14
+        empty = rank_breakdown([e for e in events if e["core_type"] == "AIV"], 0)
+        assert empty["status"] == "unavailable" and empty["early_reduced_rows"] == 5
+        write_breakdown([direct], tmp_path, "early")
+        assert "early_reduced_rows" in (tmp_path / "timer_breakdown.txt").read_text()
+        assert json.loads((tmp_path / "timer_breakdown.json").read_text())["ranks"] == [direct]
+        trace = trace_events(events, "keep", 0)
+        intervals = [e["args"] for e in trace if e["args"]["event_family"] == "AIV_EARLY_REDUCE"]
+        assert [e["early_reduced_rows"] for e in intervals] == [0, 2, 3]
+        assert all(e["wave_scope"] == "global" for e in intervals)
+        raw[layout.counters_per_core + p.EARLY_REDUCED_ROWS] = -1
+        with pytest.raises(ValueError, match="early reduction count"):
+            compact_events(raw, 0)
+    else:
+        assert "early_reduced_rows" not in direct
+        assert "AIV_EARLY_REDUCE" not in parsed.read_text()
+        assert direct["tail_us"] == 10
+    raw[layout.timing_counters] = p.MAX_DYNAMIC_ITER + 1
     with pytest.raises(ValueError, match="count"):
         compact_events(raw, 0)
     raw._mmap.close()

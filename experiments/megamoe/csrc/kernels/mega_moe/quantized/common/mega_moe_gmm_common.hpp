@@ -30,7 +30,7 @@ struct BlockMmadSelector;
 
 template <typename C>
 struct BlockMmadSelector<false, C> {
-    using type = MegaMoeImpl::GmmKernel::CatlassMxMatmul<C>;
+    using type = MegaMoeImpl::GmmKernel::CatlassMxMatmul<C, C::IS_A4W4>;
 };
 
 // A8W4 execution uses CatlassGmm1/Gmm2 directly; only tiling metadata is shared.
@@ -55,6 +55,8 @@ struct Config {
                   "Fused gate/up is restricted to routed local W4A8");
     static constexpr bool IS_SHARED = IsShared;
     static constexpr bool IS_WEIGHT_NZ = IsWeightNZ;
+    static constexpr bool IS_A4W4 = !IsA8W4 && PackedElementTraits<ElementA>::ELEMENTS_PER_BYTE == 2U &&
+                                    PackedElementTraits<ElementB>::ELEMENTS_PER_BYTE == 2U;
     using ElementAType = ElementA;
     using ElementBType = ElementB;
     using ElementCType = ElementC;
@@ -102,7 +104,9 @@ struct Config {
     static __aicore__ inline BlockMmadTilingConfig SelectBlockMmadTilingConfig(uint32_t, uint32_t, uint32_t tileM)
     {
         // A8W4 selects kaL1/kbL1 from the actual slice M/N inside the CATLASS blocks.
-        // Generic MX uses the source adapter's fixed K256 / scale-K512 plan.
+        if constexpr (IS_A4W4) {
+            return {tileM, L1_TILE_N, {BlockMmad::L1K, BlockMmad::L1K * BlockMmad::SCALE_STRIPS}};
+        }
         return {tileM, L1_TILE_N, {L1_TILE_K, IsA8W4 ? 4096U : 512U}};
     }
 
@@ -232,7 +236,7 @@ __aicore__ inline void InitBlockMmad(MmadContext& context, const ProblemConfig& 
                                               tilingConfig.l1Params.kL1,
                                               tilingConfig.l1Params.scaleKL1};
     if (!context.initialized || context.initConfig != requestedConfig) {
-        typename BlockMmad::BlockShape l0TileShape{tilingConfig.tileM, tilingConfig.tileN, L0_TILE_K, 0};
+        typename BlockMmad::BlockShape l0TileShape{tilingConfig.tileM, tilingConfig.tileN, BlockMmad::L0K, 0};
         typename BlockMmad::ProblemShape matmulShape{config.m, config.n, config.k, 0};
         constexpr bool enableL0CPingPong = false;
         context.blockMmad.Init(matmulShape, l0TileShape, tilingConfig.l1Params, false, enableL0CPingPong);

@@ -167,6 +167,8 @@ struct MegaMoeOptimizedTilingData {
     int64_t combineQuantMode;
     float clampLimit;
     uint8_t groupedMatmulMode;
+    uint8_t hybridSchedule{0};  // Opt-in EP64 schedule, in pre-existing padding before topoType.
+    uint16_t hybridFeatures{0};  // Host-selected Part21–23 bits. topoType stays at byte 56.
     int64_t topoType;
     uint32_t sharedExpertNum;  // 独立 dense 路径的共享专家数，不进入 topK/SendMask expert id 空间
 
@@ -190,12 +192,16 @@ struct MegaMoeOptimizedTilingData {
     uint32_t maxTilesPerExpert;  // GMM1 tile 状态位区每 expert 的容量，按交织调度的完整 N 上界预留
     uint8_t actMode;             // MegaMoeOptimizedImpl::MegaMoeActMode 的底层协议值
     uint8_t actSubMode;          // MegaMoeOptimizedImpl::MegaMoeActSubMode 的底层协议值
+    uint8_t peerPutMode{0};  // Dedicated SHMEM queues reserved by all ranks for this MTE plan.
+    uint8_t earlyReduce{0};  // Two BF16 banks and speculative per-token unpermute.
     float activationAlpha;       // situ: linear_beta; swigluoai: alpha(默认1.702); swiglu/swiglustep: 占位
     float activationBeta;        // situ/swigluoai: beta(默认1.0); swiglu/swiglustep: 占位
     uint32_t mGroupsPerWave;     // 每个 routed expert Wave 消费的 256-row M 分组数
     // MoE 和共享专家使用相同布局：true 表示每个专家一个二维 tensor，false 表示单个三维堆叠 tensor。
     bool isPerExpertWeightTensor;
     bool sharedWeightList{false};
+    uint8_t externalSharedExperts{0};  // BF16 shared experts computed outside this kernel.
+    uint8_t a4MteSchedule{0};  // Opt-in row Combine, leading Dispatch and shared GMM1 overlap.
     // 全卡一致的单卡 token 数上界（attr num_max_tokens_per_rank；attr=0 时 host 置为 bs）。
     // 跨卡窗口布局、mask 槽几何与收发批网格一律用该上界，bs 仅描述本卡真实 token 数。
     uint32_t numMaxTokensPerRank;

@@ -26,8 +26,22 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, bool use_optimized,
     c10::optional<double> activation_clamp, c10::optional<torch::Tensor> routed_table,
-    c10::optional<torch::Tensor> shared_table, bool shared_is_nz)
+    c10::optional<torch::Tensor> shared_table, bool shared_is_nz, c10::optional<torch::Tensor> x_fp4,
+    c10::optional<torch::Tensor> x_fp4_sf, c10::optional<torch::Tensor> rms_weight, double rms_eps)
 {
+    if (rms_weight) {
+        TORCH_CHECK(use_optimized && optimized_tiling_ && optimized_tiling_->topkWeightsPrefetch &&
+                        !optimized_tiling_->variableTokenCounts && !compute_replay_ && tiling_.h == 5120 &&
+                        tiling_.topK == 6 && tiling_.sharedExpertNum <= 1,
+                    "Fused RMSNorm requires the DeepGEMM Flash output path");
+        CheckTensor(*rms_weight, 1, "rms_weight");
+        TORCH_CHECK(rms_weight->device() == x.device() && rms_weight->size(0) == 5120 &&
+                        rms_weight->scalar_type() == torch::kBFloat16 && std::isfinite(rms_eps) &&
+                        rms_eps >= std::numeric_limits<float>::min() && rms_eps <= std::numeric_limits<float>::max(),
+                    "RMSNorm requires BF16 [5120] and positive finite FP32 epsilon");
+    }
+    TORCH_CHECK(x_fp4.has_value() == is_a4w4_ && x_fp4_sf.has_value() == is_a4w4_,
+                "Packed activation and scale must match the plan precision");
     if (urma_plan_) {
         last_launched_backend_ = "urma";
         return urma_plan_->forward(std::move(x), std::move(x_scales), std::move(topk_ids), std::move(topk_weights),
@@ -37,9 +51,9 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                                    std::move(shared_weight_scales2), std::move(out), std::move(activation_clamp),
                                    std::move(routed_table), std::move(shared_table), shared_is_nz);
     }
-    TORCH_CHECK(!activation_clamp.has_value() || (std::isfinite(*activation_clamp) && *activation_clamp > 0.0 &&
-                                                  *activation_clamp <= std::numeric_limits<float>::max()),
-                "activation_clamp must be None or finite positive FP32");
+    TORCH_CHECK(!activation_clamp.has_value() || (std::isfinite(*activation_clamp) && *activation_clamp != 0.0 &&
+                                                  std::abs(*activation_clamp) <= std::numeric_limits<float>::max()),
+                "encoded activation clamp must be finite nonzero FP32");
     TORCH_CHECK(use_optimized || (!requires_optimized_ && !activation_clamp.has_value() && !compute_replay_),
                 "The requested MegaMoE mode requires the optimized kernel");
     TORCH_CHECK(!local_buffer_.defined() || compute_replay_,
@@ -118,6 +132,18 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                     is_a8w4 == (tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4),
                 "Input/device/weights differ from the prepared plan");
 
+    if (is_a4w4_) {
+        TORCH_CHECK(use_optimized && prequantized && !routed_table && !shared_table && !shared_is_nz &&
+                        !compute_replay_ && (!activation_clamp || *activation_clamp > 0.0),
+                    "A4W4 requires native ND weights, independent input scales and hard clamp");
+        CheckTensor(*x_fp4, 2, "x_fp4");
+        CheckTensor(*x_fp4_sf, 2, "x_fp4_sf");
+        TORCH_CHECK(x_fp4->device() == x.device() && x_fp4_sf->device() == x.device() &&
+                        x_fp4->scalar_type() == torch::kUInt8 && x_fp4->sizes() == torch::IntArrayRef({bs, h / 2}) &&
+                        x_fp4_sf->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
+                        x_fp4_sf->sizes() == torch::IntArrayRef({bs, h / 32}),
+                    "A4W4 needs packed uint8 [BS,H/2] and E8M0 [BS,H/32] on the plan device");
+    }
     const bool has_shared = shared_weight1.has_value();
     TORCH_CHECK(shared_weight2.has_value() == has_shared && shared_weight_scales1.has_value() == has_shared &&
                     shared_weight_scales2.has_value() == has_shared,
@@ -180,7 +206,6 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& tensor) { return static_cast<uint8_t*>(tensor.data_ptr()); };
     auto opt = [&](const c10::optional<torch::Tensor>& tensor) { return tensor ? ptr(*tensor) : nullptr; };
-    const auto launch = use_optimized ? mega_moe_optimized_kernel_do : mega_moe_kernel_do;
     last_launched_backend_ = use_optimized ? "mte_optimized" : "mte_legacy";
     const auto* tiling = use_optimized ? reinterpret_cast<const uint8_t*>(optimized_tiling_.get())
                                        : reinterpret_cast<const uint8_t*>(&tiling_);
@@ -221,16 +246,24 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         ss2_ptr = reinterpret_cast<uint8_t*>(rows + 3 * shared_experts);
     }
     const bool launch_flag = use_optimized ? compute_replay_ : shared_weight_fp8;
-    launch(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x), opt(x_scales),
+    if (use_optimized) {
+        mega_moe_optimized_kernel_do(
+            platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x), opt(x_scales),
+            ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr, sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr, ptr(y),
+            ptr(expert_tokens), ptr(workspace_), opt(timer), tiling, ffts_, launch_flag, opt(x_fp4), opt(x_fp4_sf),
+            opt(rms_weight), static_cast<float>(rms_eps));
+    } else {
+        mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x), opt(x_scales),
            ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr, sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr, ptr(y),
            ptr(expert_tokens), ptr(workspace_), opt(timer), tiling, ffts_, launch_flag);
+    }
     // The direct kernel launch bypasses the PyTorch dispatcher; record that
     // every argument remains live until the current NPU stream reaches it.
     for (const auto* tensor : {&x, &topk_ids, &topk_weights, &weight1, &weight2, &weight_scales1, &weight_scales2,
                                &workspace_, &context_, &y, &expert_tokens}) {
         c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
     }
-    for (const auto* opt_tensor : {&timer, &routed_table, &shared_table}) {
+    for (const auto* opt_tensor : {&timer, &routed_table, &shared_table, &x_fp4, &x_fp4_sf, &rms_weight}) {
         if (opt_tensor->has_value()) {
             c10_npu::NPUCachingAllocator::recordStream(opt_tensor->value().storage().data_ptr(), stream);
         }
@@ -247,7 +280,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     if (local_buffer_.defined()) {
         c10_npu::NPUCachingAllocator::recordStream(local_buffer_.storage().data_ptr(), stream);
     }
-    if (use_optimized && is_a8w4 && !has_shared) {
+    if (use_optimized && is_a8w4 && !is_a4w4_ && !has_shared) {
         replay_counts_ = expert_tokens;
     } else {
         replay_counts_ = torch::Tensor();

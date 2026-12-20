@@ -335,7 +335,8 @@ public:
     CATLASS_DEVICE void operator()(TensorA& tensorA, TensorC& tensorC, GemmCoord const& actualShape,
                                    TensorMxScaleA const& tensorMxScaleA = {}, TensorMxScaleB const& tensorMxScaleB = {},
                                    bool allowDynamicB = false, TensorBias const& tensorBias = {},
-                                   InputReady inputReady = {})
+                                   InputReady inputReady = {}, GM_ADDR nativeB = nullptr,
+                                   uint32_t nativeN = 0U, uint32_t nativeCol = 0U)
     {
         // Check L1TileShape
         if constexpr (HAS_BIAS) {
@@ -440,6 +441,12 @@ public:
             }
 
             const uint32_t bChunks = CeilDiv(nL1Actual, kPlan.bColumns);
+            // Slots 0/1 and 2/3 are double-buffered even for N tails.
+            // The first two B events remain reserved for MX scales.
+            // The initial cross-core empty credits are drained by Vector::End.
+            if (!PackedWeight && nativeB != nullptr) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[2U + (l1BListId >> 1U)]);
+            }
             for (uint32_t chunk = 0; chunk < bChunks; ++chunk) {
                 const uint32_t slot = (l1BListId + chunk) % L1B_STAGES;
                 const uint32_t columns = Min(kPlan.bColumns, nL1Actual - chunk * kPlan.bColumns);
@@ -447,7 +454,20 @@ public:
                     l1BTensorList[slot], tla::MakeLayout<ElementB, LayoutTagL1B>(kb, columns), Arch::PositionL1{});
                 // Only an incomplete 64-K MX group needs MTE2 padding after AIV0's store.
                 // Aligned blocks wait on MTE1, leaving MTE2 free to prefetch A/scales.
-                if (kL1Actual % MX_BASEK_FACTOR != 0U) {
+                if (!PackedWeight && nativeB != nullptr) {
+                    // NZ panels are 32 bytes wide in K. All selected K
+                    // sizes divide 64. Each block is a dense column run.
+                    AscendC::GlobalTensor<ElementB> weight;
+                    weight.SetGlobalBuffer(reinterpret_cast<__gm__ ElementB*>(nativeB));
+                    const uint32_t col = nativeCol + chunk * kPlan.bColumns;
+                    const uint64_t byteOffset = static_cast<uint64_t>(kOffset) * nativeN + col * 32U;
+                    AscendC::DataCopyParams copy{};
+                    copy.blockCount = kL1Actual / 32U;
+                    copy.blockLen = columns;
+                    copy.srcStride = nativeN - columns;
+                    copy.dstStride = 0;
+                    AscendC::DataCopy(l1BTensorList[slot], weight[byteOffset], copy);
+                } else if (kL1Actual % MX_BASEK_FACTOR != 0U) {
                     AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE2>(AIV_SYNC_AIC_FLAG + slot);
                     InitZeroInL1B(paddedB, tla::MakeShape(kL1Actual, columns));
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(L1A_STAGES + L1B_STAGES);
@@ -584,11 +604,16 @@ public:
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
                 l1AListId = (l1AListId + 1) % L1A_STAGES;
             }
-            for (uint32_t chunk = 0; chunk < bChunks; ++chunk) {
-                AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG +
-                                                                        (l1BListId + chunk) % L1B_STAGES);
+            if (!PackedWeight && nativeB != nullptr) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[2U + (l1BListId >> 1U)]);
+                l1BListId = (l1BListId + 2U) % L1B_STAGES;
+            } else {
+                for (uint32_t chunk = 0; chunk < bChunks; ++chunk) {
+                    AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG +
+                                                                            (l1BListId + chunk) % L1B_STAGES);
+                }
+                l1BListId = (l1BListId + bChunks) % L1B_STAGES;
             }
-            l1BListId = (l1BListId + bChunks) % L1B_STAGES;
             if (nextK == kBlockActual || nextK % l1ScaleTileK == 0U) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1MxScaleAListId]);
                 l1MxScaleAListId = (l1MxScaleAListId + 1) % Buffers::ScaleStages;
@@ -632,8 +657,9 @@ protected:
                                tla::MakeShape(m, CeilDiv<MX_SCALE_GROUP_NUM>(kk)));
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
             copyL1ToL0A(l0a, ta, tsa);
-            for (uint32_t no = 0; no < n; no += 128U) {
-                const uint32_t nn = Min(128U, n - no);
+            // L1 N <= 256. Peel the two B halves so the column, slot and
+            // accumulator offsets are immediate values in the steady-state loop.
+            auto issueHalf = [&](uint32_t no, uint32_t nn) __aicore__ {
                 auto l0b = tla::MakeTensor(l0BTensorList[l0BListId], tla::MakeLayout<ElementB, LayoutTagL0B>(kk, nn),
                                            Arch::PositionL0B{});
                 const uint32_t bSlot = (l1BListId + no / 128U) % L1B_STAGES;
@@ -661,7 +687,9 @@ protected:
                 }
                 AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
                 l0BListId = (l0BListId + 1U) % L0B_STAGES;
-            }
+            };
+            if (n != 0U) issueHalf(0U, Min(128U, n));
+            if (n > 128U) issueHalf(128U, n - 128U);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
             l0AListId = (l0AListId + 1U) % L0A_STAGES;
         }

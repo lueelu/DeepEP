@@ -431,9 +431,9 @@ std::tuple<torch::Tensor, torch::Tensor> UrmaPlan::forward(
     c10::optional<double> activation_clamp, c10::optional<torch::Tensor> routed_table,
     c10::optional<torch::Tensor> shared_table, bool shared_is_nz)
 {
-    TORCH_CHECK(!activation_clamp.has_value() || (std::isfinite(*activation_clamp) && *activation_clamp > 0.0 &&
-                                                  *activation_clamp <= std::numeric_limits<float>::max()),
-                "activation_clamp must be None or finite positive FP32");
+    TORCH_CHECK(!activation_clamp.has_value() || (std::isfinite(*activation_clamp) && *activation_clamp != 0.0 &&
+                                                  std::abs(*activation_clamp) <= std::numeric_limits<float>::max()),
+                "encoded activation clamp must be finite nonzero FP32");
     CheckTensor(x, 2, "x");
     CheckTensor(topk_ids, 2, "topk_ids");
     CheckTensor(topk_weights, 2, "topk_weights");

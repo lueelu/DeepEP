@@ -147,6 +147,7 @@ class A8W4MatmulPipeline {
     Resource resource_;
     std::conditional_t<g_coreType == AscendC::AIC, Cube, Vector> block_;
     Config config_{};
+    bool ep8SharedPrefill_ = false;
     struct OperandAddresses {
         GM_ADDR aGlobal = nullptr;
         GM_ADDR bGlobal = nullptr;
@@ -237,6 +238,7 @@ public:
                           std::is_same_v<SA, typename Next::ElementMxScaleAType> &&
                           std::is_same_v<SB, typename Next::ElementMxScaleBType>,
                       "Cannot change GMM element types");
+        if constexpr (IsGmm2 && !PACKED_WEIGHT) ep8SharedPrefill_ = addr.ep8SharedPrefill;
         config_.m = config.m;
         expertTokenCount_ = addr.expertTokenCount;
         timer_ = addr.timer;
@@ -294,6 +296,14 @@ public:
     }
 
 protected:
+    // Native FP8 NZ shared projections only. Packed route weights
+    // retain the AIV0 expansion and existing BFull/BEmpty protocol.
+    __aicore__ inline bool NativeSharedB() const
+    {
+        return (!IsGmm2 || ep8SharedPrefill_) && !PACKED_WEIGHT && !AivWriteback &&
+               ((config_.k == 5120U && config_.n == 4608U) ||
+                (config_.k == 2304U && config_.n == 5120U));
+    }
     template <class InputReady = Catlass::EmptyClass>
     __aicore__ inline void ComputeProjection(uint32_t m, uint32_t weightN, uint32_t rows, uint32_t cols,
                                              uint32_t outputN, InputReady inputReady = {})
@@ -316,11 +326,13 @@ protected:
                     tla::MakeTensor(ub, tla::MakeLayout<Out, LayoutC>(rows, L1_TILE_N), Catlass::Arch::PositionUB{});
                 auto tileC = tla::GetTile(ubC, tla::MakeCoord(0, 0), tla::MakeShape(rows, cols));
                 block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
-                       Catlass::EmptyClass{}, inputReady);
+                       Catlass::EmptyClass{}, inputReady,
+                       NativeSharedB() ? addr_.bGlobal : nullptr, config_.n, weightN);
             } else {
                 auto tileC = tla::GetTile(c, tla::MakeCoord(m, outputN), tla::MakeShape(rows, cols));
                 block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
-                       Catlass::EmptyClass{}, inputReady);
+                       Catlass::EmptyClass{}, inputReady,
+                       NativeSharedB() ? addr_.bGlobal : nullptr, config_.n, weightN);
             }
         };
         if (blockedWeightScales_) {
@@ -338,6 +350,7 @@ protected:
 
     __aicore__ inline void DequantizeWeight(uint32_t weightN, uint32_t rows, uint32_t cols)
     {
+        if (NativeSharedB()) return;
         AscendC::GlobalTensor<W> weight;
         weight.SetGlobalBuffer(reinterpret_cast<__gm__ W*>(addr_.bGlobal));
         // 单 M-block 专家没有跨 M 的权重复用，避免流式权重挤占输入/元数据缓存。
@@ -385,11 +398,12 @@ public:
         planarSingle_ = config.sharedPolicy.useSmallBatchTiles;
         halfN_ = config.outputN;
     }
-    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols)
+    template <class InputReady = Catlass::EmptyClass>
+    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols, InputReady inputReady = {})
     {
         // Logical activation columns map to contiguous gate/up pairs in GM.
         if (fused_) {
-            Pipeline::ComputeProjection(m, n * 2U, rows, cols * 2U, n * 2U);
+            Pipeline::ComputeProjection(m, n * 2U, rows, cols * 2U, n * 2U, inputReady);
         } else {
             Pipeline::ComputeProjection(m, n, rows, cols, n);
             if (!planarSingle_) {

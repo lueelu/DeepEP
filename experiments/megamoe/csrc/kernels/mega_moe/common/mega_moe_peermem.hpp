@@ -25,6 +25,7 @@
 #endif
 #include "mega_moe_quantized_tiling.hpp"
 #include "mega_moe_constants.hpp"
+#include "mega_moe_count_epoch.hpp"
 
 namespace MegaMoeImpl {
 
@@ -140,6 +141,16 @@ HOST_DEVICE bool UseDecodeRailRouting(const MegaMoeTilingData* t)
            t->blockAivNum > CalcServerNum(t->epWorldSize);
 }
 
+// The compatibility kernel must agree with the optimized kernel even if
+// ranks use different shared weight layouts. Ragged inputs require optimized MTE.
+HOST_DEVICE bool UsePrefillCountEpoch(const MegaMoeTilingData* t)
+{
+    return MegaMoeCountEpoch::DirectPrefillWorld(t->epWorldSize) && t->topoType == TOPO_TYPE_MTE &&
+           t->bs <= MegaMoeCountEpoch::PREFILL_MAX_BS &&
+           SelectSharedExpertPolicy(t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, MegaMoeCountEpoch::RouteSharedExperts(*t),
+                                    t->bs).routeAiv1Only;
+}
+
 // Host buffer budgeting and device UB binding must use the same relay bound.
 HOST_DEVICE uint32_t CalcSendMaskExpertCapacity(const MegaMoeTilingData* t, uint32_t routeCores)
 {
@@ -193,12 +204,11 @@ struct PeermemSizeParams {
     bool topkWeightsPrefetch;
     bool isQuantCombine;
     int64_t topoType;
-    bool reserveDecodeRail = false;
 };
 
 /*
  * MTE 路径下 peermem 窗口所需的最小字节数，逐段与下方 PeermemInfo 构造函数的偏移推进同源：
- *   同步区(PEERMEM_DATA_OFFSET) + mask 接收区 + count 接收区 + 量化 token 接收区 + combine 接收区。
+ *   同步区 + route 接收区 + 对齐的 count 区 + rail 区 + 量化 token 区 + combine 区。
  * host 侧 tiling 用它校验用户传入的 cclBufferSize，不再各自手写一份布局公式。
  */
 HOST_DEVICE int64_t CalcPeermemLeastSize(const PeermemSizeParams& params)
@@ -212,7 +222,7 @@ HOST_DEVICE int64_t CalcPeermemLeastSize(const PeermemSizeParams& params)
         int64_t maskAlignSize = CalcDispatchMaskAlignSizeBy(params.numMaxTokensPerRank, params.topK);
         routeRecvSize = CalcMaskRecvSize(maskAlignSize, params.moeExpertPerRank, params.epWorldSize);
     }
-    const bool rail = params.topoType == TOPO_TYPE_MTE && params.reserveDecodeRail;
+    const bool rail = params.topoType == TOPO_TYPE_MTE;
     int64_t expertCountRecvSize = rail ? CalcMteExpertCountRecvSize(params.moeExpertPerRank, params.epWorldSize)
                                        : CalcExpertCountRecvSize(params.moeExpertPerRank, params.epWorldSize);
     int64_t railBytes =
@@ -229,8 +239,7 @@ HOST_DEVICE int64_t CalcPeermemLeastSize(const PeermemSizeParams& params)
            combineSendSize;
 }
 
-#if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
-// device 侧窗口各区基址；偏移推进顺序即上方 CalcPeermemLeastSize 的分段顺序。
+// Keep the same MTE metadata offsets as the optimized kernel on a shared SymmBuffer.
 struct PeermemInfo {
     GM_ADDR rankSyncInWorldPtr;
     GM_ADDR maskRecvPtr;
@@ -241,9 +250,9 @@ struct PeermemInfo {
     GM_ADDR dispatchFlagPtr;
     GM_ADDR combineSendPtr;
 
-    __aicore__ inline PeermemInfo() = default;
-    __aicore__ inline PeermemInfo(GM_ADDR base, const MegaMoeTilingData* tilingData, uint32_t elemsPerByte = 1,
-                                  uint32_t serverNum = 1)
+    HOST_DEVICE PeermemInfo() = default;
+    HOST_DEVICE PeermemInfo(GM_ADDR base, const MegaMoeTilingData* tilingData, uint32_t elemsPerByte = 1,
+                            uint32_t serverNum = 1)
     {
         rankSyncInWorldPtr = base;
         int64_t offset = PEERMEM_DATA_OFFSET;
@@ -259,9 +268,11 @@ struct PeermemInfo {
         }
 
         expertCountRecvPtr = base + offset;
-        if (UseDecodeRailRouting(tilingData)) {
+        if (tilingData->topoType == TOPO_TYPE_MTE) {
             offset += CalcMteExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
-            railTopkIdsRecvPtr = base + offset;
+            if (UseDecodeRailRouting(tilingData)) {
+                railTopkIdsRecvPtr = base + offset;
+            }
             offset += CalcRailTopkIdsRecvSize(tilingData);
         } else {
             offset += CalcExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
@@ -286,7 +297,6 @@ struct PeermemInfo {
         combineSendPtr = base + offset;
     }
 };
-#endif
 
 }  // namespace MegaMoeImpl
 

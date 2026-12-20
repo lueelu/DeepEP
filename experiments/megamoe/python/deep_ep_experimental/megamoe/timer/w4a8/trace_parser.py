@@ -130,6 +130,15 @@ def first_start_cycle(events):
     return min((event["start_cycle"] for event in events), default=0)
 
 
+def clock_bases(directory, ranks):
+    from ...clock_align import calibrated_bases
+
+    return calibrated_bases({
+        rank: json.loads((directory / f"rank_{rank}_clock.json").read_text(encoding="utf-8"))
+        for rank in ranks
+    })
+
+
 def synchronization_anchor(events):
     ends = [event["end_cycle"] for event in events if event["name"] == SYNC_ANCHOR_EVENT]
     if not ends:
@@ -233,12 +242,12 @@ def main():
     )
     parser.add_argument(
         "--time-origin",
-        choices=("sync", "global", "rank"),
+        choices=("sync", "global", "rank", "calibrated"),
         default="sync",
         help=(
             "sync removes per-NPU cycle offsets using the early input cross-rank "
             "sync (default); global exposes raw device-cycle offsets; rank "
-            "independently zeros each rank"
+            "independently zeros each rank. calibrated uses the rank-zero release target"
         ),
     )
     args = parser.parse_args()
@@ -256,6 +265,8 @@ def main():
     sync_anchors = None
     if args.time_origin == "sync":
         sync_bases, sync_anchors = synchronized_rank_bases(raw_by_rank)
+    elif args.time_origin == "calibrated":
+        sync_bases = clock_bases(args.timer_dir, raw_by_rank)
     valid_rank_bases = [cycle for cycle in rank_bases.values() if cycle > 0]
     if valid_rank_bases:
         spread_us = (max(valid_rank_bases) - min(valid_rank_bases)) / CYCLE_TO_US
@@ -268,7 +279,7 @@ def main():
     merged_trace = []
     for rank, raw in raw_by_rank.items():
         selected_raw = apply_wait_mode(raw, args.include_wait)
-        if args.time_origin == "sync":
+        if args.time_origin in ("sync", "calibrated"):
             base_cycle = sync_bases[rank]
         elif args.time_origin == "global":
             base_cycle = global_base

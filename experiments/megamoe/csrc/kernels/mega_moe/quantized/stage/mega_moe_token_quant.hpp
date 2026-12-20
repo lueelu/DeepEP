@@ -6,35 +6,19 @@
 
 #include "../../common/mega_moe_mxfp8_utils.hpp"
 #include "../../mc2_common/quantize_functions.hpp"
+#include "../common/mega_moe_dispatch_record.hpp"
 #include "../common/mega_moe_utils.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
 using namespace AscendC;
 
-struct QuantProcessConfig {
-    uint32_t quantTokenAlignBytes;
-    uint32_t quantScaleAlignBytes;
-    uint32_t quantTokenScaleAlignBytes;
-    uint32_t quantScaleNumAlignPerToken;
-};
-
-/*
- * 计算量化通信记录的对齐布局（普通与 wave 编排模板共用）。
- * 记录布局 = Align256(token 数据) + Align32(scale) + prefetch 时附加 Align32(topk 权重)，
- * 与 host CalcDispatchBufferConfig 的 copyBufferBytes 契约恒相等。
- */
 template <typename ActivationType, typename QuantScaleOutType, bool TopkWeightsPrefetch, uint32_t AElemsPerByte>
 __aicore__ inline QuantProcessConfig CreateQuantProcessConfig(uint32_t tokenHiddenDim, const Params& params)
 {
-    uint32_t quantScaleNumAlignPerToken = Ops::Base::CeilDiv(tokenHiddenDim, static_cast<uint32_t>(ALIGN_32));
-    uint32_t quantTokenAlignBytes =
-        Ops::Base::CeilAlign(tokenHiddenDim / AElemsPerByte, static_cast<uint32_t>(ALIGN_256)) * sizeof(ActivationType);
-    uint32_t quantScaleAlignBytes = Ops::Base::CeilAlign(
-        quantScaleNumAlignPerToken * static_cast<uint32_t>(sizeof(QuantScaleOutType)), static_cast<uint32_t>(ALIGN_32));
-    uint32_t quantTokenScaleAlignBytes = quantTokenAlignBytes + quantScaleAlignBytes + ALIGN_32;
-
-    return {quantTokenAlignBytes, quantScaleAlignBytes, quantTokenScaleAlignBytes, quantScaleNumAlignPerToken};
+    static_assert(sizeof(ActivationType) == 1 && sizeof(QuantScaleOutType) == 1);
+    static_assert(AElemsPerByte == 1U || AElemsPerByte == 2U);
+    return MakeMxDispatchRecord(tokenHiddenDim, AElemsPerByte, params.tilingData->topkWeightsPrefetch != 0);
 }
 
 template <typename ActivationType>
@@ -64,9 +48,9 @@ __aicore__ inline void LoadTopkWeightsToUb(const Params& params, const QuantProc
 }
 
 // 原型：MegaMoe::QuantProcessInRank。量化一个逻辑 AIV 任务负责的本卡 token。
-// FP8 输入只重排为原来的逐 token 通信记录；不解量化、不重复量化。
+// MXFP4 和 MXFP8 输入只重排为原来的逐 token 通信记录；不解量化、不重复量化。
 template <typename ActivationType>
-__aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidden, const Params& params,
+__aicore__ inline void PackMxLocalTokens(const WorkRange& range, const Params& params,
                                           const QuantProcessConfig& config,
                                           QuantProcessScratch<ActivationType>& scratch)
 {
@@ -80,7 +64,7 @@ __aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidde
     // GM->UB DataCopyPad的dstStride以32B为单位，blockLen以byte为单位。
     // 自动对齐仅占用每行内部padding；记录stride和scale起点均32B对齐。
     const uint32_t inputGap =
-        (config.quantTokenScaleAlignBytes - Ops::Base::CeilAlign(hidden, static_cast<uint32_t>(ALIGN_32))) / ALIGN_32;
+        (config.quantTokenScaleAlignBytes - Ops::Base::CeilAlign(config.payloadBytes, static_cast<uint32_t>(ALIGN_32))) / ALIGN_32;
     const uint32_t scaleGap =
         (config.quantTokenScaleAlignBytes - Ops::Base::CeilAlign(scaleBytes, static_cast<uint32_t>(ALIGN_32))) /
         ALIGN_32;
@@ -99,7 +83,7 @@ __aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidde
                 ? scratch.fp8PackTensor[slot * slotBytes]
                 : (slot == 0U ? scratch.xOutTensor0 : scratch.xOutTensor1).template ReinterpretCast<uint8_t>();
         WaitFlag<HardEvent::MTE3_MTE2>(event);
-        DataCopyPad(buffer, input[row * hidden], {static_cast<uint16_t>(count), hidden, 0U, inputGap, 0U},
+        DataCopyPad(buffer, input[row * config.payloadBytes], {static_cast<uint16_t>(count), config.payloadBytes, 0U, inputGap, 0U},
                     {false, 0U, 0U, 0U});
         DataCopyPad(buffer[config.quantTokenAlignBytes], scales[row * scaleBytes],
                     {static_cast<uint16_t>(count), scaleBytes, 0U, scaleGap, 0U}, {false, 0U, 0U, 0U});
@@ -136,8 +120,13 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
         return;
     }
     uint32_t hiddenDim = common.tokenHiddenDim;
+    if constexpr (QuantMode == E2M1_QUANT) {
+        // FP4 accepts packed input only. Its independent FP8 shared input bypasses this window.
+        PackMxLocalTokens(tokenRange, params, config, scratch);
+        return;
+    }
     if (params.inputScaleGmAddr != nullptr) {
-        PackFp8LocalTokens(tokenRange, hiddenDim, params, config, scratch);
+        PackMxLocalTokens(tokenRange, params, config, scratch);
         return;
     }
     GlobalTensor<bfloat16_t> srcGlobalTensor;

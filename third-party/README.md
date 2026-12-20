@@ -55,6 +55,10 @@ SDK 提供方声明源码版本，`scripts/record_shmem_sdk.py` 校验固定头�
 
 接口参考不包含上游 GPU 通信实现，也不表示本项目支持上游全部 API。具体差异和运行约束见 [API 指南](../docs/api.md)。第三方许可适用于对应来源内容，不替代本项目自身的发行许可。
 
+## Flash 级联验证
+
+[内置级联](../experiments/megamoe/flash_cascade/) 来自 [mega_test](https://gitcode.com/github_33317658/mega_test) 的 `6bf1c8b78b82bc7958c3b12a8748c9a4af4cfdd7`。对应源文件为 `backend/flash_cascade.py`、`benchmark/flash_accuracy.py` 和 `benchmark/flash_report.py`。这些脚本随 DeepEP 源码提供，用于 Flash 三方精度验证，不会在运行时下载外部仓库。
+
 ## 测试语义来源
 
 以下固定版本源码用于理解和重新实现测试语义：

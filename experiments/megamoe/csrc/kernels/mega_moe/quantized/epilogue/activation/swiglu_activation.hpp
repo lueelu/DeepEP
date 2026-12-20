@@ -13,6 +13,8 @@
 #include "../../../epilogue/activation/activation_common.hpp"
 #include "../../common/mega_moe_constants.hpp"
 
+#include "kernels/mega_moe_common/epilogue/activation/soft_bound.hpp"
+
 namespace MegaMoeOptimizedImpl {
 namespace Activation {
 
@@ -26,8 +28,8 @@ struct SwiGluParams {
     float clampLimit = 0.0F;
 };
 
-template <typename InputType, bool FuseTopkWeight, bool IsStep>
-__aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& context, const SwiGluParams& params)
+template <bool Soft, typename InputType, bool FuseTopkWeight, bool IsStep>
+__aicore__ inline void RunSwiGLUImpl(const GatedActivationTileContext<InputType>& context, const SwiGluParams& params)
 {
     const float scalarOne = 1.0F;
     const float negScalarOne = -1.0F;
@@ -75,20 +77,29 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(gateFp32Reg, gateReg, fullMask);
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(upFp32Reg, upReg, fullMask);
 
-                if constexpr (!IsStep) {
-                    AscendC::Reg::Mins(gateFp32Reg, gateFp32Reg, params.clampLimit, fullMask);
+                if constexpr (Soft) {
+                    MegaMoeSoftClamp::Bound(gateFp32Reg, -params.clampLimit, fullMask);
+                    MegaMoeSoftClamp::Bound(upFp32Reg, -params.clampLimit, fullMask);
+                } else {
+                    if constexpr (!IsStep) {
+                        AscendC::Reg::Mins(gateFp32Reg, gateFp32Reg, params.clampLimit, fullMask);
+                    }
+                    AscendC::Reg::Mins(upFp32Reg, upFp32Reg, params.clampLimit, fullMask);
+                    AscendC::Reg::Maxs(upFp32Reg, upFp32Reg, -params.clampLimit, fullMask);
                 }
-                AscendC::Reg::Mins(upFp32Reg, upFp32Reg, params.clampLimit, fullMask);
-                AscendC::Reg::Maxs(upFp32Reg, upFp32Reg, -params.clampLimit, fullMask);
 
                 AscendC::Reg::Muls(negReg, gateFp32Reg, negScalarOne, fullMask);
                 AscendC::Reg::Exp(expReg, negReg, fullMask);
                 AscendC::Reg::Adds(denominatorReg, expReg, scalarOne, fullMask);
                 AscendC::Reg::Div(sigmoidReg, gateFp32Reg, denominatorReg, fullMask);
-                if constexpr (IsStep) {
+                if constexpr (IsStep && !Soft) {
                     AscendC::Reg::Mins(sigmoidReg, sigmoidReg, params.clampLimit, fullMask);
                 }
                 AscendC::Reg::Mul(outputFp32Reg, sigmoidReg, upFp32Reg, fullMask);
+                if constexpr (Soft && FuseTopkWeight) {
+                    AscendC::Reg::Cast<bfloat16_t, float, CAST_FP32_TO_BF16>(outputReg, outputFp32Reg, fullMask);
+                    AscendC::Reg::Cast<float, bfloat16_t, CAST_INPUT_TO_FP32>(outputFp32Reg, outputReg, fullMask);
+                }
                 if constexpr (FuseTopkWeight) {
                     AscendC::Reg::Mul(outputFp32Reg, outputFp32Reg, weightReg, fullMask);
                 }
@@ -112,20 +123,29 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(gateFp32Reg, gateReg, tailComputeMask);
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(upFp32Reg, upReg, tailComputeMask);
 
-                if constexpr (!IsStep) {
-                    AscendC::Reg::Mins(gateFp32Reg, gateFp32Reg, params.clampLimit, tailComputeMask);
+                if constexpr (Soft) {
+                    MegaMoeSoftClamp::Bound(gateFp32Reg, -params.clampLimit, tailComputeMask);
+                    MegaMoeSoftClamp::Bound(upFp32Reg, -params.clampLimit, tailComputeMask);
+                } else {
+                    if constexpr (!IsStep) {
+                        AscendC::Reg::Mins(gateFp32Reg, gateFp32Reg, params.clampLimit, tailComputeMask);
+                    }
+                    AscendC::Reg::Mins(upFp32Reg, upFp32Reg, params.clampLimit, tailComputeMask);
+                    AscendC::Reg::Maxs(upFp32Reg, upFp32Reg, -params.clampLimit, tailComputeMask);
                 }
-                AscendC::Reg::Mins(upFp32Reg, upFp32Reg, params.clampLimit, tailComputeMask);
-                AscendC::Reg::Maxs(upFp32Reg, upFp32Reg, -params.clampLimit, tailComputeMask);
 
                 AscendC::Reg::Muls(negReg, gateFp32Reg, negScalarOne, tailComputeMask);
                 AscendC::Reg::Exp(expReg, negReg, tailComputeMask);
                 AscendC::Reg::Adds(denominatorReg, expReg, scalarOne, tailComputeMask);
                 AscendC::Reg::Div(sigmoidReg, gateFp32Reg, denominatorReg, tailComputeMask);
-                if constexpr (IsStep) {
+                if constexpr (IsStep && !Soft) {
                     AscendC::Reg::Mins(sigmoidReg, sigmoidReg, params.clampLimit, tailComputeMask);
                 }
                 AscendC::Reg::Mul(outputFp32Reg, sigmoidReg, upFp32Reg, tailComputeMask);
+                if constexpr (Soft && FuseTopkWeight) {
+                    AscendC::Reg::Cast<bfloat16_t, float, CAST_FP32_TO_BF16>(outputReg, outputFp32Reg, tailComputeMask);
+                    AscendC::Reg::Cast<float, bfloat16_t, CAST_INPUT_TO_FP32>(outputFp32Reg, outputReg, tailComputeMask);
+                }
                 if constexpr (FuseTopkWeight) {
                     AscendC::Reg::Mul(outputFp32Reg, outputFp32Reg, weightReg, tailComputeMask);
                 }
@@ -141,6 +161,16 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
                                                    additionalPaddingStoreMask);
             }
         }
+    }
+}
+
+template <typename InputType, bool FuseTopkWeight, bool IsStep>
+__aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& context, const SwiGluParams& params)
+{
+    if (params.clampLimit < 0.0f) {
+        RunSwiGLUImpl<true, InputType, FuseTopkWeight, IsStep>(context, params);
+    } else {
+        RunSwiGLUImpl<false, InputType, FuseTopkWeight, IsStep>(context, params);
     }
 }
 

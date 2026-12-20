@@ -10,7 +10,7 @@ import ipaddress
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import signal
@@ -20,6 +20,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[3]
+NUMERICS = ("legacy", "deepgemm-a8w4", "deepgemm-a4w4")
 
 
 def select_hosts(config, ep, master=None):
@@ -38,15 +39,28 @@ def select_hosts(config, ep, master=None):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ep-size", type=int, choices=(32, 64, 128), default=64)
+    parser.add_argument("--ep-size", type=int, choices=range(8, 129, 8), default=64,
+                        help="Eight ranks per host, up to 128 ranks")
     parser.add_argument("--hosts-file", type=Path, required=True, help="User-owned JSON with hosts and optional master")
     parser.add_argument("--master-ip")
     parser.add_argument("--shared-code", type=Path, default=Path(os.environ.get("SHARED_CODE", ROOT)))
     parser.add_argument("--config", default="deepseek_v4_pro")
+    parser.add_argument("--numerics", choices=NUMERICS, help="Override the numerical preset")
     parser.add_argument("--bs-values", default=os.environ.get("BS_VALUES"))
+    parser.add_argument("--rms-eps", type=float, help="Enable fused BF16 RMSNorm with this epsilon")
+    parser.add_argument("--flash-profiles", type=Path, help="JSON keyed by precision/EP/E/S/BS")
+    parser.add_argument("--wave-groups", type=int, choices=range(0, 17))
+    parser.add_argument("--dispatch-slots", type=int, choices=(0, 2, 3, 4, 5, 6))
+    parser.add_argument("--a4-mte-schedule", type=int, choices=range(8),
+                        help="A4W4 EP8/16/32 mask: 1 full rows, 2 leading dispatch, 4 shared overlap")
+    parser.add_argument("--early-reduce", type=int, choices=(0, 1))
+    parser.add_argument("--combine-transport", choices=("auto", "mte", "hybrid"))
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--mode", choices=("perf", "accuracy"), default="perf")
+    parser.add_argument("--measure-timer", action="store_true", help="Measure timer-on/off kernel duration on all ranks")
+    parser.add_argument("--clock-align", type=int, choices=(0, 1), default=0, help="Calibrate MTE device clocks")
+    parser.add_argument("--clock-align-lead-us", type=int, default=200000, help="Lead time before rank-zero release")
     parser.add_argument("--no-timer", action="store_true", help="Disable timer collection and parsing")
     timer_parse = parser.add_mutually_exclusive_group()
     timer_parse.add_argument(
@@ -75,11 +89,35 @@ def parse_args(argv=None):
 
 
 def make_plan(args):
+    if not 1000 <= args.clock_align_lead_us <= 10_000_000:
+        raise ValueError("--clock-align-lead-us must be in [1000, 10000000]")
+    if args.clock_align and args.mode == "accuracy" and args.no_timer:
+        raise ValueError("--clock-align requires profiling or a timer trace")
+    if args.measure_timer and args.mode != "perf":
+        raise ValueError("--measure-timer requires --mode perf")
     root = args.shared_code.resolve(strict=True)
     config_path = Path(args.config)
     if not config_path.is_file():
         config_path = root / "experiments/megamoe/python/deep_ep_experimental/megamoe/configs" / (args.config + ".json")
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    if args.rms_eps is not None:
+        config["rms_eps"] = args.rms_eps
+    if args.flash_profiles is not None:
+        config["flash_profiles"] = json.loads(args.flash_profiles.read_text(encoding="utf-8"))
+    if args.wave_groups is not None or args.dispatch_slots is not None:
+        config["wave_groups"] = args.wave_groups or 0
+        config["dispatch_slots"] = args.dispatch_slots or 0
+    if args.a4_mte_schedule is not None:
+        config["a4_mte_schedule"] = args.a4_mte_schedule
+    if args.early_reduce is not None:
+        config["early_reduce"] = bool(args.early_reduce)
+    if args.combine_transport is not None:
+        config["combine_transport"] = args.combine_transport
+    if args.numerics is not None:
+        config["numerics"] = args.numerics
+    preset = config.get("numerics", "legacy")
+    if preset not in NUMERICS:
+        raise ValueError(f"Unknown MegaMoE numerics: {preset}")
     if args.bs_values is not None:
         config["bs_values"] = [int(value) for value in args.bs_values.split(",")]
     batches = config["bs_values"]
@@ -89,8 +127,23 @@ def make_plan(args):
         or any(type(b) is not int or not 0 < b <= 65536 for b in batches)
     ):
         raise ValueError("BS values must be distinct integers in [1,65536]")
-    if config["model"]["num_experts"] % args.ep_size:
-        raise ValueError("Global experts must divide EP size")
+    model = config["model"]
+    if model["num_experts"] % args.ep_size:
+        raise ValueError("Global expert count must be divisible by EP size")
+    if preset != "legacy" and model["num_shared_experts"] and config.get("shared_weight_bits", 8) != 8:
+        raise ValueError("DeepGEMM requires A8W8 shared experts")
+    if preset == "deepgemm-a4w4":
+        if args.input != "fp8":
+            raise ValueError("A4W4 requires --input fp8 (prequantized FP4 routed and FP8 shared inputs)")
+        if (
+            model["hidden"] != 5120
+            or model["intermediate_hidden"] != 2304
+            or model["num_experts"] not in (384, 448)
+            or model["num_topk"] != 6
+            or model["num_shared_experts"] not in (0, 1)
+            or max(batches) > 1024
+        ):
+            raise ValueError("A4W4 requires H5120, I2304, E384/448, K6, S0/1 and BS in [1,1024]")
     if (
         not all(1024 <= port <= 65535 for port in (args.master_port, args.shmem_port))
         or args.master_port == args.shmem_port
@@ -110,7 +163,7 @@ def make_plan(args):
     if missing:
         raise ValueError("Set remote environment explicitly: " + ", ".join(missing))
     for name in ("CONDA_BASE", "ASCEND_ENV"):
-        if not Path(environment[name]).is_absolute():
+        if not PurePosixPath(environment[name]).is_absolute():
             raise ValueError(f"{name} must be an absolute path on each remote host")
     wheel = str(args.wheel.resolve(strict=True)) if args.wheel else None
     return dict(
@@ -121,6 +174,9 @@ def make_plan(args):
         routing=args.routing,
         mode=args.mode,
         timer=not args.no_timer,
+        measure_timer=args.measure_timer,
+        clock_align=args.clock_align,
+        clock_align_lead_us=args.clock_align_lead_us,
         parse_timer=not args.no_timer and args.parse_timer is not False,
         wheel=wheel,
         skip_build=args.skip_build,
@@ -140,7 +196,7 @@ def remote_script(plan, run_dir, rank, stage, bs=None):
     q = shlex.quote
     command = '"$PYTHON" -I ' + shlex.join(
         [
-            str(Path(plan["root"]) / "experiments/megamoe/scripts/batch_node.py"),
+            str(PurePosixPath(plan["root"]) / "experiments/megamoe/scripts/batch_node.py"),
             stage,
             "--run-dir",
             str(run_dir),
@@ -242,9 +298,20 @@ def run_stage(plan, run_dir, stage, ranks=None, bs=None, password=None):
             log.close()
 
 
-def summarize(run_dir, batches, world):
+def summarize(run_dir, batches, world, *, measure_timer=False):
     lines = []
     for bs in batches:
+        if measure_timer:
+            case = run_dir / f"bs_{bs}/rank_0/bs_{bs}"
+            report = json.loads((case / "timer_pair.json").read_text(encoding="utf-8"))
+            off, on = report["timer0"]["p50_us"], report["timer1"]["p50_us"]
+            if (report["ranks"] != world or report["samples_per_mode"] != 60 or
+                    not all(math.isfinite(x) and x > 0 for x in (off, on)) or
+                    not math.isclose(report["overhead_pct"], 100 * (on / off - 1), abs_tol=1e-9)):
+                raise ValueError(f"Invalid paired timer report under {case}")
+            lines.append(f"[PERF] EP={world} BS={bs} rank-max P50 timer0={off:.3f}us "
+                         f"timer1={on:.3f}us overhead={report['overhead_pct']:+.2f}%")
+            continue
         path = run_dir / f"bs_{bs}/rank_0/bs_{bs}/profiling.json"
         report = json.loads(path.read_text(encoding="utf-8"))
         mean = report["mean_us"]
@@ -292,6 +359,7 @@ def summarize_accuracy(run_dir, batches, world, *, launch_ok=True):
     lines = [
         f"[ACCURACY SUMMARY] EP={world} launch={'OK' if launch_ok else 'FAILED'}",
         "  CPU mixed-error limits: bad elements <=5% per rank (error>0.01), max error <=0.1",
+        "  Initial DeepGEMM acceptance threshold: relative RMSE <=2% per rank",
     ]
     if not launch_ok:
         lines.append(f"  launch failure/interruption: see node logs under {run_dir / 'logs'}")
@@ -307,6 +375,7 @@ def summarize_accuracy(run_dir, batches, world, *, launch_ok=True):
             ):
                 raise ValueError("missing or duplicate rank")
             for row in reports:
+                has_rmse_gate = str(row.get("numerical_contract", "")).startswith("deepgemm_")
                 if (
                     row["total_tokens"] != bs
                     or type(row["checked_token_count"]) is not int
@@ -316,6 +385,7 @@ def summarize_accuracy(run_dir, batches, world, *, launch_ok=True):
                     or type(row["bad_elements"]) is not int
                     or not 0 <= row["bad_elements"] <= row["elements"]
                     or row["policy"] != "cpu_mixed_error"
+                    or row.get("relative_rmse_limit") != (0.02 if has_rmse_gate else None)
                     or (row["diff_thd"], row["pct_thd"], row["max_diff"]) != (0.01, 0.05, 0.1)
                     or any(
                         type(row[key]) is not bool
@@ -341,6 +411,8 @@ def summarize_accuracy(run_dir, batches, world, *, launch_ok=True):
                 reasons.append("non-finite output/Golden")
             elif row["bad_elements"] > 0.05 * row["elements"] or row["max_mixed_error"] > 0.1:
                 reasons.append("output error exceeds tolerance")
+            elif row.get("relative_rmse_limit") is not None and row["relative_rmse"] > row["relative_rmse_limit"]:
+                reasons.append(f"relative RMSE {row['relative_rmse']:.4%} exceeds {row['relative_rmse_limit']:.2%}")
             if not row["counts_equal"]:
                 reasons.append("expert counts mismatch")
             if not row["cumulative_counts_equal"]:
@@ -451,7 +523,7 @@ def main(argv=None):
                     raise
                 completed.append(bs)
                 if plan["mode"] == "perf":
-                    summarize(run_dir, completed, len(plan["hosts"]) * 8)
+                    summarize(run_dir, completed, len(plan["hosts"]) * 8, measure_timer=plan["measure_timer"])
                 elif not summarize_accuracy(run_dir, completed, len(plan["hosts"]) * 8):
                     raise RuntimeError("Accuracy checks incomplete/failed; see summary.txt")
             if plan["parse_timer"]:

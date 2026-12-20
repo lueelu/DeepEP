@@ -28,19 +28,24 @@ SessionOptions options_for(bool bf16, const std::string& backend)
         options.maximum_bytes = Session::kMegaMoeCapacityLimit;
         return options;
     }
-    if (backend != "urma") {
-        throw std::invalid_argument("MegaMoE backend must be mte or urma");
+    const bool hybrid = backend == "hybrid";
+    if (!hybrid && backend != "urma") {
+        throw std::invalid_argument("MegaMoE backend must be mte, hybrid or urma");
     }
 
+    // Hybrid uses the MTE window for dispatch, completion and fallback. Reserve
+    // a dedicated UDMA QP where available, then select the transport per peer.
     options.udma = true;
-    options.maximum_bytes = 32ULL << 30;
-    options.required_peer_transports = ACLSHMEM_TRANSPORT_MTE | ACLSHMEM_TRANSPORT_UDMA;
+    options.maximum_bytes = hybrid ? Session::kMegaMoeCapacityLimit : (32ULL << 30);
+    options.required_peer_transports = ACLSHMEM_TRANSPORT_MTE;
+    if (!hybrid) options.required_peer_transports |= ACLSHMEM_TRANSPORT_UDMA;
     options.dedicated_peer_qp = true;
 
     const char* resource_mode = std::getenv("DEEPEP_MEGAMOE_RESOURCE_MODE");
     if (resource_mode != nullptr && resource_mode[0] != '\0') {
         const std::string mode(resource_mode);
         if (mode == "elastic") {
+            if (hybrid) throw std::invalid_argument("Hybrid Combine requires dedicated UDMA queues");
             options.dedicated_peer_qp = false;
         } else if (mode != "dedicated") {
             throw std::invalid_argument("DEEPEP_MEGAMOE_RESOURCE_MODE must be dedicated or elastic");

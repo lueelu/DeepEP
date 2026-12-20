@@ -227,8 +227,8 @@ __aicore__ inline void GatherAndSendExpertCompactRoutesDirect(const AivJobContex
     __gm__ int32_t* launchCountSlot =
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
                                           static_cast<uint64_t>(GetBlockIdx()) * RANK_SYNC_COUNTER_SLOT_BYTES);
-    // 本 launch epoch = 计数槽值+1(跨卡同步在本阶段之后执行,槽值仍为上一 launch)。
-    int32_t arrivalEpoch = ((ReadGmByPassDCache(launchCountSlot) + 1) & 0x7F) | 0x80;
+    const int32_t arrivalEpoch = MegaMoeCountEpoch::ArrivalEpoch(ReadGmByPassDCache(launchCountSlot),
+                                                                UsePrefillCountEpoch(params.tilingData));
     PublishExpertCounts(common, winRankAddr, config, scratch, ownedExpertBegin, ownedExpertNum, arrivalEpoch);
 }
 
@@ -238,28 +238,19 @@ __aicore__ inline int32_t RailItemsPerBatch(const MegaMoeSendMaskBufferConfig& c
     return config.routeItemsPerBatch / RAIL_PACKET_WORDS * RAIL_PACKET_DATA_WORDS;
 }
 
-// 只在所有包标记匹配后消费数据，允许网络以任意次序交付这些包。
-// 第一个包的标记还给出实际 item 数，因而可变 BS 和零 token 不必发送定容 padding 包。
-__aicore__ inline int32_t WaitRailPacketArrival(__gm__ int32_t* slot, int32_t expectEpoch)
+// Uniform decode knows the exact item count. Check even the tail packets
+// against the full generation when a short decode follows a longer one.
+__aicore__ inline void WaitRailPacketArrival(__gm__ int32_t* slot, int32_t expected, int32_t totalItems)
 {
-    int32_t firstMarker = ReadGmByPassDCache(slot + RAIL_PACKET_DATA_WORDS);
-    while ((static_cast<uint32_t>(firstMarker) >> 24) != static_cast<uint32_t>(expectEpoch)) {
-        int64_t startCycle = AscendC::GetSystemCycle();
-        while (AscendC::GetSystemCycle() - startCycle < GM_FLAG_POLL_BACKOFF_CYCLES) {
-        }
-        firstMarker = ReadGmByPassDCache(slot + RAIL_PACKET_DATA_WORDS);
-    }
-    const int32_t totalItems = firstMarker & 0x00FFFFFF;
     const int32_t packetCount = (totalItems + RAIL_PACKET_DATA_WORDS - 1U) / RAIL_PACKET_DATA_WORDS;
-    for (int32_t packet = 1; packet < packetCount; ++packet) {
+    for (int32_t packet = 0; packet < packetCount; ++packet) {
         __gm__ int32_t* marker = slot + packet * RAIL_PACKET_WORDS + RAIL_PACKET_DATA_WORDS;
-        while (ReadGmByPassDCache(marker) != firstMarker) {
+        while (ReadGmByPassDCache(marker) != expected) {
             int64_t startCycle = AscendC::GetSystemCycle();
             while (AscendC::GetSystemCycle() - startCycle < GM_FLAG_POLL_BACKOFF_CYCLES) {
             }
         }
     }
-    return totalItems;
 }
 
 // Compact MTE2 去掉每包的末尾标记，UB 中仍为原来的连续 topkIds。
@@ -278,7 +269,7 @@ __aicore__ inline void LoadRailTopkIdsBatch(const SendMaskConfig& config, SendMa
 }
 
 /*
- * 每个目标 server 一个发送核。每个 512B 包携带自身的 epoch/length 标记，
+ * 每个目标 server 一个发送核。每个 512B 包携带自身的 32-bit epoch 标记，
  * 同批数据和标记用同一个连续 MTE3 写入，不再发独立 arrival，也不需要 data -> flag barrier。
  * 这里依赖平台的 512B 包内可见性约定，不依赖不同包或不同 MTE3 指令的完成顺序。
  */
@@ -296,8 +287,7 @@ __aicore__ inline void SendTopkIdsToRailServer(const MoeStageCommonConfig& commo
     __gm__ int32_t* launchCountSlot =
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
                                           static_cast<uint64_t>(targetServerIdx) * RANK_SYNC_COUNTER_SLOT_BYTES);
-    const uint32_t epoch = ((ReadGmByPassDCache(launchCountSlot) + 1) & 0x7F) | 0x80;
-    const int32_t marker = static_cast<int32_t>((epoch << 24) | static_cast<uint32_t>(totalItems));
+    const int32_t marker = static_cast<int32_t>(MegaMoeCountEpoch::RailMarker(ReadGmByPassDCache(launchCountSlot)));
     GlobalTensor<int32_t> topkIdsGm;
     topkIdsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
     GlobalTensor<int32_t> dstRailGm;
@@ -609,8 +599,10 @@ __aicore__ inline void RelayRailTopkIdsToExperts(const MoeStageCommonConfig& com
     __gm__ int32_t* launchCountSlot =
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
                                           static_cast<uint64_t>(aivCoreIdx) * RANK_SYNC_COUNTER_SLOT_BYTES);
-    int32_t expectEpoch = ((ReadGmByPassDCache(launchCountSlot) + 1) & 0x7F) | 0x80;
-    const int32_t realSendTotalNum = WaitRailPacketArrival(railSlotBase, expectEpoch);
+    const uint32_t counter = ReadGmByPassDCache(launchCountSlot);
+    const int32_t expectEpoch = MegaMoeCountEpoch::ArrivalEpoch(counter, false);
+    const int32_t realSendTotalNum = static_cast<int32_t>(common.tokenNum * common.topK);
+    WaitRailPacketArrival(railSlotBase, static_cast<int32_t>(MegaMoeCountEpoch::RailMarker(counter)), realSendTotalNum);
     const int32_t srcTokenNum = realSendTotalNum / static_cast<int32_t>(common.topK);
     const int32_t sourceRank = static_cast<int32_t>(relayIdx * static_cast<uint32_t>(MEGA_MOE_SERVER_SIZE) +
                                                     common.rankId % static_cast<uint32_t>(MEGA_MOE_SERVER_SIZE));

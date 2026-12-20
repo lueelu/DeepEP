@@ -12,4 +12,5 @@ extern "C" void mega_moe_optimized_kernel_do(uint32_t block_dim, uint32_t ub_byt
                                              uint8_t* shared_weight2, uint8_t* shared_weight_scales1,
                                              uint8_t* shared_weight_scales2, uint8_t* y, uint8_t* expert_token_nums,
                                              uint8_t* workspace, uint8_t* timer, const uint8_t* tiling_host,
-                                             uint64_t ffts_addr, bool compute_replay);
+                                             uint64_t ffts_addr, bool compute_replay, uint8_t* x_fp4, uint8_t* x_fp4_sf,
+                                             uint8_t* rms_weight, float rms_eps);

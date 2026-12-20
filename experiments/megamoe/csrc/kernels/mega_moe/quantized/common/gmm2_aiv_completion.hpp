@@ -72,5 +72,43 @@ struct Gmm2AivCompletionChannel {
 };
 using Gmm2AivCompletion = Gmm2AivCompletionChannel<0U, 1U>;
 using SharedGmm2AivCompletion = Gmm2AivCompletionChannel<2U, 3U>;
+
+// The native FP4 wave has no concurrent shared GMM2. Alternate the two
+// FIX event pairs across all experts, without restarting at a wave boundary.
+struct A4Gmm2Completion {
+    using First = Gmm2AivCompletionChannel<0U, 1U>;
+    using Second = Gmm2AivCompletionChannel<2U, 3U>;
+    __aicore__ static inline void Init()
+    {
+        First::InitConsumer();
+        Second::InitConsumer();
+    }
+    __aicore__ static inline void Publish(int32_t index)
+    {
+        if ((index & 1) == 0) {
+            First::WaitProducerSlot();
+            First::PublishProducerSlot();
+        } else {
+            Second::WaitProducerSlot();
+            Second::PublishProducerSlot();
+        }
+    }
+    __aicore__ static inline void Consume(int32_t index)
+    {
+        // Credits protect only the event. Each GM slice has its own storage.
+        if ((index & 1) == 0) {
+            First::WaitConsumer();
+            First::ReleaseConsumer();
+        } else {
+            Second::WaitConsumer();
+            Second::ReleaseConsumer();
+        }
+    }
+    __aicore__ static inline void Drain()
+    {
+        First::DrainProducer();
+        Second::DrainProducer();
+    }
+};
 }  // namespace MegaMoeOptimizedImpl
 #endif

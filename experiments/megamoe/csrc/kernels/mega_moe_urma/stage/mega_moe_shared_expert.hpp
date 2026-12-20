@@ -501,8 +501,9 @@ public:
                 LocalTensor<float> gateFp32(TPosition::VECCALC, highUb + 2U * kBf16Bytes, kElems);
                 LocalTensor<float> upFp32(TPosition::VECCALC, highUb + 2U * kBf16Bytes + kFp32Bytes, kElems);
                 LocalTensor<float> tmpFp32(TPosition::VECCALC, highUb, kElems);
-                LocalTensor<bfloat16_t> outBf16(TPosition::VECOUT, highUb, kElems);
                 const float limit = a_.activationClamp;
+                // The soft path reads both BF16 planes directly. Use the idle FP32 scratch for its output.
+                LocalTensor<bfloat16_t> outBf16(TPosition::VECOUT, limit < 0.0F ? highUb + 2U * kBf16Bytes : highUb, kElems);
                 for (uint32_t sub = 0; sub < rows; sub += kSubRows) {
                     const uint32_t actual = rows - sub < kSubRows ? rows - sub : kSubRows;
                     const uint32_t count = actual * 256U;
@@ -516,24 +517,35 @@ public:
                     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
                     SetCtrlSpr<60, 60>(0);
-                    Cast(gateFp32, gateBf16, RoundMode::CAST_NONE, count);
-                    Cast(upFp32, upBf16, RoundMode::CAST_NONE, count);
-                    PipeBarrier<PIPE_V>();
-                    Mins(gateFp32, gateFp32, limit, count);
-                    Mins(upFp32, upFp32, limit, count);
-                    PipeBarrier<PIPE_V>();
-                    Maxs(upFp32, upFp32, -limit, count);
-                    Muls(tmpFp32, gateFp32, -1.0f, count);
-                    PipeBarrier<PIPE_V>();
-                    Exp(tmpFp32, tmpFp32, count);
-                    PipeBarrier<PIPE_V>();
-                    Adds(tmpFp32, tmpFp32, 1.0f, count);
-                    PipeBarrier<PIPE_V>();
-                    Div(gateFp32, gateFp32, tmpFp32, count);
-                    PipeBarrier<PIPE_V>();
-                    Mul(gateFp32, gateFp32, upFp32, count);
-                    PipeBarrier<PIPE_V>();
-                    Cast(outBf16, gateFp32, RoundMode::CAST_RINT, count);
+                    if (limit < 0.0F) {
+                        UrmaMegaMoeImpl::Activation::GatedActivationTileContext<bfloat16_t> tile{};
+                        tile.gate = reinterpret_cast<__ubuf__ bfloat16_t*>(gateBf16.GetPhyAddr());
+                        tile.up = reinterpret_cast<__ubuf__ bfloat16_t*>(upBf16.GetPhyAddr());
+                        tile.output = reinterpret_cast<__ubuf__ bfloat16_t*>(outBf16.GetPhyAddr());
+                        tile.inputRowStrideElements = tile.outputRowStrideElements = 256U;
+                        tile.rowLoopCount = static_cast<uint16_t>(actual);
+                        tile.fullVectorLoopCount = 256U / UrmaMegaMoeImpl::Activation::VECTOR_LENGTH_FP32;
+                        UrmaMegaMoeImpl::Activation::RunSwiGLU<bfloat16_t, false, false>(tile, {limit});
+                    } else {
+                        Cast(gateFp32, gateBf16, RoundMode::CAST_NONE, count);
+                        Cast(upFp32, upBf16, RoundMode::CAST_NONE, count);
+                        PipeBarrier<PIPE_V>();
+                        Mins(gateFp32, gateFp32, limit, count);
+                        Mins(upFp32, upFp32, limit, count);
+                        PipeBarrier<PIPE_V>();
+                        Maxs(upFp32, upFp32, -limit, count);
+                        Muls(tmpFp32, gateFp32, -1.0f, count);
+                        PipeBarrier<PIPE_V>();
+                        Exp(tmpFp32, tmpFp32, count);
+                        PipeBarrier<PIPE_V>();
+                        Adds(tmpFp32, tmpFp32, 1.0f, count);
+                        PipeBarrier<PIPE_V>();
+                        Div(gateFp32, gateFp32, tmpFp32, count);
+                        PipeBarrier<PIPE_V>();
+                        Mul(gateFp32, gateFp32, upFp32, count);
+                        PipeBarrier<PIPE_V>();
+                        Cast(outBf16, gateFp32, RoundMode::CAST_RINT, count);
+                    }
                     SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                     WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                     const uint64_t output = (f.rowBegin + m + sub) * inter + n;

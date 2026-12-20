@@ -5,13 +5,16 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
-MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。三条路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。 构建和多机批量测试脚本位于 [scripts/](scripts/)。
+MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。各路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。 构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
 | --- | --- | --- | --- |
+| W4A4 推理 | `"fp4xfp4"` | `fp4_fp4_mega_moe` | 每卡 0 或 1 个 A8W8 |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
 | W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 不支持 |
 | BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe` | 不支持 |
+
+EP64 的 A4W4、A8W4 和 A8W8 层间切换使用 [Hybrid LL 混跑接口和验收方法](docs/ep64-hybrid-ll.md)。
 
 ## 1. 输入、输出与公开接口
 
@@ -43,7 +46,7 @@ def fp8_fp4_mega_moe(
 | `cumulative_local_expert_recv_stats` | 可选 int32 `[L]`，在原值上累加专家接收 token 数 |
 | `timer` | 可选，仅 W4A8 支持。单独诊断时传入新分配的 `buffer.allocate_timer()` |
 
-`recipe/activation/activation_clamp/fast_math` 当前仅支持签名中的默认值。所有张量在 buffer 所在 NPU 上。
+`recipe` 和 `fast_math` 保持默认值。W4A8 优化路径可给 `swiglu` 传入正数 `activation_clamp` 做硬截断。若需软限幅，在创建 buffer 和调用前向时指定 `activation="swiglu_soft_clamp"`，前向传入正数上限 L，Gate 和 Up 均使用 `L * tanh(x/L)`。所有张量在 buffer 所在 NPU 上。
 量化输入 buffer 是普通 NPU 存储。传入已有的 FP8 数据和 scale 时，`AIV_QUANT` 负责打包到通信区，不会再次量化。
 
 在测试或推理前调用 `w1, w2 = transform_weights_for_mega_moe(raw_w1, raw_w2)`，从原始 ND 权重准备输入。这一步不计入算子耗时。两种量化格式的原始布局如下。
@@ -87,7 +90,13 @@ buffer = SymmBuffer(
 
 量化推理支持 EP=2～128，E 须能被 EP 整除，每卡最多 128 个路由专家。B=1～65536，H=1024～8192 且为 64 的倍数，I=256～4096 且为 128 的倍数，1≤K≤min(32,E)。默认各 rank 使用相同的 B，W4A8 可选用变长 token。同一缓冲区内的前向与图重放应串行提交。
 
-量化接口签名参照 DeepGEMM `78b6900`。CPU 参考与算子均在 GMM2 后施加路由权重；将乘权移到中间量化前会改变舍入位置，两种结果可能不同。兼容入口 `mega_moe(x, ids, weights, w1, w2, buffer, ...)` 返回 `(y, per_call_counts)`。
+CPU 参考与算子默认在 GMM2 后施加路由权重。选择 `--numerics deepgemm-a8w4` 时，两边都在 SwiGLU 后、中间量化前乘权。兼容入口 `mega_moe(x, ids, weights, w1, w2, buffer, ...)` 返回 `(y, per_call_counts)`。
+
+#### W4A4 推理
+
+`SymmBuffer` 设 `mma_type="fp4xfp4"` 和 `route_weight_before_quant=True`。使用 H5120、I2304、TopK6、E384 或 E448，各 rank 等长且 BS ≤ 1024。用 `transform_weights_for_mega_moe(..., layout="a4w4_nd")` 预处理路由权重。共享专家用 A8W8 权重并传 `shared=True`。
+
+路由输入 `x_fp4` 为 uint8 [B,H/2]，`x_fp4_sf` 为 E8M0 [B,H/32]。有共享专家时，从同一 BF16 源独立量化 FP8 输入 `x` 和 `x_sf`。可使用 `buffer.quantize_mhc_input(y_bf16)` 写入这两组视图。调用 `fp4_fp4_mega_moe` 时使用硬限幅 SwiGLU，默认上限为 10。EP64 的常驻混跑用法见 [Hybrid LL](docs/ep64-hybrid-ll.md)。
 
 #### 共享专家策略
 
@@ -96,14 +105,14 @@ W4A8 路由专家沿用 Prefill 的 Wave 调度。当 S>0 时，共享专家按�
 | 项目 | B<=256 | B>256 |
 | --- | --- | --- |
 | 输入 | 双 AIV Quant → AIV 同步 → Route → reset → 共享输入准备 | 双 AIV Quant → reset → 共享输入准备 |
-| 本卡全核屏障后 | AIC/AIV0 共享 GMM1，AIV1 count/prefix/Dispatch | AIC/AIV0 共享 GMM1，AIV1 Route/子组及跨卡同步/count/Dispatch |
+| 本卡全核屏障后 | AIC/AIV0 共享 GMM1，AIV1 count/prefix/Dispatch | AIC/AIV0 共享 GMM1，AIV1 Route/按需握手/count/Dispatch |
 | 共享 GMM1 | 完整 gate/up 输出 N192 独立任务 | N256 gate/up 配对任务 |
 | 共享 GMM2 | N224 | N256 |
 
 两条路径均使用 CATLASS 后端、M256 和 N256 共享 SwiGLU。路由专家在 B≤256 使用逻辑 N128/物理 N256 融合；B>256 使用 gate256/up256 配对任务。
 Token Combine 按实际单卡 B 选择：B≤256 使用六槽，B>256 使用两槽，与是否开启共享专家无关。
-小 BS 使用逐槽 epoch/count 就绪协议，每个物理 AIV 本地推进一次 epoch，
-输出握手再推进一次；大 BS 使用输入/输出跨卡握手。共享 GMM1 后无需全核屏障。
+等长 W4A8 在 B≤256 时用 CountEpoch 逐槽确认输入就绪。每个物理 AIV 本地推进一次 epoch，输出握手再推进一次。
+共享 GMM1 后无需全核屏障。
 共享 SwiGLU 在 AIV1 上优先于 Combine，共享 GMM2 按本核路由完成及共享激活就绪推进。
 S=0 的 W4A8 小 BS 也使用上述量化完成/count 就绪协议；W8A8 使用输入/输出跨卡握手。
 
@@ -111,7 +120,16 @@ W4A8 路由专家（S=0）的接收容量超过 8 个 Wave 时，Dispatch、量�
 
 W4A8 在 B≤256 时使用较小 wave、rail 路由中转和打包 count。
 rail 按每8个 rank 一组，EP≤8 或完整8卡分组启用，其余 EP 回退直发路由。
-B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
+
+在 MTE Prefill 中，以下两种情况也用 CountEpoch 跳过输入握手。AIV1 在本卡输入屏障后发送路由，
+再发布带本轮 epoch 的计数。接收端检查所有来源，包括计数为零的槽。
+
+| 等长 W4A8，257≤B≤1024 | Count 布局 |
+|---|---|
+| EP8、EP16、EP32，S>0，优化和兼容内核 | 保留原有的 [本地专家][源 rank] |
+| EP64，满足优化内核的 `FlashDenseCounts` 条件 | 紧凑的 [源 rank][本地专家] |
+
+其余 Prefill 和变长输入保留输入握手。所有路径都保留输出跨卡同步。
 
 量化与 BF16 前向共用 Wave 预算公式，各路径按自己的 GMM tile 数确定分组。CATLASS GMM 的布局和同步机制见 [GMM 说明](csrc/kernels/mega_moe/catlass_gmm/README.md)。
 
@@ -279,18 +297,24 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 | 参数 | 默认 / 作用 |
 | --- | --- |
 | `--mode perf\|accuracy` | 默认 perf 执行性能测试；accuracy 检查全量输出和专家计数 |
+| `--numerics legacy\|deepgemm-a8w4\|deepgemm-a4w4` | 未指定时沿用配置，缺省为 legacy。可覆盖模型 JSON 顶层的 `numerics`，同时影响 CPU Golden 和设备调用 |
+| `--measure-timer` | 性能模式下全部 EP rank 执行关、开、开、关四组打点对照。每组预热 10 轮、采样 30 轮。每轮清 L2、设备侧对齐，只统计 MegaMoE kernel。先取当轮最慢 rank，再统计 P50/P95/P99。 |
+| `--clock-align 0\|1` | 默认 0。开启后，MTE 计划在每次性能采样和独立 Timer 采集前校准全部 rank 的设备时钟并定时放行。 |
+| `--clock-align-lead-us` | 默认 200000 微秒，可设 1000～10000000。为主机集合通信和异步提交预留时间。 |
 | `--input fp8\|bf16` | 默认 fp8；只改变输入类型，权重仍为 FP4 |
 | `--config NAME或路径` | 默认 `deepseek_v4_pro`；可传模型 JSON 路径 |
 | `--bs-values 96,4096` | 覆盖 JSON 中 BS 列表；每个 BS 单独启动 |
 | `--routing balanced\|random\|skewed` | 默认 balanced；random/skewed 用于精度压力测试 |
 | `--no-timer` | 关闭打点和解析；默认自动保存、解析主节点 rank0～7 |
 | `--no-parse-timer` | 跳过自动流水解析，保留原始 timer 和耗时拆分 |
-| `--ep-size 32\|64\|128` | 默认64；分别为4/8/16台八卡机器 |
+| `--ep-size` | 默认 64，支持 8～128 中 8 的倍数，专家数须能被 EP 整除 |
 | `--hosts-file 路径 / --master-ip IP` | 必填机器列表 JSON / 覆盖列表内的主节点 |
 | `--master-port / --shmem-port` | 默认29654 / 26733，必须不同且未占用 |
 | `--skip-build / --wheel 路径` | 复用已安装身份匹配的唯一 wheel / 指定共享 wheel；不再编译，但仍向各机安装 |
 | `--prepare-only / --plan` | 只部署并检查 / 只预览 |
 | `--timeout 秒` | 每阶段、每 BS 默认7200秒 |
+
+使用 `--mode perf --measure-timer` 后，`bs_<BS>/rank_<rank>/bs_<BS>/timer_samples.json` 保存逐轮耗时（µs），rank 0 同目录下的 `timer_pair.json` 保存分位数和 P50 开销。开销按 `100 × (timer1 P50 / timer0 P50 − 1)` 计算。默认另存 ranks 0～7 的一次独立流水。`--no-timer` 可关闭该次导出。
 
 `balanced` 路由按全局 `[token, top-k]` 顺序轮转目标 rank，再轮转卡内 expert。
 精度使用相同路由生成 CPU Golden。修改算子或包内 Python 后，需要重新构建安装，
@@ -307,6 +331,22 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 
 # EP128：将 HOSTS_FILE 改为包含16个节点的配置。
 python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --ep-size 128
+```
+
+#### 量化精度与性能回归
+
+[CPU Golden 测试](tests/w4a4/test_golden.py) 默认覆盖 EP64、E384/E448、A8W4/A4W4、S0/S1 和 BS 32、64、128、256、512、1024。独立参考计算使用小矩阵，保留所有来源 rank 的路由和计数。可设置 `DEEPEP_MEGAMOE_TEST_EP=8`、`16` 或 `32` 验证其他分片。
+
+- `deepgemm-a8w4` 与 `deepgemm-a4w4` 均在 SwiGLU 后、中间量化前乘一次路由权重。共享专家不乘路由权重。A4W4 要求 `--input fp8`，测试程序会为路由专家单独生成 MXFP4 输入。
+- MTE 回归可用 [E384 S1](tests/w4a4/flash_ep64_e384.json)、[E448 S1](tests/w4a4/flash_ep64_e448.json)、[E384 S0](tests/w4a4/flash_ep64_e384_s0.json)、[E448 S0](tests/w4a4/flash_ep64_e448_s0.json)。[窗口复用测试](tests/w4a4/reuse_ep64.py) 覆盖延迟到达、计数回绕和 BS 256/257 切换。
+- EP64 Hybrid LL 使用[专用配置与验证命令](docs/ep64-hybrid-ll.md#设备验证)，包括全量 CPU Golden、[小算子级联](flash_cascade/)、混跑与逐轮最慢卡 P50/P95。
+
+以下示例在单机八卡验证 A4W4 E384 S1。将 `--mode accuracy` 改为 `--mode perf` 可测相同配置的性能。
+
+```bash
+python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --ep-size 8 \
+  --config experiments/megamoe/tests/w4a4/flash_ep64_e384.json --combine-transport mte \
+  --mode accuracy --input fp8 --routing balanced --no-timer
 ```
 
 #### 模型和共享专家配置
@@ -350,7 +390,7 @@ torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 
 ## 4. 测试与验证范围
 
-组件 [tests/](tests/) 下的公共回归覆盖 Python 接口、运行时生命周期、wheel 和跨 rank 计时统计。W4A8 与 BF16 的专项用例分别位于 [tests/w4a8/](tests/w4a8/) 和 [tests/bf16/](tests/bf16/)。以下 pytest 命令运行 CPU 回归，不启动 NPU kernel。在仓库根目录运行：
+组件 [tests/](tests/) 下的公共回归覆盖 Python 接口、运行时生命周期、wheel 和跨 rank 计时统计。专项用例见 [W4A8](tests/w4a8/)、[W4A4](tests/w4a4/) 和 [BF16](tests/bf16/)。未设置设备测试开关时，以下命令默认运行主机回归。在仓库根目录运行：
 
 ```bash
 python -m pip install -r experiments/megamoe/tests/requirements.txt
@@ -360,7 +400,8 @@ python -m pytest experiments/megamoe/tests -q
 | 设备验证路径 | 精度对照 | 性能和打点 |
 | --- | --- | --- |
 | W4A8 推理 | 同输入的 CPU Golden，对比全量输出和专家计数，包含配置的共享专家 | profiler 统计前向 kernel 耗时；Timer 单独采集 |
-| W8A8 推理 | W4A8 批量脚本只覆盖 FP4 权重，W8A8 需使用 FP8 权重单独验证 | 当前量化 Timer 仅支持 W4A8 |
+| W4A4 推理 | 现有 CPU Golden 覆盖路由 MXFP4 和共享 MXFP8 | [EP64 Hybrid LL 验证](docs/ep64-hybrid-ll.md#设备验证) |
+| W8A8 推理 | W4A8 批量脚本只覆盖 FP4 权重，W8A8 需使用 FP8 权重单独验证 | 当前量化 Timer 支持 W4A8 和 W4A4 |
 | BF16 推理 | CPU FP64 真值和设备小算子，对比后乘权的 Y 和专家计数 | 连续下发前向，统计稳态耗时 |
 | BF16 训练 | CPU FP64 真值和设备小算子，检查 Y、专家计数、dX、dP、dW1、dW2 | 分别测前向、反向和完整前反向，可单独采集训练 Timer |
 

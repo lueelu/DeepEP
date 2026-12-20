@@ -23,6 +23,10 @@ from deep_ep_experimental.megamoe.api import _MegaRuntime
         "invalid-mapping",
         "device",
         "engine",
+        "hybrid",
+        "hybrid-urma-mismatch",
+        "hybrid-mte-mismatch",
+        "urma",
         "bf16",
         "bf16-debug-mismatch",
     ],
@@ -31,12 +35,13 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
     monkeypatch.setattr(_runtime, "endpoint", lambda: "tcp://127.0.0.1:19091")
     monkeypatch.setattr(_runtime, "_OWNERS", set())
     monkeypatch.setattr(_runtime, "_host_boot_id", lambda: "test-host")
+    monkeypatch.setenv("DEEPEP_SHMEM_DENSE_QPS", "0")
     visible_devices = {"mapping": "7", "invalid-mapping": "4,4"}.get(case, "0,1")
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", visible_devices)
     created = []
 
-    def create(*args, bf16=False):
-        created.append((*args, bf16))
+    def create(*args, bf16=False, backend="mte"):
+        created.append((*args, backend, bf16))
         return SimpleNamespace(close=lambda: None)
 
     def core_runtime(*args):
@@ -72,6 +77,10 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
             peer[-1] ^= 16  # Peer enabled debug_collectives.
         elif case == "engine":
             peer[7] = 1
+        elif case == "hybrid-urma-mismatch":
+            peer[-1] = 64
+        elif case == "hybrid-mte-mismatch":
+            peer[-1] = 0
         return [local, peer]
 
     if backend == "store":
@@ -96,18 +105,22 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
         "invalid-mapping": "Invalid visible-device mapping",
         "device": "distinct local NPU",
         "engine": "runtime engines",
+        "hybrid-urma-mismatch": "runtime engines",
+        "hybrid-mte-mismatch": "runtime engines",
         "bf16-debug-mismatch": "debug_collectives",
     }
     bf16 = case in ("bf16", "bf16-debug-mismatch")
+    engine = "hybrid" if case.startswith("hybrid") else ("urma" if case == "urma" else "mte")
     if case in errors:
         with pytest.raises((ValueError, RuntimeError), match=errors[case]):
-            _MegaRuntime(group, 2 << 20, bf16=bf16)
+            _MegaRuntime(group, 2 << 20, bf16=bf16, backend=engine)
         assert not created
     else:
-        runtime = _MegaRuntime(group, 2 << 20, bf16=bf16)
+        runtime = _MegaRuntime(group, 2 << 20, bf16=bf16, backend=engine)
         try:
             assert len(created) == 1
             assert created[0][:3] == (0, 2, 2 << 20)
+            assert created[0][-2] == engine
             assert created[0][-1] is bf16
             if bf16:
                 with pytest.raises(RuntimeError, match="already owns"):

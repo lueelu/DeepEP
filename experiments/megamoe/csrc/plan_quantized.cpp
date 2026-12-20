@@ -19,6 +19,8 @@
 #include "kernels/mega_moe/common/mega_moe_workspace.hpp"
 #include "kernels/mega_moe/mc2_common/mc2_moe_context.hpp"
 #include "plan_quantized_buffers.hpp"
+#include "kernels/mega_moe/clock_align.hpp"
+#include "torch_npu/csrc/core/npu/NPUStream.h"
 
 namespace deepep::megamoe {
 namespace {
@@ -35,7 +37,7 @@ int64_t LegacyBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t
                 "Invalid buffer shape");
     // The buffer outlives BS/weight-mode changes, so reserve the decode rail/count layout.
     const MegaMoeImpl::PeermemSizeParams params{
-        tokens, topk, hidden, experts, world, 2, 1, false, false, MegaMoeImpl::TOPO_TYPE_MTE, true};
+        tokens, topk, hidden, experts, world, 2, 1, false, false, MegaMoeImpl::TOPO_TYPE_MTE};
     return AlignUp<int64_t>(MegaMoeImpl::EXCEPTION_DUMP_REGION_SIZE + MegaMoeImpl::CalcPeermemLeastSize(params),
                             2LL << 20);
 }
@@ -75,9 +77,10 @@ uint64_t HostFlagElements(const MegaMoeTilingData& t)
     }
     if (t.sharedExpertNum > 0U) {
         count += CeilDiv<uint64_t>(t.bs, 256U) * t.sharedExpertNum * MegaMoeImpl::INT_CACHELINE;
-        if (t.topoType == MegaMoeImpl::TOPO_TYPE_MTE && t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4) {
-            count += 4ULL * t.aicNum * MegaMoeImpl::INT_CACHELINE;
-        }
+    }
+    if (MegaMoeCountEpoch::RouteSharedExperts(t) && t.topoType == MegaMoeImpl::TOPO_TYPE_MTE &&
+        t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4) {
+        count += 4ULL * t.aicNum * MegaMoeImpl::INT_CACHELINE;
     }
     return count + uint64_t(t.scratchWaveSlots) * MegaMoeImpl::INT_CACHELINE;
 }
@@ -91,7 +94,7 @@ void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
     const uint32_t quant_out = AlignUp(t.h, 256U) + AlignUp(CeilDiv(t.h, 32U), 32U);
     const uint32_t quant_in = AlignUp(t.h, 128U) * 2U;
     const auto sharedPolicy = MegaMoeImpl::SelectSharedExpertPolicy(
-        t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4, t.sharedExpertNum, t.bs);
+        t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4, MegaMoeCountEpoch::RouteSharedExperts(t), t.bs);
     const uint32_t route_cores = sharedPolicy.routeAiv1Only ? t.aicNum : t.blockAivNum;
     const uint32_t max_experts = MegaMoeImpl::CalcSendMaskExpertCapacity(&t, route_cores);
     const uint32_t accumulator = AlignUp(max_experts * 4U, 32U);
@@ -108,7 +111,7 @@ void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
 
 MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t topk, int64_t local_experts,
                              int64_t world, int64_t max_tokens, bool is_a8w4, int64_t shared_experts,
-                             const PlatformInfo& p)
+                             const PlatformInfo& p, uint32_t external_shared_experts = 0)
 {
     MegaMoeTilingData t{};
     t.moeExpertPerRank = static_cast<uint32_t>(local_experts);
@@ -127,6 +130,7 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
     t.groupedMatmulMode = is_a8w4 ? MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4 : MegaMoeImpl::GROUPED_MATMUL_MODE_GENERAL;
     t.topoType = MegaMoeImpl::TOPO_TYPE_MTE;
     t.sharedExpertNum = static_cast<uint32_t>(shared_experts);
+    t.externalSharedExperts = static_cast<uint8_t>(external_shared_experts);
     t.combineSyncSlotCountPerExpert = 0;
     t.topkWeightsPrefetch = 0;
     t.maxTilesPerExpert = 0;
@@ -180,6 +184,30 @@ void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world)
 
 Plan::~Plan() = default;
 
+torch::Tensor Plan::clock_sample(bool reset) const
+{
+    static_assert(clock::kScratchBytes <= MegaMoeImpl::EXCEPTION_DUMP_REGION_SIZE);
+    TORCH_CHECK(!urma_plan_ && !local_buffer_.defined() && !compute_replay_ && context_.defined() &&
+                    tiling_.epWorldSize >= 2 && tiling_.epWorldSize <= clock::kMaxRanks,
+                "Clock calibration requires a live distributed MTE plan");
+    auto stream = c10_npu::getCurrentNPUStream();
+    TORCH_CHECK(context_.device() == stream.unwrap().device(), "Clock calibration device mismatch");
+    // Incomplete exchanges leave zero rows so all peers can fail collectively.
+    auto rows = torch::zeros({clock::kSamples, 4}, context_.options().dtype(torch::kInt64));
+    ep_clock_sample(stream.stream(), context_.data_ptr<uint8_t>(), rows.data_ptr<int64_t>(), reset);
+    return rows;
+}
+
+torch::Tensor Plan::clock_wait(int64_t deadline) const
+{
+    auto stream = c10_npu::getCurrentNPUStream();
+    TORCH_CHECK(context_.defined() && context_.device() == stream.unwrap().device() && deadline >= 0,
+                "Clock release requires a local MTE context and non-negative deadline");
+    auto stamps = torch::empty({2}, context_.options().dtype(torch::kInt64));
+    ep_clock_wait(stream.stream(), static_cast<uint64_t>(deadline), stamps.data_ptr<int64_t>());
+    return stamps;
+}
+
 void Plan::warmup_jit(uint32_t shared_mode)
 {
     if (urma_plan_) {
@@ -198,11 +226,27 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
            bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, const std::string& backend,
-           c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate)
+           c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate, bool is_a4w4, bool peer_put, bool early_reduce,
+           uint32_t wave_groups, uint32_t dispatch_slots, uint32_t external_shared_experts, uint32_t a4_mte_schedule, uint32_t hybrid_schedule)
     : backend_name_(backend), ffts_(ffts)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
     CheckTensor(example, 2, "plan input");
+    TORCH_CHECK(!external_shared_experts || (external_shared_experts <= 8 && shared_experts == 0 && is_a8w4 &&
+                                            !is_a4w4 && backend == "mte" && local_rank < 0),
+                "External shared experts require a routed-only MTE A8W4 kernel");
+    is_a4w4_ = is_a4w4;
+    const bool flash_plan = is_a8w4 && backend == "mte" && route_weight_before_quant && !variable_token_counts &&
+                            local_rank < 0 && topk == 6 && example.size(1) == 5120 && intermediate == 2304 &&
+                            max_tokens <= 1024 && shared_experts <= 1 && IsFlashExpertPartition(world, experts);
+    TORCH_CHECK(!(early_reduce || wave_groups || dispatch_slots) || flash_plan,
+                "Tuning requires a fixed-length Flash plan with evenly sharded E384/448");
+    TORCH_CHECK(!hybrid_schedule || (flash_plan && peer_put && shared_experts == 1 && world == 64 && ranks_per_node == 8),
+                "Hybrid schedule requires an EP64 S1 Flash plan and dedicated peer queues");
+    TORCH_CHECK(!a4_mte_schedule || (flash_plan && is_a4w4 && !peer_put),
+                "a4_mte_schedule requires a fixed-length Flash A4W4 MTE plan");
+    TORCH_CHECK(!is_a4w4 || flash_plan,
+                "Native A4W4 requires H5120 I2304 K6 E384/448 evenly sharded, S0/1, fixed BS <= 1024");
     if (backend == "urma") {
         TORCH_CHECK(local_rank == -1, "URMA does not support local compute replay");
         urma_plan_ =
@@ -220,8 +264,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 "Plan shared experts require W4A8, with count in [0,8]");
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
                 "Plan ranks_per_node must divide EP");
-    const auto required = LegacyBufferSize(world, experts, max_tokens, topk, example.size(1));
-    const auto optimized_required = OptimizedBufferSize(world, experts, max_tokens, topk, example.size(1));
+    const auto optimized_required = OptimizedBufferSize(world, experts, max_tokens, topk, example.size(1), is_a4w4, early_reduce);
+    const auto required = is_a4w4 ? optimized_required : LegacyBufferSize(world, experts, max_tokens, topk, example.size(1));
     TORCH_CHECK(local_rank >= -1 && local_rank < world, "Local rank must be -1 or a valid virtual EP rank");
     TORCH_CHECK(local_rank == -1 || (is_a8w4 && shared_experts == 0),
                 "Local compute requires W4A8 and no shared experts");
@@ -241,7 +285,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 " bytes, got ", symmetric_bytes);
     platform_ = GetPlatformInfo();
     tiling_ = MakeTiling(example.size(0), example.size(1), intermediate * 2, topk, experts, world, max_tokens, is_a8w4,
-                         shared_experts, platform_);
+                         shared_experts, platform_, external_shared_experts);
     tiling_.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
     static_assert(sizeof(MegaMoeTilingData) == 224, "MegaMoE tiling ABI changed");
     const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling_);
@@ -250,9 +294,11 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         auto optimized = MakeOptimizedPlan(
             tiling_.bs, tiling_.h, tiling_.hiddenDim, tiling_.topK, tiling_.moeExpertPerRank, tiling_.epWorldSize,
             tiling_.numMaxTokensPerRank, tiling_.maxOutputSize, is_a8w4, tiling_.sharedExpertNum,
-            tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts);
-        workspace_bytes = std::max(workspace_bytes, optimized.workspace_bytes);
+            tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts, is_a4w4, peer_put, early_reduce,
+            wave_groups, dispatch_slots, external_shared_experts, a4_mte_schedule, hybrid_schedule);
+        workspace_bytes = is_a4w4 ? optimized.workspace_bytes : std::max(workspace_bytes, optimized.workspace_bytes);
         optimized_tiling_ = std::move(optimized.tiling);
+        hybrid_schedule_ = hybrid_schedule;
     }
     TORCH_CHECK(!requires_optimized_ || optimized_available(),
                 "This MegaMoE mode requires a symmetric buffer sized for the optimized kernel");
@@ -296,11 +342,16 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
 }
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
-                    bool require_optimized, const std::string& backend, bool route_weight_before_quant)
+                    bool require_optimized, const std::string& backend, bool route_weight_before_quant, bool is_a4w4, bool early_reduce)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
     if (backend == "urma") {
         return urma_buffer_size(world, experts, tokens, topk, hidden, route_weight_before_quant);
+    }
+    if (is_a4w4 || early_reduce) {
+        const auto bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden, is_a4w4, early_reduce);
+        TORCH_CHECK(bytes <= Session::kMegaMoeCapacityLimit, "Flash SHMEM exceeds session capacity");
+        return bytes;
     }
     const auto legacy_bytes = LegacyBufferSize(world, experts, tokens, topk, hidden);
     const auto limit = Session::kMegaMoeCapacityLimit;
@@ -316,7 +367,7 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
 int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
                             int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
                             bool route_weight_before_quant, bool variable_token_counts, bool include_urma,
-                            int64_t shared_intermediate, bool include_mte)
+                            int64_t shared_intermediate, bool include_mte, bool is_a4w4, uint32_t a4_mte_schedule, uint32_t hybrid_schedule)
 {
     const PlatformInfo platform = GetPlatformInfo();
     int64_t max_bytes = 0;
@@ -333,8 +384,9 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
             auto optimized = MakeOptimizedPlan(
                 tiling.bs, tiling.h, tiling.hiddenDim, tiling.topK, tiling.moeExpertPerRank, tiling.epWorldSize,
                 tiling.numMaxTokensPerRank, tiling.maxOutputSize, is_a8w4, tiling.sharedExpertNum,
-                tiling.dispatchRanksPerNode, platform, route_weight_before_quant, variable_token_counts);
-            mte_ws = std::max(mte_ws, optimized.workspace_bytes);
+                tiling.dispatchRanksPerNode, platform, route_weight_before_quant, variable_token_counts, is_a4w4,
+                hybrid_schedule != 0, false, 0, 0, 0, a4_mte_schedule, hybrid_schedule);
+            mte_ws = is_a4w4 ? optimized.workspace_bytes : std::max(mte_ws, optimized.workspace_bytes);
         }
         const int64_t reserve = static_cast<int64_t>(platform.system_workspace) + kReservedWorkspaceBytes;
         max_bytes = std::max(max_bytes, mte_ws + reserve);
