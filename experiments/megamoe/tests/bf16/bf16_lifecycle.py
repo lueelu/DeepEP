@@ -60,8 +60,12 @@ def main():
         p = torch.rand(m, topk, generator=generator).softmax(dim=-1).to(device=device, dtype=dtype)
         batches.append((x, ids.roll(index, dims=1), p, dy))
 
-    def forward(op, index=0, *, legacy_layout=False):
+    def forward(op, index=0, *, legacy_layout=False, routes_override=None, weights_override=None):
         x, routes, weights, _ = batches[index]
+        if routes_override is not None:
+            routes = routes_override
+        if weights_override is not None:
+            weights = weights_override
         mode, limit, _ = modes[index]
         w1_in, w2_in = w1, w2
         if legacy_layout:
@@ -160,6 +164,44 @@ def main():
     check(0, legacy, expected[0])
     for _ in range(args.stress_iterations):
         check(0, backward(0, forward(op)), expected[0])
+
+    # Keep the original nonzero weights in dropped slots. Alternate first and
+    # last slots, and drop every slot of one token to exercise zero reductions.
+    for index in (0, 2):  # BF16 and FP32 routing weights.
+        routes = batches[index][1].cpu()
+        dropped = torch.zeros_like(routes, dtype=torch.bool)
+        dropped[::2, 0] = True
+        dropped[1::2, -1] = True
+        dropped[0] = True
+        # One rank publishes no routes while its experts still receive peer tokens.
+        asymmetric = torch.ones_like(dropped) if rank == 0 else torch.zeros_like(dropped)
+        asymmetric[:, -2:] = True
+        for mask in (dropped, asymmetric, torch.ones_like(dropped)):
+            expected_counts = torch.bincount(routes[~mask].long(), minlength=e * size).to(torch.int32)
+            dist.all_reduce(expected_counts, group=group)
+            padded = routes.masked_fill(mask, -1).to(device)
+            actual = backward(index, forward(op, index, routes_override=padded))
+            # MA zeroes unused weights. An ignored weight must not change any result.
+            zeroed = batches[index][2].masked_fill(mask.to(device), 0)
+            compact = backward(index, forward(op, index, routes_override=padded, weights_override=zeroed))
+            check(index, compact, actual)
+            # Keep all expert IDs valid as a control. Zero-weight routes contribute
+            # nothing to y or dx, but their own dp need not be zero.
+            reference = backward(index, forward(op, index, weights_override=zeroed))
+            for name in ("y", "dx"):
+                torch.testing.assert_close(compact[name], reference[name])
+            torch.testing.assert_close(compact["dp"][~mask], reference["dp"][~mask])
+            local_counts = expected_counts[rank * e : (rank + 1) * e]
+            assert torch.equal(actual["counts"], local_counts)
+            assert torch.count_nonzero(actual["dp"][mask]) == 0
+            fully_dropped = mask.all(dim=1)
+            assert torch.count_nonzero(actual["y"][fully_dropped]) == 0
+            assert torch.count_nonzero(actual["dx"][fully_dropped]) == 0
+            # Local experts can receive peer tokens even if this rank dropped every route.
+            empty_experts = local_counts == 0
+            assert torch.count_nonzero(actual["dw1"][empty_experts]) == 0
+            assert torch.count_nonzero(actual["dw2"][empty_experts]) == 0
+        check(index, backward(index, forward(op, index)), expected[index])
     op.destroy()
     op.destroy()
     expect_error(lambda: forward(op), "destroyed")

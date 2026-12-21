@@ -416,7 +416,7 @@ class SymmBuffer:
             from ._bf16 import prepare_plan, validate_buffer_inputs
 
             validate_buffer_inputs(self, bs)
-            return prepare_plan(self, bs, limit, save_type)
+            return prepare_plan(self, bs, "swiglu", limit, 0.0, save_type)
         if capturing is None:
             capturing = self._stream_is_capturing()
         if call_backend is None:
@@ -666,6 +666,7 @@ class SymmBuffer:
                     self.topk_weights[:bs].cpu().tolist(),
                     self.num_experts,
                     self.num_topk,
+                    allow_dropped=True,
                 )
             except Exception as failure:
                 error = str(failure)
