@@ -234,6 +234,10 @@ __aicore__ inline void CompleteComputeContext(bool dualAiv = false)
         if (dualAiv) {
             CrossCoreWaitFlag<4, PIPE_MTE1>(kContextEndFlag + kAiv1Offset);
         }
+        // Order subsequent AIC PIPE_MTE2 loads (e.g. SharedGmm2 L1SA/L1SB in [256, 512 KiB))
+        // strictly after AIV0 PIPE_MTE3 L1B release in hardware without a DDR flag roundtrip.
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID7);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID7);
     } else {
         CrossCoreSetFlag<4, PIPE_MTE3>(kContextEndFlag);
     }
@@ -291,7 +295,7 @@ public:
         const uint32_t n = tile * kColumns;
         if (a.activationRingGroups != 0U && group >= a.activationRingGroups) {
             const uint32_t prev = group - a.activationRingGroups;
-            const uint32_t reqGmm2 = S::kHidden / kComputeTileN;
+            const uint32_t reqGmm2 = RoutedGmm2TilesPerGroup<S>(a);
             if (ReadGmByPassDCache(ComputeFlag(a.gmm2Done, prev)) < static_cast<int32_t>(reqGmm2)) {
                 WaitComputeFlag(a.gmm2Done, prev, reqGmm2);
             }
@@ -317,7 +321,7 @@ private:
         const uint32_t n = tile * kColumns;
         if (a.activationRingGroups != 0U && group >= a.activationRingGroups) {
             const uint32_t prev = group - a.activationRingGroups;
-            const uint32_t reqGmm2 = S::kHidden / kComputeTileN;
+            const uint32_t reqGmm2 = RoutedGmm2TilesPerGroup<S>(a);
             if (ReadGmByPassDCache(ComputeFlag(a.gmm2Done, prev)) < static_cast<int32_t>(reqGmm2)) {
                 WaitComputeFlag(a.gmm2Done, prev, reqGmm2);
             }
@@ -432,17 +436,14 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, const __gm__ De
                                           bool gmm1, UrmaContinuousGmm& pipeline,
                                           RoutedCompletionProducer& completion,
                                           DeferredOutput<RoutedGmm2OutputBackend<TimerT>>& deferredGmm2,
-                                          FixConsumer& fixConsumer, bool zeroReorder, TimerT& timer)
+                                          FixConsumer& fixConsumer, bool zeroReorder, TimerT& timer,
+                                          DeferredSharedGmm1Flush* deferredSharedGmm1 = nullptr)
 {
     const UrmaMegaMoeImpl::BlockJobContext job{block, S::kCubeCores};
     const auto fragmentMeta = FragmentTraceMeta(fragment, fragmentIndex);
     const auto shape = FragmentShape<S>(args, fragment, S::kIntermediate);
     auto config = gmm1 ? UrmaRoutedGmmConfig::BuildGmm1ProblemConfig(shape, job, kComputeTileM)
                        : UrmaRoutedGmmConfig::BuildGmm2ProblemConfig(shape, job, kComputeTileM);
-    UrmaMegaMoeImpl::GmmKernel::BlockScheduler schedule(
-        {config.m, config.schedulerN, config.k},
-        UrmaMegaMoeImpl::GmmKernel::BlockScheduler::Params{
-            Te::MakeCoord(static_cast<int64_t>(config.tileM), static_cast<int64_t>(config.tileN))});
     if constexpr (g_coreType == AIC) {
         const uint64_t flags = gmm1 ? args.inputScaleDone : args.activationDone;
         const uint32_t expected = gmm1 ? 1U : FragmentGmm1Tiles<S>(args, fragment);
@@ -495,33 +496,52 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, const __gm__ De
     }
     const bool highUb = (g_coreType == AIV) && (GetSubBlockIdx() == 1U);
     pipeline.Begin(dualAiv, highUb);  // Idempotent; only the invocation's first owned tile opens events.
-    const uint32_t count = schedule.GetTileNum();
+    static_assert(S::kIntermediate % kGmm1LogicalTileN == 0U && S::kHidden % kComputeTileN == 0U);
+    const uint32_t tileCols = gmm1 ? kGmm1LogicalTileN : RoutedGmm2TileN<S>(args);
+    const uint32_t count = gmm1 ? (S::kIntermediate / kGmm1LogicalTileN) : RoutedGmm2TilesPerGroup<S>(args);
     const uint32_t limit = tileEnd < count ? tileEnd : count;
+    const uint32_t rows = fragment.rows;
+    const bool splitWideOutlier = (!gmm1 && tileCols == 512U && rows > 128U);
+    int32_t gmm2BatchCount = 0;
+    TraceMeta lastGmm2Meta{};
     for (uint32_t tile = tileBegin; tile < limit; tile += tileStep) {
-        const auto coord = schedule.GetBlockCoord(tile);
-        const auto tileShape = schedule.GetBlockShape(coord);
-        const uint32_t m = Get<UrmaMegaMoeImpl::M_VALUE>(coord);
-        const uint32_t n = Get<UrmaMegaMoeImpl::N_VALUE>(coord);
-        const uint32_t rows = Get<UrmaMegaMoeImpl::M_VALUE>(tileShape);
-        const uint32_t columns = Get<UrmaMegaMoeImpl::N_VALUE>(tileShape);
+        const uint32_t m = 0U;
+        const uint32_t n = tile * tileCols;
+        const uint32_t columns = tileCols;
         const auto tileMeta = ComputeTileTraceMeta(fragmentMeta, m, n, rows, columns);
         if constexpr (g_coreType == AIC) {
             const uint64_t start = timer.TraceBegin();
             const uint64_t aCacheTag =
                 (((static_cast<uint64_t>(fragmentIndex) << 12U) | (m & 0x7FFU)) << 1U) | (gmm1 ? 1ULL : 0ULL);
+            const uint32_t nextTile = tile + tileStep;
+            const uint32_t nextN = (!splitWideOutlier && nextTile < limit) ? (nextTile * tileCols) : UINT32_MAX;
             if (gmm1 || !zeroReorder) {
                 completion.Acquire();
-                pipeline.Compute(m, n, rows, columns, aCacheTag);
+                pipeline.Compute(m, n, rows, columns, aCacheTag, nextN);
                 timer.TraceEnd(gmm1 ? TraceEvent::Gmm1Tile : TraceEvent::Gmm2Tile, start, tileMeta);
                 // Enqueue actual FIX completion, then announce issue. Scalar does
                 // not wait for the output and cannot publish compute-ready here.
                 completion.Commit();
+                // Retire overlapped SharedGmm1 FIX_S(1) right after Gmm1Tile #0 enters Cube.
+                if (gmm1 && deferredSharedGmm1 != nullptr && deferredSharedGmm1->pending) {
+                    deferredSharedGmm1->Flush(args, timer);
+                }
+                // Retire the prior GMM2 wave's final fragment right after tile 0 of GMM1 enters Cube.
+                if (gmm1 && zeroReorder) deferredGmm2.Flush();
             } else {
                 // Zero-Reorder GMM2: direct hardware Unit-Flag FIXPIPE to expert-major GM.
-                // Publish gmm2Done[fragmentIndex] asynchronously via 1-deep deferred FIX_S1.
-                pipeline.Compute(m, n, rows, columns, aCacheTag);
+                // Retire previous fragment's FIX_S right after tile 0 enters Cube, and batch
+                // all tiles of this fragment into a single AtomicAdd(gmm2Done[fragmentIndex], cnt).
+                if (splitWideOutlier) {
+                    pipeline.Compute(m, n, rows, 256U, aCacheTag, n + 256U);
+                    pipeline.Compute(m, n + 256U, rows, 256U, aCacheTag);
+                } else {
+                    pipeline.Compute(m, n, rows, columns, aCacheTag, nextN);
+                }
                 timer.TraceEnd(TraceEvent::Gmm2Tile, start, tileMeta);
-                deferredGmm2.AfterSubmit(false, fragmentIndex, tileMeta);
+                if (gmm2BatchCount == 0) deferredGmm2.Flush();
+                ++gmm2BatchCount;
+                lastGmm2Meta = tileMeta;
             }
         } else {
             const uint64_t start = timer.TraceBegin();
@@ -530,10 +550,18 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, const __gm__ De
                 auto midKComplete = [&]() __aicore__ { fixConsumer.CompleteInflight(); };
                 pipeline.Dequantize(n, rows, columns, midKSubmit, midKComplete);
                 if (gmm1) fixConsumer.TrackGmm1(fragment, fragmentIndex, tile);
+            } else if (splitWideOutlier) {
+                pipeline.Dequantize(n, rows, 256U);
+                pipeline.Dequantize(n + 256U, rows, 256U);
             } else {
                 pipeline.Dequantize(n, rows, columns);
             }
             timer.TraceEnd(gmm1 ? TraceEvent::Gmm1Dequant : TraceEvent::Gmm2Dequant, start, tileMeta);
+        }
+    }
+    if constexpr (g_coreType == AIC) {
+        if (gmm2BatchCount > 0) {
+            deferredGmm2.ArmBatch(false, fragmentIndex, gmm2BatchCount, lastGmm2Meta);
         }
     }
     timer.End(phase);
@@ -552,10 +580,17 @@ __aicore__ inline ComputeBatchTask LoadComputeTask(const Arguments& args, uint32
     return {gm->stage, gm->batchIndex};
 }
 
+struct NoMidKernelHook {
+    __aicore__ inline bool Active() const { return false; }
+    __aicore__ inline void operator()() const {}
+};
+
 // AIC, paired AIV0, and (in Streaming Helper Dual-AIV mode) helper AIV1 enter this
 // routine using identical host-planned expert schedule and global tile ownership.
-template <class S, class TimerT>
-__aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block, TimerT& timer)
+template <class S, class TimerT, class MidHook = NoMidKernelHook>
+__aicore__ inline bool RunCubeAndPrologue(const Arguments& args, uint32_t block, TimerT& timer,
+                                          MidHook&& midHook = NoMidKernelHook{},
+                                          DeferredSharedGmm1Flush* deferredSharedGmm1 = nullptr)
 {
     UrmaContinuousGmm pipeline;
     RoutedCompletionProducer completion(args, block);
@@ -572,6 +607,16 @@ __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block,
     if constexpr (g_coreType == AIV) {
         fixConsumer.Init(args, timer, dualAiv && GetSubBlockIdx() == 1U);
     }
+    // Open AIC/AIV0 BEmpty credits immediately whenever any routed fragment exists so AIV0
+    // fills L1B[0..3] concurrently while AIC snapshots route tables and builds gather segments.
+    const bool highUb = (g_coreType == AIV) && (GetSubBlockIdx() == 1U);
+    const bool layoutAlreadySet =
+        (g_coreType == AIC) && (deferredSharedGmm1 != nullptr) && deferredSharedGmm1->pending;
+    bool hasWork = false;
+    if (args.config.fragmentCount > 0U && args.config.computeTaskCount > 0U) {
+        pipeline.Begin(dualAiv, highUb, layoutAlreadySet);
+        hasWork = true;
+    }
     // Snapshot immutable per-expert prefixes once via cached non-volatile GM reads
     // (incoming..end is 64B-aligned, pre-invalidated at entry, and L2-cached by RouteSummary).
     // expertRows[e] == compactBase[e+1] - compactBase[e] and gmm1Base[e] == groupBase[e] * kGmm1TilesPerGroup,
@@ -584,15 +629,33 @@ __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block,
         compactBase[e] = info->compactBase[e];
     }
     constexpr uint32_t kGmm1TilesPerGroup = Gmm1ComputeTileCount<S>(kComputeTileM);
-    constexpr uint32_t kGmm2TilesPerGroup = S::kHidden / kComputeTileN;
+    const uint32_t kGmm2TilesPerGroup = RoutedGmm2TilesPerGroup<S>(args);
     uint64_t cumGmm1 = 0U;
     uint64_t cumGmm2 = 0U;
-    bool hasWork = false;
+    bool ranMidHook = false;
     for (uint32_t step = 0U; step < args.config.computeTaskCount; ++step) {
         const auto task = LoadComputeTask(args, step);
+        if constexpr (g_coreType == AIC) {
+            // Execute low-L1 [0, 256 KiB) SharedGmm2 right after all Gmm1 waves complete (before the final
+            // two Gmm2 waves) so SharedGmm2 runs with zero 57-AIV Reduce HBM contention and single-pass Reduce.
+            if (!ranMidHook && midHook.Active() && args.config.computeTaskCount >= 4U &&
+                step + 2U == args.config.computeTaskCount && task.stage == ComputeBatchStage::Gmm2 &&
+                LoadComputeTask(args, step + 1U).stage == ComputeBatchStage::Gmm2) {
+                deferredGmm2.Flush();
+                pipeline.PauseForLowL1();
+                midHook();
+                pipeline.ResumeFromLowL1();
+                ranMidHook = true;
+            }
+        }
         const auto range = LoadComputeBatch(args, task.batchIndex);
         if (range.begin == range.end) continue;
         const bool isGmm1 = task.stage == ComputeBatchStage::Gmm1;
+        if constexpr (g_coreType == AIC) {
+            if (!isGmm1 && deferredSharedGmm1 != nullptr && deferredSharedGmm1->pending) {
+                deferredSharedGmm1->Flush(args, timer);
+            }
+        }
         if constexpr (g_coreType == AIV) {
             // Never hold an unconsumed GMM1 UB tile across a GMM2 stage boundary.
             if (!isGmm1) fixConsumer.Flush();
@@ -605,7 +668,12 @@ __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block,
             const uint32_t waveTiles = (range.end - range.begin) * tilesPerGroup;
             uint64_t& cumTiles = isGmm1 ? cumGmm1 : cumGmm2;
             ownerPlan.SliceWave(waveTiles, task.batchIndex, cumTiles, myBegin, myEnd);
-            if (myBegin >= myEnd) continue;
+            if (myBegin >= myEnd) {
+                if constexpr (g_coreType == AIC) {
+                    if (isGmm1 && zeroReorder) deferredGmm2.Flush();
+                }
+                continue;
+            }
             gFirst = range.begin + myBegin / tilesPerGroup;
             gLastExcl = range.begin + (myEnd - 1U) / tilesPerGroup + 1U;
         }
@@ -651,7 +719,8 @@ __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block,
                                     static_cast<uint64_t>(group) * kGmm2TilesPerGroup};
             pipeline.SetBypassWeightL2((groupBase[expert + 1U] - groupBase[expert]) == 1U);
             RunComputeFragment<S>(args, info, block, group, fragment, expertRowBegin, tileBegin, tileEnd, tileStep,
-                                  dualAiv, isGmm1, pipeline, completion, deferredGmm2, fixConsumer, zeroReorder, timer);
+                                  dualAiv, isGmm1, pipeline, completion, deferredGmm2, fixConsumer, zeroReorder, timer,
+                                  deferredSharedGmm1);
             hasWork = true;
         }
     }
@@ -659,6 +728,10 @@ __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block,
         fixConsumer.Flush();
     }
     if constexpr (g_coreType == AIC) {
+        if (deferredSharedGmm1 != nullptr && deferredSharedGmm1->pending) {
+            deferredSharedGmm1->Flush(args, timer);
+            if (!hasWork) AscendC::SetMMLayoutTransform(false);
+        }
         deferredGmm2.Flush();
         completion.Finish(timer);
     }
@@ -666,6 +739,7 @@ __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block,
         pipeline.End(g_coreType == AIC);
         CompleteComputeContext(dualAiv);
     }
+    return ranMidHook;
 }
 
 template <class S>
@@ -766,7 +840,7 @@ __aicore__ inline void RunReadyActivationTile(const Arguments& args, uint32_t wo
     addr.activationToGmm2Flag = nullptr;
     if (args.activationRingGroups != 0U && fragmentIndex >= args.activationRingGroups) {
         const uint32_t prev = fragmentIndex - args.activationRingGroups;
-        const uint32_t reqGmm2 = S::kHidden / kComputeTileN;
+        const uint32_t reqGmm2 = RoutedGmm2TilesPerGroup<S>(args);
         if (ReadGmByPassDCache(ComputeFlag(args.gmm2Done, prev)) < static_cast<int32_t>(reqGmm2)) {
             WaitComputeFlag(args.gmm2Done, prev, reqGmm2);
         }

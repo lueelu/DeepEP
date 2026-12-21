@@ -117,6 +117,8 @@ class ContinuousMatmul
 public:
     using Pipeline::Begin;
     using Pipeline::End;
+    using Pipeline::PauseForLowL1;
+    using Pipeline::ResumeFromLowL1;
     using Pipeline::SetBypassWeightL2;
     using Pipeline::SetRowIO;
 
@@ -130,14 +132,16 @@ public:
     }
 
     __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t columns,
-                                   uint64_t aCacheTag = UINT64_MAX)
+                                   uint64_t aCacheTag = UINT64_MAX, uint32_t nextN = UINT32_MAX)
     {
         if (fused_) {
             // n/columns describe the logical gate (and up) width. The packed
             // weight columns and physical result contain both adjacent halves.
-            Pipeline::ComputeProjection(m, n * 2U, rows, columns * 2U, n * 2U, aCacheTag);
+            const uint32_t nextWeightN = (nextN != UINT32_MAX) ? (nextN * 2U) : UINT32_MAX;
+            Pipeline::ComputeProjection(m, n * 2U, rows, columns * 2U, n * 2U, aCacheTag, nextWeightN);
         } else {
-            Pipeline::ComputeProjection(m, n, rows, columns, n, aCacheTag);
+            const uint32_t nextWeightN = gateUp_ ? UINT32_MAX : nextN;
+            Pipeline::ComputeProjection(m, n, rows, columns, n, aCacheTag, nextWeightN);
             if (gateUp_) Pipeline::ComputeProjection(m, n + halfN_, rows, columns, n + halfN_, aCacheTag);
         }
     }

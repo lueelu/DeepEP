@@ -197,21 +197,40 @@ public:
         pending_ = true;
         gmm1_ = gmm1;
         tile_ = tile;
+        count_ = 1;
+        meta_ = meta;
+    }
+
+    URMA_OUTPUT_INLINE void ArmBatch(bool gmm1, uint64_t tile, int32_t count, const TraceMeta& meta)
+    {
+        Flush();
+        backend_.Arm();
+        pending_ = true;
+        gmm1_ = gmm1;
+        tile_ = tile;
+        count_ = count;
         meta_ = meta;
     }
 
     URMA_OUTPUT_INLINE void Flush()
     {
         if (!pending_) return;
-        backend_.Complete(gmm1_, tile_, meta_);
+        backend_.Complete(gmm1_, tile_, meta_, count_);
         pending_ = false;
     }
+
+    URMA_OUTPUT_INLINE bool IsPending() const { return pending_; }
+    URMA_OUTPUT_INLINE uint64_t PendingTile() const { return tile_; }
+    URMA_OUTPUT_INLINE int32_t PendingCount() const { return count_; }
+    URMA_OUTPUT_INLINE const TraceMeta& PendingMeta() const { return meta_; }
+    URMA_OUTPUT_INLINE void Detach() { pending_ = false; }
 
 private:
     Backend& backend_;
     bool pending_ = false;
     bool gmm1_ = false;
     uint64_t tile_ = 0U;
+    int32_t count_ = 1;
     TraceMeta meta_{};
 };
 
@@ -285,7 +304,7 @@ struct DeviceRoutePlanView {
     }
     __aicore__ inline uint32_t Tiles(bool g1) const
     {
-        return g1 ? Gmm1ComputeTileCount<S>(kComputeTileM) : ComputeTileCount(kComputeTileM, S::kHidden);
+        return g1 ? Gmm1ComputeTileCount<S>(kComputeTileM) : RoutedGmm2TilesPerGroup<S>(a);
     }
     __aicore__ inline Fragment Group(uint32_t group) const
     {
@@ -318,6 +337,42 @@ __aicore__ inline __gm__ int32_t* RoutedIssued(const Arguments& a, uint32_t core
     return reinterpret_cast<__gm__ int32_t*>(a.gmmIssued + uint64_t(core) * kFlagBytes);
 }
 
+// Handoff token allowing SharedGmm1's final FIX_S(EVENT_ID1) + sharedGmm1Done AtomicAdd
+// to overlap with RunCubeAndPrologue setup, AIV0 BEmpty release, and Gmm1Tile #0.
+struct DeferredSharedGmm1Flush {
+    bool pending = false;
+    uint64_t slot = 0U;
+    int32_t count = 0;
+    uint32_t waitVectorCores = 0U;
+    bool resetSeen = false;
+    TraceMeta meta{};
+
+    template <class TimerT>
+    __aicore__ inline void Flush(const Arguments& a, TimerT& timer)
+    {
+        if (!pending) return;
+        const auto start = timer.TraceBegin();
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
+        timer.TraceEnd(TraceEvent::SharedGmm1Drain, start, meta);
+        if (waitVectorCores != 0U && !resetSeen) {
+            auto* f = reinterpret_cast<__gm__ int32_t*>(a.symmetric + a.config.epochOffset + 1U * kFlagBytes);
+            while (AscendC::ReadGmByPassDCache(f) < static_cast<int32_t>(waitVectorCores)) {
+                const uint64_t tick = AscendC::GetSystemCycle();
+                while (AscendC::GetSystemCycle() - tick < 64U) {
+                }
+            }
+            resetSeen = true;
+        }
+        auto* done = reinterpret_cast<__gm__ int32_t*>(a.sharedGmm1Done + slot * kFlagBytes);
+        if constexpr (g_coreType == AscendC::AIC) {
+            (void)__builtin_cce_atom_add_G_s32(done, count, 0U);
+        } else {
+            AscendC::AtomicAdd(done, count);
+        }
+        pending = false;
+    }
+};
+
 // AIC-side deferred FIX_S(EVENT_ID1) completion backend for Zero-Reorder GMM2
 // direct-GM Unit-Flag writes. Publishes gmm2Done[group] without touching AIV1 UB.
 template <class TimerT>
@@ -328,15 +383,15 @@ struct RoutedGmm2OutputBackend {
     {
         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
     }
-    __aicore__ inline void Complete(bool, uint64_t group, const TraceMeta& m)
+    __aicore__ inline void Complete(bool, uint64_t group, const TraceMeta& m, int32_t count = 1)
     {
         const auto start = timer.TraceBegin();
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
         auto* done = reinterpret_cast<__gm__ int32_t*>(a.gmm2Done + group * kFlagBytes);
         if constexpr (g_coreType == AscendC::AIC) {
-            (void)__builtin_cce_atom_add_G_s32(done, 1, 0U);
+            (void)__builtin_cce_atom_add_G_s32(done, count, 0U);
         } else {
-            AscendC::AtomicAdd(done, 1);
+            AscendC::AtomicAdd(done, count);
         }
         timer.TraceEnd(TraceEvent::Gmm2Drain, start, m);
     }

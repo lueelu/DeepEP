@@ -602,7 +602,7 @@ __aicore__ inline bool GenericTryReduceToken(const Arguments& args, AscendC::Loc
                                              bool& newlyObserved)
 {
     using namespace AscendC;
-    constexpr uint32_t expectedSelfTiles = (S::kHidden + kComputeTileN - 1U) / kComputeTileN;
+    const uint32_t expectedSelfTiles = RoutedGmm2TilesPerGroup<S>(args);
     for (uint32_t slot = 0U; slot < TopK; ++slot) {
         const uint64_t dependency = dependencies.GetValue(firstRoute + slot);
         if (dependency == kReduceMaskedDependency) continue;
@@ -850,27 +850,87 @@ private:
 
 template <class S, bool FuseShared, typename TraceSink, class Observer>
 __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uint32_t workers, uint32_t column,
-                                     TraceSink& timer, Observer& observer, uint64_t& sharedReadyMask)
+                                     TraceSink& timer, Observer& observer, uint64_t& sharedReadyMask,
+                                     uint32_t lateWorkers = 0U)
 {
     constexpr uint32_t TopK = S::kTopK;
     using namespace AscendC;
     using Ub = ReduceUbContract;
-    // Stride 4-token mini-blocks across M=256 sharedGroups when FuseShared is active
-    // and 4*TopK*4B is 32B-aligned (even TopK), so every AIV reduces ready early groups
-    // immediately instead of 4 AIVs stalling until the last SharedGmm2 group completes.
-    constexpr bool kEnableGroupInterleave = FuseShared && ((TopK & 1U) == 0U);
-    const uint32_t groupSpan = workers * 4U;
-    const uint32_t fullGroups = kEnableGroupInterleave ? (args.config.bs / groupSpan) : 0U;
-    const uint32_t fullGroupTokens = fullGroups * 4U;
-    const uint32_t tailBase = fullGroups * groupSpan;
-    const uint32_t tailCount = args.config.bs - tailBase;
-    const uint32_t tailOwned = static_cast<uint32_t>(tailCount / workers + (worker < tailCount % workers ? 1U : 0U));
-    const uint64_t tailFirst = static_cast<uint64_t>(tailBase) + uint64_t(worker) * (tailCount / workers) +
-                               (worker < tailCount % workers ? worker : tailCount % workers);
-    const uint32_t owned = fullGroupTokens + tailOwned;
+    // Partition each M256 SharedGmm2 group cleanly across all reducers (exact spread <= 1 per
+    // group AND globally) so no worker gets skewed into the last SharedGmm2 group. When AIV1
+    // helpers finish Activation one full GMM2 wave ahead of late AIV0 dequant workers
+    // (lateWorkers > 0), assign 2:1 weight to early AIV1 vs late AIV0 so AIV0's post-GMM2
+    // critical tail shrinks by ~33%.
+    constexpr uint32_t kMaxGroups = (kMaxTokensPerRank + 255U) / 256U;
+    static_assert(kMaxGroups <= 64U);
+    uint16_t groupGlobalStart[kMaxGroups];
+    uint16_t groupLocalStart[kMaxGroups];
+    uint16_t groupLocalCount[kMaxGroups];
+    uint32_t numSlices = 0U;
+    uint32_t owned = 0U;
+    if constexpr (FuseShared) {
+        const uint32_t numGroups = (args.config.bs + 255U) / 256U;
+        const uint32_t earlyWorkers = (lateWorkers > 0U && lateWorkers < workers) ? (workers - lateWorkers) : 0U;
+        const uint32_t totalW = lateWorkers + 2U * earlyWorkers;
+        const bool useWeighted =
+            (earlyWorkers > 0U) &&
+            (static_cast<uint64_t>(args.config.bs) * 2ULL + static_cast<uint64_t>(numGroups) * totalW <=
+             static_cast<uint64_t>(Ub::maxTokens) * totalW);
+        for (uint32_t g = 0U; g < numGroups; ++g) {
+            const uint32_t gBase = g * 256U;
+            const uint32_t gRows = (args.config.bs - gBase < 256U) ? (args.config.bs - gBase) : 256U;
+            uint32_t lo = 0U, cnt = 0U;
+            // Weight early AIV1 2:1 on early groups (g < numGroups - 1) where AIV1 has a ~55us
+            // pre-reduction head start, but split the FINAL SharedGmm2 group 1:1 uniformly across
+            // all reducers since both AIV0 and AIV1 wait together for the final group's SharedGmm2.
+            const bool groupWeighted = useWeighted && (g + 1U < numGroups);
+            if (groupWeighted) {
+                const uint32_t lateRows = (gRows * lateWorkers) / totalW;
+                const uint32_t earlyRows = gRows - lateRows;
+                if (worker < lateWorkers) {
+                    const uint32_t q = lateRows / lateWorkers;
+                    const uint32_t r = lateRows % lateWorkers;
+                    const uint32_t rot = (worker + g * r) % lateWorkers;
+                    lo = rot * q + (rot < r ? rot : r);
+                    cnt = q + (rot < r ? 1U : 0U);
+                } else {
+                    const uint32_t ew = worker - lateWorkers;
+                    const uint32_t q = earlyRows / earlyWorkers;
+                    const uint32_t r = earlyRows % earlyWorkers;
+                    const uint32_t rot = (ew + g * r) % earlyWorkers;
+                    lo = lateRows + rot * q + (rot < r ? rot : r);
+                    cnt = q + (rot < r ? 1U : 0U);
+                }
+            } else {
+                const uint32_t q = gRows / workers;
+                const uint32_t r = gRows % workers;
+                const uint32_t rot = (worker + g * r) % workers;
+                lo = rot * q + (rot < r ? rot : r);
+                cnt = q + (rot < r ? 1U : 0U);
+            }
+            if (cnt > 0U) {
+                groupGlobalStart[numSlices] = static_cast<uint16_t>(gBase + lo);
+                groupLocalStart[numSlices] = static_cast<uint16_t>(owned);
+                groupLocalCount[numSlices] = static_cast<uint16_t>(cnt);
+                owned += cnt;
+                ++numSlices;
+            }
+        }
+    } else {
+        const uint32_t q = args.config.bs / workers;
+        const uint32_t r = args.config.bs % workers;
+        const uint32_t cnt = q + (worker < r ? 1U : 0U);
+        if (cnt > 0U) {
+            groupGlobalStart[0] = static_cast<uint16_t>(worker * q + (worker < r ? worker : r));
+            groupLocalStart[0] = 0U;
+            groupLocalCount[0] = static_cast<uint16_t>(cnt);
+            owned = cnt;
+            numSlices = 1U;
+        }
+    }
     if (owned == 0U) return;
     const uint64_t reduceStart = timer.TraceBegin();
-    const uint64_t firstToken = GenericGlobalTokenOf(0U, fullGroupTokens, groupSpan, worker, tailFirst);
+    const uint64_t firstToken = groupGlobalStart[0];
     GlobalTensor<int64_t> inverse;
     GlobalTensor<float> weights;
     inverse.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(args.reduceIndex));
@@ -887,52 +947,40 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
     pipeline.Init(args, firstToken, column, S::kHidden);
     bool allInputsReady = GenericAllReduceInputsReady<S>(args);
     if (allInputsReady) GenericGateReduceInputs();
-    constexpr int32_t kSharedGmm2TilesPerGroup = static_cast<int32_t>(S::kHidden / 256U);
     static_assert(TopK >= 1U && TopK <= ReduceUbContract::topk);
     if (column == 0U) {
         WaitPackInverseReady<S>(args);
         GlobalTensor<uint8_t> ids;
         ids.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.topkIds));
-        LocalTensor<uint8_t> rawIds(TPosition::VECCALC, 0U, owned * TopK * args.topkIdBytes);
-        for (uint32_t g = 0U; g < fullGroups; ++g) {
-            const uint32_t localRouteOff = g * 4U * TopK;
-            const uint64_t globalRouteOff =
-                (static_cast<uint64_t>(g) * groupSpan + static_cast<uint64_t>(worker) * 4U) * TopK;
-            constexpr uint32_t sliceRoutes = 4U * TopK;
-            if constexpr (TopK == 8U) {
-                DataCopy(inverseUb[localRouteOff], inverse[globalRouteOff], sliceRoutes);
-                DataCopy(weightsUb[localRouteOff], weights[globalRouteOff], sliceRoutes);
-            } else {
-                DataCopyPad(inverseUb[localRouteOff], inverse[globalRouteOff], {1U, sliceRoutes * 8U, 0U, 0U, 0U},
-                            {false, 0U, 0U, 0U});
-                DataCopyPad(weightsUb[localRouteOff], weights[globalRouteOff], {1U, sliceRoutes * 4U, 0U, 0U, 0U},
-                            {false, 0U, 0U, 0.0F});
-            }
-            DataCopyPad(rawIds[localRouteOff * args.topkIdBytes], ids[globalRouteOff * args.topkIdBytes],
-                        {1U, sliceRoutes * args.topkIdBytes, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
-        }
-        if (tailOwned != 0U) {
-            const uint32_t localRouteOff = fullGroupTokens * TopK;
-            const uint64_t globalRouteOff = tailFirst * TopK;
-            const uint32_t tailRoutes = tailOwned * TopK;
-            if constexpr (TopK == 8U) {
-                DataCopy(inverseUb[localRouteOff], inverse[globalRouteOff], tailRoutes);
-                DataCopy(weightsUb[localRouteOff], weights[globalRouteOff], tailRoutes);
-            } else {
-                DataCopyPad(inverseUb[localRouteOff], inverse[globalRouteOff], {1U, tailRoutes * 8U, 0U, 0U, 0U},
-                            {false, 0U, 0U, 0U});
-                DataCopyPad(weightsUb[localRouteOff], weights[globalRouteOff], {1U, tailRoutes * 4U, 0U, 0U, 0U},
-                            {false, 0U, 0U, 0.0F});
-            }
-            DataCopyPad(rawIds[localRouteOff * args.topkIdBytes], ids[globalRouteOff * args.topkIdBytes],
-                        {1U, tailRoutes * args.topkIdBytes, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+        // Stage all per-group metadata slices into 32B-aligned transient scratch in [0, payloadCapacityBytes)
+        // with one single MTE2_S fence (handles any odd slice count or odd TopK cleanly).
+        uint32_t invOff[kMaxGroups];
+        uint32_t wOff[kMaxGroups];
+        uint32_t idOff[kMaxGroups];
+        uint32_t scratchCursor = 0U;
+        for (uint32_t s = 0U; s < numSlices; ++s) {
+            const uint32_t routes = static_cast<uint32_t>(groupLocalCount[s]) * TopK;
+            const uint64_t gRoute = static_cast<uint64_t>(groupGlobalStart[s]) * TopK;
+            const uint32_t invBytes = routes * 8U;
+            const uint32_t wBytes = routes * 4U;
+            const uint32_t idBytes = routes * args.topkIdBytes;
+            invOff[s] = scratchCursor;
+            scratchCursor += ((invBytes + 31U) & ~31U);
+            wOff[s] = scratchCursor;
+            scratchCursor += ((wBytes + 31U) & ~31U);
+            idOff[s] = scratchCursor;
+            scratchCursor += ((idBytes + 31U) & ~31U);
+            LocalTensor<int64_t> tmpInv(TPosition::VECCALC, invOff[s], routes);
+            LocalTensor<float> tmpW(TPosition::VECCALC, wOff[s], routes);
+            LocalTensor<uint8_t> tmpIds(TPosition::VECCALC, idOff[s], idBytes);
+            DataCopyPad(tmpInv, inverse[gRoute], {1U, invBytes, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+            DataCopyPad(tmpW, weights[gRoute], {1U, wBytes, 0U, 0U, 0U}, {false, 0U, 0U, 0.0F});
+            DataCopyPad(tmpIds, ids[gRoute * args.topkIdBytes], {1U, idBytes, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
         }
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        auto words = rawIds.ReinterpretCast<uint32_t>();
         const auto* info = reinterpret_cast<const __gm__ DeviceRouteInfo*>(args.routeInfo);
         const uint32_t wordStride = args.topkIdBytes / sizeof(uint32_t);
-        const uint32_t totalRoutes = owned * TopK;
         const uint32_t cvRows = args.config.cvRows;
         const bool cvPow2 = (cvRows != 0U) && ((cvRows & (cvRows - 1U)) == 0U);
         uint32_t cvShift = 0U;
@@ -952,33 +1000,47 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
         } else if (zeroReorder) {
             peerOutgoingBase[args.config.rank] = info->outgoing[args.config.rank * S::kLocalExperts];
         }
-        for (uint32_t i = 0U; i < totalRoutes; ++i) {
-            const uint32_t expert = words.GetValue(i * wordStride);
-            if (expert >= S::kExperts) {
-                inverseUb.SetValue(i, int64_t{-1});
-                if (!allInputsReady) dependenciesUb.SetValue(i, kReduceMaskedDependency);
-                continue;
-            }
-            const uint32_t peer = expert / S::kLocalExperts;
-            if (zeroReorder && peer == args.config.rank) {
-                const uint32_t le = expert - peer * S::kLocalExperts;
-                const uint32_t row = static_cast<uint32_t>(inverseUb.GetValue(i));
-                const uint32_t selfPeerRow = row - peerOutgoingBase[peer];
-                const uint32_t expertRow = info->sources[le][peer] + (selfPeerRow - info->incoming[peer][le]);
-                const uint64_t gmm2Row = static_cast<uint64_t>(info->compactBase[le]) + expertRow;
-                inverseUb.SetValue(i, static_cast<int64_t>(gmm2Row) | PipelineT::kSelfGmm2TagBit);
-                if (!allInputsReady) {
-                    const uint32_t selfGroup = info->groupBase[le] + expertRow / kComputeTileM;
-                    dependenciesUb.SetValue(i, kReduceSelfDependency | static_cast<uint64_t>(selfGroup));
+        uint32_t localRoute = 0U;
+        for (uint32_t s = 0U; s < numSlices; ++s) {
+            const uint32_t routes = static_cast<uint32_t>(groupLocalCount[s]) * TopK;
+            LocalTensor<int64_t> tmpInv(TPosition::VECCALC, invOff[s], routes);
+            LocalTensor<float> tmpW(TPosition::VECCALC, wOff[s], routes);
+            LocalTensor<uint32_t> words(TPosition::VECCALC, idOff[s], routes * wordStride);
+            for (uint32_t j = 0U; j < routes; ++j, ++localRoute) {
+                const int64_t invVal = tmpInv.GetValue(j);
+                weightsUb.SetValue(localRoute, tmpW.GetValue(j));
+                const uint32_t expert = words.GetValue(j * wordStride);
+                if (expert >= S::kExperts) {
+                    inverseUb.SetValue(localRoute, int64_t{-1});
+                    if (!allInputsReady) dependenciesUb.SetValue(localRoute, kReduceMaskedDependency);
+                    continue;
                 }
-            } else if (!allInputsReady) {
-                const uint32_t row = static_cast<uint32_t>(inverseUb.GetValue(i));
-                const uint32_t peerRow = row - peerOutgoingBase[peer];
-                const uint32_t cvIdx = cvPow2 ? (peerRow >> cvShift) : (peerRow / cvRows);
-                const uint64_t dependency = uint64_t(peer) * args.config.maxPeerChunks + cvIdx;
-                dependenciesUb.SetValue(i, dependency);
+                const uint32_t peer = expert / S::kLocalExperts;
+                if (zeroReorder && peer == args.config.rank) {
+                    const uint32_t le = expert - peer * S::kLocalExperts;
+                    const uint32_t row = static_cast<uint32_t>(invVal);
+                    const uint32_t selfPeerRow = row - peerOutgoingBase[peer];
+                    const uint32_t expertRow = info->sources[le][peer] + (selfPeerRow - info->incoming[peer][le]);
+                    const uint64_t gmm2Row = static_cast<uint64_t>(info->compactBase[le]) + expertRow;
+                    inverseUb.SetValue(localRoute, static_cast<int64_t>(gmm2Row) | PipelineT::kSelfGmm2TagBit);
+                    if (!allInputsReady) {
+                        const uint32_t selfGroup = info->groupBase[le] + expertRow / kComputeTileM;
+                        dependenciesUb.SetValue(localRoute, kReduceSelfDependency | static_cast<uint64_t>(selfGroup));
+                    }
+                } else {
+                    inverseUb.SetValue(localRoute, invVal);
+                    if (!allInputsReady) {
+                        const uint32_t row = static_cast<uint32_t>(invVal);
+                        const uint32_t peerRow = row - peerOutgoingBase[peer];
+                        const uint32_t cvIdx = cvPow2 ? (peerRow >> cvShift) : (peerRow / cvRows);
+                        const uint64_t dependency = uint64_t(peer) * args.config.maxPeerChunks + cvIdx;
+                        dependenciesUb.SetValue(localRoute, dependency);
+                    }
+                }
             }
         }
+        SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
     }
     for (uint32_t word = 0U; word < Ub::issuedBytes / 4U; ++word) issued.SetValue(word, 0U);
     if constexpr (FuseShared) {
@@ -997,20 +1059,17 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
             if (allInputsReady) GenericGateReduceInputs();
         }
         bool progress = false;
-        for (uint32_t token = 0U; token < owned; ++token) {
-            if (GenericReduceBitSet(issued, token)) continue;
-            const uint64_t globalToken = GenericGlobalTokenOf(token, fullGroupTokens, groupSpan, worker, tailFirst);
+        for (uint32_t s = 0U; s < numSlices; ++s) {
+            const uint32_t tokBegin = groupLocalStart[s];
+            const uint32_t tokEnd = tokBegin + groupLocalCount[s];
+            const uint64_t sliceGlobalBase = groupGlobalStart[s];
             if constexpr (FuseShared) {
-                const uint32_t sharedGroup = static_cast<uint32_t>(globalToken / 256U);
+                const uint32_t sharedGroup = static_cast<uint32_t>(sliceGlobalBase / 256U);
                 if ((sharedReadyMask & (uint64_t{1} << sharedGroup)) == 0U) {
                     auto* sharedFlag = reinterpret_cast<__gm__ int32_t*>(
                         args.sharedRoutedOutput + static_cast<uint64_t>(sharedGroup) * kFlagBytes);
-                    const uint32_t sharedGroupRows =
-                        args.config.bs - sharedGroup * 256U < 256U ? args.config.bs - sharedGroup * 256U : 256U;
                     const int32_t expectedSharedGmm2 =
-                        (args.config.bs <= 256U)
-                            ? static_cast<int32_t>(kSharedGmm2TilesPerGroup * ((sharedGroupRows + 127U) / 128U))
-                            : kSharedGmm2TilesPerGroup;
+                        SharedGmm2ExpectedFlags<S>(args.config.bs, args.sharedIntermediate, sharedGroup);
                     if (ReadGmByPassDCache(sharedFlag) < expectedSharedGmm2) {
                         if (pipeline.HasPending()) pipeline.ConsumeOne();
                         continue;
@@ -1018,44 +1077,57 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
                     sharedReadyMask |= (uint64_t{1} << sharedGroup);
                     GenericGateReduceInputs();
                 }
-                if (GenericReduceBitSet(preReduced, token)) {
-                    GenericSetReduceBit(issued, token);
-                    pipeline.SubmitToken(token, globalToken, PipelineT::kModeAddShared);
-                    ++admitted;
-                    progress = true;
-                    continue;
-                }
             }
-            bool newlyObserved = false;
-            if (!allInputsReady && !GenericTryReduceToken<S, TopK>(args, dependenciesUb, remoteCache, selfCache,
-                                                                   token * TopK, newlyObserved)) {
-                if (pipeline.HasPending()) pipeline.ConsumeOne();
-                continue;
-            }
-            if (newlyObserved) GenericGateReduceInputs();
-            GenericSetReduceBit(issued, token);
-            pipeline.SubmitToken(token, globalToken, PipelineT::kModeFull);
-            ++admitted;
-            progress = true;
-        }
-        if constexpr (FuseShared) {
-            if (!progress && admitted != owned) {
-                uint32_t preCount = 0U;
-                for (uint32_t token = 0U; token < owned; ++token) {
-                    if (GenericReduceBitSet(issued, token) || GenericReduceBitSet(preReduced, token)) continue;
-                    bool newlyObserved = false;
-                    if (!allInputsReady && !GenericTryReduceToken<S, TopK>(args, dependenciesUb, remoteCache, selfCache,
-                                                                           token * TopK, newlyObserved)) {
-                        if (pipeline.HasPending()) pipeline.ConsumeOne();
+            for (uint32_t token = tokBegin; token < tokEnd; ++token) {
+                if (GenericReduceBitSet(issued, token)) continue;
+                const uint64_t globalToken = sliceGlobalBase + (token - tokBegin);
+                if constexpr (FuseShared) {
+                    if (GenericReduceBitSet(preReduced, token)) {
+                        GenericSetReduceBit(issued, token);
+                        pipeline.SubmitToken(token, globalToken, PipelineT::kModeAddShared);
+                        ++admitted;
+                        progress = true;
                         continue;
                     }
-                    if (newlyObserved) GenericGateReduceInputs();
-                    const uint64_t globalToken =
-                        GenericGlobalTokenOf(token, fullGroupTokens, groupSpan, worker, tailFirst);
-                    GenericSetReduceBit(preReduced, token);
-                    pipeline.SubmitToken(token, globalToken, PipelineT::kModeRoutedOnly);
-                    progress = true;
-                    if (++preCount == 2U) break;
+                }
+                bool newlyObserved = false;
+                if (!allInputsReady && !GenericTryReduceToken<S, TopK>(args, dependenciesUb, remoteCache, selfCache,
+                                                                       token * TopK, newlyObserved)) {
+                    if (pipeline.HasPending()) pipeline.ConsumeOne();
+                    continue;
+                }
+                if (newlyObserved) GenericGateReduceInputs();
+                GenericSetReduceBit(issued, token);
+                pipeline.SubmitToken(token, globalToken, PipelineT::kModeFull);
+                ++admitted;
+                progress = true;
+            }
+        }
+        if constexpr (FuseShared) {
+            const bool allowPreReduce =
+                !((args.zeroPackFlags & kZeroPackFlagNoLatePreReduce) != 0U && lateWorkers > 0U &&
+                  worker < lateWorkers);
+            if (allowPreReduce && !progress && admitted != owned) {
+                uint32_t preCount = 0U;
+                for (uint32_t s = 0U; s < numSlices && preCount < 2U; ++s) {
+                    const uint32_t tokBegin = groupLocalStart[s];
+                    const uint32_t tokEnd = tokBegin + groupLocalCount[s];
+                    const uint64_t sliceGlobalBase = groupGlobalStart[s];
+                    for (uint32_t token = tokBegin; token < tokEnd; ++token) {
+                        if (GenericReduceBitSet(issued, token) || GenericReduceBitSet(preReduced, token)) continue;
+                        bool newlyObserved = false;
+                        if (!allInputsReady && !GenericTryReduceToken<S, TopK>(args, dependenciesUb, remoteCache,
+                                                                               selfCache, token * TopK, newlyObserved)) {
+                            if (pipeline.HasPending()) pipeline.ConsumeOne();
+                            continue;
+                        }
+                        if (newlyObserved) GenericGateReduceInputs();
+                        const uint64_t globalToken = sliceGlobalBase + (token - tokBegin);
+                        GenericSetReduceBit(preReduced, token);
+                        pipeline.SubmitToken(token, globalToken, PipelineT::kModeRoutedOnly);
+                        progress = true;
+                        if (++preCount == 2U) break;
+                    }
                 }
             }
         }
@@ -1081,11 +1153,12 @@ struct NoReduceObserver {
     __aicore__ inline void Poll() {}
 };
 template <class S, bool FuseShared, class T, class O>
-__aicore__ inline void ReduceGeneric(const Arguments& a, uint32_t worker, uint32_t workers, T& timer, O& observer)
+__aicore__ inline void ReduceGeneric(const Arguments& a, uint32_t worker, uint32_t workers, T& timer, O& observer,
+                                     uint32_t lateWorkers = 0U)
 {
     uint64_t sharedReadyMask = 0U;
     // Token-outer, column-inner: each ready token completes all H slices immediately.
-    GenericReduce::ReduceColumns<S, FuseShared>(a, worker, workers, 0U, timer, observer, sharedReadyMask);
+    GenericReduce::ReduceColumns<S, FuseShared>(a, worker, workers, 0U, timer, observer, sharedReadyMask, lateWorkers);
 }
 template <class S, class T>
 __aicore__ inline void ReduceGeneric(const Arguments& a, uint32_t worker, uint32_t workers, T& timer)

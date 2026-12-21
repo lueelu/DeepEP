@@ -707,7 +707,7 @@ private:
         constexpr uint32_t kCombineMaxBbs = 24U;
         constexpr uint64_t kCombineMaxBatchBytes = 512ULL * 1024ULL;
         const auto* info = reinterpret_cast<const __gm__ DeviceRouteInfo*>(a_.routeInfo);
-        const int32_t required = static_cast<int32_t>(S::kHidden / kComputeTileN);
+        const int32_t required = static_cast<int32_t>(RoutedGmm2TilesPerGroup<S>(a_));
         const uint64_t rowBytes = static_cast<uint64_t>(S::kHidden) * sizeof(bfloat16_t);
         LocalTensor<uint8_t> wqeBytes(TPosition::VECCALC, CooperativeUb::commWqe, 8U * 1024U);
         auto* wqeUb = reinterpret_cast<__ubuf__ uint64_t*>(wqeBytes.GetPhyAddr());
@@ -1173,12 +1173,16 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
     RoutedCompletionConsumer<S> completion(a, core);
     PackBatch<S> pack(a, timer);
     CooperativePeer<S> peer(a, core, timer, incoming.dispatch);
-    SharedActivationState<S> shared(a, core, timer);
-    if (!peer.Active()) timer.CoarseBegin(CoarsePhase::Activation);
-    UbRoutedActivation activation;
     const uint32_t comm = CommunicationWorkers<S>();
     const uint32_t activeComm = ActiveCommWorkers<S>(a);
     const uint32_t helpers = S::kCubeCores - activeComm;
+    // Offload SharedActivation from busy comm AIV1s to helper AIV1s whenever >=16 helpers exist
+    // (e.g. 25 helpers on EP8 CLOS=0), so SharedActivation finishes ~130us earlier for mid-kernel SharedGmm2.
+    const bool offloadSharedAct = (helpers >= 16U);
+    SharedActivationState<S> shared(a, offloadSharedAct ? (peer.Active() ? helpers : core - activeComm) : core, timer,
+                                    offloadSharedAct ? helpers : S::kCubeCores);
+    if (!peer.Active()) timer.CoarseBegin(CoarsePhase::Activation);
+    UbRoutedActivation activation;
     const bool zeroPack = ZeroPackActive(a) && (helpers > 0U);
     const bool offloadCommPack = zeroPack || ((a.sharedExperts != 0U) && (helpers >= comm));
     uint32_t nextPack = (offloadCommPack && peer.Active()) ? UINT32_MAX : (zeroPack ? 0U : kPackStartupRounds);
@@ -1234,6 +1238,9 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
             ready = true;
             progress = true;
         }
+        // Drain paired AIC's single-slot FIX mailbox before Dispatch bursts once routes are ready
+        // so Comm-paired AIC cores (blocks 0..activeComm-1) never stall on RoutedFixChannel::Acquire.
+        if (ready) progress = (ConsumeIssuedReorders(completion, directReorder, timer) != 0U) || progress;
         // Prioritize fast non-blocking Dispatch WQE submission before each Pack quantum.
         if (peer.Active()) progress = peer.TryDispatch(pack, packDone) || progress;
         // A bounded Pack quantum each turn, never a Pack-until-empty loop.

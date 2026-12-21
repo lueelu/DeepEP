@@ -172,16 +172,17 @@ __aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T&
     if constexpr (g_coreType == AIC) {
         if (!decoupledShared) WaitRouteSummary(a, routeTimer);
     }
-    RunSharedGmm<S, true>(a, block, timer, false, 0U, decoupledShared);
+    const bool needSharedHeadFlag =
+        a.config.bs < 4096U && (!ZeroPackActive(a) || (a.zeroPackFlags & kZeroPackFlagRelaxSharedHead) == 0U);
+    const bool allowDeferSharedFix =
+        !needSharedHeadFlag && ((a.zeroPackFlags & kZeroPackFlagDeferSharedFix) != 0U);
+    DeferredSharedGmm1Flush deferredShared{};
+    const bool sharedResetSeen = RunSharedGmm<S, true>(a, block, timer, false, 0U, decoupledShared,
+                                                       allowDeferSharedFix ? &deferredShared : nullptr);
     if constexpr (g_coreType == AIC) {
-        if (decoupledShared) WaitAivResetDone<S>(a);
-        // SharedMxGmm (including its destructor) no longer owns L1/events.
-        WriteGmByPassDCache(LocalCompletionFlag(a, kLocalFlagSharedL1Released + block), 1);
-        // RunSharedGmm has drained this core's shared GMM1 output and retired
-        // its context. Count also cores with zero assigned shared tiles.
-        // Do not wait for routed compute/shared GMM2: that would create a cycle
-        // with the remaining Dispatch data needed by the routed experts.
-        if (a.config.bs < 4096U) UrmaAtomicAdd(LocalCompletionFlag(a, kLocalFlagSharedGmm1Done), 1);
+        if (decoupledShared && !sharedResetSeen && !deferredShared.pending) WaitAivResetDone<S>(a);
+        // Only publish kLocalFlagSharedGmm1Done when Dispatch actually gates on it.
+        if (needSharedHeadFlag) UrmaAtomicAdd(LocalCompletionFlag(a, kLocalFlagSharedGmm1Done), 1);
         if (decoupledShared) {
             WaitRouteSummary(a, routeTimer, true);
             if (a.config.inputIsBf16 != 0U) {
@@ -190,13 +191,25 @@ __aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T&
             }
         }
     }
-    RunCubeAndPrologue<S>(a, block, timer);
+    RunCubeAndPrologue<S>(a, block, timer, NoMidKernelHook{}, deferredShared.pending ? &deferredShared : nullptr);
     if constexpr (g_coreType == AIC) MarkCubeComplete(a);  // routed self-return is ready before Shared GMM2
-    // AIV0 (and helper AIV1 in dual-AIV mode) must release routed B slots before the W8 AIC context
-    // initializes those same L1 addresses. AIV0 then proceeds to Reduce.
-    WaitComputeFlag(a.localFlags, LocalFlagRoutedPrologueReleased(S::kCubeCores) + block, 1);
-    PipeBarrier<PIPE_ALL>();
+    // CompleteComputeContext already ordered AIV0 PIPE_MTE3 L1B release -> AIC PIPE_MTE1 -> PIPE_MTE2
+    // in hardware, so SharedGmm2 can enter immediately without a DDR prologue-release roundtrip.
     RunSharedGmm<S, false>(a, block, timer);
+}
+
+// Exclude busy communication AIV1s from fused Reduce+SharedAdd only when comm count is small
+// (<= kCubeCores/4, e.g. 7 cores on EP8 CLOS=0 -> 57 reducers); never drop >25% of Reduce workers
+// (e.g. 28 comm cores on EP8 CLOS=1 keep all 64 reducers).
+template <class S>
+__aicore__ inline uint32_t SharedReduceSkipComm(const Arguments& a)
+{
+    const uint32_t activeComm = ActiveCommWorkers<S>(a);
+    if (activeComm > S::kCubeCores / 4U) return 0U;
+    constexpr uint32_t maxTokens = GenericReduce::ReduceUbContract::maxTokens;
+    const uint32_t minWorkers = (a.config.bs + maxTokens - 1U) / maxTokens;
+    const uint32_t maxSkip = (S::kVectorCores > minWorkers) ? (S::kVectorCores - minWorkers) : 0U;
+    return activeComm <= maxSkip ? activeComm : maxSkip;
 }
 
 template <class S>
@@ -247,9 +260,14 @@ __aicore__ inline void ProcessShared(Arguments& a)
         // UB/event use before Reduce; do not wait for other AIC/AIV workers.
         PipeBarrier<PIPE_ALL>();
         WriteGmByPassDCache(LocalCompletionFlag(a, LocalFlagRoutedPrologueReleased(S::kCubeCores) + block), 1);
+        const uint32_t skipComm = SharedReduceSkipComm<S>(a);
+        const uint32_t reduceWorkers = S::kVectorCores - skipComm;
+        const uint32_t lateWorkers =
+            (!StreamingDualAivActive<S>(a) && skipComm > 0U && skipComm == ActiveCommWorkers<S>(a)) ? S::kCubeCores
+                                                                                                    : 0U;
         NoReduceObserver observer;  // incoming counters remain AIV1-owned
         timer.CoarseBegin(CoarsePhase::Reduce);
-        ReduceGeneric<S, true>(a, LocalWorkerIndex(block, 0U), S::kVectorCores, timer, observer);
+        ReduceGeneric<S, true>(a, block, reduceWorkers, timer, observer, lateWorkers);
         timer.CoarseEnd(CoarsePhase::Reduce);
     } else {
         // PublishPeerStart was already issued inside PrepareDeviceRoutes* right after sync1.
@@ -265,9 +283,16 @@ __aicore__ inline void ProcessShared(Arguments& a)
         SharedIncoming<S> incoming{a, block};
         RunCooperativeAiv1<S>(a, block, timer, incoming);
         PipeBarrier<PIPE_ALL>();
-        timer.CoarseBegin(CoarsePhase::Reduce);
-        ReduceGeneric<S, true>(a, LocalWorkerIndex(block, 1U), S::kVectorCores, timer, incoming);
-        timer.CoarseEnd(CoarsePhase::Reduce);
+        const uint32_t skipComm = SharedReduceSkipComm<S>(a);
+        const uint32_t reduceWorkers = S::kVectorCores - skipComm;
+        const uint32_t lateWorkers =
+            (!StreamingDualAivActive<S>(a) && skipComm > 0U && skipComm == ActiveCommWorkers<S>(a)) ? S::kCubeCores
+                                                                                                    : 0U;
+        if (block >= skipComm) {
+            timer.CoarseBegin(CoarsePhase::Reduce);
+            ReduceGeneric<S, true>(a, S::kCubeCores + (block - skipComm), reduceWorkers, timer, incoming, lateWorkers);
+            timer.CoarseEnd(CoarsePhase::Reduce);
+        }
         if (block < ActiveCommWorkers<S>(a)) {
             if (block < comm) {
                 while (!ObserveIncomingCompletion<S>(a, block, incoming.peer, incoming.self)) {

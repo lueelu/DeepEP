@@ -368,8 +368,13 @@ constexpr uint32_t kZeroPackFlagDualAivSmallOnly = 1U << 10;
 constexpr uint32_t kZeroPackFlagMultiSgeToken = 1U << 11;
 constexpr uint32_t kZeroPackFlagMteScale = 1U << 12;
 constexpr uint32_t kZeroPackFlagMteMeshQp = 1U << 13;
+constexpr uint32_t kZeroPackFlagWideGmm2 = 1U << 14;
+constexpr uint32_t kZeroPackFlagNoLatePreReduce = 1U << 15;
 constexpr uint32_t kZeroPackMteMaxShift = 16U;
 constexpr uint32_t kZeroPackMteMaxMask = 0xFFU;
+constexpr uint32_t kZeroPackWaveShift = 24U;
+constexpr uint32_t kZeroPackWaveMask = 0x1FU;
+constexpr uint32_t kZeroPackFlagDeferSharedFix = 1U << 29;
 
 MEGAMOE_URMA_MODE_INLINE bool ZeroPackActive(const Arguments& a)
 {
@@ -442,6 +447,8 @@ MEGAMOE_URMA_MODE_INLINE bool ContiguousWaveActive(const Arguments& a)
 template <class S>
 MEGAMOE_URMA_MODE_INLINE uint32_t ResolveWaveGroups(const Arguments& a)
 {
+    const uint32_t explicitWg = (a.zeroPackFlags >> kZeroPackWaveShift) & kZeroPackWaveMask;
+    if (explicitWg != 0U) return explicitWg;
     if ((a.zeroPackFlags & kZeroPackFlagWave16) != 0U) return 16U;
     if ((a.zeroPackFlags & kZeroPackFlagWave8) != 0U) return 8U;
     // Closed-form wave sizing: partition local experts into ~6 balanced waves,

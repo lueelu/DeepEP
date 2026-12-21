@@ -62,9 +62,9 @@ class A8W4MatmulPipeline {
 
     struct Cube : Mmad {
         __aicore__ inline Cube(Resource& resource) : Mmad(resource, 0, false) {}
-        __aicore__ inline void Begin(bool dualAiv = false, bool /*highUb*/ = false)
+        __aicore__ inline void Begin(bool dualAiv = false, bool /*highUb*/ = false, bool layoutAlreadySet = false)
         {
-            this->Activate();
+            this->Activate(layoutAlreadySet);
             for (uint16_t i = 0; i < A8W4BDeepResources::BStages; ++i) {
                 AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(A8W4BDeepResources::BEmpty + i);
                 if (dualAiv) {
@@ -90,7 +90,7 @@ class A8W4MatmulPipeline {
             : params{L1{}, tla::MakeLayout<W, LayoutB>(uint32_t{}, uint32_t{}), false, resource}, op(params, false)
         {
         }
-        __aicore__ inline void Begin(bool dualAiv = false, bool highUb = false)
+        __aicore__ inline void Begin(bool dualAiv = false, bool highUb = false, bool /*layoutAlreadySet*/ = false)
         {
             op.Activate(dualAiv, highUb);
         }
@@ -178,7 +178,7 @@ public:
         }
     }
 
-    __aicore__ inline void Begin(bool dualAiv = false, bool highUb = false)
+    __aicore__ inline void Begin(bool dualAiv = false, bool highUb = false, bool layoutAlreadySet = false)
     {
         if constexpr (g_coreType == AscendC::AIV) {
             if (!dualAiv && AscendC::GetSubBlockIdx() != 0) {
@@ -187,7 +187,7 @@ public:
         }
         if (!active_) {
             dualAiv_ = dualAiv;
-            block_.Begin(dualAiv, highUb);
+            block_.Begin(dualAiv, highUb, layoutAlreadySet);
             active_ = true;
         }
     }
@@ -202,9 +202,24 @@ public:
         }
     }
 
+    __aicore__ inline void PauseForLowL1()
+    {
+        if constexpr (g_coreType == AscendC::AIC) {
+            if (active_) block_.PauseForLowL1();
+        }
+    }
+
+    __aicore__ inline void ResumeFromLowL1()
+    {
+        if constexpr (g_coreType == AscendC::AIC) {
+            if (active_) block_.ResumeFromLowL1();
+        }
+    }
+
 protected:
     __aicore__ inline void ComputeProjection(uint32_t m, uint32_t weightN, uint32_t rows, uint32_t cols,
-                                             uint32_t outputN, uint64_t aCacheTag = UINT64_MAX)
+                                             uint32_t outputN, uint64_t aCacheTag = UINT64_MAX,
+                                             uint32_t nextWeightN = UINT32_MAX)
     {
         auto a = Tensor<A>(addr_.aGlobal, tla::MakeLayout<A, LayoutA>(config_.m, config_.k), BypassInputL2);
         auto sa = Tensor<SA>(addr_.aScaleGlobal,
@@ -216,9 +231,12 @@ protected:
         auto tileA = tla::GetTile(a, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.k));
         auto tileSA = tla::GetTile(sa, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.scaleK));
         auto tileSB = tla::GetTile(sb, tla::MakeCoord(0, weightN), tla::MakeShape(config_.scaleK, cols));
+        const bool hasNextSb = (nextWeightN != UINT32_MAX);
+        auto tileSBNext =
+            tla::GetTile(sb, tla::MakeCoord(0, hasNextSb ? nextWeightN : weightN), tla::MakeShape(config_.scaleK, cols));
         auto tileC = tla::GetTile(c, tla::MakeCoord(m, outputN), tla::MakeShape(rows, cols));
         block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
-               Catlass::EmptyClass{}, rowIO_, m, outputN, dualAiv_, aCacheTag);
+               Catlass::EmptyClass{}, rowIO_, m, outputN, dualAiv_, aCacheTag, hasNextSb, tileSBNext);
     }
 
     template <class MidKSubmit = typename Prologue::NoMidKHook, class MidKComplete = typename Prologue::NoMidKHook>

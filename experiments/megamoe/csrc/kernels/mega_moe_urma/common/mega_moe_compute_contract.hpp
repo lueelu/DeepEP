@@ -380,5 +380,142 @@ MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t LastOwnedComputeGroup(uint64_t ti
     return static_cast<uint32_t>(last / tilesPerGroup);
 }
 
+MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t SharedTileM(uint32_t bs)
+{
+    return bs <= 256U ? 128U : 256U;
+}
+
+MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t SharedGroupCount(uint32_t bs)
+{
+    const uint32_t stm = SharedTileM(bs);
+    return (bs + stm - 1U) / stm;
+}
+
+// Closed-form balanced Shared N-tiling for FP8-NZ:
+// Pick N=160 for SharedGmm2 only when it strictly lowers peak column work without increasing tile waves.
+// Pick N=192 for SharedGmm1 only when it lowers the JOINT SharedGmm1+SharedGmm2 LPT peak FLOP work
+// across S::kCubeCores (e.g. BS=512 picks 192+160; BS=1024 keeps 256+256 so 24 light cores run 2+3
+// and 8 heavy cores run 3+1, finishing all 4 SharedGmm2 groups before final-wave Combine!).
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t SharedGmm2TileN(uint32_t bs)
+{
+    if constexpr (S::kSharedFp8Nz && !S::kSharedBf16) {
+        if ((S::kHidden % 160U) == 0U) {
+            const uint32_t groups = SharedGroupCount(bs);
+            const uint32_t tot256 = groups * (S::kHidden / 256U);
+            const uint32_t tot160 = groups * (S::kHidden / 160U);
+            const uint32_t waves256 = (tot256 + S::kCubeCores - 1U) / S::kCubeCores;
+            const uint32_t waves160 = (tot160 + S::kCubeCores - 1U) / S::kCubeCores;
+            // Pick N=160 when it lowers peak column work without adding tile waves
+            // (BS=128/256/512 -> 160; BS=1024/2048/4096 -> 256 for full-width Cube efficiency).
+            if (waves160 <= waves256 && waves160 * 160U < waves256 * 256U) return 160U;
+        }
+    }
+    return 256U;
+}
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t SharedGmm1TileN(uint32_t bs, uint32_t sharedIntermediate)
+{
+    if constexpr (S::kSharedFp8Nz && !S::kSharedBf16) {
+        if (SharedTileM(bs) == 256U && (sharedIntermediate % 192U) == 0U) {
+            const uint32_t groups = SharedGroupCount(bs);
+            const uint32_t tot256 = groups * 2U * (sharedIntermediate / 256U);
+            const uint32_t tot192 = groups * 2U * (sharedIntermediate / 192U);
+            const uint32_t w256 = (tot256 + S::kCubeCores - 1U) / S::kCubeCores;
+            const uint32_t w192 = (tot192 + S::kCubeCores - 1U) / S::kCubeCores;
+            if (w192 <= w256 && w192 * 192U < w256 * 256U) return 192U;
+        }
+    }
+    return 256U;
+}
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t SharedGmm2BalanceG1Total(uint32_t bs, uint32_t sharedIntermediate)
+{
+    const uint32_t stm = SharedTileM(bs);
+    const uint32_t groups = SharedGroupCount(bs);
+    const uint32_t tn1 = SharedGmm1TileN<S>(bs, sharedIntermediate);
+    const uint32_t g1Total = groups * 2U * (sharedIntermediate / tn1);
+    const uint32_t maxG1TilesPerCore = (g1Total + S::kCubeCores - 1U) / S::kCubeCores;
+    return (maxG1TilesPerCore * tn1 * stm <= kComputeTileM * 512U) ? 0U : g1Total;
+}
+
+// Tail-wave M-split for SharedGmm2: when stm==256 leaves a partial final wave using <=50%
+// of CubeCores (0 < rem <= C/2, e.g. BS=1024: 80 tiles = 2*32 full + 16 tail), split ONLY the
+// rem remainder tiles in half along M (128+128) across 2*rem cores. Both halves share the exact
+// same W2 column simultaneously (2x L2 multicast hit -> zero extra HBM weight traffic), early
+// M256 groups keep full-M speed & early Reduce unlock, and the tail wave runs ~2x faster!
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE constexpr bool SharedGmm2TailSplitActive(uint32_t bs, uint32_t sharedIntermediate)
+{
+    if constexpr (S::kSharedFp8Nz && !S::kSharedBf16) {
+        if (SharedTileM(bs) != 256U) return false;
+        const uint32_t g1ForBalance = SharedGmm2BalanceG1Total<S>(bs, sharedIntermediate);
+        if ((g1ForBalance % S::kCubeCores) != 0U) return false;
+        const uint32_t tn2 = SharedGmm2TileN<S>(bs);
+        const uint32_t g2Total = SharedGroupCount(bs) * (S::kHidden / tn2);
+        const uint32_t rem = g2Total % S::kCubeCores;
+        return rem > 0U && (2U * rem) <= S::kCubeCores;
+    }
+    return false;
+}
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE constexpr int32_t SharedGmm2ExpectedFlags(uint32_t bs, uint32_t sharedIntermediate,
+                                                                      uint32_t m256Group)
+{
+    const uint32_t tn2 = SharedGmm2TileN<S>(bs);
+    const uint32_t g2PerGroup = S::kHidden / tn2;
+    const uint32_t rowBegin = m256Group * 256U;
+    const uint32_t groupRows = (bs - rowBegin < 256U) ? (bs - rowBegin) : 256U;
+    if (SharedTileM(bs) == 128U) {
+        return static_cast<int32_t>(g2PerGroup * ((groupRows + 127U) / 128U));
+    }
+    uint32_t extra = 0U;
+    if (SharedGmm2TailSplitActive<S>(bs, sharedIntermediate) && groupRows > 128U) {
+        const uint32_t g2Total = SharedGroupCount(bs) * g2PerGroup;
+        const uint32_t splitStart = (g2Total / S::kCubeCores) * S::kCubeCores;
+        const uint32_t gBegin = m256Group * g2PerGroup;
+        const uint32_t gEnd = gBegin + g2PerGroup;
+        if (gEnd > splitStart) {
+            const uint32_t lo = (gBegin > splitStart) ? gBegin : splitStart;
+            extra = gEnd - lo;
+        }
+    }
+    return static_cast<int32_t>(g2PerGroup + extra);
+}
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE constexpr bool SharedGmm2UsesLowL1(uint32_t, uint32_t)
+{
+    // SharedGmm2 runs after CompleteComputeContext releases AIV0's L1B ring,
+    // so full 512 KiB L1 (2x40KiB DB Full-K ScaleA + 2x40KiB DB Full-K ScaleB) is always available.
+    return false;
+}
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE bool WideGmm2Active(const Arguments& a)
+{
+    // Wide N=512 Zero-Reorder GMM2 (kb=128, L0_K=64): halves GMM2 A reads and halves GMM2 tiles.
+    // Outlier fragments with rows > 128 cleanly split into two N=256 calls inside RunComputeFragment.
+    return ZeroReorderActive(a) && !StreamingDualAivActive<S>(a) &&
+           ((a.zeroPackFlags & kZeroPackFlagWideGmm2) != 0U) && (S::kHidden % 512U == 0U) &&
+           (S::kIntermediate <= 2560U) && (S::kIntermediate % 128U == 0U) && AvgRowsPerLocalExpert<S>(a) <= 128U &&
+           a.config.bs * S::kTopK <= 6144U;
+}
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE uint32_t RoutedGmm2TileN(const Arguments& a)
+{
+    return WideGmm2Active<S>(a) ? 512U : kComputeTileN;
+}
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE uint32_t RoutedGmm2TilesPerGroup(const Arguments& a)
+{
+    return S::kHidden / RoutedGmm2TileN<S>(a);
+}
+
 #undef MEGAMOE_URMA_COMPUTE_INLINE
 }  // namespace MegaMoeUrma
