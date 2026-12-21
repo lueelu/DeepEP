@@ -507,9 +507,11 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, const __gm__ De
         const auto tileMeta = ComputeTileTraceMeta(fragmentMeta, m, n, rows, columns);
         if constexpr (g_coreType == AIC) {
             const uint64_t start = timer.TraceBegin();
+            const uint64_t aCacheTag =
+                (((static_cast<uint64_t>(fragmentIndex) << 12U) | (m & 0x7FFU)) << 1U) | (gmm1 ? 1ULL : 0ULL);
             if (gmm1 || !zeroReorder) {
                 completion.Acquire();
-                pipeline.Compute(m, n, rows, columns);
+                pipeline.Compute(m, n, rows, columns, aCacheTag);
                 timer.TraceEnd(gmm1 ? TraceEvent::Gmm1Tile : TraceEvent::Gmm2Tile, start, tileMeta);
                 // Enqueue actual FIX completion, then announce issue. Scalar does
                 // not wait for the output and cannot publish compute-ready here.
@@ -517,7 +519,7 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, const __gm__ De
             } else {
                 // Zero-Reorder GMM2: direct hardware Unit-Flag FIXPIPE to expert-major GM.
                 // Publish gmm2Done[fragmentIndex] asynchronously via 1-deep deferred FIX_S1.
-                pipeline.Compute(m, n, rows, columns);
+                pipeline.Compute(m, n, rows, columns, aCacheTag);
                 timer.TraceEnd(TraceEvent::Gmm2Tile, start, tileMeta);
                 deferredGmm2.AfterSubmit(false, fragmentIndex, tileMeta);
             }

@@ -129,15 +129,16 @@ public:
         halfN_ = config.outputN;
     }
 
-    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t columns)
+    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t columns,
+                                   uint64_t aCacheTag = UINT64_MAX)
     {
         if (fused_) {
             // n/columns describe the logical gate (and up) width. The packed
             // weight columns and physical result contain both adjacent halves.
-            Pipeline::ComputeProjection(m, n * 2U, rows, columns * 2U, n * 2U);
+            Pipeline::ComputeProjection(m, n * 2U, rows, columns * 2U, n * 2U, aCacheTag);
         } else {
-            Pipeline::ComputeProjection(m, n, rows, columns, n);
-            if (gateUp_) Pipeline::ComputeProjection(m, n + halfN_, rows, columns, n + halfN_);
+            Pipeline::ComputeProjection(m, n, rows, columns, n, aCacheTag);
+            if (gateUp_) Pipeline::ComputeProjection(m, n + halfN_, rows, columns, n + halfN_, aCacheTag);
         }
     }
 

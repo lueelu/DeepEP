@@ -10,11 +10,15 @@ namespace UrmaMegaMoeImpl::GmmKernel {
 struct A8W4BDeepResources {
     static constexpr uint32_t AStages = 2U, BStages = 4U, ScaleStages = 2U;
     static constexpr uint32_t ABytes = 64U * 1024U, BBytes = 64U * 1024U, ScaleBytes = 32U * 1024U;
-    static constexpr uint32_t ABase = 0U, BBase = AStages * ABytes;
-    static constexpr uint32_t ScaleABase = BBase + BStages * BBytes;
+    // Lower 256KiB [0, 256K): AIC-private A / ScaleA / ScaleB (supports dynamic small-M resident layout).
+    // Upper 256KiB [256K, 512K): 4x64KiB AIV0->AIC dequantized B ring.
+    static constexpr uint32_t ABase = 0U;
+    static constexpr uint32_t ScaleABase = ABase + AStages * ABytes;
     static constexpr uint32_t ScaleBBase = ScaleABase + ScaleStages * ScaleBytes;
+    static constexpr uint32_t BBase = ScaleBBase + ScaleStages * ScaleBytes;
     static constexpr uint16_t BFull = 4U, BEmpty = 8U, ContextEnd = 2U, Aiv1FlagOffset = 16U;
-    static_assert(ScaleBBase + ScaleStages * ScaleBytes == 512U * 1024U);
+    static_assert(BBase == 256U * 1024U);
+    static_assert(BBase + BStages * BBytes == 512U * 1024U);
     static_assert(ContextEnd < BFull && BFull + BStages <= BEmpty && BEmpty + BStages <= 12U);
 };
 struct A8W4KPlan {

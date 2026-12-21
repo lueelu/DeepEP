@@ -170,7 +170,18 @@ public:
     CATLASS_DEVICE
     MegaMoeBlockMmadA8W4(MegaMoeResource& resource, uint32_t l1BufAddrStart = 0, bool activate = true)
     {
-        // L1 map: A[0,128), B[128,384), SA[384,448), SB[448,512) KiB.
+        // Legacy L1 map: A[0,128), SA[128,192), SB[192,256), B[256,512) KiB.
+        // Fast small-M L1 map (alignedM <= 128, N == 256, K <= 5120):
+        //   alignedM <= 64  : A[0,160), SA[160,176), SB[176,256) (2x40K DB Full-K), B[256,512)
+        //   64<alignedM<=128: A[0,128), SA[128,152), SB[176,256) (2x40K DB Full-K), B[256,512)
+        fastL1A64_[0] = resource.l1Buf.template GetBufferByByte<ElementA>(l1BufAddrStart + 0U);
+        fastL1A64_[1] = resource.l1Buf.template GetBufferByByte<ElementA>(l1BufAddrStart + 80U * 1024U);
+        fastL1A128_[0] = resource.l1Buf.template GetBufferByByte<ElementA>(l1BufAddrStart + 0U);
+        fastL1A128_[1] = resource.l1Buf.template GetBufferByByte<ElementA>(l1BufAddrStart + 64U * 1024U);
+        fastL1SA64_ = resource.l1Buf.template GetBufferByByte<ElementMxScaleA>(l1BufAddrStart + 160U * 1024U);
+        fastL1SA128_ = resource.l1Buf.template GetBufferByByte<ElementMxScaleA>(l1BufAddrStart + 128U * 1024U);
+        fastL1SB_[0] = resource.l1Buf.template GetBufferByByte<ElementMxScaleB>(l1BufAddrStart + 176U * 1024U);
+        fastL1SB_[1] = resource.l1Buf.template GetBufferByByte<ElementMxScaleB>(l1BufAddrStart + 216U * 1024U);
         uint32_t l1Offset = l1BufAddrStart;
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
             // Assign L1/L0A/L0B space for each stages
@@ -239,6 +250,12 @@ public:
             return;
         }
         l1AListId = l1BListId = l0AListId = l0BListId = l0CListId = 0;
+        fastAListId_ = fastSbListId_ = 0U;
+        fastSaHold_ = fastResAHold_ = false;
+        fastLayoutInit_ = fastLastSmall64_ = false;
+        lastPathFast_ = false;
+        cachedATag_ = UINT64_MAX;
+        cachedAM_ = cachedAK_ = 0U;
         RestoreStatus();
         if constexpr (ENABLE_UNIT_FLAG && tla::detail::isRowMajor<LayoutC>::value) {
             AscendC::SetMMLayoutTransform(true);
@@ -270,6 +287,7 @@ public:
         if (!active_) {
             return;
         }
+        ReleaseFastCache();
         if constexpr (ENABLE_UNIT_FLAG && tla::detail::isRowMajor<LayoutC>::value) {
             AscendC::SetMMLayoutTransform(false);
         }
@@ -307,7 +325,7 @@ public:
                                    TensorMxScaleA const& tensorMxScaleA = {}, TensorMxScaleB const& tensorMxScaleB = {},
                                    bool allowDynamicB = false, TensorBias const& tensorBias = {},
                                    RowIO const& rowIO = {}, uint32_t rowBegin = 0, uint32_t columnBegin = 0,
-                                   bool dualAiv = false)
+                                   bool dualAiv = false, uint64_t aCacheTag = UINT64_MAX)
     {
         // Check L1TileShape
         if constexpr (HAS_BIAS) {
@@ -347,13 +365,223 @@ public:
         auto tensorL0C = tla::MakeTensor(l0CTensorList[l0CListId], layoutInL0C, Arch::PositionL0C{});
         auto tensorL0Bias = tla::MakeTensor(l0BiasTensor, L0BIAS_LAYOUT, Arch::PositionBias{});
 
+        const auto kPlan = UrmaMegaMoeImpl::GmmKernel::MakeA8W4KPlan(mBlockActual, nBlockActual, allowDynamicB);
+        const uint32_t ka = kPlan.ka;
+        const uint32_t kb = kPlan.kb;
+        const uint32_t alignedM = RoundUp<16U>(mBlockActual);
+
+        // Zero-TLA small-M fast path: resident L1A (m<=32 GMM1, m<=64 GMM2), resident L1SA (m<=128),
+        // cross-tile double-buffered Full-K L1SB (2x40KiB), and hoisted LoadData/Mmad.
+        if constexpr (!HAS_BIAS && ENABLE_UNIT_FLAG && !RowIO::kScatterOutput) {
+            if (!dualAiv && alignedM > 0U && alignedM <= 128U && nBlockActual == 256U && kBlockActual > 0U &&
+                kBlockActual <= 5120U && (kBlockActual % 256U == 0U) && kb == 256U) {
+                const bool isSmall64 = (alignedM <= 64U);
+                if (!lastPathFast_ || (fastLayoutInit_ && isSmall64 != fastLastSmall64_)) {
+                    ReleaseFastCache();
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(7);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(7);
+                }
+                lastPathFast_ = true;
+                fastLastSmall64_ = isSmall64;
+                fastLayoutInit_ = true;
+
+                const uint32_t l1ATotalBytes = isSmall64 ? (160U * 1024U) : (128U * 1024U);
+                const uint32_t l1AHalfBytes = l1ATotalBytes >> 1U;
+                const uint32_t fastKa = ((l1AHalfBytes / alignedM) / 256U) * 256U;
+                const bool curResA = (alignedM * kBlockActual <= l1ATotalBytes);
+                auto& l1ABuf0 = isSmall64 ? fastL1A64_[0] : fastL1A128_[0];
+                auto& l1ABuf1 = isSmall64 ? fastL1A64_[1] : fastL1A128_[1];
+                auto& l1SABuf = isSmall64 ? fastL1SA64_ : fastL1SA128_;
+
+                const int32_t evA0 = l1AEventList[0];
+                const int32_t evA1 = l1AEventList[1];
+                const int32_t evSA = l1BEventList[0];
+                const int32_t evSB = l1BEventList[1U + fastSbListId_];
+
+                const uint32_t scaleCount = kBlockActual / MX_SCALE_GROUP_NUM;
+                const bool tagValid = (aCacheTag != UINT64_MAX);
+                const bool sameTag = tagValid && fastSaHold_ && (aCacheTag == cachedATag_) &&
+                                     (mBlockActual == cachedAM_) && (kBlockActual == cachedAK_);
+
+                auto loadFastA = [&](AscendC::LocalTensor<ElementA>& dst, uint32_t kStart, uint32_t kAct) __aicore__ {
+                    auto tL1A = tla::MakeTensor(dst, tla::MakeLayout<ElementA, LayoutTagL1A>(mL1Actual, kAct),
+                                                Arch::PositionL1{});
+                    if constexpr (RowIO::kGatherInput) {
+                        rowIO.Gather(tL1A, rowBegin, mBlockActual, kStart, kAct);
+                    } else {
+                        auto tileA =
+                            GetTile(tensorA, tla::MakeCoord(0, kStart), tla::MakeShape(mBlockActual, kAct));
+                        copyGmToL1A(tL1A, tileA);
+                    }
+                };
+
+                bool needWaitSA = false;
+                bool needWaitResA = false;
+                if (!sameTag) {
+                    ReleaseFastCache();
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evSA);
+                    auto scaleLayoutA =
+                        tla::MakeMxScaleLayout<ElementMxScaleA, LayoutTagL1MxScaleA, false>(mL1Actual, scaleCount);
+                    auto tL1SA = tla::MakeTensor(l1SABuf, scaleLayoutA, Arch::PositionL1{});
+                    auto tileSA = GetTile(tensorMxScaleA, tla::MakeCoord(0, 0), tla::MakeShape(mBlockActual, scaleCount));
+                    copyGmToL1MxScaleA(tL1SA, tileSA);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(evSA);
+                    fastSaHold_ = true;
+                    needWaitSA = true;
+
+                    if (curResA) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evA0);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evA1);
+                        loadFastA(l1ABuf0, 0U, kBlockActual);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(evA0);
+                        fastResAHold_ = true;
+                        needWaitResA = true;
+                    }
+                    cachedATag_ = aCacheTag;
+                    cachedAM_ = mBlockActual;
+                    cachedAK_ = kBlockActual;
+                }
+
+                // Always double-buffered Full-K ScaleB (40KiB max @ N=256, K<=5120).
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evSB);
+                auto scaleLayoutB =
+                    tla::MakeMxScaleLayout<ElementMxScaleB, LayoutTagL1MxScaleB, true>(scaleCount, nL1Actual);
+                auto tL1SB = tla::MakeTensor(fastL1SB_[fastSbListId_], scaleLayoutB, Arch::PositionL1{});
+                auto tileSB = GetTile(tensorMxScaleB, tla::MakeCoord(0, 0), tla::MakeShape(scaleCount, nBlockActual));
+                copyGmToL1MxScaleB(tL1SB, tileSB);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(evSB);
+
+                uint32_t aSlot = fastAListId_;
+                if (!curResA) {
+                    const uint32_t firstKA = Min(fastKa, kBlockActual);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(aSlot ? evA1 : evA0);
+                    loadFastA(aSlot ? l1ABuf1 : l1ABuf0, 0U, firstKA);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(aSlot ? evA1 : evA0);
+                }
+
+                if (needWaitSA) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(evSA);
+                }
+                if (needWaitResA) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(evA0);
+                }
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(evSB);
+
+                AscendC::LoadData2DParamsV2 pA{}, pB{};
+                pA.mStep = static_cast<uint8_t>(alignedM / 16U);
+                pA.kStep = 4U;
+                pA.srcStride = static_cast<uint16_t>(alignedM / 16U);
+                pA.dstStride = static_cast<uint16_t>(alignedM / 16U);
+                pB.mStep = 16U;
+                pB.kStep = 4U;
+                pB.srcStride = 16U;
+                pB.dstStride = 16U;
+
+                AscendC::LoadData2DMxParams mxA{}, mxB{};
+                mxA.xStep = static_cast<uint8_t>(alignedM / 16U);
+                mxA.yStep = 2U;
+                mxA.dstStride = 2U;
+                mxA.srcStride = static_cast<uint16_t>(kBlockActual / 64U);
+                mxB.xStep = 16U;
+                mxB.yStep = 2U;
+                mxB.dstStride = 2U;
+                mxB.srcStride = static_cast<uint16_t>(kBlockActual / 64U);
+
+                AscendC::MmadParams mp{};
+                mp.m = static_cast<uint16_t>(mBlockActual);
+                mp.n = 256U;
+                mp.k = 128U;
+                mp.disableGemv = true;
+
+                const uint32_t kSteps = kBlockActual / 256U;
+                uint32_t aStart = 0U;
+                uint16_t kPosA = 0U, yPos = 0U;
+                auto& sbSlotBuf = fastL1SB_[fastSbListId_];
+
+                for (uint32_t kIdx = 0U; kIdx < kSteps; ++kIdx) {
+                    const uint32_t kOff = kIdx * 256U;
+                    if (!curResA && kOff == aStart) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(aSlot ? evA1 : evA0);
+                        kPosA = 0U;
+                        if (aStart + fastKa < kBlockActual) {
+                            const uint32_t nextSlot = aSlot ^ 1U;
+                            const uint32_t nextKA = Min(fastKa, kBlockActual - (aStart + fastKa));
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(nextSlot ? evA1 : evA0);
+                            loadFastA(nextSlot ? l1ABuf1 : l1ABuf0, aStart + fastKa, nextKA);
+                            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(nextSlot ? evA1 : evA0);
+                        }
+                    }
+
+                    AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIV_SYNC_AIC_FLAG + l1BListId);
+                    auto& curL1A = (curResA || aSlot == 0U) ? l1ABuf0 : l1ABuf1;
+                    auto& curL1B = l1BTensorList[l1BListId];
+
+                    for (uint32_t sub = 0U; sub < 2U; ++sub) {
+                        pA.kStartPosition = kPosA;
+                        pB.kStartPosition = static_cast<uint16_t>(sub * 4U);
+                        mxA.yStartPosition = yPos;
+                        mxB.yStartPosition = yPos;
+
+                        const int32_t l0Ev = l0AEventList[l0AListId];
+                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0Ev);
+                        AscendC::LoadData(l0ATensorList[l0AListId], curL1A, l1SABuf, pA, mxA);
+                        AscendC::LoadData(l0BTensorList[l0BListId], curL1B, sbSlotBuf, pB, mxB);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0Ev);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0Ev);
+
+                        mp.cmatrixInitVal = (kIdx == 0U && sub == 0U);
+                        mp.unitFlag = (kIdx == kSteps - 1U && sub == 1U) ? 0b11 : 0b10;
+                        AscendC::Mmad(l0CTensorList[l0CListId], l0ATensorList[l0AListId], l0BTensorList[l0BListId], mp);
+
+                        l0BListId = (l0BListId + 1U < L0B_STAGES) ? (l0BListId + 1U) : 0U;
+                        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0Ev);
+                        l0AListId = (l0AListId + 1U < L0A_STAGES) ? (l0AListId + 1U) : 0U;
+
+                        kPosA += 4U;
+                        yPos += 2U;
+                    }
+
+                    AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG + l1BListId);
+                    l1BListId = (l1BListId + 1U == L1B_STAGES) ? 0U : (l1BListId + 1U);
+
+                    const uint32_t nextK = kOff + 256U;
+                    if (!curResA && (nextK == kBlockActual || nextK >= aStart + fastKa)) {
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(aSlot ? evA1 : evA0);
+                        aSlot ^= 1U;
+                        aStart += fastKa;
+                    }
+                }
+
+                fastAListId_ = aSlot;
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(evSB);
+                fastSbListId_ ^= 1U;
+                if (!tagValid) {
+                    ReleaseFastCache();
+                }
+
+                copyL0CToDst.params.scale = 64;
+                if constexpr (RowIO::kMayOutputToUb) {
+                    if (rowIO.storeToUb) {
+                        rowIO.StoreUb(tensorL0C, mBlockActual, nBlockActual);
+                        return;
+                    }
+                }
+                copyL0CToDst(tensorC, tensorL0C, 0b11);
+                return;
+            }
+        }
+
+        if (lastPathFast_) {
+            ReleaseFastCache();
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(7);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(7);
+            lastPathFast_ = false;
+        }
+
         if constexpr (!ENABLE_UNIT_FLAG) {
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CEventList[l0CListId]);
         }
 
-        const auto kPlan = UrmaMegaMoeImpl::GmmKernel::MakeA8W4KPlan(mBlockActual, nBlockActual, allowDynamicB);
-        const uint32_t ka = kPlan.ka;
-        const uint32_t kb = kPlan.kb;
         const uint32_t kL1Loop = CeilDiv(kBlockActual, kb);
         for (uint32_t kL1Idx = 0; kL1Idx < kL1Loop; ++kL1Idx) {
             const uint32_t kOffset = kL1Idx * kb;
@@ -659,11 +887,30 @@ protected:
         }
     }
 
+    CATLASS_DEVICE void ReleaseFastCache()
+    {
+        if (fastSaHold_) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
+            fastSaHold_ = false;
+        }
+        if (fastResAHold_) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[0]);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[1]);
+            fastResAHold_ = false;
+        }
+        cachedATag_ = UINT64_MAX;
+    }
+
     // Multi-stage tensors list
     AscendC::LocalTensor<ElementA> l1ATensorList[L1A_STAGES];
+    AscendC::LocalTensor<ElementA> fastL1A64_[2];
+    AscendC::LocalTensor<ElementA> fastL1A128_[2];
     AscendC::LocalTensor<ElementB> l1BTensorList[L1B_STAGES];
     AscendC::LocalTensor<ElementMxScaleA> l1MxScaleATensorList[SCALE_STAGES];
+    AscendC::LocalTensor<ElementMxScaleA> fastL1SA64_;
+    AscendC::LocalTensor<ElementMxScaleA> fastL1SA128_;
     AscendC::LocalTensor<ElementMxScaleB> l1MxScaleBTensorList[SCALE_STAGES];
+    AscendC::LocalTensor<ElementMxScaleB> fastL1SB_[2];
     AscendC::LocalTensor<ElementL0A> l0ATensorList[L0A_STAGES];
     AscendC::LocalTensor<ElementL0B> l0BTensorList[L0B_STAGES];
     AscendC::LocalTensor<ElementAccumulator> l0CTensorList[L0C_STAGES];
@@ -683,6 +930,16 @@ protected:
     MatrixCoord lastCoordB[L1B_STAGES];
 
     bool active_ = false;
+    bool fastSaHold_ = false;
+    bool fastResAHold_ = false;
+    bool fastLayoutInit_ = false;
+    bool fastLastSmall64_ = false;
+    bool lastPathFast_ = false;
+    uint32_t fastAListId_{0};
+    uint32_t fastSbListId_{0};
+    uint64_t cachedATag_ = UINT64_MAX;
+    uint32_t cachedAM_ = 0U;
+    uint32_t cachedAK_ = 0U;
 
     // The id of current stage
     uint32_t l1AListId{0};
