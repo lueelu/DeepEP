@@ -121,16 +121,17 @@ public:
     {
         return active_;
     }
-    template <class S, class Completion, bool CopyX = true, bool CopyScale = true>
+    template <class S, class Completion, bool CopyX = true, bool CopyScale = true, bool WriteInverse = true>
     __aicore__ inline void Submit(const Arguments& args, uint64_t begin, uint64_t count, Completion& completion)
     {
         if (count == 0U) return;
+        if constexpr (!CopyX && !CopyScale && !WriteInverse) return;
         using namespace AscendC;
         const uint32_t h = S::kHidden;
         const uint32_t scales = h / 32U;
         const uint32_t wireScales = S::kDispatchScaleStride;
         GlobalTensor<uint8_t> x, xScale, expandedX, expandedScale, selfX, selfScale;
-        GlobalTensor<int32_t> routes;
+        GlobalTensor<int32_t> routes, orderGm;
         GlobalTensor<int64_t> inverse;
         GlobalTensor<float> routeWeights;
         if constexpr (CopyScale) {
@@ -145,10 +146,17 @@ public:
             expandedX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.expandedX));
             selfX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.symmetric + args.config.receiveXOffset));
         }
-        routes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(args.expertRoutes));
-        inverse.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(args.reduceIndex));
+        const bool useOrder = args.order != 0U;
+        if (useOrder) {
+            orderGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(args.order));
+        } else {
+            routes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(args.expertRoutes));
+        }
+        if constexpr (WriteInverse) {
+            inverse.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(args.reduceIndex));
+        }
         LocalTensor<int32_t> routeIndices(TPosition::VECCALC, kPackUbBase + kPackOrderOffset, kPackMetadataRows);
-        // outgoing[0..E] is immutable and D-cache flushed by RouteLocalConfig before Pack runs.
+        // outgoing[0..E] is immutable and D-cache flushed before Pack runs.
         const auto* info = reinterpret_cast<const __gm__ DeviceRouteInfo*>(args.routeInfo);
         if (!active_) {
             for (uint32_t slot = 0U; slot < kPackPipelineSlots; ++slot)
@@ -157,44 +165,51 @@ public:
             nextSlot_ = 0U;
         }
         const uint64_t retireAfter = count < kPackPipelineSlots - 1U ? count : kPackPipelineSlots - 1U;
-        uint32_t low = 0U, high = S::kExperts;
-        while (low < high) {
-            const uint32_t mid = (low + high) / 2U;
-            if (info->outgoing[mid + 1U] <= begin)
-                low = mid + 1U;
-            else
-                high = mid;
+        uint32_t expert = 0U;
+        if (!useOrder) {
+            uint32_t low = 0U, high = S::kExperts;
+            while (low < high) {
+                const uint32_t mid = (low + high) / 2U;
+                if (info->outgoing[mid + 1U] <= begin)
+                    low = mid + 1U;
+                else
+                    high = mid;
+            }
+            expert = low;
         }
-        uint32_t expert = low;
         for (uint64_t batch = 0U; batch < count;) {
             const uint64_t first = begin + batch;
-            while (info->outgoing[expert + 1U] <= first) ++expert;
-            const uint64_t expertRows = info->outgoing[expert + 1U] - first;
-            const uint64_t remaining = count - batch < expertRows ? count - batch : expertRows;
+            uint64_t remaining = count - batch;
+            if (!useOrder) {
+                while (info->outgoing[expert + 1U] <= first) ++expert;
+                const uint64_t expertRows = info->outgoing[expert + 1U] - first;
+                if (expertRows < remaining) remaining = expertRows;
+            }
             const uint32_t batchRows =
                 static_cast<uint32_t>(remaining < kPackMetadataRows ? remaining : kPackMetadataRows);
-            // MTE3_MTE2 credits protect token buffers, not inverse metadata.
-            // Wait only when this particular bank is reused. The other bank's
-            // previous batch may remain in flight while the next segment
-            // submits its first five rows and retires the old Pack quota.
-            // Batch limits are 96 rows or the current expert boundary; bank
-            // reuse and Close wait for MTE3_S before their metadata buffers are reused.
             const uint32_t inverseBank = nextInverseBank_;
-            RetireInverseMetadata(inverseBank);
+            if constexpr (WriteInverse) {
+                RetireInverseMetadata(inverseBank);
+            }
             LocalTensor<int64_t> inverseRows(TPosition::VECCALC,
                                              kPackUbBase + kPackInverseOffset + inverseBank * kPackInverseBankBytes,
                                              kPackInverseBankBytes / sizeof(int64_t));
-            // This dependency protects the preceding batch's scalar UB reads.
-            // The MTE2_S wait occurs once per index batch, never once per token.
             SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
-            const uint64_t bucketRow = uint64_t(expert) * S::kSourceRowCapacity + first - info->outgoing[expert];
-            DataCopyPad(routeIndices, routes[bucketRow],
-                        {1U, static_cast<uint32_t>(batchRows * sizeof(int32_t)), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
-            asc_vf_call<PackInverseRowsVF>(reinterpret_cast<__ubuf__ uint32_t*>(inverseRows.GetPhyAddr()),
-                                           static_cast<uint32_t>(first), batchRows);
-            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            if (useOrder) {
+                DataCopyPad(routeIndices, orderGm[first],
+                            {1U, static_cast<uint32_t>(batchRows * sizeof(int32_t)), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+            } else {
+                const uint64_t bucketRow = uint64_t(expert) * S::kSourceRowCapacity + first - info->outgoing[expert];
+                DataCopyPad(routeIndices, routes[bucketRow],
+                            {1U, static_cast<uint32_t>(batchRows * sizeof(int32_t)), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+            }
+            if constexpr (WriteInverse) {
+                asc_vf_call<PackInverseRowsVF>(reinterpret_cast<__ubuf__ uint32_t*>(inverseRows.GetPhyAddr()),
+                                               static_cast<uint32_t>(first), batchRows);
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            }
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
             for (uint32_t index = 0U; index < batchRows; ++index) {
@@ -217,8 +232,6 @@ public:
                                                    kPackScaleCapacity);
                         DataCopyPad(scale, xScale[tokenRow * scales], {1U, scales, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
                         if (S::kWeightsType) {
-                            // Append the selected route's FP32 weight in a padded,
-                            // 32B-aligned block of the existing scale PUT payload.
                             auto weight = scale[(scales + 31U) / 32U * 32U].ReinterpretCast<float>();
                             DataCopyPad(weight, routeWeights[flat], {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0.0F});
                         }
@@ -251,23 +264,23 @@ public:
                             DataCopyPad(expandedScale[row * wireScales], scale, {1U, wireScales, 0U, 0U, 0U});
                         }
                     }
-                    // Byte-exact DMA avoids dirty Scalar cache-line writeback when
-                    // different Pack owners update adjacent inverse entries.
-                    DataCopyPad(inverse[flat], inverseRows[index * kPackInverseStride / sizeof(int64_t)],
-                                {1U, static_cast<uint32_t>(sizeof(int64_t)), 0U, 0U, 0U});
+                    if constexpr (WriteInverse) {
+                        DataCopyPad(inverse[flat], inverseRows[index * kPackInverseStride / sizeof(int64_t)],
+                                    {1U, static_cast<uint32_t>(sizeof(int64_t)), 0U, 0U, 0U});
+                    }
                     SetFlag<HardEvent::MTE3_MTE2>(event);
                     nextSlot_ = (nextSlot_ + 1U) % kPackPipelineSlots;
-                } else {
+                } else if constexpr (WriteInverse) {
                     DataCopyPad(inverse[flat], inverseRows[index * kPackInverseStride / sizeof(int64_t)],
                                 {1U, static_cast<uint32_t>(sizeof(int64_t)), 0U, 0U, 0U});
                 }
-                // Retire only the PREVIOUS segment's captured fence, after this
-                // segment has submitted five rows (or its entire short tail).
                 if (localRow + 1U == retireAfter) completion.RetirePending();
             }
-            SetFlag<HardEvent::MTE3_S>(static_cast<TEventID>(kPackMetadataEventBase + inverseBank));
-            inverseMetadataPending_[inverseBank] = true;
-            nextInverseBank_ = (inverseBank + 1U) % kPackMetadataBanks;
+            if constexpr (WriteInverse) {
+                SetFlag<HardEvent::MTE3_S>(static_cast<TEventID>(kPackMetadataEventBase + inverseBank));
+                inverseMetadataPending_[inverseBank] = true;
+                nextInverseBank_ = (inverseBank + 1U) % kPackMetadataBanks;
+            }
             batch += batchRows;
         }
     }
@@ -405,7 +418,7 @@ public:
         if (rows == 0U) return;
         timer_.Begin(Phase::Pack);
         const uint64_t start = timer_.TraceBegin();
-        pipeline_.template Submit<S, PackBatch<S>, true, true>(args_, row, rows, *this);
+        pipeline_.template Submit<S, PackBatch<S>, true, true, false>(args_, row, rows, *this);
         // Submit retires an older fence at min(5,rows), so event0 is free here.
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(static_cast<AscendC::TEventID>(0U));
         meta_ = TraceMeta{};
@@ -425,7 +438,7 @@ public:
         if (rows == 0U) return;
         timer_.Begin(Phase::Pack);
         const uint64_t start = timer_.TraceBegin();
-        pipeline_.template Submit<S, PackBatch<S>, false, true>(args_, row, rows, *this);
+        pipeline_.template Submit<S, PackBatch<S>, false, true, false>(args_, row, rows, *this);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(static_cast<AscendC::TEventID>(0U));
         meta_ = TraceMeta{};
         meta_.peer = peer;
@@ -439,16 +452,9 @@ public:
     }
     __aicore__ inline void SubmitInverseOnly(uint64_t row, uint64_t rows)
     {
-        if (rows == 0U) return;
-        timer_.Begin(Phase::Pack);
-        const uint64_t start = timer_.TraceBegin();
-        pipeline_.template Submit<S, PackBatch<S>, false, false>(args_, row, rows, *this);
-        TraceMeta meta{};
-        meta.row = row;
-        meta.rows = rows;
-        meta.bytes = rows * sizeof(int64_t);
-        timer_.TraceEnd(TraceEvent::Pack, start, meta);
-        timer_.End(Phase::Pack, meta.bytes);
+        // SIMT RoutePrepare already wrote reduceIndex[flat] for every valid route.
+        (void)row;
+        (void)rows;
     }
     __aicore__ inline void FlushReady()
     {

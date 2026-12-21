@@ -7,6 +7,7 @@
 #include "kernel_operator.h"
 #include "shmem.h"
 #include <c_api/asc_simd.h>
+#include <simt_api/asc_simt.h>
 #include <hcomm/hcomm.h>
 #include "kernels/mega_moe_urma/mega_moe_urma_tiling.hpp"
 #include "kernels/mega_moe_urma/common/mega_moe_compute_contract.hpp"
@@ -296,10 +297,34 @@ struct DirectUrmaLane {
     }
 };
 
-// Scalar AIV1 WQE builder: builds `count` (<=32) 64B Direct-WQE WRITE entries in UB
+// 64-thread SIMT WQE builder: builds `count` (<=64) 64B Direct-WQE WRITE entries in UB
 // reading discrete local x[flat[i]/topk] and writing contiguous peer receiveX[remoteRow+i].
-// Kept scalar (no __simt_vf__) so the mix kernel does not reserve static SIMT UB
-// out of the 248 KiB UB budget required by Activation/Reduce/Persistent counters.
+// Uses explicit caller-provided UB pointers (zero static SIMT UB allocation).
+__simt_vf__ __aicore__ __launch_bounds__(64) inline void BuildZeroPackXWqeSimt(
+    __ubuf__ uint64_t* wqes, __ubuf__ const int32_t* flats, uint32_t count, uint32_t baseHead, uint32_t sqDepth,
+    uint64_t tpToken, uint64_t eid0, uint64_t eid1, uint64_t tokenValue, uint64_t remoteDstBase, uint64_t localXBase,
+    uint32_t hiddenBytes, uint32_t topk, uint32_t cqeIdx)
+{
+    const uint32_t i = threadIdx.x;
+    if (i >= count) return;
+    const uint32_t tokenRow = static_cast<uint32_t>(flats[i]) / topk;
+    const uint32_t curHead = baseHead + i;
+    const uint32_t slotIdx = curHead & (sqDepth - 1U);
+    const uint64_t owner = static_cast<uint64_t>((curHead & sqDepth) == 0U) << 31;
+    uint64_t w0 = DirectUrmaLane::kWriteHeaderBase | DirectUrmaLane::kFlagOdrRo | owner | slotIdx;
+    if (i == cqeIdx) w0 |= DirectUrmaLane::kFlagCqe;
+    auto* wqe = wqes + static_cast<uint64_t>(i) * 8U;
+    wqe[0] = w0;
+    wqe[1] = tpToken;
+    wqe[2] = eid0;
+    wqe[3] = eid1;
+    wqe[4] = tokenValue;
+    wqe[5] = remoteDstBase + static_cast<uint64_t>(i) * hiddenBytes;
+    wqe[6] = static_cast<uint64_t>(hiddenBytes);
+    wqe[7] = localXBase + static_cast<uint64_t>(tokenRow) * hiddenBytes;
+}
+
+// Scalar AIV1 WQE builder fallback.
 __aicore__ inline void BuildZeroPackXWqe(
     __ubuf__ uint64_t* wqes, __ubuf__ const int32_t* flats, uint32_t count, uint32_t baseHead, uint32_t sqDepth,
     uint64_t tpToken, uint64_t eid0, uint64_t eid1, uint64_t tokenValue, uint64_t remoteDstBase, uint64_t localXBase,
@@ -484,9 +509,18 @@ __aicore__ inline uint64_t PeerPhaseSlot(const Arguments& args, uint32_t phase, 
 
 // AIC completion certifies contiguous scratch, not self returnY. Communication
 // owners must also finish their self-CV stores before the aggregate bypass.
+__aicore__ inline void UrmaAtomicAdd(__gm__ int32_t* address, int32_t value)
+{
+    if constexpr (g_coreType == AscendC::AIC) {
+        (void)__builtin_cce_atom_add_G_s32(address, value, 0U);
+    } else {
+        AscendC::AtomicAdd(address, value);
+    }
+}
+
 __aicore__ inline void MarkCubeComplete(const Arguments& args)
 {
-    AscendC::AtomicAdd(LocalCompletionFlag(args, kLocalFlagAicDone), 1);
+    UrmaAtomicAdd(LocalCompletionFlag(args, kLocalFlagAicDone), 1);
 }
 
 __aicore__ inline void MarkReorderComplete(const Arguments& args)

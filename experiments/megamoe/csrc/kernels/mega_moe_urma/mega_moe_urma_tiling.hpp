@@ -401,14 +401,10 @@ MEGAMOE_URMA_MODE_INLINE bool WaveScheduleActive(const Arguments& a)
 template <class S>
 MEGAMOE_URMA_MODE_INLINE bool StreamingDualAivActive(const Arguments& a)
 {
-    // Roofline Dual-AIV crossover: helper AIV1 shares PIPE_V/MTE3 between W4 weight prologue
-    // and mid-K UbRoutedActivation(M_e). When M_e <= 40 (well below the ~104-row Single-AIV
-    // ridge point), activation fits inside the 4-stage L1B buffer slack and Dual-AIV boosts MBU.
-    const uint32_t avgRows = AvgRowsPerLocalExpert<S>(a);
-    const bool forceWide = (a.zeroPackFlags & kZeroPackFlagDualAivSmallOnly) != 0U;
-    const bool inRegime = forceWide ? (avgRows <= 128U) : (avgRows <= 40U);
-    return (a.zeroPackFlags & kZeroPackFlagDualAiv) != 0U && a.sharedExperts != 0U && S::kWeightsType == 0U &&
-           ZeroPackActive(a) && ZeroReorderActive(a) && inRegime;
+    // Permanently disabled: 3-Op Single-AIV0 dequant + UB 5+5 beats Dual-AIV at all m_e >= 32
+    // while freeing all 32 AIV1 cores for multi-QP Multi-SGE communication and epilogue.
+    (void)a;
+    return false;
 }
 
 template <class S>

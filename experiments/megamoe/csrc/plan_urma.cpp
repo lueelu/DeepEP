@@ -103,8 +103,7 @@ uint32_t ResolveZeroPackFlags()
     const char* raw = std::getenv("DEEPEP_MEGAMOE_URMA_ZERO_PACK_FLAGS");
     if (raw == nullptr || *raw == '\0') {
         return MegaMoeUrma::kZeroPackFlagRelaxSharedHead | MegaMoeUrma::kZeroPackFlagSmallBsDualQp |
-               MegaMoeUrma::kZeroPackFlagWave12 | MegaMoeUrma::kZeroPackFlagDualAiv |
-               MegaMoeUrma::kZeroPackFlagContiguousWave;
+               MegaMoeUrma::kZeroPackFlagWave12 | MegaMoeUrma::kZeroPackFlagContiguousWave;
     }
     char* end = nullptr;
     const unsigned long val = std::strtoul(raw, &end, 0);
@@ -274,7 +273,7 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
     reserve_reusable(args.inputScaleDone, groups * MegaMoeUrma::kFlagBytes);
     reserve_reusable(args.activationDone, groups * MegaMoeUrma::kFlagBytes);
     reserve_reusable(args.gmm2Done, groups * MegaMoeUrma::kFlagBytes);
-    reserve(args.order, 0);
+    reserve_reusable(args.order, expanded_rows * sizeof(int32_t));
     reserve_reusable(args.reduceIndex, expanded_rows * sizeof(int64_t));
     reserve(args.reduceDependencies, 0);
     reserve_reusable(args.routeCounts, static_cast<uint64_t>(num_experts) * sizeof(int64_t));

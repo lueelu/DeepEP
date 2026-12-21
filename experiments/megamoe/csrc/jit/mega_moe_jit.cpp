@@ -85,6 +85,7 @@ std::vector<std::string> UrmaJitFlags()
         "-std=c++17",
         "--cce-auto-infer-kernel-type=false",
         "--cce-auto-sync=off",
+        "--cce-disable-vf-stack-reserved-ubuf",
         "-DCATLASS_ARCH=3510",
         "-DASCEND_DEEPEP_DIRECT_TENSOR_INPUT=1",
         "-DASCEND_DEEPEP_DISABLE_MEGA_MOE_EXCEPTION_DUMP=1",
@@ -200,7 +201,12 @@ LaunchOptions MegaLaunchOptions(uint32_t block_dim, uint32_t ub_bytes, void* str
     LaunchOptions options;
     options.stream = static_cast<aclrtStream>(stream);
     options.num_blocks = static_cast<int>(block_dim);
-    options.num_ubuf_bytes = static_cast<int>(ub_bytes);
+    // Ascend 950 SIMT runtime caps dynamicShareMemSize + static shareMemSize (2 KiB) <= maxSmSize (224 KiB).
+    // All SIMT VFs access explicit UB offsets strictly below 220 KiB (Route < 58 KiB, Comm WQE < 216.5 KiB),
+    // while Scalar/MTE stages continue to access full [0..248 KiB) usable UB.
+    constexpr int kMaxSimtDynamicUbBytes = 220 * 1024;
+    options.num_ubuf_bytes = static_cast<int>(ub_bytes) < kMaxSimtDynamicUbBytes ? static_cast<int>(ub_bytes)
+                                                                                 : kMaxSimtDynamicUbBytes;
     return options;
 }
 

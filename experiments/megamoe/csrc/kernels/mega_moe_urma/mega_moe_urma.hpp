@@ -94,9 +94,7 @@ __aicore__ inline void ProcessRouted(Arguments& args)
     // AIV0 immediately starts RunAiv0RouteSummary and helpers run lightweight self+inverse.
     const bool zeroPack = ZeroPackActive(args);
     if constexpr (g_coreType == AIV) {
-        if (GetSubBlockIdx() == 1U && block < communicationWorkers) {
-            PublishPeerStart<S>(args, block, timer);
-        }
+        // PublishPeerStart was already issued inside PrepareDeviceRoutes right after SyncAll #1.
         if (!zeroPack) {
             timer.CoarseBegin(CoarsePhase::Pack);
             const uint32_t worker = LocalWorkerIndex(block, GetSubBlockIdx());
@@ -183,7 +181,7 @@ __aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T&
         // its context. Count also cores with zero assigned shared tiles.
         // Do not wait for routed compute/shared GMM2: that would create a cycle
         // with the remaining Dispatch data needed by the routed experts.
-        if (a.config.bs < 4096U) AtomicAdd(LocalCompletionFlag(a, kLocalFlagSharedGmm1Done), 1);
+        if (a.config.bs < 4096U) UrmaAtomicAdd(LocalCompletionFlag(a, kLocalFlagSharedGmm1Done), 1);
         if (decoupledShared) {
             WaitRouteSummary(a, routeTimer, true);
             if (a.config.inputIsBf16 != 0U) {
@@ -254,9 +252,8 @@ __aicore__ inline void ProcessShared(Arguments& a)
         ReduceGeneric<S, true>(a, LocalWorkerIndex(block, 0U), S::kVectorCores, timer, observer);
         timer.CoarseEnd(CoarsePhase::Reduce);
     } else {
-        if (block < comm) {
-            PublishPeerStart<S>(a, block, timer);
-        } else if (!ZeroPackActive(a)) {
+        // PublishPeerStart was already issued inside PrepareDeviceRoutes* right after sync1.
+        if (block >= comm && !ZeroPackActive(a)) {
             timer.CoarseBegin(CoarsePhase::Pack);
             PackBatch<S> pack(a, timer);
             const uint32_t packWorkers = S::kCubeCores - comm;

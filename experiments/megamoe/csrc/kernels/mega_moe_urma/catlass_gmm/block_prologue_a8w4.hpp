@@ -264,45 +264,42 @@ public:
     template <class TensorCastOut, class TensorCastIn>
     CATLASS_DEVICE_SIMD_VF void RegComputeNz(VfParamsNz params)
     {
-        AscendC::Reg::RegTensor<int8_t> wShrReg;
-        AscendC::Reg::RegTensor<int8_t> wShlReg;
-        AscendC::Reg::RegTensor<int8_t> wAndReg;
+        const uint32_t vlen = AscendC::GetVecLen();
+        const uint32_t halfV = vlen >> 1;
+        const uint32_t totalIters = static_cast<uint32_t>(params.loopKNum) * params.innerLoopNum;
+        __ubuf__ uint8_t* src = reinterpret_cast<__ubuf__ uint8_t*>(params.weightInUbAddr);
+        __ubuf__ uint8_t* dst = reinterpret_cast<__ubuf__ uint8_t*>(params.weightOutUbAddr);
+
+        AscendC::Reg::RegTensor<int8_t> vShl04;
+        AscendC::Reg::RegTensor<int8_t> vShr2;
+        AscendC::Reg::RegTensor<int8_t> vMask9C;
         AscendC::Reg::RegTensor<int8_t> wLoad;
-        AscendC::Reg::RegTensor<int8_t> wShl;
-        AscendC::Reg::RegTensor<int8_t> wShr0;
-        AscendC::Reg::RegTensor<int8_t> wShr1;
-        AscendC::Reg::RegTensor<int8_t> wSel;
-        AscendC::Reg::RegTensor<int8_t> wAnd;
+        AscendC::Reg::RegTensor<int8_t> wOut;
 
-        AscendC::Reg::MaskReg preg = AscendC::Reg::CreateMask<uint8_t, AscendC::Reg::MaskPattern::ALL>();
-        AscendC::Reg::MaskReg pregVsel = AscendC::Reg::CreateMask<uint16_t, AscendC::Reg::MaskPattern::ALL>();
+        AscendC::Reg::MaskReg preg8 = AscendC::Reg::CreateMask<uint8_t, AscendC::Reg::MaskPattern::ALL>();
+        AscendC::Reg::MaskReg preg16 = AscendC::Reg::CreateMask<uint16_t, AscendC::Reg::MaskPattern::ALL>();
 
-        AscendC::Reg::Duplicate<int8_t, AscendC::Reg::MaskMergeMode::ZEROING>(wShrReg, E2M1_SHIFT_RIGHT_SIZE, preg);
-        AscendC::Reg::Duplicate<int8_t, AscendC::Reg::MaskMergeMode::ZEROING>(wShlReg, SHIFT_LEFT_SIZE, preg);
-        AscendC::Reg::Duplicate<int8_t, AscendC::Reg::MaskMergeMode::ZEROING>(wAndReg, E2M1_AND_MASK, preg);
+        // 3-Op FP4(E2M1) -> FP8(E4M3) dequant (bit-exact with original 5-op):
+        // Little-endian uint16_t 0x0004 => byte lanes [4, 0, 4, 0, ...]: even<<4, odd<<0.
+        AscendC::Reg::Duplicate<uint16_t, AscendC::Reg::MaskMergeMode::ZEROING>(
+            reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vShl04), static_cast<uint16_t>(0x0004U), preg16);
+        AscendC::Reg::Duplicate<int8_t, AscendC::Reg::MaskMergeMode::ZEROING>(
+            vShr2, static_cast<int8_t>(E2M1_SHIFT_RIGHT_SIZE), preg8);
+        AscendC::Reg::Duplicate<int8_t, AscendC::Reg::MaskMergeMode::ZEROING>(
+            vMask9C, static_cast<int8_t>(E2M1_AND_MASK), preg8);
 
-        for (uint16_t loopKIdx = 0; loopKIdx < params.loopKNum; ++loopKIdx) {
-            for (uint16_t innerLoopIdx = 0; innerLoopIdx < params.innerLoopNum; ++innerLoopIdx) {
-                // DIST_US_B8 load mode expands each packed B4 byte into lane-aligned B8 slots.
-                // Packed B4 address offset (bytes) = logical element index >> 1.
-                AscendC::Reg::AddrReg aregWeightB8In = AscendC::Reg::CreateAddrReg<uint8_t>(
-                    loopKIdx, (C0_SIZE_B8 * params.nRealSizeAlign) >> 1, innerLoopIdx, AscendC::GetVecLen() >> 1);
-                AscendC::Reg::LoadAlign<uint8_t, AscendC::Reg::LoadDist::DIST_US_B8>(
-                    (AscendC::Reg::RegTensor<uint8_t>&)wLoad, (__ubuf__ uint8_t*&)params.weightInUbAddr,
-                    aregWeightB8In);
+        for (uint32_t i = 0U; i < totalIters; ++i) {
+            AscendC::Reg::AddrReg aregWeightB8In = AscendC::Reg::CreateAddrReg<uint8_t>(0, 0, i, halfV);
+            AscendC::Reg::LoadAlign<uint8_t, AscendC::Reg::LoadDist::DIST_US_B8>(
+                reinterpret_cast<AscendC::Reg::RegTensor<uint8_t>&>(wLoad), src, aregWeightB8In);
 
-                AscendC::Reg::ShiftRight(wShr0, wLoad, wShrReg, preg);
-                AscendC::Reg::ShiftLeft(wShl, wLoad, wShlReg, preg);
-                AscendC::Reg::ShiftRight(wShr1, wShl, wShrReg, preg);
-                AscendC::Reg::Select(wSel, wShr1, wShr0, pregVsel);
-                AscendC::Reg::And(wAnd, wSel, wAndReg, preg);
+            AscendC::Reg::ShiftLeft(wOut, wLoad, vShl04, preg8);
+            AscendC::Reg::ShiftRight(wOut, wOut, vShr2, preg8);
+            AscendC::Reg::And(wOut, wOut, vMask9C, preg8);
 
-                AscendC::Reg::AddrReg aregWeightB8Out = AscendC::Reg::CreateAddrReg<uint8_t>(
-                    loopKIdx, params.loopKDstStride, innerLoopIdx, params.innerDstStride);
-                AscendC::Reg::StoreAlign<uint8_t, AscendC::Reg::StoreDist::DIST_NORM_B8>(
-                    (__ubuf__ uint8_t*&)params.weightOutUbAddr, (AscendC::Reg::RegTensor<uint8_t>&)wAnd,
-                    aregWeightB8Out, preg);
-            }
+            AscendC::Reg::AddrReg aregWeightB8Out = AscendC::Reg::CreateAddrReg<uint8_t>(0, 0, i, vlen);
+            AscendC::Reg::StoreAlign<uint8_t, AscendC::Reg::StoreDist::DIST_NORM_B8>(
+                dst, reinterpret_cast<AscendC::Reg::RegTensor<uint8_t>&>(wOut), aregWeightB8Out, preg8);
         }
     }
 
@@ -328,9 +325,10 @@ public:
     constexpr static uint16_t AIV_SYNC_AIC_FLAG = Buffers::BFull;
     constexpr static uint16_t AIC_SYNC_AIV_FLAG = Buffers::BEmpty;
 
-    static constexpr uint32_t UB_INPUT_STAGES = 4U, UB_OUTPUT_STAGES = 3U;
+    // Single-AIV0 5+5 deep UB pipeline (5x16KiB FP4 + 5x32KiB FP8 = 240KiB <= 248KiB usable UB).
+    static constexpr uint32_t UB_INPUT_STAGES = 5U, UB_OUTPUT_STAGES = 5U;
     static constexpr uint32_t UB_INPUT_BYTES = 16U * 1024U, UB_OUTPUT_BYTES = 32U * 1024U;
-    static_assert(UB_INPUT_STAGES * UB_INPUT_BYTES + UB_OUTPUT_STAGES * UB_OUTPUT_BYTES <= 192U * 1024U);
+    static_assert(UB_INPUT_STAGES * UB_INPUT_BYTES + UB_OUTPUT_STAGES * UB_OUTPUT_BYTES <= 240U * 1024U);
     static_assert(128U * 1024U + 3U * UB_INPUT_BYTES + 2U * UB_OUTPUT_BYTES <= 240U * 1024U);
     MegaMoeResource* resource_ = nullptr;
     bool active_ = false;

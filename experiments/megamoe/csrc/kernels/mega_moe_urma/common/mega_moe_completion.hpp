@@ -333,7 +333,11 @@ struct RoutedGmm2OutputBackend {
         const auto start = timer.TraceBegin();
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
         auto* done = reinterpret_cast<__gm__ int32_t*>(a.gmm2Done + group * kFlagBytes);
-        AscendC::AtomicAdd(done, 1);
+        if constexpr (g_coreType == AscendC::AIC) {
+            (void)__builtin_cce_atom_add_G_s32(done, 1, 0U);
+        } else {
+            AscendC::AtomicAdd(done, 1);
+        }
         timer.TraceEnd(TraceEvent::Gmm2Drain, start, m);
     }
 };

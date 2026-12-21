@@ -379,11 +379,11 @@ struct SharedOutputBackend {
                 }
                 resetSeen = true;
             }
-            AtomicAdd(ComputeFlag(a.sharedGmm1Done, tile), 1);
+            UrmaAtomicAdd(ComputeFlag(a.sharedGmm1Done, tile), 1);
         } else {
             // Publish per-group SharedGmm2 completion into the head of sharedRoutedOutput
             // so Reduce can fuse SharedAdd per M256 group without a global barrier.
-            AtomicAdd(ComputeFlag(a.sharedRoutedOutput, tile), 1);
+            UrmaAtomicAdd(ComputeFlag(a.sharedRoutedOutput, tile), 1);
         }
     }
 };

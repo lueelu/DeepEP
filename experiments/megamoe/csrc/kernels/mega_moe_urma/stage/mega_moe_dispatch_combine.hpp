@@ -14,19 +14,17 @@ namespace MegaMoeUrma {
 // Persistent per-peer send/self-ready counters use high UB only after this
 // owner's Pack is finished. Paired tile Reorder uses low 128KiB temporarily.
 struct CooperativeUb {
-    // Comm AIV1s place WQE/index scratch at [208..224.25 KiB), completely disjoint
+    // Comm AIV1s place WQE/index scratch at [208..216.5 KiB), completely disjoint
     // from Dual-AIV Prologue UB [0..160 KiB), Routed Activation UB [0..128 KiB),
     // and persistent per-peer counters at [240..248 KiB).
-    static constexpr uint32_t commWqe = 208U * 1024U;                        // 8 KiB (128 x 64B WQEBBs)
-    static constexpr uint32_t commIdxStage = commWqe + 8U * 1024U;           // 8 KiB (64 x 128B aligned slots)
-    static constexpr uint32_t commIdxCompact = commIdxStage + 8U * 1024U;    // 256 B (64 x int32 flats)
+    static constexpr uint32_t commWqe = 208U * 1024U;                       // 8 KiB (128 x 64B WQEBBs)
+    static constexpr uint32_t commIdxCompact = commWqe + 8U * 1024U;        // 512 B (128 x int32 flats)
     static constexpr uint32_t submitted = kAiv1PersistentUbBase;
     static constexpr uint32_t selfCounts = submitted + kMaxPeerChunks * 4U;
 };
 static_assert(CooperativeUb::commWqe >= 160U * 1024U);
-static_assert(CooperativeUb::commWqe % 128U == 0U && CooperativeUb::commIdxStage % 128U == 0U &&
-              CooperativeUb::commIdxCompact % 32U == 0U);
-static_assert(CooperativeUb::commIdxCompact + 256U <= kAiv1PersistentUbBase);
+static_assert(CooperativeUb::commWqe % 128U == 0U && CooperativeUb::commIdxCompact % 32U == 0U);
+static_assert(CooperativeUb::commIdxCompact + 512U <= kAiv1PersistentUbBase);
 static_assert(CooperativeUb::selfCounts + kMaxPeerChunks * 4U <= kRequiredUbBytes);
 
 // A contiguous row prefix is safe only after every N tile of each intersecting
@@ -296,78 +294,26 @@ public:
             return true;
         }
 
-        // Adaptive merged doorbell batch from per-peer row volume: 32 rows when a peer sends
-        // <= 384 rows (low first-CV latency), 64 rows above that (halves doorbell/MTE overhead).
+        // Up to 64 rows per merged doorbell (at most 2 doorbells per 128-row CV),
+        // loading contiguous flat indices from args.order in 1 single DataCopyPad
+        // and building all 64B WQEs in parallel via 64-thread SIMT VF.
         constexpr uint32_t kZeroPackBatchRows = 64U;
-        const uint32_t rowsPerPeer = (a_.config.bs * S::kTopK + S::kEp - 1U) / S::kEp;
-        const uint32_t bsCap = (rowsPerPeer <= 384U) ? 32U : kZeroPackBatchRows;
         const uint32_t sqCap = (lane_.sqDepth >= 512U) ? kZeroPackBatchRows : ((lane_.sqDepth >= 256U) ? 32U : 16U);
-        const uint32_t maxRows = bsCap < sqCap ? bsCap : sqCap;
+        const uint32_t maxRows = sqCap;
         const uint32_t remInCv = c.rows - dispInCvSent_;
         const uint32_t n = remInCv < maxRows ? remInCv : maxRows;
 
-        const auto* info = reinterpret_cast<const __gm__ DeviceRouteInfo*>(a_.routeInfo);
-        const uint32_t le = S::kLocalExperts;
         const uint64_t batchLocalBegin = c.localRow + dispInCvSent_;
-        if (dispInCvSent_ == 0U) {
-            uint32_t lo = peer_ * le;
-            uint32_t hi = (peer_ + 1U) * le;
-            while (lo < hi) {
-                const uint32_t mid = (lo + hi) / 2U;
-                if (info->outgoing[mid + 1U] <= batchLocalBegin)
-                    lo = mid + 1U;
-                else
-                    hi = mid;
-            }
-            dispExpert_ = lo;
-        }
-
-        // Load n flat route indices from expertRoutes into 128B-aligned UB staging slots
-        // behind a single MTE2_S fence (zero unaligned DataCopyPad and zero stale D-cache).
-        AscendC::GlobalTensor<int32_t> routes;
-        routes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a_.expertRoutes));
-        AscendC::LocalTensor<int32_t> stageUb(TPosition::VECCALC, CooperativeUb::commIdxStage, 64U * 32U);
-        AscendC::LocalTensor<int32_t> compactUb(TPosition::VECCALC, CooperativeUb::commIdxCompact, 64U);
+        AscendC::GlobalTensor<int32_t> orderGm;
+        orderGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a_.order));
+        AscendC::LocalTensor<int32_t> compactUb(TPosition::VECCALC, CooperativeUb::commIdxCompact, 128U);
         AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
-        uint32_t segLens[kZeroPackBatchRows];
-        uint32_t segOffs[kZeroPackBatchRows];
-        uint32_t segCount = 0U;
-        uint32_t stagePos = 0U;
-        uint32_t loaded = 0U;
-        uint64_t curLocalRow = batchLocalBegin;
-        while (loaded < n) {
-            while (info->outgoing[dispExpert_ + 1U] <= curLocalRow) ++dispExpert_;
-            const uint32_t avail = static_cast<uint32_t>(info->outgoing[dispExpert_ + 1U] - curLocalRow);
-            const uint32_t segRows = (n - loaded < avail) ? (n - loaded) : avail;
-            const uint64_t bucketRow =
-                static_cast<uint64_t>(dispExpert_) * S::kSourceRowCapacity + (curLocalRow - info->outgoing[dispExpert_]);
-            AscendC::DataCopyPad(stageUb[stagePos], routes[bucketRow],
-                                 {1U, static_cast<uint32_t>(segRows * sizeof(int32_t)), 0U, 0U, 0U},
-                                 {false, 0U, 0U, 0U});
-            segOffs[segCount] = stagePos;
-            segLens[segCount++] = segRows;
-            stagePos += (segRows + 31U) & ~31U;
-            curLocalRow += segRows;
-            loaded += segRows;
-        }
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-
-        const __ubuf__ int32_t* flatUbPtr = nullptr;
-        if (segCount == 1U) {
-            flatUbPtr = reinterpret_cast<const __ubuf__ int32_t*>(stageUb.GetPhyAddr());
-        } else {
-            uint32_t dstPos = 0U;
-            for (uint32_t s = 0U; s < segCount; ++s) {
-                const uint32_t segBase = segOffs[s];
-                const uint32_t len = segLens[s];
-                for (uint32_t k = 0U; k < len; ++k) {
-                    compactUb.SetValue(dstPos++, stageUb.GetValue(segBase + k));
-                }
-            }
-            flatUbPtr = reinterpret_cast<const __ubuf__ int32_t*>(compactUb.GetPhyAddr());
-        }
+        AscendC::DataCopyPad(compactUb, orderGm[batchLocalBegin],
+                             {1U, static_cast<uint32_t>(n * sizeof(int32_t)), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        const __ubuf__ int32_t* flatUbPtr = reinterpret_cast<const __ubuf__ int32_t*>(compactUb.GetPhyAddr());
 
         const bool lastOfCv = (dispInCvSent_ + n == c.rows);
         const bool miniScaleReady =
@@ -388,13 +334,17 @@ public:
         auto start = timer_.TraceBegin();
 
         const uint32_t xCqeIdx = (needMidCqe && !zeroPackMultiSge_) ? (n - 1U) : UINT32_MAX;
-        BuildZeroPackXWqe(
-            wqeUb, flatUbPtr, n, baseHead, lane_.sqDepth, lane_.tpToken, lane_.eid0, lane_.eid1,
+        asc_vf_call<BuildZeroPackXWqeSimt>(
+            dim3(64U), wqeUb, flatUbPtr, n, baseHead, lane_.sqDepth, lane_.tpToken, lane_.eid0, lane_.eid1,
             lane_.tokenValue, lane_.remoteBase + a_.config.receiveXOffset + (c.remoteRow + dispInCvSent_) * S::kHidden,
             a_.x, S::kHidden, S::kTopK, xCqeIdx);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         timer_.TraceEnd(TraceEvent::DispatchPutX, start, m);
 
         if (zeroPackMultiSge_) {
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
             m.bytes = uint64_t(n) * (S::kHidden / 32U);
             start = timer_.TraceBegin();
             BuildZeroPackScaleMultiSge(

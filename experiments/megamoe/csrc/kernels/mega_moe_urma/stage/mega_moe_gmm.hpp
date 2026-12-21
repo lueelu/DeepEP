@@ -571,17 +571,15 @@ __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block,
         fixConsumer.Init(args, timer, dualAiv && GetSubBlockIdx() == 1U);
     }
     // Snapshot immutable per-expert prefixes once via cached non-volatile GM reads
-    // (incoming..end is 64B-aligned and pre-invalidated before AcquireRouteSummary).
+    // (incoming..end is 64B-aligned, pre-invalidated at entry, and L2-cached by RouteSummary).
+    // expertRows[e] == compactBase[e+1] - compactBase[e] and gmm1Base[e] == groupBase[e] * kGmm1TilesPerGroup,
+    // avoiding L_e strided cold cache-line misses on info->sources[e][S::kEp].
     const auto* info = reinterpret_cast<const __gm__ DeviceRouteInfo*>(args.routeInfo);
     uint32_t groupBase[S::kLocalExperts + 1U];
     uint32_t compactBase[S::kLocalExperts + 1U];
-    uint64_t gmm1Base[S::kLocalExperts + 1U];
-    uint32_t expertRows[S::kLocalExperts];
     for (uint32_t e = 0U; e <= S::kLocalExperts; ++e) {
         groupBase[e] = info->groupBase[e];
         compactBase[e] = info->compactBase[e];
-        gmm1Base[e] = info->gmm1Base[e];
-        if (e < S::kLocalExperts) expertRows[e] = info->sources[e][S::kEp];
     }
     constexpr uint32_t kGmm1TilesPerGroup = Gmm1ComputeTileCount<S>(kComputeTileM);
     constexpr uint32_t kGmm2TilesPerGroup = S::kHidden / kComputeTileN;
@@ -622,8 +620,9 @@ __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block,
         for (uint32_t group = gFirst; group < gLastExcl; ++group) {
             while (groupBase[expert + 1U] <= group) ++expert;
             const uint32_t groupInExpert = group - groupBase[expert];
+            const uint64_t expertGmm1Base = static_cast<uint64_t>(groupBase[expert]) * kGmm1TilesPerGroup;
             const uint64_t groupTileBegin =
-                isGmm1 ? (gmm1Base[expert] + static_cast<uint64_t>(groupInExpert) * kGmm1TilesPerGroup)
+                isGmm1 ? (expertGmm1Base + static_cast<uint64_t>(groupInExpert) * kGmm1TilesPerGroup)
                        : (static_cast<uint64_t>(group) * kGmm2TilesPerGroup);
             uint32_t tileBegin = 0U;
             uint32_t tileEnd = tilesPerGroup;
@@ -640,13 +639,13 @@ __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block,
             }
             if (tileBegin >= tileEnd) continue;
             const uint32_t expertRowBegin = groupInExpert * kComputeTileM;
-            const uint32_t rows = RouteMin(kComputeTileM, expertRows[expert] - expertRowBegin);
+            const uint32_t rows = RouteMin(kComputeTileM, (compactBase[expert + 1U] - compactBase[expert]) - expertRowBegin);
             const Fragment fragment{expert,
                                     group,
                                     static_cast<uint64_t>(compactBase[expert]) + expertRowBegin,
                                     rows,
                                     0U,
-                                    gmm1Base[expert] + static_cast<uint64_t>(groupInExpert) * kGmm1TilesPerGroup,
+                                    expertGmm1Base + static_cast<uint64_t>(groupInExpert) * kGmm1TilesPerGroup,
                                     static_cast<uint64_t>(group) * kGmm2TilesPerGroup};
             pipeline.SetBypassWeightL2((groupBase[expert + 1U] - groupBase[expert]) == 1U);
             RunComputeFragment<S>(args, info, block, group, fragment, expertRowBegin, tileBegin, tileEnd, tileStep,
