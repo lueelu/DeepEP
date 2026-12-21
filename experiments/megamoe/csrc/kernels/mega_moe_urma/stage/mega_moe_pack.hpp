@@ -530,6 +530,10 @@ __aicore__ inline void PackOneRoundZeroPack(const Arguments& args, uint32_t roun
             pack.Submit(selfRank, round, selfChunk.localRow + selfBegin, selfEnd - selfBegin);
         }
     }
+    if (!packRemoteScale) {
+        pack.FlushReady();
+        return;
+    }
     uint64_t remoteRows = 0U;
     for (uint32_t peer = 0U; peer < S::kEp; ++peer) {
         if (peer == selfRank) continue;

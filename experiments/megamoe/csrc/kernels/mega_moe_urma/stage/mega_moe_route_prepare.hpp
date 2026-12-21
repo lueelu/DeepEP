@@ -155,11 +155,10 @@ __aicore__ inline void ResetInvocationFlags(const Arguments& a, uint32_t worker)
         ResetFlagRegion<S>(a.gmm2SlotFree, uint64_t(kWorld) * uint64_t(a.gmm2RingCvs) * kFlagBytes, worker);
     }
     if (a.directUrmaChannels != 0U && a.directUrmaEpoch != 0U) {
-        ResetFlagRegion<S>(a.directUrmaEpoch, uint64_t(kWorld) * 8ULL * kFlagBytes, worker);
+        ResetFlagRegion<S>(a.directUrmaEpoch, uint64_t(S::kCubeCores) * 8ULL * kFlagBytes, worker);
     }
     ResetFlagRegion<S>(a.gmmIssued, S::kCubeCores * kFlagBytes, worker);
-    ResetFlagRegion<S>(a.localFlags, 9U * kFlagBytes, worker);
-    ResetFlagRegion<S>(a.localFlags + kLocalFlagCombineSecondaryDone * kFlagBytes, 3U * kFlagBytes, worker);
+    ResetFlagRegion<S>(a.localFlags, 32U * kFlagBytes, worker);
     if (a.sharedExperts) {
         ResetFlagRegion<S>(a.localFlags + kLocalFlagSharedL1Released * kFlagBytes,
                            (SharedLocalFlagCount(S::kCubeCores) - kLocalFlagSharedL1Released) * kFlagBytes, worker);
@@ -644,7 +643,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kRouteSimtThreads) inline void SimtRout
             SimtZeroFlagSlots(p->gmm2SlotFree, static_cast<uint64_t>(kWorld) * p->gmm2RingCvs, globalTid, globalStride);
         }
         SimtZeroFlagSlots(p->gmmIssued, S::kCubeCores, globalTid, globalStride);
-        SimtZeroFlagSlots(p->localFlags, 16U, globalTid, globalStride);
+        SimtZeroFlagSlots(p->localFlags, 32U, globalTid, globalStride);
         if (p->sharedExperts != 0U) {
             SimtZeroFlagSlots(p->localFlags + kLocalFlagSharedL1Released * kFlagBytes, 2ULL * S::kCubeCores, globalTid,
                               globalStride);
@@ -1025,7 +1024,7 @@ __aicore__ inline void ResetRdmaFlagsIfNeeded(const Arguments& a, uint32_t worke
     ResetFlagRegion<S>(a.symmetric + c.barrierOffset + uint64_t(S::kEp) * kFlagBytes, uint64_t(S::kEp) * kFlagBytes,
                        worker);
     if (a.directUrmaChannels != 0U && a.directUrmaEpoch != 0U) {
-        ResetFlagRegion<S>(a.directUrmaEpoch, uint64_t(kWorld) * 8ULL * kFlagBytes, worker);
+        ResetFlagRegion<S>(a.directUrmaEpoch, uint64_t(S::kCubeCores) * 8ULL * kFlagBytes, worker);
     }
     RouteFence<HardEvent::MTE3_S>();
     RouteFence<HardEvent::MTE3_MTE2>();

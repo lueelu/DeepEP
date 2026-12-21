@@ -41,7 +41,9 @@ constexpr uint32_t kLocalFlagRouteSourcesDone = 7U;  // committed AIV0 source sn
 #endif
 
 // Separate cache lines: per-core L1 ownership handoff shared W8 -> routed W4 -> shared W8.
-constexpr uint32_t kLocalFlagSharedL1Released = 16U;
+// Slots 16..31 are reserved for per-peer multi-QP Combine secondary completion counters.
+constexpr uint32_t kLocalFlagCombineSecondaryDone = 16U;  // slots 16..31 (up to kWorld peers)
+constexpr uint32_t kLocalFlagSharedL1Released = 32U;
 MEGAMOE_URMA_TILING_INLINE constexpr uint32_t LocalFlagRoutedPrologueReleased(uint32_t cubeCores)
 {
     return kLocalFlagSharedL1Released + cubeCores;
@@ -55,9 +57,6 @@ constexpr uint32_t kSharedLocalFlagCount = SharedLocalFlagCount(kAic);
 constexpr uint32_t kLocalFlagRouteExpertsDone = 8U;  // committed AIV0 expert shards
 constexpr uint32_t kLocalFlagAivRouteSync1 = 9U;     // AIV-only barrier after Reset/Quant/RouteOwnedExperts
 constexpr uint32_t kLocalFlagAivRouteSync2 = 10U;    // AIV-only barrier after RouteExpertPrefix
-// EP4 dual-QP Combine: secondary AIV1 (QP1, odd CVs) signals after draining its QP so primary (QP0) can publish
-// finished.
-constexpr uint32_t kLocalFlagCombineSecondaryDone = 11U;  // slots 11, 12, 13 (3 peers for EP4)
 // Reduce dependency values are uint64 bit patterns stored in an int64 tensor.
 // Low values address a producer/CV completion flag; tagged values address a
 // local GMM2 group that writes its self return rows directly.
@@ -366,10 +365,36 @@ constexpr uint32_t kZeroPackFlagContiguousWave = 1U << 4;
 constexpr uint32_t kZeroPackFlagWave16 = 1U << 8;
 constexpr uint32_t kZeroPackFlagWave8 = 1U << 9;
 constexpr uint32_t kZeroPackFlagDualAivSmallOnly = 1U << 10;
+constexpr uint32_t kZeroPackFlagMultiSgeToken = 1U << 11;
+constexpr uint32_t kZeroPackFlagMteScale = 1U << 12;
+constexpr uint32_t kZeroPackFlagMteMeshQp = 1U << 13;
+constexpr uint32_t kZeroPackMteMaxShift = 16U;
+constexpr uint32_t kZeroPackMteMaxMask = 0xFFU;
 
 MEGAMOE_URMA_MODE_INLINE bool ZeroPackActive(const Arguments& a)
 {
     return a.zeroPackMode != 0U && a.directUrmaChannels != 0U;
+}
+
+MEGAMOE_URMA_MODE_INLINE bool MultiSgeTokenActive(const Arguments& a)
+{
+    return (a.zeroPackFlags & kZeroPackFlagMultiSgeToken) != 0U && a.directUrmaChannels != 0U;
+}
+
+MEGAMOE_URMA_MODE_INLINE bool MteScaleActive(const Arguments& a)
+{
+    return (a.zeroPackFlags & kZeroPackFlagMteScale) != 0U;
+}
+
+MEGAMOE_URMA_MODE_INLINE bool MteMeshQpActive(const Arguments& a)
+{
+    return (a.zeroPackFlags & kZeroPackFlagMteMeshQp) != 0U;
+}
+
+MEGAMOE_URMA_MODE_INLINE uint64_t MteSmallPayloadMaxBytes(const Arguments& a)
+{
+    const uint32_t units64k = (a.zeroPackFlags >> kZeroPackMteMaxShift) & kZeroPackMteMaxMask;
+    return static_cast<uint64_t>(units64k) * 65536ULL;
 }
 
 template <class S>

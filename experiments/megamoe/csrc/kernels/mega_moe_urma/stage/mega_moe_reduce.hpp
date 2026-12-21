@@ -6,6 +6,7 @@
 #include "kernels/mega_moe_urma/common/mega_moe_route_views.hpp"
 #include "kernel_operator.h"
 #include "kernels/mega_moe_urma/common/mega_moe_compute_contract.hpp"
+#include "kernels/mega_moe_urma/common/mega_moe_transport.hpp"
 #include <type_traits>
 
 // Return-row dependencies, Reduce pipeline and token scanning.
@@ -159,9 +160,9 @@ __aicore__ inline bool TryReduceToken(const Arguments& args, AscendC::LocalTenso
             auto* flag = reinterpret_cast<__gm__ int32_t*>(args.gmm2Done + static_cast<uint64_t>(index) * kFlagBytes);
             ready = ReadGmByPassDCache(flag) >= static_cast<int32_t>(expectedSelfTiles);
         } else {
-            auto* flag = reinterpret_cast<__gm__ uint64_t*>(args.symmetric + args.config.combineReadyOffset +
-                                                            static_cast<uint64_t>(index) * kFlagBytes);
-            ready = ReadGmByPassDCache(flag) == args.config.epoch;
+            const uint64_t flagSlot =
+                args.symmetric + args.config.combineReadyOffset + static_cast<uint64_t>(index) * kFlagBytes;
+            ready = IsCvReady(flagSlot, args.config.epoch, DirectQpsPerPeer<S>(args));
         }
         if (!ready) return false;
         SetReduceBit(cache, index);
@@ -614,9 +615,9 @@ __aicore__ inline bool GenericTryReduceToken(const Arguments& args, AscendC::Loc
             auto* flag = reinterpret_cast<__gm__ int32_t*>(args.gmm2Done + static_cast<uint64_t>(index) * kFlagBytes);
             ready = ReadGmByPassDCache(flag) >= static_cast<int32_t>(expectedSelfTiles);
         } else {
-            auto* flag = reinterpret_cast<__gm__ uint64_t*>(args.symmetric + args.config.combineReadyOffset +
-                                                            static_cast<uint64_t>(index) * kFlagBytes);
-            ready = ReadGmByPassDCache(flag) == args.config.epoch;
+            const uint64_t flagSlot =
+                args.symmetric + args.config.combineReadyOffset + static_cast<uint64_t>(index) * kFlagBytes;
+            ready = IsCvReady(flagSlot, args.config.epoch, DirectQpsPerPeer<S>(args));
         }
         if (!ready) return false;
         newlyObserved = true;

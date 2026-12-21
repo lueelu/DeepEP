@@ -392,25 +392,92 @@ __aicore__ inline void BuildZeroPackScaleMultiSge(
     }
 }
 
-template <class S>
-__aicore__ inline constexpr uint32_t Ep4DirectQpsPerPeer()
+// Builds coalesced Multi-SGE WRITE WQEs (up to 13 SGEs / 4 WQEBBs per WQE) in UB
+// from flat route indices flats[0..count). Adjacent entries whose tokenRow (= flat/topk)
+// are consecutive merge into a single SGE (srcAddr, runRows * rowBytes).
+// Strictly never emits a zero-length SGE (runRows >= 1, rowBytes > 0).
+// Returns total WQEBBs written into `wqes`.
+__aicore__ inline uint32_t BuildCoalescedMultiSgeFromFlats(
+    __ubuf__ uint64_t* wqes, __ubuf__ const int32_t* flats, uint32_t count, uint32_t baseHead, uint32_t sqDepth,
+    uint64_t tpTokenNoSge, uint64_t eid0, uint64_t eid1, uint64_t tokenValue, uint64_t remoteDstBase,
+    uint64_t localSrcBase, uint32_t rowBytes, uint32_t topk, bool cqeOnLast)
 {
-    return 2U;  // QP0 = 6-port CLOS (2/3 traffic) + QP1 = FullMesh P2P (1/3 traffic)
+    if (count == 0U) return 0U;
+    const uint32_t mask = sqDepth - 1U;
+    uint32_t totalBbs = 0U;
+    uint32_t lastWqeUbOff = 0U;
+    uint32_t i = 0U;
+    while (i < count) {
+        const uint32_t wqeFirstRow = i;
+        const uint32_t curHead = baseHead + totalBbs;
+        auto* wqe = wqes + static_cast<uint64_t>(totalBbs) * 8U;
+        lastWqeUbOff = totalBbs * 8U;
+        uint32_t sgeNum = 0U;
+        while (i < count && sgeNum < DirectUrmaLane::kMaxSgePerWrite) {
+            const uint32_t tok0 = static_cast<uint32_t>(flats[i]) / topk;
+            uint32_t run = 1U;
+            while (i + run < count && (static_cast<uint32_t>(flats[i + run]) / topk) == tok0 + run) {
+                ++run;
+            }
+            wqe[6U + 2U * sgeNum] = static_cast<uint64_t>(run) * rowBytes;
+            wqe[7U + 2U * sgeNum] = localSrcBase + static_cast<uint64_t>(tok0) * rowBytes;
+            ++sgeNum;
+            i += run;
+        }
+        const uint32_t bbs = DirectUrmaLane::WriteBbCountForSges(sgeNum);
+        const uint32_t slotIdx = curHead & mask;
+        const uint64_t owner = static_cast<uint64_t>((curHead & sqDepth) == 0U) << 31;
+        wqe[0] = DirectUrmaLane::kWriteHeaderBase | DirectUrmaLane::kFlagOdrRo | owner | slotIdx;
+        wqe[1] = tpTokenNoSge | (static_cast<uint64_t>(sgeNum & 0xFFU) << 24);
+        wqe[2] = eid0;
+        wqe[3] = eid1;
+        wqe[4] = tokenValue;
+        wqe[5] = remoteDstBase + static_cast<uint64_t>(wqeFirstRow) * rowBytes;
+        const uint32_t maxSlots = bbs * 4U - 3U;
+        for (uint32_t k = sgeNum; k < maxSlots; ++k) {
+            wqe[6U + 2U * k] = 0ULL;
+            wqe[7U + 2U * k] = 0ULL;
+        }
+        totalBbs += bbs;
+    }
+    if (cqeOnLast && totalBbs != 0U) {
+        wqes[lastWqeUbOff] |= DirectUrmaLane::kFlagCqe;
+    }
+    return totalBbs;
+}
+
+template <class S>
+__aicore__ inline uint32_t DirectQpsPerPeer(const Arguments& a)
+{
+    if (a.directUrmaChannels == 0U) return 1U;
+    const uint32_t q = static_cast<uint32_t>(
+        asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(a.directUrmaChannels) + a.config.rank));
+    if (q <= 1U) return 1U;
+    return (q * CommunicationWorkers<S>() <= S::kCubeCores) ? q : 1U;
 }
 
 template <class S>
 __aicore__ inline bool UseMultiQp(const Arguments& a)
 {
-    if constexpr (S::kEp != 4U) return false;
-    if (a.directUrmaChannels == 0U) return false;
-    return asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(a.directUrmaChannels) + a.config.rank) != 0ULL;
+    return DirectQpsPerPeer<S>(a) > 1U;
 }
 
 template <class S>
 __aicore__ inline uint32_t ActiveCommWorkers(const Arguments& a)
 {
-    const uint32_t comm = CommunicationWorkers<S>();
-    return UseMultiQp<S>(a) ? (Ep4DirectQpsPerPeer<S>() * comm) : comm;
+    return DirectQpsPerPeer<S>(a) * CommunicationWorkers<S>();
+}
+
+// Each 128B ready slot holds up to 4 independent per-QP uint64 epoch flags in its
+// first 32 bytes. Single-QP and mainline CV-owner publishes write all `qps` entries;
+// multi-QP intra-CV splits have each QP write its own entry slot[qpIdx] with SO ordering.
+__aicore__ inline bool IsCvReady(uint64_t slotAddr, uint64_t epoch, uint32_t qps)
+{
+    auto* p = reinterpret_cast<__gm__ uint64_t*>(slotAddr);
+    for (uint32_t q = 0U; q < qps; ++q) {
+        if (AscendC::ReadGmByPassDCache(p + q) != epoch) return false;
+    }
+    return true;
 }
 
 __aicore__ inline void DirectUrmaQuiet(const Arguments& a, uint32_t owner, uint32_t qpIdx = 0U)

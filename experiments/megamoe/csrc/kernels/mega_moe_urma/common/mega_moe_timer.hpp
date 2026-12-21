@@ -321,6 +321,12 @@ public:
         cv_ = (rows - 1U) / a.config.cvRows;
         flag_ = reinterpret_cast<__gm__ uint64_t*>(a.symmetric + a.config.dispatchReadyOffset +
                                                    (uint64_t(peer) * a.config.maxPeerChunks + cv_) * kFlagBytes);
+        qps_ = 1U;
+        if (a.directUrmaChannels != 0U) {
+            const uint32_t q = static_cast<uint32_t>(
+                asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(a.directUrmaChannels) + a.config.rank));
+            if (q > 1U && q * (S::kEp - 1U) <= S::kCubeCores) qps_ = q;
+        }
         pending_ = true;
 #else
         (void)a;
@@ -331,7 +337,10 @@ public:
     __aicore__ inline void Poll()
     {
 #ifdef DEEPEP_MEGAMOE_TIMER
-        if (!pending_ || AscendC::ReadGmByPassDCache(flag_) != epoch_) return;
+        if (!pending_) return;
+        for (uint32_t q = 0U; q < qps_; ++q) {
+            if (AscendC::ReadGmByPassDCache(flag_ + q) != epoch_) return;
+        }
         timer_->RecordDispatchReceive(peer_, cv_, rows_, bytes_);
         pending_ = false;
 #endif
@@ -342,7 +351,7 @@ private:
     Timer* timer_ = nullptr;
     __gm__ uint64_t* flag_ = nullptr;
     uint64_t epoch_ = 0U, bytes_ = 0U;
-    uint32_t peer_ = 0U, cv_ = 0U, rows_ = 0U;
+    uint32_t peer_ = 0U, cv_ = 0U, rows_ = 0U, qps_ = 1U;
     bool pending_ = false;
 #endif
 };

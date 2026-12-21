@@ -295,7 +295,7 @@ struct DirectUrmaContext {
         use_clos = clos_mode;
         if (world <= 1U || symmetric_bytes < sizeof(PeerProbe)) return;
 
-        const bool wantHybrid = use_clos && (world == 4U);
+        const bool wantHybrid = use_clos && (world == 4U || world == 8U);
         int32_t localId = -1;
         EndpointDesc closDesc{};
         EndpointDescInit(&closDesc, 1U);
@@ -474,7 +474,20 @@ struct DirectUrmaContext {
                 if (p != rank) peerRanks.push_back(p);
             }
             const uint32_t numPeers = static_cast<uint32_t>(peerRanks.size());
-            const uint32_t qpsPerPeer = hybridClosMesh ? 2U : 1U;
+            uint32_t qpsPerPeer = 1U;
+            if (hybridClosMesh) {
+                // Default 4 QPs/peer when CLOS=1 (2 QPs on 6-port CLOS + 2 QPs on 7-port FullMesh).
+                // When CLOS=0 (FullMesh-only), keep 1 QP/peer (no artificial CLOS split).
+                qpsPerPeer = 4U;
+                if (const char* rawQps = std::getenv("DEEPEP_MEGAMOE_URMA_QPS_PER_PEER")) {
+                    if (*rawQps != '\0') {
+                        const unsigned long v = std::strtoul(rawQps, nullptr, 10);
+                        if (v == 1UL || v == 2UL || v == 4UL) {
+                            qpsPerPeer = static_cast<uint32_t>(v);
+                        }
+                    }
+                }
+            }
             const uint32_t totalChannels = numPeers * qpsPerPeer;
             channels.assign(totalChannels, 0U);
             names.resize(totalChannels);
@@ -482,8 +495,8 @@ struct DirectUrmaContext {
             CheckHcomm(static_cast<int>(HcommChannelDescInit(descs.data(), totalChannels)), "HcommChannelDescInit");
             for (uint32_t q = 0U; q < qpsPerPeer; ++q) {
                 const std::string prefix = (q == 0U) ? "mm_du/" : ("mm_du_q" + std::to_string(q) + "/");
-                // On EP4 with CLOS enabled, QP0 uses 6-port CLOS (2/3 traffic) and QP1 uses FullMesh P2P (1/3 traffic).
-                const bool useMeshForQp = (q == 1U && hybridClosMesh);
+                // Interleave 6-port CLOS (q=0,2) and FullMesh P2P (q=1,3) so 4 QPs split 2:2 across planes.
+                const bool useMeshForQp = hybridClosMesh && ((q & 1U) != 0U);
                 for (uint32_t ps = 0U; ps < numPeers; ++ps) {
                     const uint32_t chIdx = q * numPeers + ps;
                     const uint32_t p = peerRanks[ps];
@@ -507,7 +520,7 @@ struct DirectUrmaContext {
                            "HcommChannelCreate");
             } else {
                 for (uint32_t q = 0U; q < qpsPerPeer; ++q) {
-                    const bool useMeshForQp = (q == 1U && hybridClosMesh);
+                    const bool useMeshForQp = hybridClosMesh && ((q & 1U) != 0U);
                     for (uint32_t ps = 0U; ps < numPeers; ++ps) {
                         const uint32_t chIdx = q * numPeers + ps;
                         const uint32_t p = peerRanks[ps];
@@ -572,8 +585,8 @@ struct DirectUrmaContext {
                     table[static_cast<size_t>(q) * world + peerRanks[ps]] = channels[q * numPeers + ps];
                 }
             }
-            // Encode asymmetric CLOS+FullMesh flag in the otherwise-unused self-rank entry table[rank].
-            table[rank] = hybridClosMesh ? 1ULL : 0ULL;
+            // Encode active QPs per peer (1, 2, or 4) in the otherwise-unused self-rank entry table[rank].
+            table[rank] = static_cast<uint64_t>(qpsPerPeer);
             const size_t tableBytes = table.size() * sizeof(ChannelHandle);
             CheckAcl(aclrtMalloc(&dev_table, tableBytes, ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc(dev_table)");
             CheckAcl(aclrtMemcpy(dev_table, tableBytes, table.data(), tableBytes, ACL_MEMCPY_HOST_TO_DEVICE),

@@ -681,9 +681,9 @@ __aicore__ inline bool AreGroupInputsReady(const Arguments& args, const Fragment
                 return false;
             continue;
         }
-        auto* ready = reinterpret_cast<__gm__ uint64_t*>(args.symmetric + args.config.dispatchReadyOffset +
-                                                         segment.inputReadyIndex * kFlagBytes);
-        if (ReadGmByPassDCache(ready) != args.config.epoch) return false;
+        const uint64_t readySlot =
+            args.symmetric + args.config.dispatchReadyOffset + segment.inputReadyIndex * kFlagBytes;
+        if (!IsCvReady(readySlot, args.config.epoch, DirectQpsPerPeer<S>(args))) return false;
     }
     return true;
 }

@@ -72,8 +72,8 @@ uint32_t ResolveZeroPackMode(int64_t bs, int64_t topk, bool use_direct_urma)
     const AutoToggle toggle = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ZERO_PACK", AutoToggle::Auto);
     const char* raw_max_bs = std::getenv("DEEPEP_MEGAMOE_URMA_ZERO_PACK_MAX_BS");
     const bool within_budget = (raw_max_bs != nullptr && *raw_max_bs != '\0')
-                                   ? (bs <= ParsePositiveIntEnv("DEEPEP_MEGAMOE_URMA_ZERO_PACK_MAX_BS", 1024))
-                                   : (bs * topk <= 6144);
+                                   ? (bs <= ParsePositiveIntEnv("DEEPEP_MEGAMOE_URMA_ZERO_PACK_MAX_BS", 2048))
+                                   : (bs * topk <= 12288);
     const bool enable = (toggle == AutoToggle::On) || (toggle == AutoToggle::Auto && within_budget);
     if (!enable) return 0U;
     const AutoToggle multi_sge = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_SCALE_MULTI_SGE", AutoToggle::Off);
@@ -101,14 +101,51 @@ bool ZeroReorderPossible(bool use_direct_urma)
 uint32_t ResolveZeroPackFlags()
 {
     const char* raw = std::getenv("DEEPEP_MEGAMOE_URMA_ZERO_PACK_FLAGS");
+    uint32_t flags = 0U;
     if (raw == nullptr || *raw == '\0') {
-        return MegaMoeUrma::kZeroPackFlagRelaxSharedHead | MegaMoeUrma::kZeroPackFlagSmallBsDualQp |
-               MegaMoeUrma::kZeroPackFlagWave12 | MegaMoeUrma::kZeroPackFlagContiguousWave;
+        // Default: Multi-SGE tokens + direct MTE3 for xScale + MTE3 tiny payloads (<= 128 KiB/QP).
+        constexpr uint32_t kDefaultMteMaxUnits64k = 2U;  // 128 KiB per QP slice
+        flags = MegaMoeUrma::kZeroPackFlagRelaxSharedHead | MegaMoeUrma::kZeroPackFlagSmallBsDualQp |
+                MegaMoeUrma::kZeroPackFlagWave12 | MegaMoeUrma::kZeroPackFlagContiguousWave |
+                MegaMoeUrma::kZeroPackFlagMultiSgeToken | MegaMoeUrma::kZeroPackFlagMteScale |
+                (kDefaultMteMaxUnits64k << MegaMoeUrma::kZeroPackMteMaxShift);
+    } else {
+        char* end = nullptr;
+        const unsigned long val = std::strtoul(raw, &end, 0);
+        TORCH_CHECK(end != raw && *end == '\0', "DEEPEP_MEGAMOE_URMA_ZERO_PACK_FLAGS must be an integer; got '", raw,
+                    "'");
+        flags = static_cast<uint32_t>(val);
     }
-    char* end = nullptr;
-    const unsigned long val = std::strtoul(raw, &end, 0);
-    TORCH_CHECK(end != raw && *end == '\0', "DEEPEP_MEGAMOE_URMA_ZERO_PACK_FLAGS must be an integer; got '", raw, "'");
-    return static_cast<uint32_t>(val);
+    const AutoToggle msge_tok = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_MULTI_SGE_TOKEN", AutoToggle::Auto);
+    if (msge_tok == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kZeroPackFlagMultiSgeToken;
+    } else if (msge_tok == AutoToggle::On) {
+        flags |= MegaMoeUrma::kZeroPackFlagMultiSgeToken;
+    }
+    const AutoToggle mte_scale = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_MTE_SCALE", AutoToggle::Auto);
+    if (mte_scale == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kZeroPackFlagMteScale;
+    } else if (mte_scale == AutoToggle::On) {
+        flags |= MegaMoeUrma::kZeroPackFlagMteScale;
+    }
+    const AutoToggle mte_mesh = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_MTE_MESH_QP", AutoToggle::Auto);
+    if (mte_mesh == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kZeroPackFlagMteMeshQp;
+    } else if (mte_mesh == AutoToggle::On) {
+        flags |= MegaMoeUrma::kZeroPackFlagMteMeshQp;
+    }
+    if (const char* raw_mte_kb = std::getenv("DEEPEP_MEGAMOE_URMA_MTE_MAX_KB");
+        raw_mte_kb != nullptr && *raw_mte_kb != '\0') {
+        char* end = nullptr;
+        const long kb = std::strtol(raw_mte_kb, &end, 10);
+        TORCH_CHECK(end != raw_mte_kb && *end == '\0' && kb >= 0,
+                    "DEEPEP_MEGAMOE_URMA_MTE_MAX_KB must be a non-negative integer; got '", raw_mte_kb, "'");
+        const uint32_t units =
+            (kb == 0) ? 0U : static_cast<uint32_t>(std::min<long>((kb + 63L) / 64L, MegaMoeUrma::kZeroPackMteMaxMask));
+        flags = (flags & ~(MegaMoeUrma::kZeroPackMteMaxMask << MegaMoeUrma::kZeroPackMteMaxShift)) |
+                (units << MegaMoeUrma::kZeroPackMteMaxShift);
+    }
+    return flags;
 }
 
 uint32_t SelectCv(int64_t world, int64_t max_tokens, bool variable_token_counts)
@@ -285,8 +322,8 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
     reserve(args.peerReorderRanges, 0);
     reserve(args.peerReorderSpans, 0);
     reserve(args.localFlags,
-            (shared_experts ? MegaMoeUrma::SharedLocalFlagCount(platform.aic) : 16U) * MegaMoeUrma::kFlagBytes);
-    const uint64_t direct_epoch_bytes = MegaMoeUrma::kWorld * 8ULL * MegaMoeUrma::kFlagBytes;
+            (shared_experts ? MegaMoeUrma::SharedLocalFlagCount(platform.aic) : 32U) * MegaMoeUrma::kFlagBytes);
+    const uint64_t direct_epoch_bytes = static_cast<uint64_t>(platform.aic) * 8ULL * MegaMoeUrma::kFlagBytes;
     reserve(args.directUrmaEpoch, direct_epoch_bytes);
     reserve(args.gmmIssued, platform.aic * MegaMoeUrma::kFlagBytes);
     reserve(args.systemWorkspace, platform.system_workspace + (2ULL << 20));
@@ -456,10 +493,10 @@ UrmaPlan::UrmaPlan(torch::Tensor example, int64_t bs, int64_t intermediate, int6
 
         bind_workspace_regions(shared_experts > 0 ? reserved_shared_intermediate_ : 0);
         if (!reused_hint && base_args_.directUrmaEpoch != 0) {
-            constexpr uint64_t kDirectEpochBytes = MegaMoeUrma::kWorld * 8ULL * MegaMoeUrma::kFlagBytes;
+            const uint64_t direct_epoch_bytes = static_cast<uint64_t>(platform_.aic) * 8ULL * MegaMoeUrma::kFlagBytes;
             const auto stream = c10_npu::getCurrentNPUStream();
             ASCEND_DEEPEP_CHECK_ACL(aclrtMemsetAsync(reinterpret_cast<void*>(base_args_.directUrmaEpoch),
-                                                     kDirectEpochBytes, 0, kDirectEpochBytes, stream.stream()));
+                                                     direct_epoch_bytes, 0, direct_epoch_bytes, stream.stream()));
         }
     } catch (...) {
         release_direct_channels();

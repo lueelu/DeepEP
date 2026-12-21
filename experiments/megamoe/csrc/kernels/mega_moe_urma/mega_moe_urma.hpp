@@ -145,8 +145,8 @@ __aicore__ inline void ProcessRouted(Arguments& args)
             timer.End(Phase::ReducePhase, owned * S::kHidden * sizeof(bfloat16_t));
             PipeBarrier<PIPE_ALL>();
         }
-        if (GetSubBlockIdx() == 1U && block < communicationWorkers) {
-            DirectUrmaQuiet(args, block);
+        if (GetSubBlockIdx() == 1U && block < ActiveCommWorkers<S>(args)) {
+            DirectUrmaQuiet(args, block % communicationWorkers, block / communicationWorkers);
         }
     }
     // A local MIX join, not a rank barrier: every reducer, peer owner and AIC
@@ -268,13 +268,15 @@ __aicore__ inline void ProcessShared(Arguments& a)
         timer.CoarseBegin(CoarsePhase::Reduce);
         ReduceGeneric<S, true>(a, LocalWorkerIndex(block, 1U), S::kVectorCores, timer, incoming);
         timer.CoarseEnd(CoarsePhase::Reduce);
-        if (block < comm) {
-            while (!ObserveIncomingCompletion<S>(a, block, incoming.peer, incoming.self)) {
-                const auto t = GetSystemCycle();
-                while (GetSystemCycle() - t < 200U) {
+        if (block < ActiveCommWorkers<S>(a)) {
+            if (block < comm) {
+                while (!ObserveIncomingCompletion<S>(a, block, incoming.peer, incoming.self)) {
+                    const auto t = GetSystemCycle();
+                    while (GetSystemCycle() - t < 200U) {
+                    }
                 }
             }
-            DirectUrmaQuiet(a, block);
+            DirectUrmaQuiet(a, block % comm, block / comm);
         }
     }
     // SharedAdd is now fused into ReduceGeneric<S, true>; one final local join suffices.
