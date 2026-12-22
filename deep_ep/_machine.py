@@ -38,6 +38,7 @@ _TRANSPORT_BY_MACHINE = {"global_clos": "udma", "mesh_pcie": "mte"}
 _MACHINE_BY_BOARD = {
     0x03: "mesh_clos",
     0x07: "mesh_clos",
+    0x44: "mesh_clos",
     0x46: "global_clos",
     0x48: "global_clos",
     0x6C: "mesh_pcie",
@@ -189,7 +190,7 @@ def detect_physical(physical, rootinfo_path=None):
         topo, topo_hash = read_json(topo_path)
         kind = classify_root(root, topo, physical)
         if kind == "mesh_and_clos":
-            if board_id(physical) not in (3, 7):
+            if board_id(physical) not in (3, 7, 0x44):
                 raise ValueError("Mesh+Clos board is not validated; specify machine_type")
             kind = "mesh_clos"
         elif kind == "mesh4":

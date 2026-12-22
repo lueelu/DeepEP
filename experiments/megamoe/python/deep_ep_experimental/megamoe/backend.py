@@ -21,15 +21,25 @@ def get_backend_override() -> str | None:
     raise ValueError("DEEPEP_MEGAMOE_BACKEND must be auto, urma, or mte")
 
 
-def _board_supports_udma() -> bool:
+def _product_board_id() -> int | None:
     try:
         from deep_ep._machine import board_id, physical_device
 
-        product = board_id(physical_device())
+        return board_id(physical_device())
     except Exception:
-        return True
+        return None
+
+
+def _board_supports_udma() -> bool:
+    product = _product_board_id()
     # 0x6C is PCIe-only (mesh_pcie) without UDMA; POD/UBX boards support MTE+UDMA.
     return product != 0x6C
+
+
+def _is_ubx_board() -> bool:
+    # Board 0x44 identifies the UBX product; its implementation always uses URMA
+    # (matching feat/roce-support), unless explicitly overridden or shape-unsupported.
+    return _product_board_id() == 0x44
 
 
 def urma_min_bs(world: int, intermediate: int, topk: int, num_shared_experts: int = 0) -> int | None:
@@ -128,7 +138,7 @@ def select_session_backend(
         return "mte"
     if not _board_supports_udma():
         return "mte"
-    if override == "urma":
+    if override == "urma" or _is_ubx_board():
         return "urma"
     min_bs = urma_min_bs(world, intermediate, topk, num_shared_experts)
     if min_bs is not None and min_bs <= URMA_MAX_BS and max_tokens >= min_bs:
@@ -173,6 +183,8 @@ def select_call_backend(
         return "urma"
     if override == "urma":
         return "urma"
+    if _is_ubx_board():
+        return "urma" if bs <= URMA_MAX_BS else "mte"
     world = sym_buffer.group.size()
     min_bs = urma_min_bs(
         world,

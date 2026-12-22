@@ -165,6 +165,27 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
     assert backend_mod.select_session_backend(ext, 8, 384, 16384, 6, 7168, 3072, "fp8xfp4", 1) == "mte"
     assert backend_mod.select_call_backend(buf_ep8, 16384) == "mte"
 
+    # UBX board (0x44) auto-selects URMA across all supported EP4/EP8/EP16 and BS<=16384
+    # (matching feat/roce-support), while preserving clean MTE fallbacks and explicit override.
+    monkeypatch.delenv("DEEPEP_MEGAMOE_BACKEND", raising=False)
+    monkeypatch.setattr(backend_mod, "_product_board_id", lambda: 0x44)
+    assert backend_mod._board_supports_udma() is True
+    assert backend_mod._is_ubx_board() is True
+    assert backend_mod.select_session_backend(ext, 4, 384, 128, 6, 5120, 2304, "fp8xfp4", 1) == "urma"
+    assert backend_mod.select_session_backend(ext, 8, 384, 512, 6, 5120, 2304, "fp8xfp4", 1) == "urma"
+    assert backend_mod.select_session_backend(ext, 8, 384, 4096, 6, 7168, 3072, "fp8xfp4", 1) == "urma"
+    assert backend_mod.select_session_backend(ext, 16, 384, 8192, 6, 5120, 2304, "fp8xfp4", 1) == "urma"
+    assert backend_mod.select_session_backend(ext, 4, 32, 4096, 8, 4096, 1536, "fp8xfp8", 0) == "mte"
+    assert backend_mod.select_call_backend(buf_ep8, 16) == "urma"
+    assert backend_mod.select_call_backend(buf_ep8, 1024) == "urma"
+    assert backend_mod.select_call_backend(buf_ep8, 4096) == "urma"
+    assert backend_mod.select_call_backend(buf_ep8, 8192) == "urma"
+    assert backend_mod.select_call_backend(buf_ep8, 1024, shared_dtype=torch.uint8) == "mte"
+    assert backend_mod.select_call_backend(buf_ep8, 1024, compute_replay=True) == "mte"
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    assert backend_mod.select_session_backend(ext, 8, 384, 4096, 6, 5120, 2304, "fp8xfp4", 1) == "mte"
+    assert backend_mod.select_call_backend(buf_ep8, 1024) == "mte"
+
 
 def _quantize_deepinfer(x):
     """Exact NumPy model of DeepInferSwiGluQuant's FP32->MXFP8 ceil_pow2(max(amax,1e-4)/448) contract."""
