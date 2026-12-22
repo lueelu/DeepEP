@@ -184,10 +184,14 @@ public:
     {
         return !active_ || (initialized_ && finished_ && selfFinished_);
     }
+    __aicore__ inline bool DeferredCombineFinish() const
+    {
+        return deferredCombineFinish_;
+    }
 
     __aicore__ inline bool TryDispatch(PackBatch<S>& pack, bool packDone)
     {
-        if (zeroPack_) return TryDispatchZeroPack(packDone);
+        if (zeroPack_) return TryDispatchZeroPack(pack, packDone);
         if (!active_ || !TryStart() || DispatchDone()) return false;
         auto* symmetric = reinterpret_cast<__gm__ uint8_t*>(a_.symmetric);
         if (a_.sharedExperts && a_.config.bs < 4096U && !sharedHeadReady_) {
@@ -275,7 +279,7 @@ public:
     // SGEs / 4 WQEBBs per WQE, strictly zero len==0 SGEs) directly from discrete args.x, and
     // either locally gathers tiny xScale(+routeWeight) in UB overlapped with WQE staging (1 WQE)
     // or sends xScale via coalesced Multi-SGE (mode=2), firing 1 merged SQ doorbell per slice.
-    __aicore__ inline bool TryDispatchZeroPack(bool packDone)
+    __aicore__ inline bool TryDispatchZeroPack(PackBatch<S>& pack, bool packDone)
     {
         (void)packDone;
         if (!active_ || !TryStart() || DispatchDone()) return false;
@@ -286,6 +290,8 @@ public:
             const uint32_t startup = RouteMax(1U, a_.config.bs / 1024U);
             if (!sharedHeadReady_ && dispatchSteps_ >= startup) return false;
         }
+        // Close any open local self-Pack pipeline before reusing high UB [128..217 KiB) and events.
+        pack.Close();
         const Chunk c = RuntimeSendChunk<S>(a_, peer_, nextDispatch_);
         const uint32_t wireScales = S::kDispatchScaleStride;
         const uint32_t sliceBeg = (c.rows * qpIdx_) / qpsPerPeer_;
@@ -551,7 +557,17 @@ public:
         bool progress = zeroReorder_ ? TryRemoteZeroReorder() : TryRemote();
         if (!zeroReorder_) progress = TrySelf() || progress;
         if (remaining_ == 0U && !finished_) {
-            if (secondary_) {
+            const bool canDefer = multiQp_ && zeroReorder_ && (a_.sharedExperts != 0U) && useDirectUrma_ &&
+                                  !MteMeshQpActive(a_) && !useMteCombine_;
+            if (canDefer) {
+                // Defer multi-QP Combine CQE drain + secondary sync + PeerPhaseSlot(1) publish
+                // until after Reduce so all activeComm workers join Reduce immediately instead
+                // of stalling 20-35us waiting for RDMA CQEs before Reduce starts.
+                deferredCombineFinish_ = true;
+                finished_ = true;
+                progress = true;
+                if (a_.sharedExperts) timer_.CoarseEnd(CoarsePhase::Combine);
+            } else if (secondary_) {
                 while (lane_.PollOne()) {
                 }
                 PollSlotCompletions();
@@ -1142,6 +1158,7 @@ private:
     uint32_t peerOrd_;
     uint32_t peer_;
     bool started_ = false, initialized_ = false, finished_ = false, selfFinished_ = false, sharedHeadReady_ = false;
+    bool deferredCombineFinish_ = false;
     uint32_t dispatchCount_ = 0U, nextDispatch_ = 0U, dispatchSteps_ = 0U, begin_ = 0U, receives_ = 0U, selfBegin_ = 0U,
              selfCount_ = 0U;
     uint32_t remaining_ = 0U, selfRemaining_ = 0U, nextRemote_ = 0U, nextSelf_ = 0U;
@@ -1167,7 +1184,7 @@ private:
 };
 
 template <class S>
-__aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& timer, SharedIncoming<S>& incoming)
+__aicore__ inline bool RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& timer, SharedIncoming<S>& incoming)
 {
     incoming.dispatch.Init(timer);
     RoutedCompletionConsumer<S> completion(a, core);
@@ -1183,8 +1200,11 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
                                     offloadSharedAct ? helpers : S::kCubeCores);
     if (!peer.Active()) timer.CoarseBegin(CoarsePhase::Activation);
     UbRoutedActivation activation;
-    const bool zeroPack = ZeroPackActive(a) && (helpers > 0U);
-    const bool offloadCommPack = zeroPack || ((a.sharedExperts != 0U) && (helpers >= comm));
+    const bool zeroPack = ZeroPackActive(a);
+    // Only offload local self-Pack off comm AIV1s when >=16 non-comm helpers exist (e.g. 7 comm
+    // cores -> 25 helpers). With high comm concurrency (e.g. 28 comm cores -> 4 helpers), share
+    // self-Pack, InputScaleGather, SharedActivation, and Activation uniformly across all 32 AIV1s.
+    const bool offloadCommPack = (helpers >= 16U) && (zeroPack || (a.sharedExperts != 0U));
     uint32_t nextPack = (offloadCommPack && peer.Active()) ? UINT32_MAX : (zeroPack ? 0U : kPackStartupRounds);
     const bool shareGatherAll = (helpers < 16U);
     uint32_t nextGather = shareGatherAll ? core : (peer.Active() ? UINT32_MAX : core - activeComm);
@@ -1220,7 +1240,7 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
                 }
                 PipeBarrier<PIPE_ALL>();
                 timer.CoarseEnd(CoarsePhase::Activation);
-                return;
+                return false;
             }
             completion.Init();  // even zero-task AICs need the single credit
             activation.template Init<S>(a);
@@ -1305,5 +1325,6 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
     if (!a.sharedExperts) peer.FinishRouted(incoming);
     if (!peer.Active()) timer.CoarseEnd(CoarsePhase::Activation);
     // S1 preserves the outer Reduce -> final quiet/finished-observe ordering.
+    return peer.DeferredCombineFinish();
 }
 }  // namespace MegaMoeUrma

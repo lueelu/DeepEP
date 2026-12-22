@@ -281,7 +281,7 @@ __aicore__ inline void ProcessShared(Arguments& a)
             timer.CoarseEnd(CoarsePhase::Pack);
         }
         SharedIncoming<S> incoming{a, block};
-        RunCooperativeAiv1<S>(a, block, timer, incoming);
+        const bool deferredCombineFinish = RunCooperativeAiv1<S>(a, block, timer, incoming);
         PipeBarrier<PIPE_ALL>();
         const uint32_t skipComm = SharedReduceSkipComm<S>(a);
         const uint32_t reduceWorkers = S::kVectorCores - skipComm;
@@ -294,14 +294,50 @@ __aicore__ inline void ProcessShared(Arguments& a)
             timer.CoarseEnd(CoarsePhase::Reduce);
         }
         if (block < ActiveCommWorkers<S>(a)) {
-            if (block < comm) {
-                while (!ObserveIncomingCompletion<S>(a, block, incoming.peer, incoming.self)) {
-                    const auto t = GetSystemCycle();
-                    while (GetSystemCycle() - t < 200U) {
+            const uint32_t peerOrd = block % comm;
+            const uint32_t qpIdx = block / comm;
+            if (deferredCombineFinish) {
+                if (qpIdx > 0U) {
+                    DirectUrmaQuiet(a, peerOrd, qpIdx);
+                    AscendC::AtomicAdd(LocalCompletionFlag(a, kLocalFlagCombineSecondaryDone + peerOrd), 1);
+                } else {
+                    const uint32_t qpsPerPeer = DirectQpsPerPeer<S>(a);
+                    const uint32_t peer = PeerForOwner(a.config.rank, peerOrd);
+                    DirectUrmaLane lane;
+                    lane.Init(a.directUrmaChannels, peer, 0U, a.config.world);
+                    while (ReadGmByPassDCache(LocalCompletionFlag(a, kLocalFlagCombineSecondaryDone + peerOrd)) !=
+                           static_cast<int32_t>(qpsPerPeer - 1U)) {
+                        lane.PollOne();
+                        const auto t = GetSystemCycle();
+                        while (GetSystemCycle() - t < 64U) {
+                        }
+                    }
+                    const uint64_t start = timer.TraceBegin();
+                    lane.EnsureSpace(1U, 1U);
+                    const uint64_t epochSlot = a.directUrmaEpoch + static_cast<uint64_t>(block) * 8ULL * kFlagBytes;
+                    lane.WriteWqe(PeerPhaseSlot<S>(a, 1U, a.config.rank), epochSlot, sizeof(uint64_t), true, true);
+                    lane.Commit();
+                    TraceMeta m;
+                    m.peer = peer;
+                    timer.TraceEnd(TraceEvent::CombinePublish, start, m);
+                    while (!ObserveIncomingCompletion<S>(a, block, incoming.peer, incoming.self)) {
+                        lane.PollOne();
+                        const auto t = GetSystemCycle();
+                        while (GetSystemCycle() - t < 200U) {
+                        }
+                    }
+                    lane.Drain();
+                }
+            } else {
+                if (block < comm) {
+                    while (!ObserveIncomingCompletion<S>(a, block, incoming.peer, incoming.self)) {
+                        const auto t = GetSystemCycle();
+                        while (GetSystemCycle() - t < 200U) {
+                        }
                     }
                 }
+                DirectUrmaQuiet(a, peerOrd, qpIdx);
             }
-            DirectUrmaQuiet(a, block % comm, block / comm);
         }
     }
     // SharedAdd is now fused into ReduceGeneric<S, true>; one final local join suffices.

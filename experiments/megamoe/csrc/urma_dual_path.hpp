@@ -474,17 +474,14 @@ struct DirectUrmaContext {
                 if (p != rank) peerRanks.push_back(p);
             }
             const uint32_t numPeers = static_cast<uint32_t>(peerRanks.size());
-            uint32_t qpsPerPeer = 1U;
-            if (hybridClosMesh) {
-                // Default 4 QPs/peer when CLOS=1 (2 QPs on 6-port CLOS + 2 QPs on 7-port FullMesh).
-                // When CLOS=0 (FullMesh-only), keep 1 QP/peer (no artificial CLOS split).
-                qpsPerPeer = 4U;
-                if (const char* rawQps = std::getenv("DEEPEP_MEGAMOE_URMA_QPS_PER_PEER")) {
-                    if (*rawQps != '\0') {
-                        const unsigned long v = std::strtoul(rawQps, nullptr, 10);
-                        if (v == 1UL || v == 2UL || v == 4UL) {
-                            qpsPerPeer = static_cast<uint32_t>(v);
-                        }
+            uint32_t qpsPerPeer = hybridClosMesh ? 4U : 1U;
+            // Allow explicit 1/2/4 QPs/peer override on both CLOS=1 (2 CLOS + 2 FullMesh)
+            // and CLOS=0 (FullMesh-only) to test multi-QP scaling (e.g. 28 comm AIV1s on EP8).
+            if (const char* rawQps = std::getenv("DEEPEP_MEGAMOE_URMA_QPS_PER_PEER")) {
+                if (*rawQps != '\0') {
+                    const unsigned long v = std::strtoul(rawQps, nullptr, 10);
+                    if (v == 1UL || v == 2UL || v == 4UL) {
+                        qpsPerPeer = static_cast<uint32_t>(v);
                     }
                 }
             }
