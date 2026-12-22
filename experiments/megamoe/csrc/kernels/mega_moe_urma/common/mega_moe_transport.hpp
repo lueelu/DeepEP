@@ -245,8 +245,9 @@ struct DirectUrmaLane {
     }
 
     // Batch-copy prebuilt WQEBBs from UB to the circular SQ with CACHE_MODE_DISABLE,
-    // advancing head/completions and ringing one merged SQ doorbell.
-    __aicore__ inline void SubmitUbWqes(uint32_t ubByteOffset, uint32_t bbCount, uint32_t cqeCount)
+    // advancing head/completions and optionally ringing one merged SQ doorbell.
+    __aicore__ inline void SubmitUbWqes(uint32_t ubByteOffset, uint32_t bbCount, uint32_t cqeCount,
+                                        bool ringDoorbell = true)
     {
         if (bbCount == 0U) return;
         EnsureSpace(bbCount, cqeCount);
@@ -277,7 +278,9 @@ struct DirectUrmaLane {
         } else {
             sinceCqe += bbCount;
         }
-        Commit();
+        if (ringDoorbell) {
+            Commit();
+        }
     }
 
     __aicore__ inline void Commit()
@@ -297,7 +300,7 @@ struct DirectUrmaLane {
     }
 };
 
-// 64-thread SIMT WQE builder: builds `count` (<=64) 64B Direct-WQE WRITE entries in UB
+// 64-thread SIMT WQE builder: builds `count` (<=128) 64B Direct-WQE WRITE entries in UB
 // reading discrete local x[flat[i]/topk] and writing contiguous peer receiveX[remoteRow+i].
 // Uses explicit caller-provided UB pointers (zero static SIMT UB allocation).
 __simt_vf__ __aicore__ __launch_bounds__(64) inline void BuildZeroPackXWqeSimt(
@@ -305,23 +308,50 @@ __simt_vf__ __aicore__ __launch_bounds__(64) inline void BuildZeroPackXWqeSimt(
     uint64_t tpToken, uint64_t eid0, uint64_t eid1, uint64_t tokenValue, uint64_t remoteDstBase, uint64_t localXBase,
     uint32_t hiddenBytes, uint32_t topk, uint32_t cqeIdx)
 {
-    const uint32_t i = threadIdx.x;
-    if (i >= count) return;
-    const uint32_t tokenRow = static_cast<uint32_t>(flats[i]) / topk;
-    const uint32_t curHead = baseHead + i;
-    const uint32_t slotIdx = curHead & (sqDepth - 1U);
-    const uint64_t owner = static_cast<uint64_t>((curHead & sqDepth) == 0U) << 31;
-    uint64_t w0 = DirectUrmaLane::kWriteHeaderBase | DirectUrmaLane::kFlagOdrRo | owner | slotIdx;
-    if (i == cqeIdx) w0 |= DirectUrmaLane::kFlagCqe;
-    auto* wqe = wqes + static_cast<uint64_t>(i) * 8U;
-    wqe[0] = w0;
-    wqe[1] = tpToken;
-    wqe[2] = eid0;
-    wqe[3] = eid1;
-    wqe[4] = tokenValue;
-    wqe[5] = remoteDstBase + static_cast<uint64_t>(i) * hiddenBytes;
-    wqe[6] = static_cast<uint64_t>(hiddenBytes);
-    wqe[7] = localXBase + static_cast<uint64_t>(tokenRow) * hiddenBytes;
+    const uint32_t mask = sqDepth - 1U;
+    for (uint32_t i = threadIdx.x; i < count; i += 64U) {
+        const uint32_t tokenRow = static_cast<uint32_t>(flats[i]) / topk;
+        const uint32_t curHead = baseHead + i;
+        const uint32_t slotIdx = curHead & mask;
+        const uint64_t owner = static_cast<uint64_t>((curHead & sqDepth) == 0U) << 31;
+        uint64_t w0 = DirectUrmaLane::kWriteHeaderBase | DirectUrmaLane::kFlagOdrRo | owner | slotIdx;
+        if (i == cqeIdx) w0 |= DirectUrmaLane::kFlagCqe;
+        auto* wqe = wqes + static_cast<uint64_t>(i) * 8U;
+        wqe[0] = w0;
+        wqe[1] = tpToken;
+        wqe[2] = eid0;
+        wqe[3] = eid1;
+        wqe[4] = tokenValue;
+        wqe[5] = remoteDstBase + static_cast<uint64_t>(i) * hiddenBytes;
+        wqe[6] = static_cast<uint64_t>(hiddenBytes);
+        wqe[7] = localXBase + static_cast<uint64_t>(tokenRow) * hiddenBytes;
+    }
+}
+
+// 64-thread SIMT Combine WQE builder: builds `count` (<=64) 64B Direct-WQE WRITE entries in UB
+// from compact 32B span descriptors {dstOffset, srcAddr, spanBytes, 0} staged in UB.
+__simt_vf__ __aicore__ __launch_bounds__(64) inline void BuildZeroReorderCombineWqeSimt(
+    __ubuf__ uint64_t* wqes, __ubuf__ const uint64_t* spans, uint32_t count, uint32_t baseHead, uint32_t sqDepth,
+    uint64_t tpToken, uint64_t eid0, uint64_t eid1, uint64_t tokenValue, uint64_t remoteBase, uint32_t cqeIdx)
+{
+    const uint32_t mask = sqDepth - 1U;
+    for (uint32_t i = threadIdx.x; i < count; i += 64U) {
+        const auto* sp = spans + static_cast<uint64_t>(i) * 4U;
+        const uint32_t curHead = baseHead + i;
+        const uint32_t slotIdx = curHead & mask;
+        const uint64_t owner = static_cast<uint64_t>((curHead & sqDepth) == 0U) << 31;
+        uint64_t w0 = DirectUrmaLane::kWriteHeaderBase | DirectUrmaLane::kFlagOdrRo | owner | slotIdx;
+        if (i == cqeIdx) w0 |= DirectUrmaLane::kFlagCqe;
+        auto* wqe = wqes + static_cast<uint64_t>(i) * 8U;
+        wqe[0] = w0;
+        wqe[1] = tpToken;
+        wqe[2] = eid0;
+        wqe[3] = eid1;
+        wqe[4] = tokenValue;
+        wqe[5] = remoteBase + sp[0];
+        wqe[6] = sp[2];
+        wqe[7] = sp[1];
+    }
 }
 
 // Scalar AIV1 WQE builder fallback.

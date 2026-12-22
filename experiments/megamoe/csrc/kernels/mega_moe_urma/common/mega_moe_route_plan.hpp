@@ -31,13 +31,14 @@ struct DeviceRouteInfo {
     uint32_t outgoingPadding[15U];
     uint32_t incoming[kWorld][kMaxLocalExperts + 1U];  // source-local expert prefix
     uint32_t sources[kMaxLocalExperts][kWorld + 1U];   // expert-local source prefix
+    uint32_t incomingByExpert[kMaxLocalExperts][kWorld];  // expert-major contiguous peer incoming base
     uint32_t groupBase[kMaxLocalExperts + 1U];
     uint32_t compactBase[kMaxLocalExperts + 1U];
     uint64_t returnBase[kWorld];
     uint64_t gmm1Base[kMaxLocalExperts + 1U];
     uint32_t sendCvBase[kWorld + 1U], recvCvBase[kWorld + 1U];
 };
-static_assert(sizeof(DeviceRouteInfo) < 32U * 1024U);
+static_assert(sizeof(DeviceRouteInfo) < 40U * 1024U);
 static_assert(offsetof(DeviceRouteInfo, incoming) % 64U == 0U);
 
 URMA_ROUTE_INLINE uint32_t RouteMin(uint32_t a, uint32_t b)
@@ -97,8 +98,10 @@ URMA_ROUTE_INLINE void CompileDeviceRoutes(Config& c, URMA_ROUTE_UB DeviceRouteI
     uint32_t segmentCount = 0U;
     for (uint32_t e = 0; e < le; ++e) {
         r.sources[e][0] = 0U;
-        for (uint32_t s = 0; s < S::kEp; ++s)
+        for (uint32_t s = 0; s < S::kEp; ++s) {
+            r.incomingByExpert[e][s] = r.incoming[s][e];
             r.sources[e][s + 1U] = r.sources[e][s] + r.incoming[s][e + 1U] - r.incoming[s][e];
+        }
         const uint32_t rows = r.sources[e][S::kEp];
         r.groupBase[e + 1U] = r.groupBase[e] + (rows + 255U) / 256U;
         r.compactBase[e + 1U] = r.compactBase[e] + rows;
@@ -298,8 +301,10 @@ URMA_ROUTE_INLINE void BuildRouteSummary(Config& c, URMA_ROUTE_UB DeviceRouteInf
     r.gmm1Base[0] = 0U;
     for (uint32_t e = 0; e < le; ++e) {
         r.sources[e][0] = 0U;
-        for (uint32_t s = 0; s < S::kEp; ++s)
+        for (uint32_t s = 0; s < S::kEp; ++s) {
+            r.incomingByExpert[e][s] = r.incoming[s][e];
             r.sources[e][s + 1U] = r.sources[e][s] + r.incoming[s][e + 1U] - r.incoming[s][e];
+        }
         const uint32_t rows = r.sources[e][S::kEp];
         r.groupBase[e + 1U] = r.groupBase[e] + (rows + 255U) / 256U;
         r.compactBase[e + 1U] = r.compactBase[e] + rows;
@@ -542,6 +547,9 @@ URMA_ROUTE_INLINE void FinishRouteSummaryPrefix(Config& c, URMA_ROUTE_UB DeviceR
     r.groupBase[0] = r.compactBase[0] = 0U;
     r.gmm1Base[0] = 0U;
     for (uint32_t e = 0; e < le; ++e) {
+        for (uint32_t s = 0; s < S::kEp; ++s) {
+            r.incomingByExpert[e][s] = r.incoming[s][e];
+        }
         r.groupBase[e + 1U] += r.groupBase[e];
         r.compactBase[e + 1U] += r.compactBase[e];
         r.gmm1Base[e + 1U] += r.gmm1Base[e];

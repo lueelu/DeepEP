@@ -15,27 +15,32 @@ namespace MegaMoeUrma {
 // owner's Pack is finished. Paired tile Reorder uses low 128KiB temporarily.
 struct CooperativeUb {
     // Comm AIV1s place transient MTE3 ping-pong buffers [128..192 KiB), scale-gather
-    // scratch [176..207 KiB), MTE3 8B publish signal [207..208 KiB), and WQE/index
-    // scratch [208..216.5 KiB), completely disjoint from Routed Activation [0..128 KiB),
-    // persistent per-peer counters [240..248 KiB), and below the 220 KiB SIMT cap.
+    // / combine-span scratch [176..207 KiB), MTE3 8B publish signal [207..207.5 KiB),
+    // compact flat indices [207.5..208 KiB), and 136-WQEBB staging [208..216.5 KiB),
+    // completely disjoint from Routed Activation [0..128 KiB), persistent per-peer
+    // counters [240..248 KiB), and strictly below the 220 KiB SIMT cap.
     static constexpr uint32_t commMteSlotBytes = 32U * 1024U;               // 32 KiB per ping-pong slot
     static constexpr uint32_t commMteBuf0 = 128U * 1024U;                   // [128..160 KiB)
     static constexpr uint32_t commMteBuf1 = commMteBuf0 + commMteSlotBytes; // [160..192 KiB)
-    static constexpr uint32_t commScaleGather = 176U * 1024U;               // 31 KiB (up to 64 x 288B = 18 KiB)
+    static constexpr uint32_t commScaleGather = 176U * 1024U;               // 31 KiB (up to 128 x 224B = 28.7 KiB)
+    static constexpr uint32_t commScaleGatherBytes = 31U * 1024U;
+    static constexpr uint32_t commCombineSpans = commScaleGather;           // 64 x 32B = 2 KiB (Combine-only)
     static constexpr uint32_t commMteSignal = 207U * 1024U;                 // 32 B MTE3 8B ready-flag staging
-    static constexpr uint32_t commWqe = 208U * 1024U;                       // 8 KiB (128 x 64B WQEBBs)
-    static constexpr uint32_t commIdxCompact = commWqe + 8U * 1024U;        // 512 B (128 x int32 flats)
+    static constexpr uint32_t commIdxCompact = 207U * 1024U + 512U;         // 512 B (128 x int32 flats)
+    static constexpr uint32_t commWqe = 208U * 1024U;                       // 8.5 KiB (136 x 64B WQEBBs)
+    static constexpr uint32_t commWqeMaxBbs = 136U;
     static constexpr uint32_t submitted = kAiv1PersistentUbBase;
     static constexpr uint32_t selfCounts = submitted + kMaxPeerChunks * 4U;
 };
 static_assert(CooperativeUb::commMteBuf0 >= 128U * 1024U);
 static_assert(CooperativeUb::commMteBuf1 + CooperativeUb::commMteSlotBytes <= CooperativeUb::commMteSignal);
 static_assert(CooperativeUb::commScaleGather >= 128U * 1024U);
-static_assert(CooperativeUb::commScaleGather + 64U * (8192U / 32U + 32U) <= CooperativeUb::commMteSignal);
-static_assert(CooperativeUb::commMteSignal + 32U <= CooperativeUb::commWqe);
+static_assert(CooperativeUb::commScaleGather + CooperativeUb::commScaleGatherBytes <= CooperativeUb::commMteSignal);
+static_assert(CooperativeUb::commMteSignal + 32U <= CooperativeUb::commIdxCompact);
+static_assert(CooperativeUb::commIdxCompact + 512U <= CooperativeUb::commWqe);
 static_assert(CooperativeUb::commWqe >= 160U * 1024U);
 static_assert(CooperativeUb::commWqe % 128U == 0U && CooperativeUb::commIdxCompact % 32U == 0U);
-static_assert(CooperativeUb::commIdxCompact + 512U <= kAiv1PersistentUbBase);
+static_assert(CooperativeUb::commWqe + CooperativeUb::commWqeMaxBbs * 64U <= 220U * 1024U);
 static_assert(CooperativeUb::selfCounts + kMaxPeerChunks * 4U <= kRequiredUbBytes);
 
 // A contiguous row prefix is safe only after every N tile of each intersecting
@@ -288,7 +293,13 @@ public:
             sharedHeadReady_ = ReadGmByPassDCache(LocalCompletionFlag(a_, kLocalFlagSharedGmm1Done)) ==
                                static_cast<int32_t>(S::kCubeCores);
             const uint32_t startup = RouteMax(1U, a_.config.bs / 1024U);
-            if (!sharedHeadReady_ && dispatchSteps_ >= startup) return false;
+            if (!sharedHeadReady_ && dispatchSteps_ >= startup) {
+                if (pendingDispatchDb_) {
+                    lane_.Commit();
+                    pendingDispatchDb_ = false;
+                }
+                return false;
+            }
         }
         // Close any open local self-Pack pipeline before reusing high UB [128..217 KiB) and events.
         pack.Close();
@@ -297,7 +308,8 @@ public:
         const uint32_t sliceBeg = (c.rows * qpIdx_) / qpsPerPeer_;
         const uint32_t sliceEnd = (c.rows * (qpIdx_ + 1U)) / qpsPerPeer_;
         const uint32_t sliceRows = sliceEnd - sliceBeg;
-        LocalTensor<uint8_t> wqeBytes(TPosition::VECCALC, CooperativeUb::commWqe, 8U * 1024U);
+        LocalTensor<uint8_t> wqeBytes(TPosition::VECCALC, CooperativeUb::commWqe,
+                                      CooperativeUb::commWqeMaxBbs * 64U);
         auto* wqeUb = reinterpret_cast<__ubuf__ uint64_t*>(wqeBytes.GetPhyAddr());
         const uint64_t readyOffset = a_.config.dispatchReadyOffset +
                                      (uint64_t(a_.config.rank) * a_.config.maxPeerChunks + c.cv) * kFlagBytes +
@@ -313,7 +325,8 @@ public:
                 MtePublishReadySlot(readyOffset);
             } else {
                 lane_.StageSingleWqeUb(wqeUb, lane_.head, readyOffset, epochSlot_, sizeof(uint64_t), true, true);
-                lane_.SubmitUbWqes(CooperativeUb::commWqe, 1U, 1U);
+                lane_.SubmitUbWqes(CooperativeUb::commWqe, 1U, 1U, true);
+                pendingDispatchDb_ = false;
             }
             timer_.TraceEnd(TraceEvent::DispatchPublish, start, pm);
             timer_.End(Phase::Dispatch, 0ULL, true);
@@ -325,10 +338,30 @@ public:
             return true;
         }
 
-        constexpr uint32_t kZeroPackBatchRows = 64U;
-        const uint32_t maxRows = useMteDispatch_
-                                     ? kZeroPackBatchRows
-                                     : ((lane_.sqDepth >= 512U) ? kZeroPackBatchRows : ((lane_.sqDepth >= 256U) ? 32U : 16U));
+        // Adaptive Dispatch Doorbell granularity:
+        // - Startup Wave 0 (dispatchSteps_ == 0): small granularity (32 rows first, then 64)
+        //   to start NIC DMA immediately and satisfy the first GMM1 wave ASAP.
+        // - Steady waves (dispatchSteps_ >= 1): large granularity (full 128-row CV per SIMT
+        //   batch, capped by UB scale scratch & SQ depth), optionally coalescing 2 CVs into
+        //   one merged SQ Doorbell when kZeroPackFlagDispatch2CvDb is active.
+        const uint32_t ubStride = ((wireScales + 31U) / 32U) * 32U;
+        const uint32_t maxScaleRows = CooperativeUb::commScaleGatherBytes / ubStride;
+        uint32_t maxRows = 64U;
+        if (useMteDispatch_) {
+            maxRows = 64U;
+        } else if (multiSgeToken_) {
+            maxRows = (lane_.sqDepth >= 512U) ? 64U : ((lane_.sqDepth >= 256U) ? 32U : 16U);
+        } else {
+            const uint32_t sqCap = (lane_.sqDepth >= 512U) ? 128U : ((lane_.sqDepth >= 256U) ? 64U : 16U);
+            const uint32_t ubCap = RouteMin(zeroPackMultiSge_ ? 64U : 128U, maxScaleRows);
+            const uint32_t fullCap = RouteMin(sqCap, ubCap);
+            if (dispatchSteps_ == 0U) {
+                const uint32_t firstTarget = (dispInCvSent_ == 0U) ? 32U : 64U;
+                maxRows = RouteMin(firstTarget, fullCap);
+            } else {
+                maxRows = fullCap;
+            }
+        }
         const uint32_t remInSlice = sliceRows - dispInCvSent_;
         const uint32_t n = remInSlice < maxRows ? remInSlice : maxRows;
 
@@ -453,8 +486,10 @@ public:
                 S::kHidden, S::kTopK, UINT32_MAX);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            if (directMteScale) {
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            }
             xBbs = n;
             lastXUbOff = (n - 1U) * 8U;
         }
@@ -504,16 +539,27 @@ public:
 
         const uint32_t totalBbs = xBbs + scaleBbs + (appendPublish ? 1U : 0U);
         const uint32_t cqeCount = (appendPublish || needMidCqe) ? 1U : 0U;
+        // Coalesce up to 2 steady-state CVs (after Wave 0 CV 0) into 1 merged Doorbell when
+        // kZeroPackFlagDispatch2CvDb is enabled and SQ/CQ headroom is strictly guaranteed.
+        const bool deferDb =
+            appendPublish && ((a_.zeroPackFlags & kZeroPackFlagDispatch2CvDb) != 0U) && !multiSgeToken_ &&
+            !zeroPackMultiSge_ && (dispatchSteps_ >= 1U) && !pendingDispatchDb_ &&
+            (nextDispatch_ + 1U < dispatchCount_) && OwnsDispatchIdx(nextDispatch_ + 1U) &&
+            ((lane_.head - lane_.startHead) + totalBbs + 160U < lane_.sqDepth) &&
+            ((lane_.completions - lane_.completed) + cqeCount + 2U < lane_.cqDepth);
+        const bool ringDb = !deferDb;
         if (appendPublish) {
             auto pm = CooperativeChunkMeta(c, sliceBeg, sliceRows);
             pm.bytes = 0U;
             start = timer_.TraceBegin();
             lane_.StageSingleWqeUb(wqeUb + static_cast<uint64_t>(xBbs + scaleBbs) * 8U, baseHead + xBbs + scaleBbs,
                                    readyOffset, epochSlot_, sizeof(uint64_t), true, true);
-            lane_.SubmitUbWqes(CooperativeUb::commWqe, totalBbs, cqeCount);
+            lane_.SubmitUbWqes(CooperativeUb::commWqe, totalBbs, cqeCount, ringDb);
+            pendingDispatchDb_ = !ringDb;
             timer_.TraceEnd(TraceEvent::DispatchPublish, start, pm);
         } else {
-            lane_.SubmitUbWqes(CooperativeUb::commWqe, totalBbs, cqeCount);
+            lane_.SubmitUbWqes(CooperativeUb::commWqe, totalBbs, cqeCount, true);
+            pendingDispatchDb_ = false;
         }
 
         timer_.End(Phase::Dispatch, uint64_t(n) * (S::kHidden + wireScales), true);
@@ -725,8 +771,13 @@ private:
         const auto* info = reinterpret_cast<const __gm__ DeviceRouteInfo*>(a_.routeInfo);
         const int32_t required = static_cast<int32_t>(RoutedGmm2TilesPerGroup<S>(a_));
         const uint64_t rowBytes = static_cast<uint64_t>(S::kHidden) * sizeof(bfloat16_t);
-        LocalTensor<uint8_t> wqeBytes(TPosition::VECCALC, CooperativeUb::commWqe, 8U * 1024U);
+        LocalTensor<uint8_t> wqeBytes(TPosition::VECCALC, CooperativeUb::commWqe,
+                                      CooperativeUb::commWqeMaxBbs * 64U);
         auto* wqeUb = reinterpret_cast<__ubuf__ uint64_t*>(wqeBytes.GetPhyAddr());
+        LocalTensor<uint64_t> spanBytesUb(TPosition::VECCALC, CooperativeUb::commCombineSpans, 64U * 4U);
+        auto* spansUb = reinterpret_cast<__ubuf__ uint64_t*>(spanBytesUb.GetPhyAddr());
+        const uint32_t kCombineFixedRows = ((a_.zeroPackFlags & kZeroPackFlagCombine128) != 0U) ? 128U : 64U;
+        constexpr uint32_t kCombineMaxSpans = 64U;
 
         for (uint32_t skipped = 0U; skipped < receives_; ++skipped) {
             const uint32_t j = nextRemote_;
@@ -909,27 +960,49 @@ private:
                     totalBbs += bbs;
                 }
             } else {
-                while (row < endRow && totalBbs < 16U && batchBytes < kCombineMaxBatchBytes) {
+                // Fixed-granularity Combine batching + 64-thread SIMT WQE construction:
+                // collect ready expert spans into UB descriptors until reaching the fixed
+                // row granularity (64 or 128 rows) or finishing this CV slice, then emit all
+                // 64B WQEs in parallel via SIMT + 1 merged Doorbell (and coalesce final
+                // PeerPhaseSlot(1) onto the last CV's Doorbell on single-QP).
+                uint32_t spanCount = 0U;
+                while (row < endRow && spanCount < kCombineMaxSpans && batchRows < kCombineFixedRows) {
                     while (info->incoming[peer_][expert + 1U] <= row) ++expert;
                     const uint32_t expertRow = info->sources[expert][peer_] + row - info->incoming[peer_][expert];
                     const uint32_t group = info->groupBase[expert] + expertRow / kComputeTileM;
                     if (ReadGmByPassDCache(ComputeFlag(a_.gmm2Done, group)) < required) break;
-                    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
-                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
                     uint32_t n = RouteMin(endRow - row, info->incoming[peer_][expert + 1U] - row);
                     n = RouteMin(n, kComputeTileM - expertRow % kComputeTileM);
                     const uint64_t srcRow = static_cast<uint64_t>(info->compactBase[expert]) + expertRow;
                     const uint64_t dstRow = info->returnBase[peer_] + row;
                     const uint32_t spanBytes = static_cast<uint32_t>(static_cast<uint64_t>(n) * rowBytes);
-                    lane_.StageSingleWqeUb(wqeUb + static_cast<uint64_t>(totalBbs) * 8U, baseHead + totalBbs,
-                                           a_.config.returnYOffset + dstRow * rowBytes, a_.gmm2Output + srcRow * rowBytes,
-                                           spanBytes, false, false);
-                    lastDataWqeUbOff = totalBbs * 8U;
+                    auto* sp = spansUb + static_cast<uint64_t>(spanCount) * 4U;
+                    sp[0] = a_.config.returnYOffset + dstRow * rowBytes;
+                    sp[1] = a_.gmm2Output + srcRow * rowBytes;
+                    sp[2] = static_cast<uint64_t>(spanBytes);
+                    sp[3] = 0ULL;
                     row += n;
                     batchRows += n;
                     batchBytes += spanBytes;
-                    ++totalBbs;
+                    ++spanCount;
                 }
+                if (spanCount == 0U) continue;
+                const bool sliceReadyEnd = (row == endRow);
+                // Enforce fixed Combine doorbell granularity unless this completes the CV slice
+                // or fills the 64-span UB staging buffer.
+                if (!sliceReadyEnd && batchRows < kCombineFixedRows && spanCount < kCombineMaxSpans) continue;
+                const bool needMidCqeSimt =
+                    !sliceReadyEnd && (lane_.sinceCqe + spanCount >= lane_.CqeInterval());
+                const uint32_t cqeIdx = needMidCqeSimt ? (spanCount - 1U) : UINT32_MAX;
+                AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                asc_vf_call<BuildZeroReorderCombineWqeSimt>(
+                    dim3(64U), wqeUb, spansUb, spanCount, baseHead, lane_.sqDepth, lane_.tpToken, lane_.eid0,
+                    lane_.eid1, lane_.tokenValue, lane_.remoteBase, cqeIdx);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                lastDataWqeUbOff = (spanCount - 1U) * 8U;
+                totalBbs = spanCount;
             }
             if (totalBbs == 0U) continue;
 
@@ -949,17 +1022,30 @@ private:
                 timer_.TraceEnd(TraceEvent::CombinePut, start, m);
                 start = timer_.TraceBegin();
                 m.bytes = 0U;
+                const bool coalescePeerDone = (remaining_ == 1U) && !multiQp_ && !useMteCombine_;
                 lane_.StageSingleWqeUb(wqeUb + static_cast<uint64_t>(totalBbs) * 8U, baseHead + totalBbs, readyOffset,
-                                       epochSlot_, sizeof(uint64_t), true, true);
+                                       epochSlot_, sizeof(uint64_t), true, !coalescePeerDone);
                 ++totalBbs;
+                if (coalescePeerDone) {
+                    lane_.StageSingleWqeUb(wqeUb + static_cast<uint64_t>(totalBbs) * 8U, baseHead + totalBbs,
+                                           PeerPhaseSlot<S>(a_, 1U, a_.config.rank), epochSlot_, sizeof(uint64_t), true,
+                                           true);
+                    ++totalBbs;
+                }
                 cqeCount = 1U;
                 lane_.SubmitUbWqes(CooperativeUb::commWqe, totalBbs, cqeCount);
                 timer_.TraceEnd(TraceEvent::CombinePublish, start, m);
                 submitted_.SetValue(j, kReorderCvSubmitted);
                 --remaining_;
+                if (coalescePeerDone) {
+                    finished_ = true;
+                    if (a_.sharedExperts) timer_.CoarseEnd(CoarsePhase::Combine);
+                }
             } else {
                 if (needMidCqe) {
-                    wqeUb[lastDataWqeUbOff] |= DirectUrmaLane::kFlagCqe;
+                    if (multiSgeToken_) {
+                        wqeUb[lastDataWqeUbOff] |= DirectUrmaLane::kFlagCqe;
+                    }
                     cqeCount = 1U;
                 }
                 lane_.SubmitUbWqes(CooperativeUb::commWqe, totalBbs, cqeCount);
@@ -1090,7 +1176,6 @@ private:
                                                 uint64_t batchLocalBegin, uint64_t batchRemoteBegin,
                                                 bool directToRemote)
     {
-        constexpr uint32_t kZeroPackBatchRows = 64U;
         const uint32_t scales = S::kHidden / 32U;
         const uint32_t wireScales = S::kDispatchScaleStride;
         const uint32_t weightOff = ((scales + 31U) / 32U) * 32U;
@@ -1107,8 +1192,7 @@ private:
         if (S::kWeightsType) {
             routeWeightsGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(a_.weights));
         }
-        AscendC::LocalTensor<uint8_t> scaleUb(TPosition::VECCALC, CooperativeUb::commScaleGather,
-                                              kZeroPackBatchRows * ubStride);
+        AscendC::LocalTensor<uint8_t> scaleUb(TPosition::VECCALC, CooperativeUb::commScaleGather, n * ubStride);
         AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
         if (!S::kWeightsType && ubStride == wireScales) {
@@ -1159,6 +1243,7 @@ private:
     uint32_t peer_;
     bool started_ = false, initialized_ = false, finished_ = false, selfFinished_ = false, sharedHeadReady_ = false;
     bool deferredCombineFinish_ = false;
+    bool pendingDispatchDb_ = false;
     uint32_t dispatchCount_ = 0U, nextDispatch_ = 0U, dispatchSteps_ = 0U, begin_ = 0U, receives_ = 0U, selfBegin_ = 0U,
              selfCount_ = 0U;
     uint32_t remaining_ = 0U, selfRemaining_ = 0U, nextRemote_ = 0U, nextSelf_ = 0U;
@@ -1234,9 +1319,9 @@ __aicore__ inline bool RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
                 RoutedFixChannel::InitConsumer();
                 if (a.coarseTrace || (!a.trace && !a.timer)) {
                     NoopTimer t;
-                    RunCubeAndPrologue<S>(a, core, t);
+                    RunCubeAndPrologue<S, NoopTimer, NoMidKernelHook, true>(a, core, t);
                 } else {
-                    RunCubeAndPrologue<S>(a, core, timer);
+                    RunCubeAndPrologue<S, Timer, NoMidKernelHook, true>(a, core, timer);
                 }
                 PipeBarrier<PIPE_ALL>();
                 timer.CoarseEnd(CoarsePhase::Activation);

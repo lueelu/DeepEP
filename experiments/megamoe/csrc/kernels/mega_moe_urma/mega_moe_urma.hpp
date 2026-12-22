@@ -191,11 +191,14 @@ __aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T&
             }
         }
     }
-    RunCubeAndPrologue<S>(a, block, timer, NoMidKernelHook{}, deferredShared.pending ? &deferredShared : nullptr);
+    constexpr bool kKeepLayoutToShared2 = S::kSharedFp8Nz && !S::kSharedBf16;
+    const bool layoutHot = RunCubeAndPrologue<S>(a, block, timer, NoMidKernelHook{},
+                                                 deferredShared.pending ? &deferredShared : nullptr,
+                                                 kKeepLayoutToShared2);
     if constexpr (g_coreType == AIC) MarkCubeComplete(a);  // routed self-return is ready before Shared GMM2
     // CompleteComputeContext already ordered AIV0 PIPE_MTE3 L1B release -> AIC PIPE_MTE1 -> PIPE_MTE2
     // in hardware, so SharedGmm2 can enter immediately without a DDR prologue-release roundtrip.
-    RunSharedGmm<S, false>(a, block, timer);
+    RunSharedGmm<S, false>(a, block, timer, false, 0U, false, nullptr, kKeepLayoutToShared2 && layoutHot);
 }
 
 // Exclude busy communication AIV1s from fused Reduce+SharedAdd only when comm count is small

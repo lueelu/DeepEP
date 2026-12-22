@@ -120,6 +120,8 @@ uint32_t ResolveZeroPackFlags()
                 (kDefaultMteMaxUnits64k << MegaMoeUrma::kZeroPackMteMaxShift);
         if (use_clos) {
             flags |= MegaMoeUrma::kZeroPackFlagMultiSgeToken | MegaMoeUrma::kZeroPackFlagMteScale;
+        } else {
+            flags |= MegaMoeUrma::kZeroPackFlagDispatch2CvDb;
         }
     } else {
         char* end = nullptr;
@@ -163,6 +165,18 @@ uint32_t ResolveZeroPackFlags()
         flags &= ~MegaMoeUrma::kZeroPackFlagDeferSharedFix;
     } else if (defer_sh_fix == AutoToggle::On) {
         flags |= MegaMoeUrma::kZeroPackFlagDeferSharedFix;
+    }
+    const AutoToggle disp_2cv = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_DISP_2CV_DB", AutoToggle::Auto);
+    if (disp_2cv == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kZeroPackFlagDispatch2CvDb;
+    } else if (disp_2cv == AutoToggle::On) {
+        flags |= MegaMoeUrma::kZeroPackFlagDispatch2CvDb;
+    }
+    const AutoToggle comb_128 = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_COMBINE_128", AutoToggle::Auto);
+    if (comb_128 == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kZeroPackFlagCombine128;
+    } else if (comb_128 == AutoToggle::On) {
+        flags |= MegaMoeUrma::kZeroPackFlagCombine128;
     }
     if (const char* raw_wg = std::getenv("DEEPEP_MEGAMOE_URMA_WAVE_GROUPS"); raw_wg != nullptr && *raw_wg != '\0') {
         const int64_t wg = ParsePositiveIntEnv("DEEPEP_MEGAMOE_URMA_WAVE_GROUPS", 8);

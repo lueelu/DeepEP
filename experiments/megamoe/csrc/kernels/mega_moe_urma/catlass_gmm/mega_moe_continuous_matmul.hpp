@@ -45,17 +45,20 @@ namespace MegaMoeUrma {
 // One physical pipeline owns every L1/L0 slot and AIC/AIV0 credit for both
 // projections. Updating the expert or stage must never reset those indices.
 // Only GMM1 gathers A; both stages use one continuous Unit Flag output.
-struct ContinuousComputeRows
-    : UrmaMegaMoeImpl::GmmKernel::SegmentedRowIO<RowSegment, true, false, RuntimeGroupSegments> {
+struct ContinuousComputeRows {
+    static constexpr bool kGatherInput = true;
+    static constexpr bool kScatterOutput = false;
     static constexpr bool kMayOutputToUb = true;
     struct CachedGatherSeg {
         uint64_t receiveRow;
         uint32_t tileRow;
         uint32_t rows;
     };
+    GM_ADDR inputX = nullptr;
+    uint32_t inputStride = 0U;
+    uint32_t gatherSegCount = 0U;
     bool gather = true;
     bool storeToUb = false;
-    uint32_t gatherSegCount = 0U;
     CachedGatherSeg gatherSegs[kWorld]{};
     template <class TensorL0C>
     __aicore__ inline void StoreUb(const TensorL0C& source, uint32_t rows, uint32_t columns) const
@@ -63,46 +66,49 @@ struct ContinuousComputeRows
         UrmaMegaMoeImpl::GmmKernel::StoreUb(source, rows, columns, 0b11);
     }
 
-    template <class TensorL1>
-    __aicore__ inline void Gather(TensorL1& dst, uint32_t tileBegin, uint32_t tileRows, uint32_t columnBegin,
-                                  uint32_t columns) const
+    __aicore__ inline void GatherDirect(AscendC::LocalTensor<uint8_t>& output, uint32_t alignedM, uint32_t tileBegin,
+                                        uint32_t tileRows, uint32_t columnBegin, uint32_t columns) const
     {
+        AscendC::GlobalTensor<uint8_t> input;
+        input.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(inputX));
         if (gather) {
-            AscendC::GlobalTensor<uint8_t> input;
-            input.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(inputX));
-            auto output = dst.data().template ReinterpretCast<uint8_t>();
-            const uint32_t c0Stride = tla::get<1, 1>(dst.stride()) / 32U;
             for (uint32_t i = 0U; i < gatherSegCount; ++i) {
                 const auto& seg = gatherSegs[i];
                 const auto part =
                     UrmaMegaMoeImpl::GmmKernel::SegmentedRows::Intersect(seg.tileRow, seg.rows, tileBegin, tileRows);
                 if (part.rows == 0U) continue;
                 AscendC::Nd2NzParams params{};
-                params.ndNum = 1;
+                params.ndNum = 1U;
                 params.nValue = part.rows;
                 params.dValue = columns;
-                params.srcNdMatrixStride = 0;
+                params.srcNdMatrixStride = 0U;
                 params.srcDValue = inputStride;
-                params.dstNzC0Stride = c0Stride;
-                params.dstNzNStride = 1;
-                params.dstNzMatrixStride = 0;
+                params.dstNzC0Stride = alignedM;
+                params.dstNzNStride = 1U;
+                params.dstNzMatrixStride = 0U;
                 const auto offset = UrmaMegaMoeImpl::GmmKernel::SegmentedRows::AOffset(part.tileRow, 0U, tileRows);
                 const uint64_t sourceRow = seg.receiveRow + part.segmentRow;
                 AscendC::DataCopy(output[offset], input[sourceRow * inputStride + columnBegin], params);
             }
             return;
         }
-        AscendC::GlobalTensor<uint8_t> input;
-        input.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(inputX));
         AscendC::Nd2NzParams params{};
-        params.ndNum = 1;
+        params.ndNum = 1U;
         params.nValue = tileRows;
         params.dValue = columns;
         params.srcDValue = inputStride;
-        params.dstNzC0Stride = tla::get<1, 1>(dst.stride()) / 32U;
-        params.dstNzNStride = 1;
-        AscendC::DataCopy(dst.data().template ReinterpretCast<uint8_t>(),
-                          input[static_cast<uint64_t>(tileBegin) * inputStride + columnBegin], params);
+        params.dstNzC0Stride = alignedM;
+        params.dstNzNStride = 1U;
+        AscendC::DataCopy(output, input[static_cast<uint64_t>(tileBegin) * inputStride + columnBegin], params);
+    }
+
+    template <class TensorL1>
+    __aicore__ inline void Gather(TensorL1& dst, uint32_t tileBegin, uint32_t tileRows, uint32_t columnBegin,
+                                  uint32_t columns) const
+    {
+        auto output = dst.data().template ReinterpretCast<uint8_t>();
+        const uint32_t c0Stride = tla::get<1, 1>(dst.stride()) / 32U;
+        GatherDirect(output, c0Stride, tileBegin, tileRows, columnBegin, columns);
     }
 };
 
@@ -121,6 +127,7 @@ public:
     using Pipeline::ResumeFromLowL1;
     using Pipeline::SetBypassWeightL2;
     using Pipeline::SetRowIO;
+    using Pipeline::MutableRowIO;
 
     template <class Problem>
     __aicore__ inline void UpdateProblem(const Problem& config, const UrmaMegaMoeImpl::GMMAddrInfo& addr, bool gmm1)

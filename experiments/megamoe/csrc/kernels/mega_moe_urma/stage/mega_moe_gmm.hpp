@@ -464,24 +464,25 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, const __gm__ De
         gmm1 ? Gmm1Addresses<S>(args, fragment, S::kIntermediate) : Gmm2Addresses<S>(args, fragment, S::kIntermediate);
     pipeline.UpdateProblem(config, addresses, gmm1);
     if constexpr (g_coreType == AIC) {
-        ContinuousComputeRows rowIO;
+        auto& rowIO = pipeline.MutableRowIO();
         rowIO.gather = gmm1;
         rowIO.storeToUb = gmm1 || !zeroReorder;
         if (gmm1) {
             rowIO.inputX = reinterpret_cast<GM_ADDR>(args.symmetric + args.config.receiveXOffset);
             rowIO.inputStride = S::kHidden;
             // Precompute merged peer-contiguous receiveX segments once per fragment
-            // using cached non-volatile DeviceRouteInfo (immutable after AcquireRouteSummary).
+            // using contiguous expert-major sources + incomingByExpert (2 cache lines vs 10).
             const uint32_t expert = fragment.expert;
             const uint32_t lastRow = expertRowBegin + fragment.rows;
             uint32_t segCnt = 0U;
             uint32_t sb = info->sources[expert][0U];
+            const auto* peerIn = info->incomingByExpert[expert];
             for (uint32_t s = 0U; s < S::kEp; ++s) {
                 const uint32_t se = info->sources[expert][s + 1U];
                 const uint32_t lo = expertRowBegin > sb ? expertRowBegin : sb;
                 const uint32_t hi = lastRow < se ? lastRow : se;
                 if (lo < hi) {
-                    const uint32_t peerRow = info->incoming[s][expert] + (lo - sb);
+                    const uint32_t peerRow = peerIn[s] + (lo - sb);
                     rowIO.gatherSegs[segCnt++] = {static_cast<uint64_t>(s) * S::kSourceRowCapacity + peerRow,
                                                   lo - expertRowBegin, hi - lo};
                 }
@@ -492,7 +493,6 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, const __gm__ De
             rowIO.inputX = addresses.aGlobal;
             rowIO.inputStride = S::kIntermediate;
         }
-        pipeline.SetRowIO(rowIO);
     }
     const bool highUb = (g_coreType == AIV) && (GetSubBlockIdx() == 1U);
     pipeline.Begin(dualAiv, highUb);  // Idempotent; only the invocation's first owned tile opens events.
@@ -587,34 +587,51 @@ struct NoMidKernelHook {
 
 // AIC, paired AIV0, and (in Streaming Helper Dual-AIV mode) helper AIV1 enter this
 // routine using identical host-planned expert schedule and global tile ownership.
-template <class S, class TimerT, class MidHook = NoMidKernelHook>
+template <class S, class TimerT, class MidHook = NoMidKernelHook, bool EnableHelperFix = false>
 __aicore__ inline bool RunCubeAndPrologue(const Arguments& args, uint32_t block, TimerT& timer,
                                           MidHook&& midHook = NoMidKernelHook{},
-                                          DeferredSharedGmm1Flush* deferredSharedGmm1 = nullptr)
+                                          DeferredSharedGmm1Flush* deferredSharedGmm1 = nullptr,
+                                          bool keepLayoutTransform = false)
 {
-    UrmaContinuousGmm pipeline;
-    RoutedCompletionProducer completion(args, block);
-    RoutedGmm2OutputBackend<TimerT> gmm2Backend{args, timer};
-    DeferredOutput<RoutedGmm2OutputBackend<TimerT>> deferredGmm2(gmm2Backend);
     const bool zeroReorder = ZeroReorderActive(args);
     const uint32_t activeComm = ActiveCommWorkers<S>(args);
     const bool streamingDual = StreamingDualAivActive<S>(args);
     const bool dualAiv = streamingDual && (block >= activeComm);
+    const bool hasRoutedWork = (args.config.fragmentCount > 0U && args.config.computeTaskCount > 0U);
+    // Emit AIC->AIV0 BEmpty credits BEFORE constructing UrmaContinuousGmm and snapshotting route
+    // tables so AIV0 immediately fills L1B[0..3] concurrently with AIC scalar setup.
+    bool bEmptyAlreadySent = false;
+    if constexpr (g_coreType == AIC) {
+        if (hasRoutedWork) {
+            for (uint16_t i = 0; i < UrmaMegaMoeImpl::GmmKernel::A8W4BDeepResources::BStages; ++i) {
+                AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(UrmaMegaMoeImpl::GmmKernel::A8W4BDeepResources::BEmpty + i);
+                if (dualAiv) {
+                    AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(
+                        UrmaMegaMoeImpl::GmmKernel::A8W4BDeepResources::BEmpty +
+                        UrmaMegaMoeImpl::GmmKernel::A8W4BDeepResources::Aiv1FlagOffset + i);
+                }
+            }
+            bEmptyAlreadySent = true;
+        }
+    }
+    UrmaContinuousGmm pipeline;
+    RoutedCompletionProducer completion(args, block);
+    RoutedGmm2OutputBackend<TimerT> gmm2Backend{args, timer};
+    DeferredOutput<RoutedGmm2OutputBackend<TimerT>> deferredGmm2(gmm2Backend);
     const TileOwnerPlan ownerPlan = MakeTileOwnerPlan<S>(args, block, activeComm);
     const bool contiguousWave = ownerPlan.IsContiguousWave();
-    using FixConsumerT = std::conditional_t<g_coreType == AIV, HelperFixConsumer<S, TimerT>, EmptyFixConsumer>;
+    using FixConsumerT =
+        std::conditional_t<(g_coreType == AIV) && EnableHelperFix, HelperFixConsumer<S, TimerT>, EmptyFixConsumer>;
     FixConsumerT fixConsumer;
-    if constexpr (g_coreType == AIV) {
+    if constexpr (g_coreType == AIV && EnableHelperFix) {
         fixConsumer.Init(args, timer, dualAiv && GetSubBlockIdx() == 1U);
     }
-    // Open AIC/AIV0 BEmpty credits immediately whenever any routed fragment exists so AIV0
-    // fills L1B[0..3] concurrently while AIC snapshots route tables and builds gather segments.
     const bool highUb = (g_coreType == AIV) && (GetSubBlockIdx() == 1U);
     const bool layoutAlreadySet =
         (g_coreType == AIC) && (deferredSharedGmm1 != nullptr) && deferredSharedGmm1->pending;
     bool hasWork = false;
-    if (args.config.fragmentCount > 0U && args.config.computeTaskCount > 0U) {
-        pipeline.Begin(dualAiv, highUb, layoutAlreadySet);
+    if (hasRoutedWork) {
+        pipeline.Begin(dualAiv, highUb, layoutAlreadySet, bEmptyAlreadySent);
         hasWork = true;
     }
     // Snapshot immutable per-expert prefixes once via cached non-volatile GM reads
@@ -730,16 +747,16 @@ __aicore__ inline bool RunCubeAndPrologue(const Arguments& args, uint32_t block,
     if constexpr (g_coreType == AIC) {
         if (deferredSharedGmm1 != nullptr && deferredSharedGmm1->pending) {
             deferredSharedGmm1->Flush(args, timer);
-            if (!hasWork) AscendC::SetMMLayoutTransform(false);
+            if (!hasWork && !keepLayoutTransform) AscendC::SetMMLayoutTransform(false);
         }
         deferredGmm2.Flush();
         completion.Finish(timer);
     }
     if (hasWork) {
-        pipeline.End(g_coreType == AIC);
+        pipeline.End(g_coreType == AIC, keepLayoutTransform);
         CompleteComputeContext(dualAiv);
     }
-    return ranMidHook;
+    return hasWork || layoutAlreadySet;
 }
 
 template <class S>

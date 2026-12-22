@@ -62,25 +62,28 @@ class A8W4MatmulPipeline {
 
     struct Cube : Mmad {
         __aicore__ inline Cube(Resource& resource) : Mmad(resource, 0, false) {}
-        __aicore__ inline void Begin(bool dualAiv = false, bool /*highUb*/ = false, bool layoutAlreadySet = false)
+        __aicore__ inline void Begin(bool dualAiv = false, bool /*highUb*/ = false, bool layoutAlreadySet = false,
+                                     bool bEmptyAlreadySent = false)
         {
             this->Activate(layoutAlreadySet);
-            for (uint16_t i = 0; i < A8W4BDeepResources::BStages; ++i) {
-                AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(A8W4BDeepResources::BEmpty + i);
-                if (dualAiv) {
-                    AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(A8W4BDeepResources::BEmpty +
-                                                            A8W4BDeepResources::Aiv1FlagOffset + i);
+            if (!bEmptyAlreadySent) {
+                for (uint16_t i = 0; i < A8W4BDeepResources::BStages; ++i) {
+                    AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(A8W4BDeepResources::BEmpty + i);
+                    if (dualAiv) {
+                        AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(A8W4BDeepResources::BEmpty +
+                                                                A8W4BDeepResources::Aiv1FlagOffset + i);
+                    }
                 }
             }
         }
-        __aicore__ inline void End(bool outputDrained)
+        __aicore__ inline void End(bool outputDrained, bool keepLayoutTransform = false)
         {
             // Finish GM stores before the base restores the MM layout and the next slice reuses L0C.
             if (!outputDrained) {
                 AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
                 AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
             }
-            this->Deactivate();
+            this->Deactivate(keepLayoutTransform);
         }
     };
     struct Vector {
@@ -90,11 +93,12 @@ class A8W4MatmulPipeline {
             : params{L1{}, tla::MakeLayout<W, LayoutB>(uint32_t{}, uint32_t{}), false, resource}, op(params, false)
         {
         }
-        __aicore__ inline void Begin(bool dualAiv = false, bool highUb = false, bool /*layoutAlreadySet*/ = false)
+        __aicore__ inline void Begin(bool dualAiv = false, bool highUb = false, bool /*layoutAlreadySet*/ = false,
+                                     bool /*bEmptyAlreadySent*/ = false)
         {
             op.Activate(dualAiv, highUb);
         }
-        __aicore__ inline void End(bool /*outputDrained*/)
+        __aicore__ inline void End(bool /*outputDrained*/, bool /*keepLayoutTransform*/ = false)
         {
             // Consume the final free-buffer tokens before another slice reuses the flags/L1.
             for (uint16_t i = 0; i < A8W4BDeepResources::BStages; ++i) {
@@ -133,6 +137,11 @@ public:
     __aicore__ inline void SetRowIO(const RowIO& rowIO)
     {
         rowIO_ = rowIO;
+    }
+
+    __aicore__ inline RowIO& MutableRowIO()
+    {
+        return rowIO_;
     }
 
     __aicore__ inline void SetBypassWeightL2(bool bypass)
@@ -178,7 +187,8 @@ public:
         }
     }
 
-    __aicore__ inline void Begin(bool dualAiv = false, bool highUb = false, bool layoutAlreadySet = false)
+    __aicore__ inline void Begin(bool dualAiv = false, bool highUb = false, bool layoutAlreadySet = false,
+                                 bool bEmptyAlreadySent = false)
     {
         if constexpr (g_coreType == AscendC::AIV) {
             if (!dualAiv && AscendC::GetSubBlockIdx() != 0) {
@@ -187,17 +197,17 @@ public:
         }
         if (!active_) {
             dualAiv_ = dualAiv;
-            block_.Begin(dualAiv, highUb, layoutAlreadySet);
+            block_.Begin(dualAiv, highUb, layoutAlreadySet, bEmptyAlreadySent);
             active_ = true;
         }
     }
 
     // Preserve the old slice boundary: GMM2/other stages may reuse the same
     // event IDs and L1/L0/UB storage while this C++ object remains alive.
-    __aicore__ inline void End(bool outputDrained = false)
+    __aicore__ inline void End(bool outputDrained = false, bool keepLayoutTransform = false)
     {
         if (active_) {
-            block_.End(outputDrained);
+            block_.End(outputDrained, keepLayoutTransform);
             active_ = false;
         }
     }
@@ -221,6 +231,15 @@ protected:
                                              uint32_t outputN, uint64_t aCacheTag = UINT64_MAX,
                                              uint32_t nextWeightN = UINT32_MAX)
     {
+        if constexpr (Policy::ENABLE_UNIT_FLAG && !RowIO::kScatterOutput && !Policy::ENABLE_L1_RESIDENT &&
+                      (!RowIO::kGatherInput || RowIO::kMayOutputToUb)) {
+            if (block_.CanUseFastSmallM(rows, cols, config_.k, dualAiv_, config_.m < 256U)) {
+                block_.ComputeFastSmallM(addr_.aGlobal, addr_.aScaleGlobal, addr_.bScaleGlobal, output_, config_.m,
+                                         config_.n, config_.k, m, weightN, outputN, rows, cols, rowIO_, aCacheTag,
+                                         nextWeightN);
+                return;
+            }
+        }
         auto a = Tensor<A>(addr_.aGlobal, tla::MakeLayout<A, LayoutA>(config_.m, config_.k), BypassInputL2);
         auto sa = Tensor<SA>(addr_.aScaleGlobal,
                              tla::MakeMxScaleLayout<SA, LayoutScaleA, false>(config_.m, config_.scaleK), BypassInputL2);

@@ -167,7 +167,7 @@ public:
         scaleK_ = p.scaleK;
         addr_ = addr;
     }
-    __aicore__ inline void Begin() {}
+    __aicore__ inline void Begin(bool = false) {}
     __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols, uint32_t = UINT32_MAX,
                                    uint32_t = UINT32_MAX, uint32_t = 0U, uint32_t = 0U)
     {
@@ -240,7 +240,7 @@ class SharedMxGmm<First, true> {
         }
     }
 
-    __aicore__ inline void Activate()
+    __aicore__ inline void Activate(bool layoutAlreadySet = false)
     {
         if constexpr (g_coreType != AscendC::AIC) return;
         if (active_) return;
@@ -253,7 +253,9 @@ class SharedMxGmm<First, true> {
         cachedSbPtr_ = nullptr;
         cachedSbN_ = UINT32_MAX;
         cachedSbCols_ = cachedSbK_ = 0U;
-        AscendC::SetMMLayoutTransform(true);
+        if (!layoutAlreadySet) {
+            AscendC::SetMMLayoutTransform(true);
+        }
         for (int32_t e = 0; e < 6; ++e) AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(e);
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(0);
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(1);
@@ -593,9 +595,9 @@ public:
         scaleK_ = p.scaleK;
         addr_ = addr;
     }
-    __aicore__ inline void Begin()
+    __aicore__ inline void Begin(bool layoutAlreadySet = false)
     {
-        Activate();
+        Activate(layoutAlreadySet);
     }
     __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols, uint32_t nextM = UINT32_MAX,
                                    uint32_t nextN = UINT32_MAX, uint32_t nextRows = 0U, uint32_t nextCols = 0U)
@@ -665,7 +667,7 @@ public:
         k_ = p.k;
         addr_ = addr;
     }
-    __aicore__ inline void Begin() {}
+    __aicore__ inline void Begin(bool = false) {}
     __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols, uint32_t = UINT32_MAX,
                                    uint32_t = UINT32_MAX, uint32_t = 0U, uint32_t = 0U)
     {
@@ -877,7 +879,7 @@ __aicore__ inline bool RunSharedGmm1PreSync(const Arguments& a, uint32_t core, u
 template <class S, bool First, class T>
 __aicore__ inline bool RunSharedGmm(const Arguments& a, uint32_t core, T& timer, bool hasPreSync = false,
                                     uint64_t preSyncTile = 0U, bool waitAivReset = false,
-                                    DeferredSharedGmm1Flush* deferredOut = nullptr)
+                                    DeferredSharedGmm1Flush* deferredOut = nullptr, bool layoutAlreadySet = false)
 {
     (void)hasPreSync;
     (void)preSyncTile;
@@ -926,7 +928,7 @@ __aicore__ inline bool RunSharedGmm(const Arguments& a, uint32_t core, T& timer,
                 addr.aScaleGlobal = reinterpret_cast<GM_ADDR>(a.xScale + curFrag.rowBegin * (S::kHidden / 32U));
             }
             gmm.UpdateProblem(config, addr);
-            gmm.Begin();
+            gmm.Begin(layoutAlreadySet);
             active = true;
             TraceMeta lastMeta{};
             int32_t batchCount = 0;
@@ -1059,7 +1061,7 @@ __aicore__ inline bool RunSharedGmm(const Arguments& a, uint32_t core, T& timer,
             }
             addr.gmm2OutGlobal = reinterpret_cast<GM_ADDR>(a.sharedOutput);
             gmm.UpdateProblem(config, addr);
-            gmm.Begin();
+            gmm.Begin(layoutAlreadySet);
             active = true;
         }
         for (uint32_t idx = 0U; idx < myCount; ++idx) {
@@ -1138,6 +1140,10 @@ __aicore__ inline bool RunSharedGmm(const Arguments& a, uint32_t core, T& timer,
         const auto start = timer.TraceBegin();
         gmm.End(g_coreType == AIC, keepLayoutTransform);
         timer.TraceEnd(First ? TraceEvent::SharedGmm1Drain : TraceEvent::SharedGmm2Drain, start);
+    } else if constexpr (g_coreType == AIC && S::kSharedFp8Nz && !S::kSharedBf16) {
+        if (layoutAlreadySet) {
+            AscendC::SetMMLayoutTransform(false);
+        }
     }
     return backend.resetSeen;
 }

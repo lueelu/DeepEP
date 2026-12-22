@@ -460,14 +460,13 @@ __aicore__ inline void RouteSummary(Arguments& a)
 __aicore__ inline void RouteReloadConfig(Arguments& a)
 {
     auto& c = a.config;
-    RouteFlush(a.routeConfig, 64U);
-    auto* src = reinterpret_cast<const __gm__ uint64_t*>(a.routeConfig);
-    const uint64_t w0 = src[0U];
-    const uint64_t w1 = src[1U];
-    const uint64_t w2 = src[2U];
-    const uint64_t w3 = src[3U];
-    const uint64_t w4 = src[4U];
-    const uint64_t w5 = src[5U];
+    auto* src = reinterpret_cast<__gm__ uint64_t*>(a.routeConfig);
+    const uint64_t w0 = AscendC::ReadGmByPassDCache(src + 0U);
+    const uint64_t w1 = AscendC::ReadGmByPassDCache(src + 1U);
+    const uint64_t w2 = AscendC::ReadGmByPassDCache(src + 2U);
+    const uint64_t w3 = AscendC::ReadGmByPassDCache(src + 3U);
+    const uint64_t w4 = AscendC::ReadGmByPassDCache(src + 4U);
+    const uint64_t w5 = AscendC::ReadGmByPassDCache(src + 5U);
     c.fragmentCount = static_cast<uint32_t>(w0);
     c.computeTaskCount = static_cast<uint32_t>(w0 >> 32U);
     c.packRoundCount = static_cast<uint32_t>(w1);
@@ -828,7 +827,9 @@ __simt_vf__ __aicore__ __launch_bounds__(kRouteSimtThreads) inline void SimtRout
         uint32_t acc = 0U;
         asc_stcg(&info->sources[tid][0], 0U);
         for (uint32_t s = 0U; s < ep; ++s) {
-            acc += ubIncoming[s * strideIn + tid + 1U] - ubIncoming[s * strideIn + tid];
+            const uint32_t inVal = ubIncoming[s * strideIn + tid];
+            asc_stcg(&info->incomingByExpert[tid][s], inVal);
+            acc += ubIncoming[s * strideIn + tid + 1U] - inVal;
             asc_stcg(&info->sources[tid][s + 1U], acc);
         }
         asc_stcg(reinterpret_cast<__gm__ int32_t*>(p->expertCountsOutput) + tid, static_cast<int32_t>(acc));
@@ -1379,7 +1380,9 @@ __aicore__ inline void AcquireRouteSummary(Arguments& a, bool skipRouteInfoFlush
         RouteFlush(a.routeInfo, sizeof(DeviceRouteInfo));
     }
     RouteReloadConfig(a);
-    RouteFence<AscendC::HardEvent::S_MTE2>();
+    if (!skipRouteInfoFlush) {
+        RouteFence<AscendC::HardEvent::S_MTE2>();
+    }
 }
 __aicore__ inline void WaitRouteSummary(Arguments& a, Timer& timer, bool skipRouteInfoFlush = false)
 {

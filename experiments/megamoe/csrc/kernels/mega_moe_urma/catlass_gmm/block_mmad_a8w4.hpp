@@ -154,14 +154,6 @@ public:
     CATLASS_DEVICE
     void RestoreStatus()
     {
-        for (uint32_t i = 0; i < L1A_STAGES; ++i) {
-            lastAddrA[i] = nullptr;
-            lastCoordA[i] = MatrixCoord{0U, 0U};
-        }
-        for (uint32_t i = 0; i < L1B_STAGES; ++i) {
-            lastAddrB[i] = nullptr;
-            lastCoordB[i] = MatrixCoord{0U, 0U};
-        }
         l1MxScaleAListId = 0;
         l1MxScaleBListId = 0;
     }
@@ -170,70 +162,41 @@ public:
     CATLASS_DEVICE
     MegaMoeBlockMmadA8W4(MegaMoeResource& resource, uint32_t l1BufAddrStart = 0, bool activate = true)
     {
+        static_assert(Buffers::ABase == 0U && L1A_TILE_SIZE == 64U * 1024U && Buffers::ScaleABase == 128U * 1024U);
         // Legacy L1 map: A[0,128), SA[128,192), SB[192,256), B[256,512) KiB.
-        // Fast small-M L1 map (alignedM <= 128, N == 256, K <= 5120):
-        //   alignedM <= 64  : A[0,160), SA[160,176), SB[176,256) (2x40K DB Full-K), B[256,512)
-        //   64<alignedM<=128: A[0,128), SA[128,152), SB[176,256) (2x40K DB Full-K), B[256,512)
-        fastL1A64_[0] = resource.l1Buf.template GetBufferByByte<ElementA>(l1BufAddrStart + 0U);
-        fastL1A64_[1] = resource.l1Buf.template GetBufferByByte<ElementA>(l1BufAddrStart + 80U * 1024U);
-        fastL1A128_[0] = resource.l1Buf.template GetBufferByByte<ElementA>(l1BufAddrStart + 0U);
-        fastL1A128_[1] = resource.l1Buf.template GetBufferByByte<ElementA>(l1BufAddrStart + 64U * 1024U);
+        // Fast small-M L1 map (alignedM <= 128, N == 256/512):
+        //   alignedM <= 64  : A[0,160) (l1ATensorList[0] & fastL1A64_1_), SA[160,176), SB[176,256), B[256,512)
+        //   64<alignedM<=128: A[0,128) (l1ATensorList[0..1]), SA[128,152) (l1MxScaleATensorList[0]), SB[176,256), B[256,512)
+        fastL1A64_1_ = resource.l1Buf.template GetBufferByByte<ElementA>(l1BufAddrStart + 80U * 1024U);
         fastL1SA64_ = resource.l1Buf.template GetBufferByByte<ElementMxScaleA>(l1BufAddrStart + 160U * 1024U);
-        fastL1SA128_ = resource.l1Buf.template GetBufferByByte<ElementMxScaleA>(l1BufAddrStart + 128U * 1024U);
         fastL1SB_[0] = resource.l1Buf.template GetBufferByByte<ElementMxScaleB>(l1BufAddrStart + 176U * 1024U);
         fastL1SB_[1] = resource.l1Buf.template GetBufferByByte<ElementMxScaleB>(l1BufAddrStart + 216U * 1024U);
-        uint32_t l1Offset = l1BufAddrStart;
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
-            // Assign L1/L0A/L0B space for each stages
             l1BTensorList[i] = resource.l1Buf.template GetBufferByByte<ElementB>(l1BufAddrStart + Buffers::BBase +
                                                                                  i * Buffers::BBytes);
-            l1Offset += L1B_TILE_SIZE;
-            // Assign event ID for each stages
-            l1BEventList[i] = i + L1A_STAGES;
         }
         for (uint32_t i = 0; i < L1A_STAGES; i++) {
-            // Assign L1/L0A/L0B space for each stages
             l1ATensorList[i] =
                 resource.l1Buf.template GetBufferByByte<ElementA>(l1BufAddrStart + Buffers::ABase + i * L1A_TILE_SIZE);
-            l1Offset += L1A_TILE_SIZE;
-            // Assign event ID for each stages
-            l1AEventList[i] = i;
         }
         for (uint32_t i = 0; i < L0A_STAGES; i++) {
-            // Assign L1/L0A/L0B space for each stages
             l0ATensorList[i] = resource.l0ABuf.template GetBufferByByte<ElementL0A>(L0A_TILE_SIZE * i);
-            // Assign event ID for each stages
-            l0AEventList[i] = i;
         }
         for (uint32_t i = 0; i < L0B_STAGES; i++) {
-            // Assign L1/L0A/L0B space for each stages
             l0BTensorList[i] = resource.l0BBuf.template GetBufferByByte<ElementL0B>(L0B_TILE_SIZE * i);
-            //  Assign event ID for each stages
-            l0BEventList[i] = i;  // A/B advance together and share one free token.
         }
         if constexpr (!ENABLE_UNIT_FLAG) {
             for (uint32_t i = 0; i < L0C_STAGES; i++) {
                 l0CTensorList[i] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_TILE_SIZE * i);
-                l0CEventList[i] = i;
             }
         } else {
-            l0CTensorList[l0CListId] =
-                resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_TILE_SIZE * l0CListId);
-        }
-        if constexpr (HAS_BIAS) {
-            l1BiasTensor = resource.l1Buf.template GetBufferByByte<uint8_t>(l1Offset);
-            l1Offset += L1_TILE_N * sizeof(ElementBias);
-            l0BiasTensor = resource.btBuf.template GetBufferByByte<ElementAccumulator>(0);
+            l0CTensorList[0] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(0U);
         }
         for (uint32_t i = 0; i < SCALE_STAGES; i++) {
             l1MxScaleATensorList[i] = resource.l1Buf.template GetBufferByByte<ElementMxScaleA>(
                 l1BufAddrStart + Buffers::ScaleABase + i * Buffers::ScaleBytes);
-            l1Offset += L1SCALEA_TILE_SIZE;
-        }
-        for (uint32_t i = 0; i < SCALE_STAGES; i++) {
             l1MxScaleBTensorList[i] = resource.l1Buf.template GetBufferByByte<ElementMxScaleB>(
                 l1BufAddrStart + Buffers::ScaleBBase + i * Buffers::ScaleBytes);
-            l1Offset += L1SCALEB_TILE_SIZE;
         }
 
         if (activate) {
@@ -264,53 +227,47 @@ public:
             }
         }
         for (uint32_t i = 0; i < L1A_STAGES; ++i) {
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[i]);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(L1AEv(i));
         }
         for (uint32_t i = 0; i < L1B_STAGES; ++i) {
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[i]);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(L1BEv(i));
         }
         for (uint32_t i = 0; i < L0A_STAGES; ++i) {
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[i]);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(L0AEv(i));
         }
         if constexpr (!ENABLE_UNIT_FLAG) {
             for (uint32_t i = 0; i < L0C_STAGES; ++i) {
-                AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CEventList[i]);
+                AscendC::SetFlag<AscendC::HardEvent::FIX_M>(L0CEv(i));
             }
-        }
-        if constexpr (HAS_BIAS) {
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(L1A_STAGES + L1B_STAGES);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
         }
         active_ = true;
     }
 
     CATLASS_DEVICE
-    void Deactivate()
+    void Deactivate(bool keepLayoutTransform = false)
     {
         if (!active_) {
             return;
         }
         ReleaseFastCache();
         if constexpr (ENABLE_UNIT_FLAG && tla::detail::isRowMajor<LayoutC>::value) {
-            AscendC::SetMMLayoutTransform(false);
+            if (!keepLayoutTransform) {
+                AscendC::SetMMLayoutTransform(false);
+            }
         }
         for (uint32_t i = 0; i < L1A_STAGES; i++) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[i]);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(L1AEv(i));
         }
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[i]);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(L1BEv(i));
         }
         for (uint32_t i = 0; i < L0A_STAGES; i++) {
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[i]);
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0AEv(i));
         }
         if constexpr (!ENABLE_UNIT_FLAG) {
             for (uint32_t i = 0; i < L0C_STAGES; i++) {
-                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CEventList[i]);
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(L0CEv(i));
             }
-        }
-        if constexpr (HAS_BIAS) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(L1A_STAGES + L1B_STAGES);
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
         }
         active_ = false;
     }
@@ -326,22 +283,18 @@ public:
             AscendC::SetMMLayoutTransform(false);
         }
         for (uint32_t i = 0; i < L1A_STAGES; i++) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[i]);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(L1AEv(i));
         }
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[i]);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(L1BEv(i));
         }
         for (uint32_t i = 0; i < L0A_STAGES; i++) {
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[i]);
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0AEv(i));
         }
         if constexpr (!ENABLE_UNIT_FLAG) {
             for (uint32_t i = 0; i < L0C_STAGES; i++) {
-                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CEventList[i]);
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(L0CEv(i));
             }
-        }
-        if constexpr (HAS_BIAS) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(L1A_STAGES + L1B_STAGES);
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
         }
     }
 
@@ -363,22 +316,18 @@ public:
             AscendC::SetMMLayoutTransform(true);
         }
         for (uint32_t i = 0; i < L1A_STAGES; ++i) {
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[i]);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(L1AEv(i));
         }
         for (uint32_t i = 0; i < L1B_STAGES; ++i) {
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[i]);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(L1BEv(i));
         }
         for (uint32_t i = 0; i < L0A_STAGES; ++i) {
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[i]);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(L0AEv(i));
         }
         if constexpr (!ENABLE_UNIT_FLAG) {
             for (uint32_t i = 0; i < L0C_STAGES; ++i) {
-                AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CEventList[i]);
+                AscendC::SetFlag<AscendC::HardEvent::FIX_M>(L0CEv(i));
             }
-        }
-        if constexpr (HAS_BIAS) {
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(L1A_STAGES + L1B_STAGES);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
         }
     }
 
@@ -386,6 +335,288 @@ public:
     ~MegaMoeBlockMmadA8W4()
     {
         Deactivate();
+    }
+
+    CATLASS_DEVICE static inline bool CanUseFastSmallM(uint32_t mBlockActual, uint32_t nBlockActual,
+                                                       uint32_t kBlockActual, bool dualAiv, bool allowDynamicB = true)
+    {
+        if (dualAiv || mBlockActual == 0U || kBlockActual == 0U) return false;
+        const uint32_t alignedM = RoundUp<16U>(mBlockActual);
+        if (alignedM == 0U || alignedM > 128U) return false;
+        const auto kPlan = UrmaMegaMoeImpl::GmmKernel::MakeA8W4KPlan(mBlockActual, nBlockActual, allowDynamicB);
+        const uint32_t kb = kPlan.kb;
+        const bool fastN256 =
+            (nBlockActual == 256U && kBlockActual <= 5120U && (kBlockActual % 256U == 0U) && kb == 256U);
+        const bool fastN512 =
+            (nBlockActual == 512U && kBlockActual <= 2560U && (kBlockActual % 128U == 0U) && kb == 128U);
+        return fastN256 || fastN512;
+    }
+
+    // Zero-TLA direct small-M fast path (alignedM <= 128, N=256/512): eliminates all per-tile
+    // TLA layout/tensor/GetTile wrapper construction and uses direct Nd2Nz / Dn2Nz DMAs.
+    template <class RowIO>
+    CATLASS_DEVICE void ComputeFastSmallM(GM_ADDR aAddr, GM_ADDR saAddr, GM_ADDR sbAddr, GM_ADDR cAddr, uint32_t mTotal,
+                                          uint32_t nTotal, uint32_t kBlockActual, uint32_t rowBegin, uint32_t weightN,
+                                          uint32_t outputN, uint32_t mBlockActual, uint32_t nBlockActual,
+                                          RowIO const& rowIO, uint64_t aCacheTag = UINT64_MAX,
+                                          uint32_t nextWeightN = UINT32_MAX)
+    {
+        const uint32_t alignedM = RoundUp<16U>(mBlockActual);
+        const bool fastN512 = (nBlockActual == 512U);
+        const uint32_t kb = fastN512 ? 128U : 256U;
+        const bool isSmall64 = (alignedM <= 64U);
+        if (!lastPathFast_ || (fastLayoutInit_ && isSmall64 != fastLastSmall64_)) {
+            ReleaseFastCache();
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(7);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(7);
+        }
+        lastPathFast_ = true;
+        fastLastSmall64_ = isSmall64;
+        fastLayoutInit_ = true;
+
+        const uint32_t l1ATotalBytes = isSmall64 ? (160U * 1024U) : (128U * 1024U);
+        const uint32_t l1AHalfBytes = l1ATotalBytes >> 1U;
+        const uint32_t fastKa = ((l1AHalfBytes / alignedM) / kb) * kb;
+        const bool curResA = (alignedM * kBlockActual <= l1ATotalBytes);
+        auto& l1ABuf0 = l1ATensorList[0];
+        auto& l1ABuf1 = isSmall64 ? fastL1A64_1_ : l1ATensorList[1];
+        auto& l1SABuf = isSmall64 ? fastL1SA64_ : l1MxScaleATensorList[0];
+
+        constexpr int32_t evA0 = L1AEv(0);
+        constexpr int32_t evA1 = L1AEv(1);
+        constexpr int32_t evSA = L1BEv(0);
+        const int32_t evSB = L1BEv(1U + fastSbListId_);
+
+        const uint32_t scFull = kBlockActual / MX_SCALE_GROUP_NUM;
+        const uint32_t scHalf = scFull >> 1U;
+        const bool tagValid = (aCacheTag != UINT64_MAX);
+        const bool sameTag = tagValid && fastSaHold_ && (aCacheTag == cachedATag_) &&
+                             (mBlockActual == cachedAM_) && (kBlockActual == cachedAK_);
+        const bool hasNextSameFrag = (nextWeightN != UINT32_MAX);
+
+        AscendC::GlobalTensor<ElementMxScaleA> gmSA;
+        AscendC::GlobalTensor<ElementMxScaleB> gmSB;
+        gmSA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementMxScaleA*>(saAddr));
+        gmSB.SetGlobalBuffer(reinterpret_cast<__gm__ ElementMxScaleB*>(sbAddr));
+
+        auto loadFastA = [&](AscendC::LocalTensor<ElementA>& dst, uint32_t kStart, uint32_t kAct) __aicore__ {
+            if constexpr (RowIO::kGatherInput) {
+                auto dstU8 = dst.template ReinterpretCast<uint8_t>();
+                rowIO.GatherDirect(dstU8, alignedM, rowBegin, mBlockActual, kStart, kAct);
+            } else {
+                AscendC::GlobalTensor<ElementA> gmA;
+                gmA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA*>(aAddr));
+                AscendC::Nd2NzParams pA{};
+                pA.ndNum = 1U;
+                pA.nValue = mBlockActual;
+                pA.dValue = kAct;
+                pA.srcDValue = kBlockActual;
+                pA.dstNzC0Stride = alignedM;
+                pA.dstNzNStride = 1U;
+                AscendC::DataCopy(dst, gmA[static_cast<uint64_t>(rowBegin) * kBlockActual + kStart], pA);
+            }
+        };
+        auto loadFastSB = [&](AscendC::LocalTensor<ElementMxScaleB>& dst, uint32_t colStart) __aicore__ {
+            AscendC::Dn2NzParams p{};
+            p.dnNum = 1U;
+            p.nValue = scHalf;
+            p.dValue = nBlockActual;
+            p.srcDValue = scHalf;
+            p.dstNzC0Stride = scHalf;
+            p.dstNzNStride = 1U;
+            AscendC::DataCopy(dst.template ReinterpretCast<half>(),
+                              gmSB[static_cast<uint64_t>(colStart) * scFull].template ReinterpretCast<half>(), p);
+        };
+
+        bool needWaitSA = false;
+        bool needWaitResA = false;
+        if (!sameTag) {
+            ReleaseFastCache();
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evSA);
+            AscendC::Dn2NzParams pSA{};
+            pSA.dnNum = 1U;
+            pSA.nValue = scHalf;
+            pSA.dValue = mBlockActual;
+            pSA.srcDValue = scHalf;
+            pSA.dstNzC0Stride = scHalf;
+            pSA.dstNzNStride = 1U;
+            AscendC::DataCopy(l1SABuf.template ReinterpretCast<half>(),
+                              gmSA[static_cast<uint64_t>(rowBegin) * scFull].template ReinterpretCast<half>(), pSA);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(evSA);
+            fastSaHold_ = true;
+            needWaitSA = true;
+
+            if (curResA) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evA0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evA1);
+                loadFastA(l1ABuf0, 0U, kBlockActual);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(evA0);
+                fastResAHold_ = true;
+                needWaitResA = true;
+            }
+            cachedATag_ = aCacheTag;
+            cachedAM_ = mBlockActual;
+            cachedAK_ = kBlockActual;
+        }
+
+        if (!fastSbPrefetched_) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evSB);
+            loadFastSB(fastL1SB_[fastSbListId_], weightN);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(evSB);
+        } else {
+            fastSbPrefetched_ = false;
+        }
+
+        uint32_t aSlot = fastAListId_;
+        if (!curResA) {
+            if (!fastAPrefetched_) {
+                const uint32_t firstKA = Min(fastKa, kBlockActual);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(aSlot ? evA1 : evA0);
+                loadFastA(aSlot ? l1ABuf1 : l1ABuf0, 0U, firstKA);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(aSlot ? evA1 : evA0);
+            } else {
+                fastAPrefetched_ = false;
+            }
+        }
+
+        if (needWaitSA) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(evSA);
+        }
+        if (needWaitResA) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(evA0);
+        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(evSB);
+
+        const uint8_t nFracs = static_cast<uint8_t>(nBlockActual / 16U);
+        const uint8_t kStepC0 = fastN512 ? 2U : 4U;
+        const uint8_t yStepMx = fastN512 ? 1U : 2U;
+        const uint16_t l0K = fastN512 ? 64U : 128U;
+
+        AscendC::LoadData2DParamsV2 pA{}, pB{};
+        pA.mStep = static_cast<uint8_t>(alignedM / 16U);
+        pA.kStep = kStepC0;
+        pA.srcStride = static_cast<uint16_t>(alignedM / 16U);
+        pA.dstStride = static_cast<uint16_t>(alignedM / 16U);
+        pB.mStep = nFracs;
+        pB.kStep = kStepC0;
+        pB.srcStride = nFracs;
+        pB.dstStride = nFracs;
+
+        AscendC::LoadData2DMxParams mxA{}, mxB{};
+        mxA.xStep = static_cast<uint8_t>(alignedM / 16U);
+        mxA.yStep = yStepMx;
+        mxA.dstStride = yStepMx;
+        mxA.srcStride = static_cast<uint16_t>(scHalf);
+        mxB.xStep = nFracs;
+        mxB.yStep = yStepMx;
+        mxB.dstStride = yStepMx;
+        mxB.srcStride = static_cast<uint16_t>(scHalf);
+
+        AscendC::MmadParams mp{};
+        mp.m = static_cast<uint16_t>(mBlockActual);
+        mp.n = static_cast<uint16_t>(nBlockActual);
+        mp.k = l0K;
+        mp.disableGemv = true;
+
+        const uint32_t kSteps = kBlockActual / kb;
+        const uint32_t sbPrefetchKIdx = (kSteps >= 3U) ? 1U : 0U;
+        uint32_t aStart = 0U;
+        uint16_t kPosA = 0U, yPos = 0U;
+        auto& sbSlotBuf = fastL1SB_[fastSbListId_];
+
+        for (uint32_t kIdx = 0U; kIdx < kSteps; ++kIdx) {
+            const uint32_t kOff = kIdx * kb;
+            if (!curResA && kOff == aStart) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(aSlot ? evA1 : evA0);
+                kPosA = 0U;
+                if (aStart + fastKa < kBlockActual) {
+                    const uint32_t nextSlot = aSlot ^ 1U;
+                    const uint32_t nextKA = Min(fastKa, kBlockActual - (aStart + fastKa));
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(nextSlot ? evA1 : evA0);
+                    loadFastA(nextSlot ? l1ABuf1 : l1ABuf0, aStart + fastKa, nextKA);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(nextSlot ? evA1 : evA0);
+                } else if (hasNextSameFrag && tagValid) {
+                    const uint32_t nextSlot = aSlot ^ 1U;
+                    const uint32_t nextKA = Min(fastKa, kBlockActual);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(nextSlot ? evA1 : evA0);
+                    loadFastA(nextSlot ? l1ABuf1 : l1ABuf0, 0U, nextKA);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(nextSlot ? evA1 : evA0);
+                    fastAPrefetched_ = true;
+                }
+            }
+            if (hasNextSameFrag && tagValid && kIdx == sbPrefetchKIdx) {
+                const uint32_t nextSbSlot = fastSbListId_ ^ 1U;
+                const int32_t evSBNext = L1BEv(1U + nextSbSlot);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evSBNext);
+                loadFastSB(fastL1SB_[nextSbSlot], nextWeightN);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(evSBNext);
+                fastSbPrefetched_ = true;
+            }
+
+            AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIV_SYNC_AIC_FLAG + l1BListId);
+            auto& curL1A = (curResA || aSlot == 0U) ? l1ABuf0 : l1ABuf1;
+            auto& curL1B = l1BTensorList[l1BListId];
+
+            for (uint32_t sub = 0U; sub < 2U; ++sub) {
+                pA.kStartPosition = kPosA;
+                pB.kStartPosition = static_cast<uint16_t>(sub * kStepC0);
+                mxA.yStartPosition = yPos;
+                mxB.yStartPosition = yPos;
+
+                const int32_t l0Ev = L0AEv(l0AListId);
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0Ev);
+                AscendC::LoadData(l0ATensorList[l0AListId], curL1A, l1SABuf, pA, mxA);
+                AscendC::LoadData(l0BTensorList[l0BListId], curL1B, sbSlotBuf, pB, mxB);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0Ev);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0Ev);
+
+                mp.cmatrixInitVal = (kIdx == 0U && sub == 0U);
+                mp.unitFlag = (kIdx == kSteps - 1U && sub == 1U) ? 0b11 : 0b10;
+                AscendC::Mmad(l0CTensorList[0], l0ATensorList[l0AListId], l0BTensorList[l0BListId], mp);
+
+                l0BListId = (l0BListId + 1U < L0B_STAGES) ? (l0BListId + 1U) : 0U;
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0Ev);
+                l0AListId = (l0AListId + 1U < L0A_STAGES) ? (l0AListId + 1U) : 0U;
+
+                kPosA += kStepC0;
+                yPos += yStepMx;
+            }
+
+            AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG + l1BListId);
+            l1BListId = (l1BListId + 1U == L1B_STAGES) ? 0U : (l1BListId + 1U);
+
+            const uint32_t nextK = kOff + kb;
+            if (!curResA && (nextK == kBlockActual || nextK >= aStart + fastKa)) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(aSlot ? evA1 : evA0);
+                aSlot ^= 1U;
+                aStart += fastKa;
+            }
+        }
+
+        fastAListId_ = aSlot;
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(evSB);
+        fastSbListId_ ^= 1U;
+        if (!tagValid) {
+            ReleaseFastCache();
+        }
+
+        auto layoutInL0C = tla::MakeLayoutL0C(mBlockActual, nBlockActual);
+        auto tensorL0C = tla::MakeTensor(l0CTensorList[0], layoutInL0C, Arch::PositionL0C{});
+        if constexpr (RowIO::kMayOutputToUb) {
+            if (rowIO.storeToUb) {
+                rowIO.StoreUb(tensorL0C, mBlockActual, nBlockActual);
+                return;
+            }
+        }
+        AscendC::GlobalTensor<ElementC> gc;
+        gc.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC*>(cAddr));
+        auto cv = tla::MakeTensor(gc, tla::MakeLayout<ElementC, Catlass::layout::RowMajor>(mTotal, nTotal),
+                                  Arch::PositionGM{});
+        auto tileC = tla::GetTile(cv, tla::MakeCoord(rowBegin, outputN), tla::MakeShape(mBlockActual, nBlockActual));
+        using CopyL0CToDst = typename TileCopy::template CopyL0CToDst<decltype(tileC)>;
+        CopyL0CToDst copyL0CToDst;
+        copyL0CToDst.params.scale = 64;
+        copyL0CToDst(tileC, tensorL0C, 0b11);
     }
 
     /// Perform a block-scoped matrix multiply-accumulate
@@ -434,7 +665,6 @@ public:
 
         auto layoutInL0C = tla::MakeLayoutL0C(mL1Actual, nL1Actual);
         auto tensorL0C = tla::MakeTensor(l0CTensorList[l0CListId], layoutInL0C, Arch::PositionL0C{});
-        auto tensorL0Bias = tla::MakeTensor(l0BiasTensor, L0BIAS_LAYOUT, Arch::PositionBias{});
 
         const auto kPlan = UrmaMegaMoeImpl::GmmKernel::MakeA8W4KPlan(mBlockActual, nBlockActual, allowDynamicB);
         const uint32_t ka = kPlan.ka;
@@ -463,14 +693,14 @@ public:
                 const uint32_t l1AHalfBytes = l1ATotalBytes >> 1U;
                 const uint32_t fastKa = ((l1AHalfBytes / alignedM) / kb) * kb;
                 const bool curResA = (alignedM * kBlockActual <= l1ATotalBytes);
-                auto& l1ABuf0 = isSmall64 ? fastL1A64_[0] : fastL1A128_[0];
-                auto& l1ABuf1 = isSmall64 ? fastL1A64_[1] : fastL1A128_[1];
-                auto& l1SABuf = isSmall64 ? fastL1SA64_ : fastL1SA128_;
+                auto& l1ABuf0 = l1ATensorList[0];
+                auto& l1ABuf1 = isSmall64 ? fastL1A64_1_ : l1ATensorList[1];
+                auto& l1SABuf = isSmall64 ? fastL1SA64_ : l1MxScaleATensorList[0];
 
-                const int32_t evA0 = l1AEventList[0];
-                const int32_t evA1 = l1AEventList[1];
-                const int32_t evSA = l1BEventList[0];
-                const int32_t evSB = l1BEventList[1U + fastSbListId_];
+                constexpr int32_t evA0 = L1AEv(0);
+                constexpr int32_t evA1 = L1AEv(1);
+                constexpr int32_t evSA = L1BEv(0);
+                const int32_t evSB = L1BEv(1U + fastSbListId_);
 
                 const uint32_t scaleCount = kBlockActual / MX_SCALE_GROUP_NUM;
                 const bool tagValid = (aCacheTag != UINT64_MAX);
@@ -613,7 +843,7 @@ public:
                     // Issue next same-fragment tile's Full-K ScaleB prefetch on a PIPE_MTE2-idle K-step.
                     if (hasNextSameFrag && tagValid && kIdx == sbPrefetchKIdx) {
                         const uint32_t nextSbSlot = fastSbListId_ ^ 1U;
-                        const int32_t evSBNext = l1BEventList[1U + nextSbSlot];
+                        const int32_t evSBNext = L1BEv(1U + nextSbSlot);
                         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evSBNext);
                         auto tL1SBNext = tla::MakeTensor(fastL1SB_[nextSbSlot], scaleLayoutB, Arch::PositionL1{});
                         auto tileSBNext =
@@ -633,7 +863,7 @@ public:
                         mxA.yStartPosition = yPos;
                         mxB.yStartPosition = yPos;
 
-                        const int32_t l0Ev = l0AEventList[l0AListId];
+                        const int32_t l0Ev = L0AEv(l0AListId);
                         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0Ev);
                         AscendC::LoadData(l0ATensorList[l0AListId], curL1A, l1SABuf, pA, mxA);
                         AscendC::LoadData(l0BTensorList[l0BListId], curL1B, sbSlotBuf, pB, mxB);
@@ -690,7 +920,7 @@ public:
         }
 
         if constexpr (!ENABLE_UNIT_FLAG) {
-            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CEventList[l0CListId]);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(L0CEv(l0CListId));
         }
 
         const uint32_t kL1Loop = CeilDiv(kBlockActual, kb);
@@ -709,7 +939,7 @@ public:
             auto scaleLayoutB =
                 tla::MakeMxScaleLayout<ElementMxScaleB, LayoutTagL1MxScaleB, true>(scaleCount, nL1Actual);
             if (kOffset == scaleStart) {
-                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1MxScaleAListId]);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(L1BEv(l1MxScaleAListId));
                 auto tensorL1MxScaleA =
                     tla::MakeTensor(l1MxScaleATensorList[l1MxScaleAListId], scaleLayoutA, Arch::PositionL1{});
                 auto tensorL1MxScaleB =
@@ -728,7 +958,7 @@ public:
                                 tla::MakeLayout<ElementA, LayoutTagL1A>(mL1Actual, RoundUp<MX_BASEK_FACTOR>(aActual)),
                                 Arch::PositionL1{});
             if (kL1Idx == 0U) {
-                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(L1AEv(l1AListId));
                 auto tensorTileA = GetTile(tensorA, tla::MakeCoord(0, aStart), tla::MakeShape(mBlockActual, aActual));
                 if constexpr (RowIO::kGatherInput) {
                     rowIO.Gather(tensorL1A, rowBegin, mBlockActual, aStart, aActual);
@@ -783,7 +1013,7 @@ public:
                     Arch::PositionL1{});
                 auto nextTile =
                     GetTile(tensorA, tla::MakeCoord(0, prefetchNextK), tla::MakeShape(mBlockActual, nextActual));
-                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[nextSlot]);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(L1AEv(nextSlot));
                 if constexpr (RowIO::kGatherInput)
                     rowIO.Gather(nextA, rowBegin, mBlockActual, prefetchNextK, nextActual);
                 else
@@ -810,7 +1040,7 @@ public:
                     GetTile(tensorL1MxScaleA, tla::MakeCoord(0, (l0kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM),
                             tla::MakeShape(mL1Actual, CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual)));
 
-                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0AEv(l0AListId));
 
                 // Load current tile from L1 to L0A
                 copyL1ToL0A(tensorL0A, tensorTileL1A, tensorTileL1MxScaleA);
@@ -835,22 +1065,10 @@ public:
                 copyL1ToL0B(tensorL0B, tensorTileL1B, tensorTileL1MxScaleB);
 
                 bool initC = ((kL1Idx == 0) && (kL0Idx == 0));
-                if constexpr (HAS_BIAS && !std::is_same_v<TensorBias, EmptyClass>) {
-                    if (initC) {
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(L1A_STAGES + L1B_STAGES);
-                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
-                        auto l1Bias = l1BiasTensor.template ReinterpretCast<ElementBias>();
-                        auto tensorL1Bias = tla::MakeTensor(l1Bias, L1BIAS_LAYOUT, Arch::PositionL1{});
-                        auto tensorTileL1Bias = GetTile(tensorL1Bias, tla::MakeCoord(0), tla::MakeShape(nL1Actual));
-                        // Load bias to l0 biastable
-                        copyL1ToBT(tensorL0Bias, tensorTileL1Bias);
-                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(L1A_STAGES + L1B_STAGES);
-                    }
-                }
 
                 // Notify to do mmad
-                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0CEventList[l0CListId]);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0CEventList[l0CListId]);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(L0CEv(l0CListId));
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(L0CEv(l0CListId));
 
                 // If the unit flag is enabled, the unit flag is set according to the calculation progress
                 uint8_t unitFlag = 0b00;
@@ -861,29 +1079,19 @@ public:
                         unitFlag = 0b10;
                     }
                 }
-                if constexpr (HAS_BIAS && !std::is_same_v<TensorBias, EmptyClass>) {
-                    if (initC) {
-                        tileMmad(tensorL0C, tensorL0A, tensorL0B, tensorL0Bias, mL1Actual, nL1Actual, kL0Actual, initC,
-                                 unitFlag);
-                        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
-                    } else {
-                        tileMmad(tensorL0C, tensorL0A, tensorL0B, mL1Actual, nL1Actual, kL0Actual, initC, unitFlag);
-                    }
-                } else {
-                    tileMmad(tensorL0C, tensorL0A, tensorL0B, mL1Actual, nL1Actual, kL0Actual, initC, unitFlag);
-                }
+                tileMmad(tensorL0C, tensorL0A, tensorL0B, mL1Actual, nL1Actual, kL0Actual, initC, unitFlag);
 
                 // Notify to move the next L0B tile
                 // One M_MTE1 token releases both operands after MMAD.
                 l0BListId = (l0BListId + 1 < L0B_STAGES) ? (l0BListId + 1) : 0;
 
-                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(L0AEv(l0AListId));
                 l0AListId = (l0AListId + 1 < L0A_STAGES) ? (l0AListId + 1) : 0;
             }
 
             const uint32_t nextK = kOffset + kL1Actual;
             if (nextK == kBlockActual || nextK % ka == 0U) {
-                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(L1AEv(l1AListId));
                 l1AListId = (l1AListId + 1) % L1A_STAGES;
             }
             AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG + l1BListId);
@@ -893,7 +1101,7 @@ public:
             }
             l1BListId = (l1BListId + 1) % L1B_STAGES;
             if (nextK == kBlockActual || nextK % l1ScaleTileK == 0U) {
-                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1MxScaleAListId]);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(L1BEv(l1MxScaleAListId));
                 l1MxScaleAListId = (l1MxScaleAListId + 1) % SCALE_STAGES;
                 l1MxScaleBListId = (l1MxScaleBListId + 1) % SCALE_STAGES;
             }
@@ -909,20 +1117,16 @@ public:
         }
         if constexpr (RowIO::kScatterOutput) {
             static_assert(!ENABLE_UNIT_FLAG, "Segmented output requires ordinary L0C layout and explicit FIX events");
-            // A segmented result has several FIX readers of the same L0C
-            // tile. The single-store unit-flag protocol cannot release that
-            // tile on its first segment. Use explicit events for this opt-in
-            // path, and leave the ordinary main-kernel protocol unchanged.
-            AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0CEventList[l0CListId]);
-            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0CEventList[l0CListId]);
+            AscendC::SetFlag<AscendC::HardEvent::M_FIX>(L0CEv(l0CListId));
+            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(L0CEv(l0CListId));
             rowIO.Scatter(copyL0CToDst, tensorC, tensorL0C, rowBegin, mBlockActual, columnBegin, nBlockActual);
-            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CEventList[l0CListId]);
+            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(L0CEv(l0CListId));
             l0CListId = (l0CListId + 1 < L0C_STAGES) ? (l0CListId + 1) : 0;
         } else if constexpr (!ENABLE_UNIT_FLAG) {
-            AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0CEventList[l0CListId]);
-            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0CEventList[l0CListId]);
+            AscendC::SetFlag<AscendC::HardEvent::M_FIX>(L0CEv(l0CListId));
+            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(L0CEv(l0CListId));
             copyL0CToDst(tensorC, tensorL0C);
-            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CEventList[l0CListId]);
+            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(L0CEv(l0CListId));
             l0CListId = (l0CListId + 1 < L0C_STAGES) ? (l0CListId + 1) : 0;
         } else {
             copyL0CToDst(tensorC, tensorL0C, 0b11);
@@ -998,59 +1202,48 @@ protected:
         }
     }
 
+    CATLASS_DEVICE static inline constexpr int32_t L1AEv(uint32_t i) { return static_cast<int32_t>(i); }
+    CATLASS_DEVICE static inline constexpr int32_t L1BEv(uint32_t i) { return static_cast<int32_t>(i + L1A_STAGES); }
+    CATLASS_DEVICE static inline constexpr int32_t L0AEv(uint32_t i) { return static_cast<int32_t>(i); }
+    CATLASS_DEVICE static inline constexpr int32_t L0CEv(uint32_t i) { return static_cast<int32_t>(i); }
+
     CATLASS_DEVICE void ReleaseFastCache()
     {
         if (fastSbPrefetched_) {
-            const int32_t ev = l1BEventList[1U + fastSbListId_];
+            const int32_t ev = L1BEv(1U + fastSbListId_);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(ev);
             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
             fastSbPrefetched_ = false;
         }
         if (fastAPrefetched_) {
-            const int32_t ev = l1AEventList[fastAListId_];
+            const int32_t ev = L1AEv(fastAListId_);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(ev);
             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
             fastAPrefetched_ = false;
         }
         if (fastSaHold_) {
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(L1BEv(0));
             fastSaHold_ = false;
         }
         if (fastResAHold_) {
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[0]);
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[1]);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(L1AEv(0));
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(L1AEv(1));
             fastResAHold_ = false;
         }
         cachedATag_ = UINT64_MAX;
     }
 
-    // Multi-stage tensors list
+    // Multi-stage tensors list (lean footprint: aliases fastL1A128/SA128 onto legacy slots).
     AscendC::LocalTensor<ElementA> l1ATensorList[L1A_STAGES];
-    AscendC::LocalTensor<ElementA> fastL1A64_[2];
-    AscendC::LocalTensor<ElementA> fastL1A128_[2];
+    AscendC::LocalTensor<ElementA> fastL1A64_1_;
     AscendC::LocalTensor<ElementB> l1BTensorList[L1B_STAGES];
     AscendC::LocalTensor<ElementMxScaleA> l1MxScaleATensorList[SCALE_STAGES];
     AscendC::LocalTensor<ElementMxScaleA> fastL1SA64_;
-    AscendC::LocalTensor<ElementMxScaleA> fastL1SA128_;
     AscendC::LocalTensor<ElementMxScaleB> l1MxScaleBTensorList[SCALE_STAGES];
     AscendC::LocalTensor<ElementMxScaleB> fastL1SB_[2];
     AscendC::LocalTensor<ElementL0A> l0ATensorList[L0A_STAGES];
     AscendC::LocalTensor<ElementL0B> l0BTensorList[L0B_STAGES];
     AscendC::LocalTensor<ElementAccumulator> l0CTensorList[L0C_STAGES];
-    AscendC::LocalTensor<uint8_t> l1BiasTensor;
-    AscendC::LocalTensor<ElementAccumulator> l0BiasTensor;
-
-    // Multi-stage event id list
-    int32_t l1AEventList[L1A_STAGES];
-    int32_t l1BEventList[L1B_STAGES];
-    int32_t l0AEventList[L0A_STAGES];
-    int32_t l0BEventList[L0B_STAGES];
-    int32_t l0CEventList[L0C_STAGES];
-
-    __gm__ typename AscendC::GlobalTensor<ElementA>::PrimType* lastAddrA[L1A_STAGES];
-    __gm__ typename AscendC::GlobalTensor<ElementB>::PrimType* lastAddrB[L1B_STAGES];
-    MatrixCoord lastCoordA[L1A_STAGES];
-    MatrixCoord lastCoordB[L1B_STAGES];
 
     bool active_ = false;
     bool fastSaHold_ = false;

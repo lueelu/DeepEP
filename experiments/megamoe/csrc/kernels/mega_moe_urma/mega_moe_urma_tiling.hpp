@@ -375,6 +375,8 @@ constexpr uint32_t kZeroPackMteMaxMask = 0xFFU;
 constexpr uint32_t kZeroPackWaveShift = 24U;
 constexpr uint32_t kZeroPackWaveMask = 0x1FU;
 constexpr uint32_t kZeroPackFlagDeferSharedFix = 1U << 29;
+constexpr uint32_t kZeroPackFlagDispatch2CvDb = 1U << 30;
+constexpr uint32_t kZeroPackFlagCombine128 = 1U << 31;
 
 MEGAMOE_URMA_MODE_INLINE bool ZeroPackActive(const Arguments& a)
 {
