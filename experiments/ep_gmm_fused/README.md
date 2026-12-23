@@ -7,7 +7,7 @@ Modified by Joyce_An 2026
 
 ## G63 performance snapshot
 
-This branch carries the G55 forward and G54 reverse combination used by the G63 performance snapshot. It is intended for opt-in performance testing while the generic decoupling work continues.
+This branch builds the G55 forward and G54 reverse combination used by the G63 performance snapshot. It is a performance snapshot branch while the generic decoupling work continues.
 
 The measured scope covers EP64 with balanced routing on the Ascend950 setup used for the snapshot. EP128, non-balanced routing, and workspace wraparound still require device validation. Keep the existing fallback path available when the route metadata or residency conditions are not satisfied.
 
