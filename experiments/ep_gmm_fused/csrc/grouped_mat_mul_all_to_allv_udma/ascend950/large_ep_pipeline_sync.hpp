@@ -4,7 +4,7 @@
 #include "large_ep_pipeline_launch.hpp"
 #include "large_ep_lane_plan.hpp"
 namespace deepep::ep_gmm_fused::LargeEpPipeline {
-// Ready and Complete retain their fixed symmetric addresses on every rank.
+// Ready follows the two control flags. Complete follows the physical data ring.
 struct SyncState {
     __gm__ int32_t* control;
     CATLASS_DEVICE explicit SyncState(GM_ADDR syncMmadFinish)
@@ -19,9 +19,9 @@ struct SyncState {
     {
         return control + SignalLayout::ReadyWord(stage);
     }
-    CATLASS_DEVICE __gm__ int32_t* Complete(uint32_t stage) const
+    CATLASS_DEVICE __gm__ int32_t* Complete(uint32_t slot) const
     {
-        return control + SignalLayout::CompleteWord(stage);
+        return control + SignalLayout::CompleteWord(slot);
     }
     CATLASS_DEVICE __gm__ int32_t* Overflow(uint32_t stage, uint32_t chunk) const
     {

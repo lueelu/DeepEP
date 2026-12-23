@@ -8,6 +8,7 @@
 
 #include "catlass/catlass.hpp"
 #include "catccos/dgemm/alltoallv_allgather_problem_shape.hpp"
+#include "peer_row_rounds.hpp"
 
 namespace deepep::ep_gmm_fused::LargeEpPipeline {
 
@@ -106,6 +107,14 @@ public:
                 ++expert_;
                 consumedExpertGroups_ = 0U;
                 expertLoaded_ = false;
+                if (PeerRowRounds::Enabled(blockM_) && remainingRoundGroups_ != 0U) {
+                    // Look ahead across empty experts and publication bands.
+                    // A deferred slice must not delay the current round's ACK.
+                    LoadNonEmptyExpert(shape);
+                    if (expert_ >= expertCount_ || expertTokens_ > remainingRoundGroups_) {
+                        remainingRoundGroups_ = 0U;
+                    }
+                }
             } else {
                 // The physical round ended inside this expert. Resume its
                 // remaining groups in the same expert band next round.
@@ -121,7 +130,7 @@ private:
     {
         while (!expertLoaded_ && expert_ < expertCount_) {
             expertTokens_ = shape.localTokensPerExpert(sourcePeer_ * expertCount_ + expert_);
-            expertGroups_ = CeilDiv(expertTokens_, blockM_);
+            expertGroups_ = PeerRowRounds::Enabled(blockM_) ? expertTokens_ : CeilDiv(expertTokens_, blockM_);
             if (expertGroups_ != 0U) {
                 expertLoaded_ = true;
                 return;
@@ -160,7 +169,7 @@ public:
     static constexpr uint32_t kPeerCapacity = PeerCapacity;
 
     CATLASS_DEVICE ChunkCommSchedule(const ProblemShape& shape, uint32_t groupsPerRound, uint32_t chunkCount,
-                                     uint32_t blockM = 256U)
+                                     uint32_t blockM = 256U, bool inspectTail = false)
         : problemShape_(shape),
           groupsPerRound_(groupsPerRound),
           chunkCount_(chunkCount),
@@ -168,26 +177,43 @@ public:
           rankCount_(shape.rankSize()),
           expertCount_(shape.localExpertNum())
     {
+        uint32_t referenceRows[64]{};
+        uniformOutput_ = inspectTail && PeerRowRounds::Enabled(blockM_) && expertCount_ <= 64U;
         uint32_t inputRows = 0U;
         uint32_t maxGroups = 0U;
         for (uint32_t peer = 0U; peer < rankCount_; ++peer) {
             inputRowOffset_[peer] = inputRows;
             uint32_t inputGroups = 0U;
             uint32_t outputGroups = 0U;
+            uint32_t inputFree = 0U;
+            uint32_t outputFree = 0U;
             for (uint32_t expert = 0U; expert < expertCount_; ++expert) {
                 const uint32_t incoming = shape.localTokensPerExpert(peer * expertCount_ + expert);
                 const uint32_t outgoing = shape.globalTokensPerLocalExpert(peer * expertCount_ + expert);
-                inputGroups += CeilDiv(incoming, blockM_);
-                outputGroups += CeilDiv(outgoing, blockM_);
+                if (uniformOutput_) {
+                    if (!peer) referenceRows[expert] = outgoing;
+                    uniformOutput_ = outgoing == referenceRows[expert] && outgoing <= groupsPerRound_;
+                }
+                if (PeerRowRounds::Enabled(blockM_)) {
+                    // Packed counters are exact per-peer round counts. Every
+                    // nonempty round requires one ACK, including a short tail.
+                    PeerRowRounds::Append(incoming, groupsPerRound_, inputGroups, inputFree);
+                    PeerRowRounds::Append(outgoing, groupsPerRound_, outputGroups, outputFree);
+                } else {
+                    inputGroups += CeilDiv(incoming, blockM_);
+                    outputGroups += CeilDiv(outgoing, blockM_);
+                }
                 inputRows += incoming;
             }
             inputGroupNum_[peer] = inputGroups;
             outputGroupNum_[peer] = outputGroups;
             maxGroups = Max(maxGroups, Max(inputGroups, outputGroups));
         }
-        commLoops_ = CeilDiv(maxGroups, groupsPerRound_);
+        inputRowOffset_[rankCount_] = inputRows;
+        commLoops_ = PeerRowRounds::Enabled(blockM_) ? maxGroups : CeilDiv(maxGroups, groupsPerRound_);
     }
 
+    bool uniformOutput_{false};
     CATLASS_DEVICE uint32_t GetCommLoops() const
     {
         return commLoops_;
@@ -207,19 +233,22 @@ public:
     }
     CATLASS_DEVICE uint32_t InputGroups(uint32_t peer) const
     {
-        return inputGroupNum_[peer];
+        return PeerRowRounds::Enabled(blockM_) ? inputRowOffset_[peer + 1U] - inputRowOffset_[peer]
+                                                : inputGroupNum_[peer];
     }
 
     CATLASS_DEVICE bool HasPeerInput(uint32_t sourcePeer, uint32_t round) const
     {
-        return static_cast<uint64_t>(round) * groupsPerRound_ < inputGroupNum_[sourcePeer];
+        return PeerRowRounds::Enabled(blockM_) ? round < inputGroupNum_[sourcePeer]
+                                                : static_cast<uint64_t>(round) * groupsPerRound_ < inputGroupNum_[sourcePeer];
     }
 
     // Count source-stage readers, including self only when it has real rows.
-    // Caller adds this count to the cumulative expected[round % 2] value.
+    // Caller adds this count to the cumulative expected[round % dataStages] value.
     CATLASS_DEVICE uint32_t GetExpectedReaders(uint32_t round) const
     {
-        const uint64_t groupBegin = static_cast<uint64_t>(round) * groupsPerRound_;
+        const uint64_t groupBegin = PeerRowRounds::Enabled(blockM_) ? round
+                                                                   : static_cast<uint64_t>(round) * groupsPerRound_;
         uint32_t readers = 0U;
         for (uint32_t peer = 0U; peer < rankCount_; ++peer) {
             readers += static_cast<uint32_t>(groupBegin < outputGroupNum_[peer]);
@@ -230,7 +259,7 @@ public:
     CATLASS_DEVICE PeerChunkCursor MakePeerCursor(uint32_t sourcePeer) const
     {
         return PeerChunkCursor(problemShape_, sourcePeer, inputRowOffset_[sourcePeer], groupsPerRound_, chunkCount_,
-                               inputGroupNum_[sourcePeer], blockM_);
+                               InputGroups(sourcePeer), blockM_);
     }
 
 private:
@@ -241,7 +270,7 @@ private:
     const uint32_t rankCount_;
     const uint32_t expertCount_;
     uint32_t inputGroupNum_[kPeerCapacity];
-    uint32_t inputRowOffset_[kPeerCapacity];
+    uint32_t inputRowOffset_[kPeerCapacity + 1U];
     uint32_t outputGroupNum_[kPeerCapacity];
     uint32_t commLoops_{0U};
 };

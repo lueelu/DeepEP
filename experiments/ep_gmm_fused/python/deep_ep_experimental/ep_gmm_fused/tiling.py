@@ -49,4 +49,6 @@ def load_tiling_config(path, case_id):
         k=item["shape"]["k"],
         world_size=item.get("world_size"),
         workspace_bytes=item.get("workspace_bytes", WORKSPACE_BYTES),
+        ranks_per_node=item.get("ranks_per_node"),
+        pipeline_chunks=item.get("pipeline_chunks", -1),
     )

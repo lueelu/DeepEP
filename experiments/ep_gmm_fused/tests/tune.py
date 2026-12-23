@@ -1,7 +1,6 @@
 """Torchrun NPU Event tuning for multi-node cases, with eight matched shapes by default."""
 
 import argparse
-from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
 import importlib
@@ -10,7 +9,6 @@ import os
 from pathlib import Path
 from statistics import median
 
-from .framework import canonical_v3
 from .framework.cases import CaseSpec, load_cases, save_cases
 
 
@@ -58,30 +56,22 @@ def run_case(case, args, package, tiles, config, torch, npu, dist, aic_cores):
     if not universe or universe[0] != tiles.default_tiling(spec, aic_cores=aic_cores):
         raise RuntimeError(f"invalid default tiling for {spec}")
     candidates = universe
-    grid_count = len(universe)
-    v3 = canonical_v3.enabled(case)
-    if v3:
-        candidates, grid_count = canonical_v3.candidates(case, universe, args.candidates)
-    elif len(universe) > args.candidates:
+    if len(universe) > args.candidates:
         candidates = tiles.candidates_for_case(spec, strategy="random", max_candidates=args.candidates,
                                                seed=case.seed, aic_cores=aic_cores)
-    with canonical_v3.tuning_schedule(candidates, args) if v3 else nullcontext():
-        call, _ = prepare(case, rank, package, torch, f"npu:{local}", cache_dir=args.reference_cache)
+    call, _ = prepare(case, rank, package, torch, f"npu:{local}", cache_dir=args.reference_cache)
     try:
         if rank == 0:
             print(f"{case.operator} K={case.k} N={case.n} G={case.local_experts}, "
-                  f"screening {len(candidates)}/{grid_count} legal tilings", flush=True)
+                  f"screening {len(candidates)}/{len(universe)} legal tilings", flush=True)
         for _ in range(3):
             call()
         npu.synchronize()
-        # Only the ordinary kernel uses the native fallback. V3 always receives
-        # an explicit profile, including its reference measurement.
-        anchor_profile = candidates[0] if v3 else None
-        screened = [measure(call, p, 2, 1, 1, torch, npu, dist) for p in [anchor_profile, *candidates[1:]]]
+        # Measure the actual native fallback. Replay finalists with explicit
+        # profiles; recording the effective default also makes the manifest portable.
+        screened = [measure(call, p, 2, 1, 1, torch, npu, dist) for p in [None, *candidates[1:]]]
         ranked = sorted(screened[1:], key=lambda r: r["p50_us"])
-        finalists = [anchor_profile, *(r["tiling"] for r in ranked[:args.top])]
-        if v3:
-            canonical_v3.agree(torch, f"npu:{local}", ["finalists", case.case_id, finalists])
+        finalists = [None, *(r["tiling"] for r in ranked[:args.top])]
         if rank == 0:
             print(f"  independently retiming {len(finalists)} finalists × {args.repeats} repeats", flush=True)
         final = [measure(call, p, args.iterations, args.repeats, 3, torch, npu, dist) for p in finalists]
@@ -94,7 +84,7 @@ def run_case(case, args, package, tiles, config, torch, npu, dist, aic_cores):
         v = row["max_rank_us_per_repeat"]
         return (max(v) - min(v)) / row["p50_us"]
 
-    threshold = 0.0 if v3 else max(.05, spread(anchor), spread(best))
+    threshold = max(.05, spread(anchor), spread(best))
     selected = best if 1 - best["p50_us"] / anchor["p50_us"] > threshold else anchor
     for row in final:
         row["event_global_tflops"] = 2 * case.ep_size * case.m * case.k * case.n / (row["p50_us"] * 1e6)
@@ -105,12 +95,10 @@ def run_case(case, args, package, tiles, config, torch, npu, dist, aic_cores):
                   selected_mfu_percent=selected["event_mfu_percent"], selected_p50_us=selected["p50_us"],
                   selected_global_tflops=selected["event_global_tflops"],
                   gain_pp=selected["event_mfu_percent"] - anchor["event_mfu_percent"],
-                  selection_threshold_percent=threshold * 100, legal_grid_count=grid_count,
+                  selection_threshold_percent=threshold * 100, legal_grid_count=len(universe),
                   screened_count=len(screened), finalists_count=len(finalists), screen_iterations=2, screen_repeats=1,
                   peak_tflops_per_rank=args.peak_tflops, final_iterations=args.iterations, final_repeats=args.repeats,
                   selected_tiling=profile, screen=screened, final=final, accuracy_checked=False)
-    if v3:
-        result.update(anchor_kind="canonical_v3_seed", extension_sha256=call.extension_sha256)
     if rank == 0:
         print(f"  default MFU {anchor['event_mfu_percent']:.3f}%  selected {result['selected_mfu_percent']:.3f}%  "
               f"({result['gain_pp']:+.3f} pp), {result['selected_p50_us']/1000:.3f} ms, "
@@ -122,7 +110,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="fresh shared output directory")
     parser.add_argument("--cases", type=Path, help="case JSON; defaults to the eight matched shapes")
-    parser.add_argument("--v3", action="store_true", help="tune only the four canonical EP64/128 V3 cases")
     parser.add_argument("--peak-tflops", type=float, required=True,
                         help="per-card dense BF16 peak in TFLOPS (432 for the 32-core card, 486 for the 36-core card)")
     parser.add_argument("--candidates", type=int, default=512, help="quick-screen budget, including the fallback")
@@ -142,12 +129,7 @@ def main():
     world, local = int(os.environ["WORLD_SIZE"]), int(os.environ["LOCAL_RANK"])
     if not 8 < world <= 128:
         parser.error("multi-node tuning requires 8 < world_size <= 128")
-    if args.v3:
-        if args.cases or world not in (64, 128):
-            parser.error("--v3 requires EP64 or EP128 and supplies its own canonical cases")
-        cases = list(canonical_v3.cases(world))
-    else:
-        cases = load_cases(args.cases) if args.cases else list(matched_cases(world))
+    cases = load_cases(args.cases) if args.cases else list(matched_cases(world))
     if any(case.ep_size != world or case.operator == "composition" for case in cases):
         parser.error("cases must match the launched EP size and use one fused operator")
     npu = torch_npu.npu

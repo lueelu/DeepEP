@@ -15,6 +15,17 @@ import json
 import random
 from collections.abc import Mapping
 
+if __package__:
+    from ._ab_variant import AB_VARIANT
+else:
+    # The host-only runner loads this module by filename without importing torch.
+    from pathlib import Path
+    from runpy import run_path
+
+    AB_VARIANT = run_path(str(Path(__file__).with_name("_ab_variant.py")))["AB_VARIANT"]
+if AB_VARIANT not in (1, 2):
+    raise ValueError("invalid A/B experiment variant")
+
 
 ALL_TO_ALLV = "all_to_allv_grouped_mat_mul"
 GROUPED_MATMUL = "grouped_mat_mul_all_to_allv"
@@ -45,18 +56,6 @@ TILING_FIELDS = {
 MMAD_SHAPES = {
     ALL_TO_ALLV: ((128, 256, 256), (256, 128, 256), (256, 256, 256)),
     GROUPED_MATMUL: ((128, 256, 256), (256, 128, 256), (256, 256, 256)),
-}
-# EP64 B0 and EP128 Event profiles within 512 MiB, in TILING_FIELDS order.
-# Keys are (operator, EP, K, N). Keep in sync with csrc/large_ep_profiles.hpp.
-_LARGE_EP_PROFILES = {
-    (ALL_TO_ALLV, 64, 3584, 3072): (128, 256, 256, 32, 128, 2, 4, 1, 0, 1),
-    (ALL_TO_ALLV, 64, 3584, 6144): (256, 256, 256, 128, 256, 2, 16, 1, 0, 1),
-    (ALL_TO_ALLV, 128, 3584, 3072): (128, 256, 256, 128, 128, 2, 2, 1, 0, 1),
-    (ALL_TO_ALLV, 128, 3584, 6144): (256, 256, 256, 32, 256, 2, 4, 1, 0, 1),
-    (GROUPED_MATMUL, 64, 3072, 3584): (128, 256, 256, 1, 4, 128, 2, 1),
-    (GROUPED_MATMUL, 64, 6144, 3584): (128, 256, 256, 1, 1, 128, 2, 1),
-    (GROUPED_MATMUL, 128, 3072, 3584): (128, 256, 256, 1, 4, 256, 2, 1),
-    (GROUPED_MATMUL, 128, 6144, 3584): (256, 256, 256, 1, 4, 256, 2, 1),
 }
 # CATLASS Ascend950 LocalTensorBuffer allocation, smaller than physical UB.
 UB_BYTES = 248 * 1024
@@ -95,6 +94,18 @@ def _grouped_stage_rows(profile, n, world_size, aic_cores):
     return groups * profile["m0"]
 
 
+def _extended_ring(operator, world_size, ranks_per_node, pipeline_chunks, workspace_bytes, export):
+    """Only the non-export B aggregate kernels can address a 3/4-slot data ring."""
+    if AB_VARIANT != 2 or export or world_size is None or world_size <= 8:
+        return False
+    # Older replay manifests lack the node width. Native launch always rechecks it.
+    if ranks_per_node is None:
+        multi_node = workspace_bytes >= LARGE_EP_WORKSPACE_BYTES
+    else:
+        multi_node = 0 < ranks_per_node < world_size and world_size % ranks_per_node == 0
+    return multi_node and (operator == ALL_TO_ALLV or pipeline_chunks in (-1, 1, 2, 4))
+
+
 def validate_tiling(
     operator,
     tiling,
@@ -107,6 +118,8 @@ def validate_tiling(
     aic_cores=None,
     ub_bytes=UB_BYTES,
     workspace_bytes=WORKSPACE_BYTES,
+    ranks_per_node=None,
+    pipeline_chunks=-1,
 ):
     """Validate a complete profile; return a copy in the native field order.
 
@@ -155,13 +168,17 @@ def validate_tiling(
             raise ValueError("self_copy_cores exceeds the available AIV worker pool")
     ub_capacity = min(_integer("ub_bytes", ub_bytes), UB_BYTES)
     local_rows = result["local_copy_tile_rows"]
+    extended = _extended_ring(operator, world_size, ranks_per_node, pipeline_chunks,
+                              workspace_bytes, output_all_to_allv)
 
     if operator == ALL_TO_ALLV:
         stages = result["workspace_stages"]
-        if stages not in (2, 3) or result["m_split"] not in (1, 2, 4):
+        if output_all_to_allv and (stages not in (2, 3) or result["m_split"] not in (1, 2, 4)):
             raise ValueError("compiled export kernels require workspace_stages 2/3 and m_split 1/2/4")
-        if not output_all_to_allv and (stages != 2 or result["m_split"] != 1):
-            raise ValueError("non-export kernels require workspace_stages=2 and m_split=1")
+        if not output_all_to_allv:
+            allowed = (2, 3, 4) if extended else (2,)
+            if stages not in allowed or result["m_split"] != 1:
+                raise ValueError(f"non-export kernels require workspace_stages in {allowed} and m_split=1")
         if not output_all_to_allv and result["export_core_count"] != 0:
             raise ValueError("export_core_count must be 0 for a non-export kernel")
         if result["stage_rows"] % result["m0"]:
@@ -172,13 +189,8 @@ def validate_tiling(
             if m > UINT32_MAX - result["stage_rows"] + 1:
                 raise ValueError("M exceeds the uint32 communication schedule")
             if world_size is not None:
-                rows = result["stage_rows"]
-                blocks = (rows + result["comm_block_m"] - 1) // result["comm_block_m"]
-                # Node layout is unknown here. Allow for a half-sized first
-                # window whenever the aggregate path could use one.
-                half_first = (not output_all_to_allv and world_size > 8 and rows == result["m0"]
-                              and stages == 2 and (k is None or k % 256 == 0))
-                rounds = (m + (rows // 2 if half_first else 0) + rows - 1) // rows
+                blocks = (result["stage_rows"] + result["comm_block_m"] - 1) // result["comm_block_m"]
+                rounds = (m + result["stage_rows"] - 1) // result["stage_rows"]
                 if blocks * world_size * rounds > INT32_MAX:
                     raise ValueError("communication schedule exceeds the int32 completion counter")
         if k is not None and world_size is not None:
@@ -201,14 +213,15 @@ def validate_tiling(
             raise ValueError("local_copy_tile_rows exceeds the native commTileM range")
         stage_rows = result["stage_rows"]
         stages = result["workspace_stages"]
-        if stages == 3:
+        if stages == 3 and not extended:
             # Three-stage reverse overrides retain the original GM template and
             # its control offset even when the attached UDMA domain is larger.
             workspace_bytes = min(workspace_bytes, WORKSPACE_BYTES)
         if stage_rows % result["m0"]:
             raise ValueError("stage_rows must be zero (derived) or divisible by m0")
-        if stages not in (2, 3):
-            raise ValueError("workspace_stages must be 2 or 3")
+        allowed = (2, 3, 4) if extended else (2, 3)
+        if stages not in allowed:
+            raise ValueError(f"workspace_stages must be in {allowed}")
         if m is not None and m > UINT32_MAX - result["m0"] + 1:
             raise ValueError("input rows overflow the target-order tiling scheduler")
         stage_rows = _grouped_stage_rows(result, n, world_size, aic_cores)
@@ -259,15 +272,9 @@ def default_tiling(case, *, aic_cores=None):
             values = [256, 256, 256, 32, 512, 2, 8, 1, 16 if export else 0, 4]
         columns = _aligned(k, 256) if operator == ALL_TO_ALLV else n
         capacity = case.get("workspace_bytes", WORKSPACE_BYTES) // (4 * case["world_size"] * columns)
-        stage_index = TILING_FIELDS[operator].index("stage_rows")
-        # Only forward input M is shared across ranks. Reverse M varies with routing.
-        if (case.get("ranks_per_node") == 8 and case["expert_num"] == 896
-                and (operator == GROUPED_MATMUL or (not export and m == 65536))):
-            measured = _LARGE_EP_PROFILES.get((operator, case["world_size"], k, n))
-            if measured and measured[stage_index] <= capacity:
-                values = list(measured)
         if capacity < values[0]:
             values[0] = 128
+        stage_index = 4 if operator == ALL_TO_ALLV else 5
         values[stage_index] = min(values[stage_index], capacity) // values[0] * values[0]
         if values[stage_index] == 0:
             raise ValueError("symmetric workspace cannot hold one M0 tile per EP rank")
@@ -341,7 +348,9 @@ def default_tiling(case, *, aic_cores=None):
         except ValueError:
             rows = 0
         budget = case.get("workspace_bytes", WORKSPACE_BYTES)
-        if profile["workspace_stages"] == 3:
+        if profile["workspace_stages"] == 3 and not _extended_ring(
+                operator, case["world_size"], case.get("ranks_per_node"),
+                case.get("pipeline_chunks", -1), budget, export):
             budget = min(budget, WORKSPACE_BYTES)
         if not rows or rows * n * case["world_size"] * profile["workspace_stages"] * 2 > budget:
             profile["stage_rows"] = profile["m0"]
@@ -362,6 +371,10 @@ def default_search_space(case, *, aic_cores=None):
         columns = _aligned(case["shape"]["k"], 256) if operator == ALL_TO_ALLV else case["shape"]["n"]
         max_rows = case.get("workspace_bytes", WORKSPACE_BYTES) // (4 * case["world_size"] * columns)
         result.update(stage_rows=list(range(128, max_rows + 1, 128)), workspace_stages=[2], self_copy_cores=[1, 2, 4, 8])
+        if _extended_ring(operator, case["world_size"], case.get("ranks_per_node"),
+                          case.get("pipeline_chunks", -1), case.get("workspace_bytes", WORKSPACE_BYTES),
+                          case.get("output_all_to_allv", False)):
+            result["workspace_stages"] = [2, 3, 4]
         if operator == ALL_TO_ALLV:
             result.update(comm_block_m=[32, 64, 128], local_copy_tile_rows=[2, 4, 8, 16], m_split=[1], export_core_count=[0])
             if case.get("output_all_to_allv", False):
@@ -478,6 +491,8 @@ def candidates_for_case(
                 aic_cores=aic_cores,
                 ub_bytes=ub_bytes,
                 workspace_bytes=case.get("workspace_bytes", WORKSPACE_BYTES),
+                ranks_per_node=case.get("ranks_per_node"),
+                pipeline_chunks=case.get("pipeline_chunks", -1),
             )
         except ValueError:
             return

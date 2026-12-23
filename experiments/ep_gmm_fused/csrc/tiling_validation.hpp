@@ -14,6 +14,14 @@
 // be checked on a CPU. No function here modifies the device synchronization.
 namespace deepep::ep_gmm_fused::TilingValidation {
 
+// Export retains the original 2/3-slot profiles. Additional non-export
+// slots are checked against the actual multi-node layout at launch.
+#if DEEPEP_AB_VARIANT == 2
+inline constexpr uint32_t kAbMaxStages = 4;
+#else
+inline constexpr uint32_t kAbMaxStages = 2;
+#endif
+
 constexpr uint32_t kMaxRanks = 128;
 constexpr uint64_t kSymmetricDataBytes = 400ULL * 1024 * 1024;
 constexpr uint64_t kLargeEpDataBytes = 512ULL * 1024 * 1024;
@@ -115,20 +123,30 @@ inline const char* ParseAllToAllV(const int64_t* values, size_t count, bool expo
     if (result.stageRows % result.m0 != 0) {
         return "stage_rows must be divisible by M0";
     }
-    if (result.workspaceStages != 2 && result.workspaceStages != 3) {
-        return "workspace_stages must be 2 or 3";
+    if (result.workspaceStages < 2 || result.workspaceStages > (exportOutput ? 3U : kAbMaxStages)) {
+        return "workspace_stages outside the compiled AllToAllV range";
     }
     if (result.mSplit != 1 && result.mSplit != 2 && result.mSplit != 4) {
         return "m_split must be 1, 2 or 4";
     }
-    if (!exportOutput && (result.workspaceStages != 2 || result.mSplit != 1 || result.exportCoreCount != 0)) {
-        return "non-export tiling requires workspace_stages=2, m_split=1, export_core_count=0";
+    if (!exportOutput && (result.mSplit != 1 || result.exportCoreCount != 0)) {
+        return "non-export tiling requires m_split=1, export_core_count=0";
     }
     return nullptr;
 }
 
 inline const char* ParseGroupedMatMul(const int64_t* values, size_t count, GroupedMatMul& result)
 {
+    // The optional ninth wire field is a common, non-binding storage hint.
+    // Validate it on the ordinary, diagnostic and Meta paths alike.
+    if (count == 2 && values[0] == -3)
+        return values[1] < 0 || static_cast<uint64_t>(values[1]) > kUintMax
+                   ? "route_max_rows does not fit uint32" : nullptr;
+    if (count == 9) {
+        if (values[8] < 0 || static_cast<uint64_t>(values[8]) > kUintMax)
+            return "route_max_rows does not fit uint32";
+        --count;
+    }
     if (count != 5 && count != 8) {
         return "GroupedMatMul tiling requires 5 legacy or 8 physical fields";
     }
@@ -151,8 +169,8 @@ inline const char* ParseGroupedMatMul(const int64_t* values, size_t count, Group
     if (result.stageRows % result.m0 != 0) {
         return "stage_rows must be zero (derived) or divisible by M0";
     }
-    if (result.workspaceStages != 2 && result.workspaceStages != 3) {
-        return "workspace_stages must be 2 or 3";
+    if (result.workspaceStages != 2 && result.workspaceStages != 3 && result.workspaceStages != kAbMaxStages) {
+        return "workspace_stages outside the compiled GroupedMatMul range";
     }
     return nullptr;
 }
@@ -169,8 +187,7 @@ inline const char* CheckHardware(uint32_t worldSize, uint32_t coreCount, uint64_
 }
 
 inline const char* ValidateAllToAllV(const AllToAllV& tiling, uint32_t m, uint32_t k, uint32_t worldSize,
-                                     uint32_t coreCount, uint64_t ubBytes, uint64_t dataBytes = kSymmetricDataBytes,
-                                     bool exportOutput = false)
+                                     uint32_t coreCount, uint64_t ubBytes, uint64_t dataBytes = kSymmetricDataBytes)
 {
     if (const char* error = CheckHardware(worldSize, coreCount, ubBytes)) {
         return error;
@@ -191,11 +208,9 @@ inline const char* ValidateAllToAllV(const AllToAllV& tiling, uint32_t m, uint32
         return "tiling exceeds the symmetric workspace capacity";
     }
     const uint64_t blockCount = CeilDiv(tiling.stageRows, tiling.commBlockM);
-    // Bound the extra round only for geometries that can start with a half slot.
-    const bool shortFirst = !exportOutput && worldSize > 8 && tiling.workspaceStages == 2 &&
-                            tiling.stageRows == tiling.m0 && k == alignedK;
-    const uint64_t roundCount = CeilDiv(static_cast<uint64_t>(m) + (shortFirst ? tiling.stageRows / 2 : 0),
-                                        tiling.stageRows);
+    // A short first window can add at most one round. Use a conservative
+    // bound here for both export and non-export; physical slot capacity is unchanged.
+    const uint64_t roundCount = CeilDiv(m, tiling.stageRows) + 1;
     if (m == 0 || m > kUintMax - tiling.stageRows + 1 || blockCount * worldSize > kIntMax ||
         roundCount > kIntMax / (blockCount * worldSize)) {
         return "tiling communication schedule exceeds the int32 completion counter";
@@ -235,7 +250,8 @@ inline const char* ValidateGroupedMatMul(const GroupedMatMul& tiling, uint32_t n
     if (!ValidSelfCopyCores(worldSize, coreCount, tiling.selfCopyCores)) {
         return "self_copy_cores exceeds the available AIV worker pool";
     }
-    if (tiling.stageRows % tiling.m0 != 0 || (tiling.workspaceStages != 2 && tiling.workspaceStages != 3)) {
+    if (tiling.stageRows % tiling.m0 != 0 || (tiling.workspaceStages != 2 && tiling.workspaceStages != 3 &&
+                                            tiling.workspaceStages != kAbMaxStages)) {
         return "invalid GroupedMatMul physical staging profile";
     }
     uint64_t stageRows = 0;

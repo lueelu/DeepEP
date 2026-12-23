@@ -5,6 +5,12 @@ Modified by Joyce_An 2026
 
 # EpGmmFused Beta
 
+## G63 performance snapshot
+
+This branch carries the G55 forward and G54 reverse combination used by the G63 performance snapshot. It is intended for opt-in performance testing while the generic decoupling work continues.
+
+The measured scope covers EP64 with balanced routing on the Ascend950 setup used for the snapshot. EP128, non-balanced routing, and workspace wraparound still require device validation. Keep the existing fallback path available when the route metadata or residency conditions are not satisfied.
+
 Ascend950 上的两个 BF16 通算融合算子：`alltoallv_gmm`（AllToAllV → GMM）和
 `gmm_alltoallv`（GMM → AllToAllV）。
 
@@ -138,31 +144,12 @@ M=65536、M0/N0/K0=256/256/256、workspace_stages=2。
 `export_core_count=0`，该模式的性能尚未单独复测。反向两项沿用通用聚合 profile。
 测量采用 BF16、每来源旋转余数的均衡路由，各 rank 收发均为 65536 行；取每轮最慢 rank 的
 NPU Event 时间、5 轮中位数，峰值 432 TFLOPS/rank。完整 BF16 数值验收仍待执行。
+此前 G=7/14、正向 K3584/N3072或6144、
+反向 K3072或6144/N3584 的八个用例也使用该通用路径，不需要单独打开 shape 开关。
 
-#### EP64 和 EP128
-
-每节点 8 个 rank、全局 896 个专家时，以下配置来自 512 MiB 容量内完成正式复测的候选。
-正向适用于 M=65536 且不导出的调用。反向要求开启聚合流水，按全组一致的 K、N 选择配置。
-反向输入行数随路由和 rank 改变，不参与选择。容量不足时沿用通用配置，显式 `tiling=` 仍优先。
-
-| 方向 | EP | K × N | M0 | stage_rows | local_copy_tile_rows | comm_block_m | 数据区 |
-|---|---:|---|---:|---:|---:|---:|---:|
-| 正向 | 64 | 3584 × 3072 | 128 | 128 | 4 | 32 | 112 MiB |
-| 正向 | 64 | 3584 × 6144 | 256 | 256 | 16 | 128 | 224 MiB |
-| 正向 | 128 | 3584 × 3072 | 128 | 128 | 2 | 128 | 224 MiB |
-| 正向 | 128 | 3584 × 6144 | 256 | 256 | 4 | 32 | 448 MiB |
-| 反向 | 64 | 3072 × 3584 | 128 | 128 | 4 | — | 112 MiB |
-| 反向 | 64 | 6144 × 3584 | 128 | 128 | 1 | — | 112 MiB |
-| 反向 | 128 | 3072 × 3584 | 128 | 256 | 4 | — | 448 MiB |
-| 反向 | 128 | 6144 × 3584 | 256 | 256 | 4 | — | 448 MiB |
-
-以上配置均使用 N0=K0=256、双槽和一个本卡复制核。正向 m_split=1，反向 comm_interval=1。
-EP128 在 1 GiB 环境中筛选，表中只保留 512 MiB 数据区可容纳的配置。独立 FP32 校验尚待完成。
-更新表格时同步修改 `csrc/large_ep_profiles.hpp` 和 Python `_tiling.py`。
-
-正向允许按条件缩短首轮并预投第二槽，按来源增量更新专家片段，在 UB 允许时按整 K 拷贝。
-跨机通信可将两个目标的 PUT 或相邻来源的末笔 GET 配对，仍需在完成传输后通知。
-EP16 反向复用通用调度，不再按特定输入形状和 stage_rows 选择专用通知协议。
+新增 shape 可直接使用通用 profile 或传入 `tiling=`。要固化新的测量结果，在对应 Host 的
+`SelectTiling` 增加命名 profile，并同步 Python `_tiling.py`，无需更改运行时入口。
+反向的输入行数随路由和 rank 改变，不可用它选择影响全组通信的 tiling。
 
 安装包含 EP_GMM_FUSED 的 wheel 后，准备按全局专家排列的 BF16 输入、每卡专家权重和路由计数。
 以下片段在 EP4 域内依次调用两个算子，每卡 2 个专家；返回结果保持源 rank 的专家分组顺序，
@@ -225,7 +212,7 @@ destroy_udma_group()
 - `received_counts` 长度相同，按源 EP rank、当前 rank 的 local expert 排列。
 - 正向输入 `[M,K]` 按全局专家排列，每 rank 的 M 相同；结果按 local expert、源 rank 排列。
 - 逆向输入使用正向结果的排列，结果恢复源 rank 的全局专家顺序；本地输入/输出行数可不同。
-- 正向、逆向均最多 64 个本地专家；输入 M 必须大于 0。
+- 正向最多 64 个本地专家，逆向最多 32 个；输入 M 必须大于 0。
 - 路由可传 host 整数列表、CPU int64、NPU int64。host 路径每次包含 H2D；性能用例默认 NPU。
 - 正向可 `received_rows=` 避免 count D2H，可 `output_all_to_allv=True` 返回 `(result, dispatched)`。
 - 两算子均支持 `out=`；正向导出还支持 `all_to_allv_out=`。异步结果需按 NPU stream 规则消费。

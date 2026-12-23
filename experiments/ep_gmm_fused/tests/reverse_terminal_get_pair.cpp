@@ -233,7 +233,7 @@ static void CheckDynamicLanesAndStageReuse()
         for (uint32_t cores : {1U, 24U, 32U, 36U, 80U}) {
             for (uint32_t rank : {0U, 7U, world - 1}) {
                 for (uint32_t core = 0; core < cores; ++core) {
-                    const LanePlan lane(world, rank, cores, core, 1, 1);
+                    const LanePlan lane(world, rank, cores, core, 1, 1, true);
                     if (lane.peers == 0) continue;
                     Mock::Reset();
                     const CompleteTerminalGet finish{&Mock::complete};
