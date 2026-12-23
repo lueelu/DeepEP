@@ -333,21 +333,23 @@ __aicore__ inline bool GatherTopkWeightsWindows(AscendC::TPipe& pipe, GM_ADDR we
 // The BF16 two-window implementation retains its established instruction path.
 template <typename TopkWeightT = bfloat16_t>
 __aicore__ inline bool TryGatherTopkWeights(AscendC::TPipe& pipe, GM_ADDR weightsAddr, GM_ADDR sortedIndicesAddr,
-                                            GM_ADDR outputAddr, uint64_t totalRoutes, uint32_t coreIndex,
-                                            uint32_t coreCount, bool allowMultipleWindows = false)
+                                            GM_ADDR outputAddr, uint64_t totalRoutes, uint32_t activeRows,
+                                            uint32_t coreIndex, uint32_t coreCount, bool allowMultipleWindows = false)
 {
     using namespace AscendC;
     static_assert(std::is_same_v<TopkWeightT, bfloat16_t> || std::is_same_v<TopkWeightT, float>,
                   "TopK weights must be BF16 or FP32");
     using WeightBitsT = std::conditional_t<sizeof(TopkWeightT) == sizeof(uint16_t), uint16_t, uint32_t>;
     using Plan = TopkWeightGatherPlanFor<sizeof(TopkWeightT)>;
-    const Plan plan(totalRoutes, coreIndex, coreCount, allowMultipleWindows);
+    Plan plan(totalRoutes, coreIndex, coreCount, allowMultipleWindows);
     if (!plan.enabled) {
         return false;
     }
-    if (plan.count == 0) {
+    if (plan.count == 0 || plan.begin >= activeRows) {
         return true;
     }
+    // Sorted indices exist only for packed rows. Their values still index the full source weight table.
+    if (plan.count > activeRows - plan.begin) plan.count = activeRows - plan.begin;
     if constexpr (sizeof(TopkWeightT) == sizeof(uint16_t)) {
         if (plan.twoWindows) {
             return GatherTopkWeightsTwoWindows(pipe, weightsAddr, sortedIndicesAddr, outputAddr, totalRoutes, plan);
