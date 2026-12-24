@@ -438,12 +438,12 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
         pingpongIdx);
     uint32_t outputRowStrideElements = Ops::Base::CeilAlign(tileColumnCount, static_cast<uint32_t>(ONE_BLK_SIZE));
     bool compat = false;
-    if constexpr (IsSameType<DataTypeIn, bfloat16_t>::value && IsSameType<DataTypeOut, fp8_e4m3fn_t>::value &&
+    if constexpr (IsSameType<DataTypeIn, bfloat16_t>::value && (IsSameType<DataTypeOut, fp8_e4m3fn_t>::value || IsSameType<DataTypeOut, fp4x2_e2m1_t>::value) &&
                   !IsInterleaved_) {
         if (deepInferQuant_) {
             // gate/up每行先完整读入寄存器，再写更小的FP8输出；输出只覆盖已消费的up前缀。
             if (routeWeightBeforeQuant_) {
-                DeepInferSwiGluQuant<true>(ubPointers.firstInput, ubPointers.secondInput,
+                DeepInferSwiGluQuant<true, IsSameType<DataTypeOut, fp4x2_e2m1_t>::value>(ubPointers.firstInput, ubPointers.secondInput,
                                            reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput),
                                            reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale),
                                            reinterpret_cast<__ubuf__ float*>(weightUb_.GetPhyAddr()), tileRowCount,

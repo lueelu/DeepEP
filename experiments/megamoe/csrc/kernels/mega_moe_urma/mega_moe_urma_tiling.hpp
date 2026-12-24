@@ -277,6 +277,7 @@ struct Config {
     uint32_t cubeCores = kAic;
     uint32_t vectorCores = 2U * kAic;
     uint32_t inputIsBf16 = 0U;
+    uint32_t packedFp4 = 0U;
     uint32_t sharedMode = 0U;  // 0: FP8 ND, 1: BF16 ND, 2: FP8 NZ
     uint32_t isPerExpertWeightTensor = 0U;
     uint32_t sharedWeightList = 0U;
@@ -288,6 +289,8 @@ struct Arguments {
     uint64_t symmetric;
     uint64_t x;
     uint64_t xScale;
+    uint64_t routedX;
+    uint64_t routedScale;
     uint64_t order;
     uint64_t reduceIndex;
     uint64_t reduceDependencies;  // Cached token-major [BS,K] ready descriptors.

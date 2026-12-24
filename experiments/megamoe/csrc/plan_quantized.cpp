@@ -187,6 +187,11 @@ void Plan::warmup_jit(uint32_t shared_mode)
     }
 }
 
+bool Plan::uses_direct_urma() const noexcept
+{
+    return urma_plan_ && urma_plan_->uses_direct_urma();
+}
+
 void Plan::release_urma_channels() noexcept
 {
     if (urma_plan_) {
@@ -198,17 +203,19 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
            bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, const std::string& backend,
-           c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate)
+           c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate, bool packed_fp4)
     : backend_name_(backend), ffts_(ffts)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
+    packed_fp4_ = packed_fp4;
+    TORCH_CHECK(!packed_fp4 || (is_a8w4 && route_weight_before_quant), "FP4 activations require a W4 plan with pre-quant routing");
     CheckTensor(example, 2, "plan input");
     if (backend == "urma") {
         TORCH_CHECK(local_rank == -1, "URMA does not support local compute replay");
         urma_plan_ =
             std::make_unique<UrmaPlan>(example, example.size(0), intermediate, topk, experts, world, max_tokens,
                                        shared_experts, shared_intermediate, ffts, symmetric_address, symmetric_bytes,
-                                       route_weight_before_quant, variable_token_counts, workspace_hint);
+                                       route_weight_before_quant, variable_token_counts, workspace_hint, packed_fp4);
         workspace_ = urma_plan_->workspace_tensor();
         return;
     }
@@ -227,10 +234,10 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 "Local compute requires W4A8 and no shared experts");
     TORCH_CHECK(local_rank < 0 || !route_weight_before_quant, "Local compute does not support pre-quant routing");
     TORCH_CHECK(!route_weight_before_quant || (is_a8w4 && topk <= MegaMoeImpl::META_INFO_SIZE),
-                "pre-quant routing requires A8W4 and topK<=8");
+                "pre-quant routing requires W4 and topK<=8");
     TORCH_CHECK(!variable_token_counts || is_a8w4, "variable_token_counts requires A8W4");
     requires_optimized_ = local_rank >= 0 || route_weight_before_quant || variable_token_counts;
-    const bool optimized_shape = !is_a8w4 || example.size(1) % 256 == 0;
+    const bool optimized_shape = packed_fp4 || !is_a8w4 || example.size(1) % 256 == 0;
     TORCH_CHECK(!requires_optimized_ || optimized_shape, "This MegaMoE mode requires a supported optimized shape");
     if (local_rank >= 0) {
         symmetric_bytes = std::max(required, optimized_required);

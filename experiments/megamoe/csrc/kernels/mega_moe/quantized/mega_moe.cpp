@@ -23,7 +23,7 @@ using namespace AscendC;
 // Explicit types replace asc_opc dtype/format/tiling-key specialisation.
 // A8W4's existing matmul prologue continues to interpret weights as NZ/C0_32.
 // Batch scheduling preserves the old ACL schemMode=1 cross-core contract.
-template <bool IsA8W4, bool FuseGateUp = false>
+template <bool IsA8W4, bool FuseGateUp = false, bool PackedFp4 = false>
 __schedmode__(1) __global__
     __mix__(1, 2) void mega_moe_optimized_kernel(GM_ADDR context, GM_ADDR x, GM_ADDR x_scales, GM_ADDR topk_ids,
                                                  GM_ADDR topk_weights, GM_ADDR weight1, GM_ADDR weight2,
@@ -38,7 +38,7 @@ __schedmode__(1) __global__
     util_set_ffts_config(ffts_addr);
     constexpr int32_t kDispatchE4M3 = 4;
     if constexpr (IsA8W4) {
-        MegaMoeOptimizedImpl::MegaMoeA8W4Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t, kDispatchE4M3, FuseGateUp>
+        MegaMoeOptimizedImpl::MegaMoeA8W4Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t, PackedFp4 ? 5 : kDispatchE4M3, FuseGateUp>
             op;
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
@@ -63,7 +63,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
     const uint8_t* tiling_host, uint64_t ffts_addr, bool compute_replay)
 {
     const auto& tiling = *reinterpret_cast<const MegaMoeOptimizedTilingData*>(tiling_host);
-    static_assert(sizeof(MegaMoeOptimizedTilingData) == 224, "MegaMoE tiling ABI changed");
+    static_assert(sizeof(MegaMoeOptimizedTilingData) == 240, "MegaMoE tiling ABI changed");
     if (is_a8w4) {
         using MegaMoeOptimizedImpl::Aiv1ResidentUbLayout;
         static_assert(Aiv1ResidentUbLayout::MetaWords == MegaMoeOptimizedImpl::META_INFO_SIZE &&
@@ -84,7 +84,12 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
         }
     }
     // 只按权重类型派发；A8W4的BS差异由公共Wave策略处理。
-    if (is_a8w4) {
+    if (tiling.routedFp4 != 0) {
+        mega_moe_optimized_kernel<true, true, true><<<block_dim, ub_bytes, stream>>>(
+            context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
+            shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
+            workspace, timer, tiling, ffts_addr, compute_replay);
+    } else if (is_a8w4) {
         // 所有合法BS均使用配对权重；与host两轮Wave预算、Python权重选择一致。
         mega_moe_optimized_kernel<true, true><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,

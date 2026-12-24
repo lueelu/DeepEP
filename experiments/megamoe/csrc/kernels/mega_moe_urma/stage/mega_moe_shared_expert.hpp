@@ -44,22 +44,23 @@ static_assert(kSharedMaxOwnedTasks == 512U && kSharedDoneWords == 8U);
 }  // namespace MegaMoeUrma
 
 namespace MegaMoeUrma {
-// Shared-only FP8xFP8. Supports both contiguous ND [N,K] (interpreted as
+// Shared FP8 and routed FP4. Supports both contiguous ND [N,K] (interpreted as
 // column-major [K,N]) and FRACTAL_NZ [K,N] (Catlass::layout::nZ).
 // AIC loads B directly; no AIV0 prologue or UB mailbox.
 // One context lives across all tiles/groups in a shared GMM, with UnitFlag.
-template <bool First, bool WeightNz = false>
-class SharedMxGmm {
+template <bool First, bool WeightNz, bool RoutedFp4>
+class MxGmm {
     using Arch = Catlass::Arch::Ascend950;
     using Row = Catlass::layout::RowMajor;
     using Col = Catlass::layout::ColumnMajor;
     using BLayout = std::conditional_t<WeightNz, Catlass::layout::nZ, Catlass::layout::ColumnMajor>;
-    using F = fp8_e4m3fn_t;
+    using F = std::conditional_t<RoutedFp4, fp4x2_e2m1_t, fp8_e4m3fn_t>;
     using S = fp8_e8m0_t;
     using C = bfloat16_t;
     using SA = decltype(tla::MakeMxScaleLayout<S, Row, false>(uint32_t{}, uint32_t{}));
     using SB = decltype(tla::MakeMxScaleLayout<S, Col, true>(uint32_t{}, uint32_t{}));
-    using Copy = Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, F, Row, F, BLayout, S, SA, S, SB, C, Row, void>;
+    using BaseCopy = Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, F, Row, F, BLayout, S, SA, S, SB, C, Row, void>;
+    using Copy = std::conditional_t<RoutedFp4, UrmaMegaMoeImpl::GmmKernel::MxStageTileCopy<BaseCopy, true>, BaseCopy>;
     using Policy = Catlass::Gemm::MmadMx<Arch, true, 2, 1, false, 2, 2, 2, 2>;
     using L1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<256>>;
     using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
@@ -81,17 +82,25 @@ class SharedMxGmm {
         auto bv = View<F>(addr_.bGlobal, tla::MakeLayout<F, BLayout>(k_, n_));
         auto sav = View<S>(addr_.aScaleGlobal, tla::MakeMxScaleLayout<S, Row, false>(m_, scaleK_));
         auto sbv = View<S>(addr_.bScaleGlobal, tla::MakeMxScaleLayout<S, Col, true>(scaleK_, n_));
-        auto cv = View<C>(First ? addr_.gmm1OutGlobal : addr_.gmm2OutGlobal, tla::MakeLayout<C, Row>(m_, n_));
+
         auto a = tla::GetTile(av, tla::MakeCoord(m, 0), tla::MakeShape(rows, k_));
         auto b = tla::GetTile(bv, tla::MakeCoord(0, n), tla::MakeShape(k_, columns));
         auto sa = tla::GetTile(sav, tla::MakeCoord(m, 0), tla::MakeShape(rows, scaleK_));
         auto sb = tla::GetTile(sbv, tla::MakeCoord(0, n), tla::MakeShape(scaleK_, columns));
-        auto c = tla::GetTile(cv, tla::MakeCoord(m, n), tla::MakeShape(rows, columns));
-        block_(a, b, c, Catlass::GemmCoord{rows, columns, k_}, sa, sb);
+        if constexpr (RoutedFp4) {
+            AscendC::LocalTensor<C> ub(AscendC::TPosition::VECCALC, 0U, rows * 256U);
+            auto cv = tla::MakeTensor(ub, tla::MakeLayout<C, Row>(rows, 256U), Catlass::Arch::PositionUB{});
+            auto c = tla::GetTile(cv, tla::MakeCoord(0, 0), tla::MakeShape(rows, columns));
+            block_(a, b, c, Catlass::GemmCoord{rows, columns, k_}, sa, sb);
+        } else {
+            auto cv = View<C>(First ? addr_.gmm1OutGlobal : addr_.gmm2OutGlobal, tla::MakeLayout<C, Row>(m_, n_));
+            auto c = tla::GetTile(cv, tla::MakeCoord(m, n), tla::MakeShape(rows, columns));
+            block_(a, b, c, Catlass::GemmCoord{rows, columns, k_}, sa, sb);
+        }
     }
 
 public:
-    __aicore__ inline SharedMxGmm() : block_(resource_) {}
+    __aicore__ inline MxGmm() : block_(resource_) {}
     template <class Problem>
     __aicore__ inline void UpdateProblem(const Problem& p, const UrmaMegaMoeImpl::GMMAddrInfo& addr)
     {
@@ -113,6 +122,9 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
     }
 };
+
+template <bool First, bool WeightNz = false>
+using SharedMxGmm = MxGmm<First, WeightNz, false>;
 
 // Shared-only A16W16 (BF16xBF16 -> BF16). Raw weights are contiguous ND [N,K],
 // interpreted as column-major [K,N]. Pure AIC execution; no AIV0 involvement.
@@ -546,11 +558,12 @@ public:
                 using HighUbActivation = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 64U,
                                                                                          256U, false, false, true>;
                 constexpr uint32_t planeBytes = 64U * 256U * 2U;
-                static_assert(highUb + 2U * planeBytes <= kAiv1PersistentUbBase);
+                static_assert(highUb + 2U * planeBytes + 64U * 256U / 32U <= kAiv1PersistentUbBase);
                 HighUbActivation op;
                 op.Init({.yGmAddr = reinterpret_cast<GM_ADDR>(a_.sharedActivation),
                          .yScaleGmAddr = reinterpret_cast<GM_ADDR>(a_.sharedActivationScale),
                          .clampLimit = a_.activationClamp,
+                         .fp32SwiGlu = S::kPackedFp4,
                          .ubOffsetBytes = highUb});
                 op.UpdateGlobalAddr({static_cast<int64_t>(f.rowBegin * inter),
                                      static_cast<int64_t>(f.rowBegin * (inter / 32U)), 0, 0, 0, 0});

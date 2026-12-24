@@ -36,22 +36,22 @@ __aicore__ inline void MegaMoeUrmaPrologue(MegaMoeUrma::Arguments& args)
 // seven-argument form below is the complete public specialization.
 template <uint32_t kCapacity, uint32_t kHidden, uint32_t kIntermediate, uint32_t kTopK, uint32_t kLocalExperts,
           uint32_t kEp, uint32_t kWeightsType, uint32_t kCubeCores = MegaMoeUrma::kAic,
-          uint32_t kVectorCores = 2U * MegaMoeUrma::kAic, uint32_t kSharedBf16 = 0U>
+          uint32_t kVectorCores = 2U * MegaMoeUrma::kAic, uint32_t kSharedBf16 = 0U, bool PackedFp4 = false>
 __aicore__ inline void RoutedBody(MegaMoeUrma::Arguments& args)
 {
     using Spec = MegaMoeUrma::MegaMoeSpec<kCapacity, kHidden, kIntermediate, kTopK, kLocalExperts, kEp, kWeightsType,
-                                          kCubeCores, kVectorCores, kSharedBf16>;
+                                          kCubeCores, kVectorCores, kSharedBf16, PackedFp4>;
     MegaMoeUrmaPrologue(args);
     MegaMoeUrma::ProcessRouted<Spec>(args);
 }
 
 template <uint32_t kCapacity, uint32_t kHidden, uint32_t kIntermediate, uint32_t kTopK, uint32_t kLocalExperts,
           uint32_t kEp, uint32_t kWeightsType, uint32_t kCubeCores = MegaMoeUrma::kAic,
-          uint32_t kVectorCores = 2U * MegaMoeUrma::kAic, uint32_t kSharedBf16 = 0U>
+          uint32_t kVectorCores = 2U * MegaMoeUrma::kAic, uint32_t kSharedBf16 = 0U, bool PackedFp4 = false>
 __aicore__ inline void SharedBody(MegaMoeUrma::Arguments& args)
 {
     using Spec = MegaMoeUrma::MegaMoeSpec<kCapacity, kHidden, kIntermediate, kTopK, kLocalExperts, kEp, kWeightsType,
-                                          kCubeCores, kVectorCores, kSharedBf16>;
+                                          kCubeCores, kVectorCores, kSharedBf16, PackedFp4>;
     MegaMoeUrmaPrologue(args);
     MegaMoeUrma::ProcessShared<Spec>(args);
 }
@@ -69,7 +69,7 @@ __aicore__ inline void InitSkSystemArgs(T*, long)
 
 template <bool kShared, uint32_t kSkSlot, uint32_t kCapacity, uint32_t kHidden, uint32_t kIntermediate, uint32_t kTopK,
           uint32_t kLocalExperts, uint32_t kEp, uint32_t kWeightsType, uint32_t kCubeCores = MegaMoeUrma::kAic,
-          uint32_t kVectorCores = 2U * MegaMoeUrma::kAic, uint32_t kSharedBf16 = 0U>
+          uint32_t kVectorCores = 2U * MegaMoeUrma::kAic, uint32_t kSharedBf16 = 0U, bool PackedFp4 = false>
 __aicore__ inline void MegaMoeUrmaSk(const MegaMoeUrma::Arguments* args, sk::SkSystemArgs* system_args)
 {
     InitSkSystemArgs(system_args, 0);
@@ -78,10 +78,10 @@ __aicore__ inline void MegaMoeUrmaSk(const MegaMoeUrma::Arguments* args, sk::SkS
     MegaMoeUrma::Arguments block = *args;
     if constexpr (kShared)
         SharedBody<kCapacity, kHidden, kIntermediate, kTopK, kLocalExperts, kEp, kWeightsType, kCubeCores, kVectorCores,
-                   kSharedBf16>(block);
+                   kSharedBf16, PackedFp4>(block);
     else
         RoutedBody<kCapacity, kHidden, kIntermediate, kTopK, kLocalExperts, kEp, kWeightsType, kCubeCores, kVectorCores,
-                   kSharedBf16>(block);
+                   kSharedBf16, PackedFp4>(block);
 }
 #endif
 

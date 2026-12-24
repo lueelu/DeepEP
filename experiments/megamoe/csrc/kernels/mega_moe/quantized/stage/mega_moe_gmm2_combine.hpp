@@ -559,7 +559,7 @@ __aicore__ inline void RunGmm2A8W4(const AscendC::Shape<int64_t, int64_t, int64_
                   "Token Combine requires wave slice readiness instead of tile/shared/layered notifications");
     static_assert(!SourceGmm1Fused || (IsWaveFlagGrained && !IsShared),
                   "Fused GMM1 readiness requires routed wave counters");
-    static_assert(std::is_same_v<ElementA, __fp8e4m3>, "Activation must be __fp8e4m3");
+    static_assert(std::is_same_v<ElementA, __fp8e4m3> || std::is_same_v<ElementA, __fp4e2m1x2>, "Expected MX activation");
     static_assert(std::is_same_v<ElementB, __fp4e2m1x2> || std::is_same_v<ElementB, __fp8e4m3>,
                   "Weight must be packed FP4 or native FP8");
 

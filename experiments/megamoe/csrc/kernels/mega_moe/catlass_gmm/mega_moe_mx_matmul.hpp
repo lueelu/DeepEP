@@ -92,6 +92,36 @@ public:
         k_ = AscendC::Std::get<2>(shape);
     }
 
+    // A wave supplies the expert base pointers and a row/column tile.
+    __aicore__ inline void ComputeTile(GM_ADDR a, GM_ADDR b, GM_ADDR sa, GM_ADDR sb, GM_ADDR c,
+                                      uint32_t m, uint32_t n, uint32_t k, uint32_t row, uint32_t col,
+                                      uint32_t rows, uint32_t cols)
+    {
+        const uint32_t scaleK = ::CeilDiv(k, 64U) * 2U;
+        AscendC::GlobalTensor<A> ga;
+        AscendC::GlobalTensor<B> gb;
+        AscendC::GlobalTensor<SA> gsa;
+        AscendC::GlobalTensor<SB> gsb;
+        AscendC::GlobalTensor<C> gc;
+        ga.SetGlobalBuffer(reinterpret_cast<__gm__ A*>(a));
+        gb.SetGlobalBuffer(reinterpret_cast<__gm__ B*>(b));
+        gsa.SetGlobalBuffer(reinterpret_cast<__gm__ SA*>(sa));
+        gsb.SetGlobalBuffer(reinterpret_cast<__gm__ SB*>(sb));
+        gc.SetGlobalBuffer(reinterpret_cast<__gm__ C*>(c));
+        constexpr Catlass::Arch::PositionGM gm{};
+        auto av = tla::MakeTensor(ga, tla::MakeLayout<A, Row>(m, k), gm);
+        auto bv = tla::MakeTensor(gb, tla::MakeLayout<B, BLayout>(k, n), gm);
+        auto sav = tla::MakeTensor(gsa, tla::MakeMxScaleLayout<SA, Row, false>(m, scaleK), gm);
+        auto sbv = tla::MakeTensor(gsb, tla::MakeMxScaleLayout<SB, Col, true>(scaleK, n), gm);
+        auto cv = tla::MakeTensor(gc, tla::MakeLayout<C, Row>(m, n), gm);
+        auto at = tla::GetTile(av, tla::MakeCoord(row, 0), tla::MakeShape(rows, k));
+        auto bt = tla::GetTile(bv, tla::MakeCoord(0, col), tla::MakeShape(k, cols));
+        auto sat = tla::GetTile(sav, tla::MakeCoord(row, 0), tla::MakeShape(rows, scaleK));
+        auto sbt = tla::GetTile(sbv, tla::MakeCoord(0, col), tla::MakeShape(scaleK, cols));
+        auto ct = tla::GetTile(cv, tla::MakeCoord(row, col), tla::MakeShape(rows, cols));
+        block_(at, bt, ct, Catlass::GemmCoord{rows, cols, k}, sat, sbt);
+    }
+
     template <class TA, class TB, class TSA, class TSB, class TBias, class TC>
     __aicore__ inline void operator()(TA& a, TB& b, TSA& sa, TSB& sb, TBias&, TC& c, const BlockShape& shape)
     {

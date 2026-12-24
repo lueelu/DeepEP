@@ -183,7 +183,7 @@ public:
         uint32_t count = 1U, rows = c.rows;
         while (count < target && (nextDispatch_ + count) < dispatchCount_ && OwnsDispatchIdx(nextDispatch_ + count)) {
             const auto next = RuntimeSendChunk<S>(a_, peer_, nextDispatch_ + count);
-            if (!AdjacentChunks(c, rows, count, next) || uint64_t(rows + next.rows) * S::kHidden > kMaxPutBytes ||
+            if (!AdjacentChunks(c, rows, count, next) || uint64_t(rows + next.rows) * S::kInputBytes > kMaxPutBytes ||
                 ReadGmByPassDCache(PackReadyFlag(a_, peer_, next.cv)) < static_cast<int32_t>(next.rows))
                 break;
             rows += next.rows;
@@ -192,13 +192,13 @@ public:
         timer_.CoarseBegin(CoarsePhase::Dispatch);
         timer_.Begin(Phase::Dispatch);
         auto m = CooperativeChunkMeta(c, 0U, rows);
-        m.bytes = uint64_t(rows) * S::kHidden;
+        m.bytes = uint64_t(rows) * S::kInputBytes;
         const uint32_t scales = S::kDispatchScaleStride;
         if (useDirectUrma_) {
             // 3 WQEs total: Put X + Put Scale + 1 contiguous multi-CV fenced+CQE Publish WQE.
             lane_.EnsureSpace(3U, 1U);
             auto start = timer_.TraceBegin();
-            lane_.WriteWqe(a_.config.receiveXOffset + c.remoteRow * S::kHidden, a_.expandedX + c.localRow * S::kHidden,
+            lane_.WriteWqe(a_.config.receiveXOffset + c.remoteRow * S::kInputBytes, a_.expandedX + c.localRow * S::kInputBytes,
                            static_cast<uint32_t>(m.bytes), false, false);
             timer_.TraceEnd(TraceEvent::DispatchPutX, start, m);
             m.bytes = uint64_t(rows) * scales;
@@ -216,8 +216,8 @@ public:
             timer_.TraceEnd(TraceEvent::DispatchPublish, start, m);
         } else {
             auto start = timer_.TraceBegin();
-            Put(symmetric, a_.config.receiveXOffset + c.remoteRow * S::kHidden,
-                reinterpret_cast<__gm__ uint8_t*>(a_.expandedX + c.localRow * S::kHidden),
+            Put(symmetric, a_.config.receiveXOffset + c.remoteRow * S::kInputBytes,
+                reinterpret_cast<__gm__ uint8_t*>(a_.expandedX + c.localRow * S::kInputBytes),
                 static_cast<uint32_t>(m.bytes), peer_);
             timer_.TraceEnd(TraceEvent::DispatchPutX, start, m);
             m.bytes = uint64_t(rows) * scales;
@@ -235,7 +235,7 @@ public:
                                peer_, a_.config.epoch);
             timer_.TraceEnd(TraceEvent::DispatchPublish, start, m);
         }
-        timer_.End(Phase::Dispatch, uint64_t(rows) * (S::kHidden + scales), true);
+        timer_.End(Phase::Dispatch, uint64_t(rows) * (S::kInputBytes + scales), true);
         nextDispatch_ += count;
         AdvanceDispatchToOwned();
         ++dispatchSteps_;

@@ -29,10 +29,11 @@ torch::Tensor allocate_urma_timer(const torch::Tensor& example);
 
 class UrmaPlan {
 public:
+    bool uses_direct_urma() const noexcept { return direct_urma_channels_ != 0; }
     UrmaPlan(torch::Tensor example, int64_t bs, int64_t intermediate, int64_t topk, int64_t local_experts,
              int64_t world, int64_t max_tokens, int64_t shared_experts, int64_t shared_intermediate, uint64_t ffts,
              uint64_t symmetric_address, int64_t symmetric_bytes, bool route_weight_before_quant,
-             bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint);
+             bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, bool packed_fp4);
     ~UrmaPlan();
     UrmaPlan(const UrmaPlan&) = delete;
     UrmaPlan& operator=(const UrmaPlan&) = delete;
@@ -47,7 +48,8 @@ public:
         c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
         c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out,
         c10::optional<double> activation_clamp, c10::optional<torch::Tensor> routed_table,
-        c10::optional<torch::Tensor> shared_table, bool shared_is_nz);
+        c10::optional<torch::Tensor> shared_table, bool shared_is_nz,
+        c10::optional<torch::Tensor> routed_x, c10::optional<torch::Tensor> routed_sf);
 
     const torch::Tensor& workspace_tensor() const
     {
@@ -64,6 +66,7 @@ private:
 
     PlatformInfo platform_;
     MegaMoeUrma::Arguments base_args_{};
+    bool packed_fp4_;
     torch::Tensor workspace_;
     uint64_t shared_bf16_x_addr_ = 0;
     uint64_t ffts_ = 0;

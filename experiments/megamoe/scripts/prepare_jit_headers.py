@@ -85,7 +85,7 @@ def prepare(csrc, output, catlass, shmem):
             if not (shmem / sub).is_dir():
                 raise RuntimeError(f"missing SHMEM include root: {shmem / sub}")
             external_roots.append(shmem / sub)
-    headers = []
+    headers = [kernels / "mega_moe/quantized/epilogue/quant/deepinfer_swiglu_quant.hpp"]
     for sub in ("mega_moe_urma", "mega_moe_common"):
         subdir = kernels / sub
         if subdir.is_dir():

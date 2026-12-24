@@ -38,19 +38,20 @@ PYBIND11_MODULE(_C, module)
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
                       uint64_t, int64_t, int64_t, bool, bool, c10::optional<torch::Tensor>, const std::string&,
-                      c10::optional<torch::Tensor>, int64_t>(),
+                      c10::optional<torch::Tensor>, int64_t, bool>(),
              py::arg("example"), py::arg("intermediate"), py::arg("topk"), py::arg("experts"), py::arg("world"),
              py::arg("max_tokens"), py::arg("is_a8w4"), py::arg("shared_experts"), py::arg("ranks_per_node"),
              py::arg("ffts"), py::arg("symmetric_address"), py::arg("symmetric_bytes"), py::arg("local_rank") = -1,
              py::arg("route_weight_before_quant") = false, py::arg("variable_token_counts") = false,
              py::arg("workspace_hint") = py::none(), py::arg("backend") = "mte", py::arg("context_hint") = py::none(),
-             py::arg("shared_intermediate") = 0)
+             py::arg("shared_intermediate") = 0, py::arg("packed_fp4") = false)
         .def("forward", &Plan::forward, py::arg("x"), py::arg("x_scales"), py::arg("topk_ids"), py::arg("topk_weights"),
              py::arg("weight1"), py::arg("weight2"), py::arg("weight_scales1"), py::arg("weight_scales2"),
              py::arg("timer"), py::arg("shared_weight1"), py::arg("shared_weight2"), py::arg("shared_weight_scales1"),
              py::arg("shared_weight_scales2"), py::arg("out"), py::arg("use_optimized") = false,
              py::arg("activation_clamp") = py::none(), py::arg("routed_table") = py::none(),
-             py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false)
+             py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false,
+             py::arg("routed_x") = py::none(), py::arg("routed_sf") = py::none())
         .def("warmup_jit", &Plan::warmup_jit, py::arg("shared_mode") = 0)
         .def("release_urma_channels", &Plan::release_urma_channels)
         .def("enable_compute_replay", &Plan::enable_compute_replay)
@@ -63,6 +64,7 @@ PYBIND11_MODULE(_C, module)
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes)
         .def_property_readonly("workspace_tensor", &Plan::workspace_tensor)
         .def_property_readonly("context_tensor", &Plan::context_tensor)
+        .def_property_readonly("uses_direct_urma", &Plan::uses_direct_urma)
         .def_property_readonly("backend_name", &Plan::backend_name)
         .def_property_readonly("last_launched_backend", &Plan::last_launched_backend);
     module.attr("bf16_enabled") = true;

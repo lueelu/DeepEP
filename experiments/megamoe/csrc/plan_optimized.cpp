@@ -62,7 +62,7 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
                                 uint32_t shared_experts, uint32_t ranks_per_node, const PlatformInfo& platform,
                                 bool route_weight_before_quant, bool variable_token_counts)
 {
-    static_assert(sizeof(MegaMoeOptimizedTilingData) == 224, "Optimized MegaMoE tiling ABI changed");
+    static_assert(sizeof(MegaMoeOptimizedTilingData) == 240, "Optimized MegaMoE tiling ABI changed");
     auto tiling = std::make_shared<MegaMoeOptimizedTilingData>();
     auto& t = *tiling;
     t.moeExpertPerRank = local_experts;

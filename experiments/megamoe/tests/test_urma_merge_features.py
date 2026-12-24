@@ -36,6 +36,24 @@ def _mock_ext():
     return SimpleNamespace(urma_shape_supported=urma_shape_supported)
 
 
+@pytest.mark.parametrize("world", [4, 8, 16])
+@pytest.mark.parametrize("shared", [0, 1])
+@pytest.mark.parametrize("backend", ["auto", "mte", "urma"])
+def test_w4_backend_parity(monkeypatch, world, shared, backend):
+    monkeypatch.setattr(backend_mod, "_board_supports_udma", lambda: True)
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", backend)
+    ext = _mock_ext()
+    for tokens in (1, 768, 4096):
+        args = (ext, world, 384, tokens, 6, 5120, 2304)
+        a8 = backend_mod.select_session_backend(*args, "fp8xfp4", shared)
+        assert backend_mod.select_session_backend(*args, "fp4xfp4", shared) == a8
+        if backend == "urma":
+            assert a8 == "urma"
+        assert not backend_mod.urma_config_supported(
+            ext, world, 384, tokens, 10, 5120, 2304, "fp4xfp4", shared
+        )
+
+
 def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
     monkeypatch.setattr(backend_mod, "_board_supports_udma", lambda: True)
     monkeypatch.delenv("DEEPEP_MEGAMOE_BACKEND", raising=False)

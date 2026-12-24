@@ -26,8 +26,21 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, bool use_optimized,
     c10::optional<double> activation_clamp, c10::optional<torch::Tensor> routed_table,
-    c10::optional<torch::Tensor> shared_table, bool shared_is_nz)
+    c10::optional<torch::Tensor> shared_table, bool shared_is_nz,
+    c10::optional<torch::Tensor> routed_x, c10::optional<torch::Tensor> routed_sf)
 {
+    TORCH_CHECK(routed_x.has_value() == routed_sf.has_value(), "Supply both routed FP4 tensors");
+    TORCH_CHECK(packed_fp4_ == routed_x.has_value(), "Routed activation dtype differs from the plan");
+    if (routed_x) {
+        const auto h = x.size(1);
+        CheckTensor(*routed_x, 2, "routed_x");
+        CheckTensor(*routed_sf, 2, "routed_sf");
+        TORCH_CHECK(x_scales.has_value() && routed_x->device() == x.device() && routed_sf->device() == x.device()
+                        && routed_x->scalar_type() == torch::kInt8 && routed_sf->scalar_type() == torch::kInt16
+                        && routed_x->sizes() == torch::IntArrayRef({x.size(0), h / 2})
+                        && routed_sf->sizes() == torch::IntArrayRef({x.size(0), h / 64}),
+                    "Expected packed FP4 [BS,H/2] and E8M0 pairs [BS,H/64]");
+    }
     if (urma_plan_) {
         last_launched_backend_ = "urma";
         return urma_plan_->forward(std::move(x), std::move(x_scales), std::move(topk_ids), std::move(topk_weights),
@@ -35,7 +48,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                                    std::move(weight_scales2), std::move(timer), std::move(shared_weight1),
                                    std::move(shared_weight2), std::move(shared_weight_scales1),
                                    std::move(shared_weight_scales2), std::move(out), std::move(activation_clamp),
-                                   std::move(routed_table), std::move(shared_table), shared_is_nz);
+                                   std::move(routed_table), std::move(shared_table), shared_is_nz, routed_x, routed_sf);
     }
     TORCH_CHECK(!activation_clamp.has_value() || (std::isfinite(*activation_clamp) && *activation_clamp > 0.0 &&
                                                   *activation_clamp <= std::numeric_limits<float>::max()),
@@ -186,8 +199,15 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                                        : reinterpret_cast<const uint8_t*>(&tiling_);
     MegaMoeTilingData local_legacy_tiling;
     MegaMoeOptimizedTilingData local_opt_tiling;
-    if (use_optimized && (activation_clamp || routed_table || shared_table)) {
+    if (use_optimized && (activation_clamp || routed_table || shared_table || routed_x)) {
         local_opt_tiling = *optimized_tiling_;
+        if (routed_x) {
+            local_opt_tiling.routedFp4 = reinterpret_cast<uint64_t>(ptr(*routed_x));
+            local_opt_tiling.routedFp4Scale = reinterpret_cast<uint64_t>(ptr(*routed_sf));
+            for (const auto* tensor : {&*routed_x, &*routed_sf}) {
+                c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
+            }
+        }
         if (activation_clamp) local_opt_tiling.clampLimit = static_cast<float>(*activation_clamp);
         local_opt_tiling.isPerExpertWeightTensor = routed_table.has_value();
         local_opt_tiling.sharedWeightList = shared_table.has_value();

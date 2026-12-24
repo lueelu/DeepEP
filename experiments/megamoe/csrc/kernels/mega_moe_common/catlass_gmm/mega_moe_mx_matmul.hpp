@@ -13,7 +13,7 @@ namespace DEEPEP_MEGAMOE_IMPL_NAMESPACE::GmmKernel {
 
 // The stage supplies either GM or AIV0 UB output. Select the CATLASS Fixpipe
 // primitive by destination; UB must explicitly target AIV0, without splitting.
-template <class Base>
+template <class Base, bool ToAiv1 = false>
 struct MxStageTileCopy : Base {
     template <class TensorC>
     struct CopyL0CToDst {
@@ -25,7 +25,7 @@ struct MxStageTileCopy : Base {
                                                     Catlass::Gemm::Tile::CopyL0CToUBMode::NO_SPLIT,
                                                     Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT, false>
                     copy;
-                copy(dst, src, false, unitFlag);
+                copy(dst, src, ToAiv1, unitFlag);
             } else {
                 typename Base::template CopyL0CToDst<TensorC> copy;
                 copy(dst, src, unitFlag);

@@ -5,11 +5,12 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
-MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。三条路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。 构建和多机批量测试脚本位于 [scripts/](scripts/)。
+MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。各路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。 构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
 | --- | --- | --- | --- |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
+| W4A4 推理 | `"fp4xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个，W8A8 |
 | W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 不支持 |
 | BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe` | 不支持 |
 
@@ -17,7 +18,7 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 
 下文用 `B` 表示每卡输入 token 数，`H` 表示隐藏维度，`I` 表示 SwiGLU 输出宽度（BF16 测试中的 `--ffn`），`K` 表示 TopK。`E` 为全局路由专家数，`L = E / EP` 为每卡路由专家数，`S` 为每卡共享专家数。两个接口均原地写入调用方分配的 BF16 输出 `y[B,H]`，返回 `None`。
 
-### 量化推理接口（W4A8、W8A8）
+### 量化推理接口（W4A8、W4A4、W8A8）
 
 ```python
 # 公开调用签名；原位写入 y，返回 None。
@@ -38,20 +39,26 @@ def fp8_fp4_mega_moe(
 | `x` | 可选 BF16 `[B,H]`，覆盖 buffer 中的 FP8 输入；内部量化为 FP8，**不是 BF16 GEMM** |
 | `sym_buffer.topk_idx` | int32 `[B,K]`，全局专家 ID，同 token 不重复且不能为 -1 |
 | `sym_buffer.topk_weights` | FP32 `[B,K]` 路由权重；BF16/FP8 输入均从 buffer 读取路由 |
-| `l1_weights / l2_weights` | 两对 `(weight, scale)`，W4A8 使用 FP4 E2M1，W8A8 使用 FP8 E4M3，两者的 scale 均为 E8M0 |
-| `shared_l1_weights / shared_l2_weights` | 仅 W4A8 支持。两对共享权重须同时传入，可同为打包 FP4 或原生 FP8 E4M3，scale 均为 E8M0。数量与 buffer 的 S 一致，默认不使用 |
+| `l1_weights / l2_weights` | 两对 `(weight, scale)`，W4A8 和 W4A4 使用 FP4 E2M1，W8A8 使用 FP8 E4M3，两者的 scale 均为 E8M0 |
+| `shared_l1_weights / shared_l2_weights` | 两对共享权重须同时传入，W4A4 使用 FP8 E4M3，W4A8 还可使用打包 FP4，scale 均为 E8M0。数量与 buffer 的 S 一致，默认不使用 |
 | `cumulative_local_expert_recv_stats` | 可选 int32 `[L]`，在原值上累加专家接收 token 数 |
-| `timer` | 可选，仅 W4A8 支持。单独诊断时传入新分配的 `buffer.allocate_timer()` |
+| `timer` | 可选，W4A8 和 W4A4 支持。单独诊断时传入新分配的 `buffer.allocate_timer()` |
 
 `recipe/activation/activation_clamp/fast_math` 当前仅支持签名中的默认值。所有张量在 buffer 所在 NPU 上。
 量化输入 buffer 是普通 NPU 存储。传入已有的 FP8 数据和 scale 时，`AIV_QUANT` 负责打包到通信区，不会再次量化。
 
 在测试或推理前调用 `w1, w2 = transform_weights_for_mega_moe(raw_w1, raw_w2)`，从原始 ND 权重准备输入。这一步不计入算子耗时。两种量化格式的原始布局如下。
 
-| 权重 | W4A8，uint8，每字节打包两个 FP4 值 | W8A8，FP8 E4M3 | E8M0 scale |
+| 权重 | W4A8、W4A4，uint8，每字节打包两个 FP4 值 | W8A8，FP8 E4M3 | E8M0 scale |
 | --- | --- | --- | --- |
 | GMM1 | `[L,2I,H/2]` | `[L,2I,H]` | `[L,2I,H/64,2]` |
 | GMM2 | `[L,H,I/2]` | `[L,H,I]` | `[L,H,I/64,2]` |
+
+在同一 UB FullMesh 域中，EP 组可以跨主机。MTE 通过 SHMEM 对端映射访问数据。W4A8 可用 `DEEPEP_MEGAMOE_BACKEND=urma` 选择 URMA，保持 `DEEPEP_MEGAMOE_URMA_CLOS=0`（默认）以使用 Mesh 端点。Direct URMA 逐对核对拓扑邻居并建立通道。若探测不满足直连条件，可回退到 SHMEM 传输。仅凭后端名称无法判定是否启用了直连，底层 Plan 的 `uses_direct_urma` 可用于核对。
+
+W4A4 使用 MTE，在中间激活量化前乘路由权重，与开启该选项的 W4A8 一样要求 TopK ≤ 8。创建 `SymmBuffer` 和调用 `transform_weights_for_mega_moe` 时都传入 `mma_type="fp4xfp4"`。路由输入 `buffer.x_A4` 是打包的 E2M1（int8，形状 `[B,H/2]`），`buffer.x_A4_sf` 用 int16 保存每两个 E8M0 尺度（形状 `[B,H/64]`）。共享专家使用 `buffer.x` 和 `buffer.x_sf` 的 FP8 输入。调用前填好这两组输入和路由信息，前向省略 `x` 参数。
+
+W4A4 路由权重采用连续 ND 存储。GMM1 的 Gate 和 Up 每 128 列配对，尺度做相同排列。两次路由矩阵乘均使用 MXFP4，输出 BF16。SwiGLU 以 FP32 计算并乘路由权重，按 32 个元素一组、目标最大值 7.25 量化到 E2M1。归并时不再乘路由权重。
 
 原始 GMM1 权重沿输出维先放 Gate，再放 Up。W4A8 优化入口使用按计算块打包的路由权重和 E8M0 scale，将 Gate 与 Up 按 128 列配对，所有支持的 BS 都沿用这套执行布局。与 GitCode 一致，`keep_planar` 默认为 `True`，准备融合 GMM1 布局时也保留一份 planar 布局。传入 `keep_planar=False` 可只保留执行所需的布局。W8A8 的 FP8 权重保持原布局。
 
@@ -360,6 +367,7 @@ python -m pytest experiments/megamoe/tests -q
 | 设备验证路径 | 精度对照 | 性能和打点 |
 | --- | --- | --- |
 | W4A8 推理 | 同输入的 CPU Golden，对比全量输出和专家计数，包含配置的共享专家 | profiler 统计前向 kernel 耗时；Timer 单独采集 |
+| W4A4 推理 | `"fp4xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个，W8A8 |
 | W8A8 推理 | W4A8 批量脚本只覆盖 FP4 权重，W8A8 需使用 FP8 权重单独验证 | 当前量化 Timer 仅支持 W4A8 |
 | BF16 推理 | CPU FP64 真值和设备小算子，对比后乘权的 Y 和专家计数 | 连续下发前向，统计稳态耗时 |
 | BF16 训练 | CPU FP64 真值和设备小算子，检查 Y、专家计数、dX、dP、dW1、dW2 | 分别测前向、反向和完整前反向，可单独采集训练 Timer |

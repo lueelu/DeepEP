@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cfloat>
+#include "kernels/mega_moe/quantized/epilogue/quant/deepinfer_swiglu_quant.hpp"
 #include "kernels/mega_moe_urma/mega_moe_urma_tiling.hpp"
 #include "kernels/mega_moe_urma/common/mega_moe_compute_contract.hpp"
 #include "kernels/mega_moe_urma/common/mega_moe_route_views.hpp"
@@ -103,6 +104,15 @@ __aicore__ inline void WaitGmm2RingSlots(const Arguments& args, const Fragment& 
 
 // Routed callers pass S::kIntermediate; the optional shared expert keeps its
 // separately planned projection width and passes it explicitly.
+// The FP8 receive allocation holds two equal FP4 planes. Dispatch fills
+// source-major rows, then the scale gather packs expert-major rows for MX.
+template <class S>
+__aicore__ inline uint64_t PackedInput(const Arguments& a, const Fragment& f)
+{
+    const uint64_t rows = uint64_t(S::kEp) * S::kSourceRowCapacity;
+    return a.symmetric + a.config.receiveXOffset + (rows + f.rowBegin) * S::kInputBytes;
+}
+
 template <class S>
 __aicore__ inline UrmaMegaMoeImpl::GMMAddrInfo Gmm1Addresses(const Arguments& args, const Fragment& fragment,
                                                              uint32_t intermediate)
@@ -236,11 +246,15 @@ __aicore__ inline void CompleteComputeContext()
 
 // Routed FIX completion is owned by paired AIV1 consumers. Shared GMMs keep
 // their independent completion backend and do not consume these two channels.
-using UrmaContinuousGmm = ContinuousMatmul<UrmaProblemConfig>;
+template <bool First, bool WeightNz, bool RoutedFp4>
+class MxGmm;
+
+template <class S>
+using RoutedGmm = std::conditional_t<S::kPackedFp4, MxGmm<false, false, true>, ContinuousMatmul<UrmaProblemConfig>>;
 
 template <class S, class TimerT>
 __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block, uint32_t fragmentIndex,
-                                          uint32_t firstTile, bool gmm1, UrmaContinuousGmm& pipeline,
+                                          uint32_t firstTile, bool gmm1, RoutedGmm<S>& pipeline,
                                           RoutedCompletionProducer& completion, TimerT& timer)
 {
     const UrmaMegaMoeImpl::BlockJobContext job{block, S::kCubeCores};
@@ -268,18 +282,25 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block,
     }
     const Phase phase = gmm1 ? Phase::Gmm1 : Phase::Gmm2;
     timer.Begin(phase);
-    const auto addresses =
+    auto addresses =
         gmm1 ? Gmm1Addresses<S>(args, fragment, S::kIntermediate) : Gmm2Addresses<S>(args, fragment, S::kIntermediate);
-    pipeline.UpdateProblem(config, addresses, gmm1);
-    ContinuousComputeRows rowIO;
-    static_cast<UrmaInputRows&>(rowIO) = FragmentRowIO<S, UrmaInputRows>(args, fragment);
-    rowIO.gather = gmm1;
-    rowIO.storeToUb = true;
-    if (!gmm1) {
-        rowIO.inputX = addresses.aGlobal;
-        rowIO.inputStride = S::kIntermediate;
+    if constexpr (S::kPackedFp4) {
+        const uint64_t row = ActivationRingRow(args, fragment, fragmentIndex);
+        addresses.aGlobal = reinterpret_cast<GM_ADDR>(
+            gmm1 ? PackedInput<S>(args, fragment) : args.activation + row * (S::kIntermediate / 2U));
+        pipeline.UpdateProblem(config, addresses);
+    } else {
+        pipeline.UpdateProblem(config, addresses, gmm1);
+        ContinuousComputeRows rowIO;
+        static_cast<UrmaInputRows&>(rowIO) = FragmentRowIO<S, UrmaInputRows>(args, fragment);
+        rowIO.gather = gmm1;
+        rowIO.storeToUb = true;
+        if (!gmm1) {
+            rowIO.inputX = addresses.aGlobal;
+            rowIO.inputStride = S::kIntermediate;
+        }
+        pipeline.SetRowIO(rowIO);
     }
-    pipeline.SetRowIO(rowIO);
     pipeline.Begin();  // Idempotent; only the invocation's first owned tile opens events.
     const uint32_t count = schedule.GetTileNum();
     for (uint32_t tile = firstTile; tile < count; tile += S::kCubeCores) {
@@ -293,12 +314,14 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block,
         if constexpr (g_coreType == AIC) {
             const uint64_t start = timer.TraceBegin();
             completion.Acquire();
-            pipeline.Compute(m, n, rows, columns);
+            // Routed W1 stores each gate/up pair as one physical N256 tile.
+            const uint32_t factor = S::kPackedFp4 && gmm1 ? 2U : 1U;
+            pipeline.Compute(m, n * factor, rows, columns * factor);
             timer.TraceEnd(gmm1 ? TraceEvent::Gmm1Tile : TraceEvent::Gmm2Tile, start, tileMeta);
             // Enqueue actual FIX completion, then announce issue. Scalar does
             // not wait for the output and cannot publish compute-ready here.
             completion.Commit();
-        } else {
+        } else if constexpr (!S::kPackedFp4) {
             const uint64_t start = timer.TraceBegin();
             pipeline.Dequantize(n, rows, columns);
             timer.TraceEnd(gmm1 ? TraceEvent::Gmm1Dequant : TraceEvent::Gmm2Dequant, start, tileMeta);
@@ -326,7 +349,8 @@ __aicore__ inline ComputeBatchTask LoadComputeTask(const Arguments& args, uint32
 template <class S, class TimerT>
 __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block, TimerT& timer)
 {
-    UrmaContinuousGmm pipeline;
+    if constexpr (S::kPackedFp4 && g_coreType != AIC) return;
+    RoutedGmm<S> pipeline;
     RoutedCompletionProducer completion(args, block);
     bool hasWork = false;
     for (uint32_t step = 0U; step < args.config.computeTaskCount; ++step) {
@@ -351,7 +375,7 @@ __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block,
     if constexpr (g_coreType == AIC) completion.Finish(timer);
     if (hasWork) {
         pipeline.End(g_coreType == AIC);
-        CompleteComputeContext();
+        if constexpr (!S::kPackedFp4) CompleteComputeContext();
     }
 }
 
@@ -424,6 +448,27 @@ __aicore__ inline void GatherInputScaleImpl(const Arguments& args, const Fragmen
     }
     SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+    if constexpr (S::kPackedFp4) {
+        constexpr uint32_t width = S::kInputBytes;
+        constexpr uint32_t batch = (64U * 1024U) / width;
+        LocalTensor<uint8_t> tile(TPosition::VECCALC, 128U * 1024U, batch * width);
+        source.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.symmetric + args.config.receiveXOffset));
+        destination.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(PackedInput<S>(args, fragment)));
+        auto parts = RuntimeSegments<S>(args, fragment).MakeCursor();
+        while (parts.Next(segment)) {
+            for (uint32_t r = 0; r < segment.rows; r += batch) {
+                uint32_t bytes = RouteMin(batch, segment.rows - r) * width;
+                DataCopy(tile, source[(segment.receiveRow + r) * width], bytes);
+                SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+                DataCopy(destination[(segment.tileRow + r) * width], tile, bytes);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
+        }
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+    }
     WriteGmByPassDCache(ComputeFlag(args.inputScaleDone, index), 1);
     auto meta = FragmentTraceMeta(fragment, index);
     meta.bytes = static_cast<uint64_t>(fragment.rows) * (scaleBytes + (S::kWeightsType ? 4U : 0U));
@@ -686,7 +731,35 @@ private:
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
         }
         AscendC::SetCtrlSpr<60, 60>(0);
-        op({f.rows, kColumns, 0, 0}, {n, n / 32U, 0, 0, 0, 0}, 0U);
+        if constexpr (S::kPackedFp4) {
+            // Both N128 halves are contiguous in each BF16 row. Compact
+            // results overwrite only rows already read by the vector loop.
+            LocalTensor<bfloat16_t> input(TPosition::VECCALC, 0U, 256U * 256U);
+            LocalTensor<uint8_t> packed(TPosition::VECCALC, 0U, 256U * 64U);
+            LocalTensor<uint8_t> scales(TPosition::VECCALC, 136U * 1024U, 256U * 4U);
+            auto gate = reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr());
+            MegaMoeOptimizedImpl::DeepInferSwiGluQuant<true, true, 0U>(
+                gate, gate + kColumns, reinterpret_cast<__ubuf__ uint8_t*>(packed.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ int16_t*>(scales.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float*>(op.GetTopkWeightTensor().GetPhyAddr()),
+                f.rows, kColumns, 256U, kColumns, a.activationClamp);
+            GlobalTensor<uint8_t> x, sf;
+            x.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(a.activation));
+            sf.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(a.activationScale));
+            const uint64_t offset = ringRow * S::kIntermediate + n;
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            DataCopyPad(x[offset / 2U], packed, {static_cast<uint16_t>(f.rows), kColumns / 2U, 0U,
+                                                (S::kIntermediate - kColumns) / 2U, 0U});
+            // Each row contributes four contiguous scale bytes.
+            DataCopyPad<uint8_t, AscendC::PaddingMode::Compact>(
+                sf[offset / 32U], scales,
+                {static_cast<uint16_t>(f.rows), kColumns / 32U, 0U, (S::kIntermediate - kColumns) / 32U, 0U});
+            SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        } else {
+            op({f.rows, kColumns, 0, 0}, {n, n / 32U, 0, 0, 0, 0}, 0U);
+        }
         // operator() retains the existing SeparateSigmoid FP32 sequence,
         // BF16 rounding and MX groups. It drains both output DMA planes.
         AscendC::AtomicAdd(ComputeFlag(a.activationDone, group), 1);

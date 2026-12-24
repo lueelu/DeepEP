@@ -257,13 +257,14 @@ int64_t urma_buffer_size(int64_t world, int64_t local_experts, int64_t max_token
 
 bool is_pod_direct_urma_machine(int64_t world, int64_t ranks_per_node)
 {
-    if (world > 8 || (ranks_per_node > 0 && world > 0 && ranks_per_node < world)) return false;
     bool use_clos = false;
     try {
         use_clos = UseClosDirectUrma();
     } catch (...) {
         return false;
     }
+    // Mesh domains may span hosts. The channel handshake checks every rank pair.
+    if (use_clos && (world > 8 || (ranks_per_node > 0 && ranks_per_node < world))) return false;
     int32_t local_id = -1;
     EndpointDesc clos_desc{};
     EndpointDescInit(&clos_desc, 1U);
@@ -305,8 +306,8 @@ torch::Tensor allocate_urma_timer(const torch::Tensor& example)
 UrmaPlan::UrmaPlan(torch::Tensor example, int64_t bs, int64_t intermediate, int64_t topk, int64_t local_experts,
                    int64_t world, int64_t max_tokens, int64_t shared_experts, int64_t shared_intermediate,
                    uint64_t ffts, uint64_t symmetric_address, int64_t symmetric_bytes, bool route_weight_before_quant,
-                   bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint)
-    : ffts_(ffts),
+                   bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, bool packed_fp4)
+    : packed_fp4_(packed_fp4), ffts_(ffts),
       symmetric_address_(symmetric_address),
       bs_(bs),
       hidden_(example.size(1)),
@@ -405,6 +406,7 @@ void UrmaPlan::bind_workspace_regions(int64_t shared_intermediate)
     base_args_.config.intermediate = static_cast<uint32_t>(intermediate_);
     base_args_.config.localExperts = static_cast<uint32_t>(local_experts_);
     base_args_.config.rank = static_cast<uint32_t>(rank_);
+    base_args_.config.packedFp4 = packed_fp4_;
     base_args_.config.gmm1AheadMGroups = 12U;
     base_args_.config.cubeCores = platform_.aic;
     base_args_.config.vectorCores = platform_.aiv;
@@ -429,7 +431,8 @@ std::tuple<torch::Tensor, torch::Tensor> UrmaPlan::forward(
     c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out,
     c10::optional<double> activation_clamp, c10::optional<torch::Tensor> routed_table,
-    c10::optional<torch::Tensor> shared_table, bool shared_is_nz)
+    c10::optional<torch::Tensor> shared_table, bool shared_is_nz,
+        c10::optional<torch::Tensor> routed_x, c10::optional<torch::Tensor> routed_sf)
 {
     TORCH_CHECK(!activation_clamp.has_value() || (std::isfinite(*activation_clamp) && *activation_clamp > 0.0 &&
                                                   *activation_clamp <= std::numeric_limits<float>::max()),
@@ -585,6 +588,10 @@ std::tuple<torch::Tensor, torch::Tensor> UrmaPlan::forward(
         args.x = args.quantX;
         args.xScale = args.quantXScale;
     }
+    if (routed_x) {
+        args.routedX = Address(*routed_x);
+        args.routedScale = Address(*routed_sf);
+    }
     args.topkIds = Address(topk_ids);
     args.topkIdBytes = static_cast<uint32_t>(topk_ids.element_size());
     args.weights = Address(topk_weights);
@@ -644,7 +651,7 @@ std::tuple<torch::Tensor, torch::Tensor> UrmaPlan::forward(
         record(*t);
     }
     for (const auto* t : {&x_scales, &timer, &shared_weight1, &shared_weight2, &shared_weight_scales1,
-                          &shared_weight_scales2, &routed_table, &shared_table}) {
+                          &shared_weight_scales2, &routed_table, &shared_table, &routed_x, &routed_sf}) {
         if (t->has_value()) record(t->value());
     }
     return {y, expert_tokens};

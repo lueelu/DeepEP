@@ -117,6 +117,7 @@ include("${PROJECT_SOURCE_DIR}/cmake/DeepJIT.cmake")
 
 set(_mega_jit_identity "")
 file(GLOB_RECURSE _mega_jit_urma CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/epilogue/quant/deepinfer_swiglu_quant.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/*.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_common/*.hpp")
 file(GLOB_RECURSE _mega_jit_catlass CONFIGURE_DEPENDS

@@ -13,13 +13,13 @@
 // addresses, epoch, clamp, received rows and task counts) stay in Arguments.
 //
 // The remaining ABI types are fixed by construction and are not template
-// parameters: int32 top-k indices, FP8 E4M3 routed activations/weights,
+// parameters: int32 top-k indices, FP8 or packed FP4 routed activations,
 // E8M0 scales and BF16 output; top-k weights are FP32.
 namespace MegaMoeUrma {
 
 template <uint32_t Capacity, uint32_t Hidden, uint32_t Intermediate, uint32_t TopKCount, uint32_t LocalExperts,
           uint32_t Ep, uint32_t WeightsType, uint32_t CubeCores = kAic, uint32_t VectorCores = 2U * kAic,
-          uint32_t SharedMode = 0U>
+          uint32_t SharedMode = 0U, bool PackedFp4 = false>
 struct MegaMoeSpec {
     static_assert(Ep >= kMinWorld && Ep <= kWorld, "URMA requires EP4/EP8/EP16");
     static_assert(LocalExperts >= 1U && LocalExperts <= kMaxLocalExperts);
@@ -37,6 +37,8 @@ struct MegaMoeSpec {
 
     static constexpr uint32_t kSourceRowCapacity = Capacity;
     static constexpr uint32_t kHidden = Hidden;
+    static constexpr bool kPackedFp4 = PackedFp4;
+    static constexpr uint32_t kInputBytes = PackedFp4 ? Hidden / 2U : Hidden;
     static constexpr uint32_t kIntermediate = Intermediate;
     static constexpr uint32_t kGmm1Columns = 2U * Intermediate;
     static constexpr uint32_t kTopK = TopKCount;
