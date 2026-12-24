@@ -157,7 +157,8 @@ std::string UrmaSpec(const MegaMoeUrma::Config& config)
            std::to_string(config.intermediate) + ", " + std::to_string(config.topk) + ", " +
            std::to_string(config.localExperts) + ", " + std::to_string(config.world) + ", " +
            std::to_string(config.topkWeightsType) + ", " + std::to_string(config.cubeCores) + ", " +
-           std::to_string(config.vectorCores) + ", " + std::to_string(config.sharedMode);
+           std::to_string(config.vectorCores) + ", " + std::to_string(config.sharedMode) + ", " +
+           std::to_string(config.packedFp4);
 }
 
 std::string UrmaSource(bool shared, const std::string& spec)

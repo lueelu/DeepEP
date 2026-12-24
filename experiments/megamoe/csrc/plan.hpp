@@ -39,7 +39,7 @@ public:
          int64_t symmetric_bytes, int64_t local_rank = -1, bool route_weight_before_quant = false,
          bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
          const std::string& backend = "mte", c10::optional<torch::Tensor> context_hint = c10::nullopt,
-         int64_t shared_intermediate = 0);
+         int64_t shared_intermediate = 0, bool packed_fp4 = false);
     ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
@@ -50,9 +50,12 @@ public:
         c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out,
         bool use_optimized = false, c10::optional<double> activation_clamp = c10::nullopt,
         c10::optional<torch::Tensor> routed_table = c10::nullopt,
-        c10::optional<torch::Tensor> shared_table = c10::nullopt, bool shared_is_nz = false);
+        c10::optional<torch::Tensor> shared_table = c10::nullopt, bool shared_is_nz = false,
+        c10::optional<torch::Tensor> routed_x = c10::nullopt,
+        c10::optional<torch::Tensor> routed_sf = c10::nullopt);
 
     void warmup_jit(uint32_t shared_mode = 0);
+    bool uses_direct_urma() const noexcept;
     void release_urma_channels() noexcept;
 
     void enable_compute_replay();
@@ -107,6 +110,7 @@ private:
     std::string last_launched_backend_;
     uint64_t ffts_;
     int64_t local_rows_ = 0;
+    bool packed_fp4_ = false;
     bool requires_optimized_ = false;
     bool compute_replay_ = false;
 };

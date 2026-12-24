@@ -32,7 +32,13 @@ __aicore__ inline QuantProcessConfig CreateQuantProcessConfig(uint32_t tokenHidd
         Ops::Base::CeilAlign(tokenHiddenDim / AElemsPerByte, static_cast<uint32_t>(ALIGN_256)) * sizeof(ActivationType);
     uint32_t quantScaleAlignBytes = Ops::Base::CeilAlign(
         quantScaleNumAlignPerToken * static_cast<uint32_t>(sizeof(QuantScaleOutType)), static_cast<uint32_t>(ALIGN_32));
-    uint32_t quantTokenScaleAlignBytes = quantTokenAlignBytes + quantScaleAlignBytes + ALIGN_32;
+    // Packed FP4 leaves room for all routing scores within the FP8 allocation.
+    uint32_t weightBytes = ALIGN_32;
+    if constexpr (AElemsPerByte == 2U) {
+        weightBytes = Ops::Base::CeilAlign(static_cast<uint32_t>(params.tilingData->topK * sizeof(float)),
+                                          static_cast<uint32_t>(ALIGN_32));
+    }
+    uint32_t quantTokenScaleAlignBytes = quantTokenAlignBytes + quantScaleAlignBytes + weightBytes;
 
     return {quantTokenAlignBytes, quantScaleAlignBytes, quantTokenScaleAlignBytes, quantScaleNumAlignPerToken};
 }
@@ -64,9 +70,9 @@ __aicore__ inline void LoadTopkWeightsToUb(const Params& params, const QuantProc
 }
 
 // 原型：MegaMoe::QuantProcessInRank。量化一个逻辑 AIV 任务负责的本卡 token。
-// FP8 输入只重排为原来的逐 token 通信记录；不解量化、不重复量化。
+// 已量化输入只重排为原来的逐 token 通信记录；不解量化、不重复量化。
 template <typename ActivationType>
-__aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidden, const Params& params,
+__aicore__ inline void PackQuantizedLocalTokens(const WorkRange& range, uint32_t hidden, const Params& params,
                                           const QuantProcessConfig& config,
                                           QuantProcessScratch<ActivationType>& scratch)
 {
@@ -109,7 +115,7 @@ __aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidde
             DataCopyPad(buffer[config.quantTokenAlignBytes + config.quantScaleAlignBytes],
                         weights[row * params.tilingData->topK * sizeof(float)],
                         {static_cast<uint16_t>(count), params.tilingData->topK * static_cast<uint32_t>(sizeof(float)),
-                         0U, (config.quantTokenScaleAlignBytes - ALIGN_32) / ALIGN_32, 0U},
+                         0U, (config.quantTokenAlignBytes + config.quantScaleAlignBytes) / ALIGN_32, 0U},
                         {false, 0U, 0U, 0U});
         }
         SetFlag<HardEvent::MTE2_MTE3>(event);
@@ -137,7 +143,8 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
     }
     uint32_t hiddenDim = common.tokenHiddenDim;
     if (params.inputScaleGmAddr != nullptr) {
-        PackFp8LocalTokens(tokenRange, hiddenDim, params, config, scratch);
+        constexpr uint32_t density = PackedElementTraits<QuantOutType>::ELEMENTS_PER_BYTE;
+        PackQuantizedLocalTokens(tokenRange, hiddenDim / density, params, config, scratch);
         return;
     }
     GlobalTensor<bfloat16_t> srcGlobalTensor;

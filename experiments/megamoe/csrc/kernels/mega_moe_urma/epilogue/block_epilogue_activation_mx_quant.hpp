@@ -13,6 +13,7 @@
 #include "basic_api/kernel_basic_intf.h"
 #else
 #include "kernel_operator.h"
+#include "kernels/mega_moe/quantized/epilogue/quant/deepinfer_swiglu_quant.hpp"
 #endif
 #include "kernels/mega_moe_common/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe_common/common/mega_moe_utils.hpp"
@@ -51,6 +52,7 @@ public:
         GM_ADDR yGmAddr{nullptr};
         GM_ADDR yScaleGmAddr{nullptr};
         float clampLimit{0.0f};
+        bool fp32SwiGlu{false};
         uint8_t actMode{static_cast<uint8_t>(ActMode::SWIGLU)};
         uint8_t actSubMode{static_cast<uint8_t>(ActSubMode::DEFAULT)};
         float activationAlpha{1.0f};
@@ -125,6 +127,7 @@ private:
 
     uint32_t topkWeightIndex_ = WEIGHT_INDEX;
     float clampLimit_{0.0f};
+    bool fp32SwiGlu_{false};
     uint8_t actMode_{static_cast<uint8_t>(ActMode::SWIGLU)};
     uint8_t actSubMode_{static_cast<uint8_t>(ActSubMode::DEFAULT)};
     float activationAlpha_{1.0f};
@@ -190,6 +193,7 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
     yGmAddr_ = params.yGmAddr;
     yScaleGmAddr_ = params.yScaleGmAddr;
     clampLimit_ = params.clampLimit;
+    fp32SwiGlu_ = params.fp32SwiGlu;
     topkWeightIndex_ = params.topkWeightIndex;
     actMode_ = params.actMode;
     actSubMode_ = params.actSubMode;
@@ -206,7 +210,10 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
                                       ubOffsets.activationQuantElementCapacity);
     quantOutput_ = LocalTensor<int8_t>(TPosition::VECOUT, ubBase + ubOffsets.quantOutputOffsetBytes,
                                        ubOffsets.activationQuantElementCapacity);
-    quantScaleOutput_ = LocalTensor<int8_t>(TPosition::VECOUT, ubBase + ubOffsets.quantScaleOffsetBytes,
+    // Fused FP32 quantization writes scales while later up rows are still live.
+    const uint32_t scaleOffset = fp32SwiGlu_ ? 2U * TileM * TileN * sizeof(DataTypeIn)
+                                            : ubOffsets.quantScaleOffsetBytes;
+    quantScaleOutput_ = LocalTensor<int8_t>(TPosition::VECOUT, ubBase + scaleOffset,
                                             ubOffsets.scaleElementCapacity);
     maxExp_ =
         LocalTensor<uint16_t>(TPosition::VECCALC, ubBase + ubOffsets.maxExpOffsetBytes, ubOffsets.scaleElementCapacity);
@@ -415,10 +422,17 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
         (__ubuf__ uint16_t*)maxExp_.GetPhyAddr(), (__ubuf__ uint16_t*)halfScale_.GetPhyAddr(), tileColumnCount,
         pingpongIdx);
     uint32_t outputRowStrideElements = Ops::Base::CeilAlign(tileColumnCount, static_cast<uint32_t>(ONE_BLK_SIZE));
-    RunGatedActivationTile(ubPointers.firstInput, ubPointers.secondInput, ubPointers.activationOutput,
-                           static_cast<uint16_t>(tileRowCount), static_cast<uint16_t>(tileColumnCount),
-                           outputRowStrideElements);
-    RunMxQuantTile(ubPointers, static_cast<uint16_t>(tileRowCount), outputRowStrideElements);
+    if (fp32SwiGlu_) {
+        MegaMoeOptimizedImpl::DeepInferSwiGluQuant<false>(
+            ubPointers.firstInput, ubPointers.secondInput, reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput),
+            reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale), nullptr, tileRowCount, tileColumnCount,
+            TileN, outputRowStrideElements, clampLimit_);
+    } else {
+        RunGatedActivationTile(ubPointers.firstInput, ubPointers.secondInput, ubPointers.activationOutput,
+                               static_cast<uint16_t>(tileRowCount), static_cast<uint16_t>(tileColumnCount),
+                               outputRowStrideElements);
+        RunMxQuantTile(ubPointers, static_cast<uint16_t>(tileRowCount), outputRowStrideElements);
+    }
     SetFlag<HardEvent::V_MTE3>(0);
     WaitFlag<HardEvent::V_MTE3>(0);
     // scale已按compact布局生成，直接copy到GM，省掉原先TransMxScaleLayout重排scale。

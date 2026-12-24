@@ -120,8 +120,8 @@ struct DirectUrmaContext {
         return true;
     }
 
-    // Restrict Direct-WQE HcommChannel link building strictly to POD (mesh_clos + board 3/7):
-    // - Default (useClos=false): resolve per-peer intra-node FullMesh (1DMESH PEER2PEER) UBC_CTP
+    // Use a verified UB mesh or a validated Mesh+Clos board for Direct-WQE:
+    // - Default (useClos=false): resolve per-peer FullMesh within one UB domain (1DMESH PEER2PEER) UBC_CTP
     //   EndpointDescs so cross-node CLOS ports remain untouched while preserving Direct-WQE +
     //   batched doorbell + 16-CV gmm2Output ring reuse.
     // - DEEPEP_MEGAMOE_URMA_CLOS=1 (useClos=true): resolve the widest 6-port CLOS UBC_CTP
@@ -138,31 +138,53 @@ struct DirectUrmaContext {
 
         int32_t devId = 0;
         if (aclrtGetDevice(&devId) != ACL_SUCCESS) return false;
-        uint32_t descNum = 0;
-        if (HcommEndpointGetDescNum(devId, &descNum) != 0 || descNum == 0U) return false;
-        std::vector<EndpointDesc> descs(descNum);
-        EndpointDescInit(descs.data(), descNum);
-        if (HcommEndpointGetDescs(devId, &descNum, descs.data()) != 0) return false;
-
-        auto findHcommDesc = [&](const EidBytes& targetEid, EndpointDesc& outDesc) -> bool {
-            for (uint32_t i = 0U; i < descNum; ++i) {
-                if (descs[i].protocol == COMM_PROTOCOL_UBC_CTP && descs[i].commAddr.type == COMM_ADDR_TYPE_EID &&
-                    std::memcmp(descs[i].commAddr.eid, targetEid.bytes, COMM_ADDR_EID_LEN) == 0) {
-                    outDesc = descs[i];
-                    return true;
-                }
-            }
-            return false;
-        };
-
         try {
             pybind11::gil_scoped_acquire gil;
             auto machine = pybind11::module_::import("deep_ep._machine");
             const int32_t phys = machine.attr("physical_device")().cast<int32_t>();
-            const uint32_t board = machine.attr("board_id")(phys).cast<uint32_t>();
-            if (board != 3U && board != 7U) return false;
-            auto info = machine.attr("detect_physical")(phys);
+            auto info = machine.attr("detect_physical")(phys).cast<pybind11::dict>();
             if (info["machine_type"].cast<std::string>() != "mesh_clos") return false;
+
+            // A UBoE IP lookup during HCOMM enumeration can fail even when all
+            // local UB mesh links are up. Use only driver-published mesh EIDs.
+            const bool meshByEid = !useClos && info.contains("ub_mesh") && info["ub_mesh"].cast<bool>();
+            std::vector<EndpointDesc> descs;
+            EndpointLoc loc{};
+            if (meshByEid) {
+                int64_t device = 0, server = 0, pod = 0;
+                if (aclrtGetDeviceInfo(devId, ACL_DEV_ATTR_SUPER_POD_DEVICE_ID, &device) != ACL_SUCCESS ||
+                    aclrtGetDeviceInfo(devId, ACL_DEV_ATTR_SUPER_POD_SERVER_ID, &server) != ACL_SUCCESS ||
+                    aclrtGetDeviceInfo(devId, ACL_DEV_ATTR_SUPER_POD_ID, &pod) != ACL_SUCCESS) return false;
+                loc.locType = ENDPOINT_LOC_TYPE_DEVICE;
+                loc.device.devPhyId = phys;
+                loc.device.superDevId = static_cast<uint32_t>(device);
+                loc.device.serverIdx = static_cast<uint32_t>(server);
+                loc.device.superPodIdx = static_cast<uint32_t>(pod);
+            } else {
+                uint32_t count = 0;
+                if (HcommEndpointGetDescNum(devId, &count) != 0 || count == 0U) return false;
+                descs.resize(count);
+                EndpointDescInit(descs.data(), count);
+                if (HcommEndpointGetDescs(devId, &count, descs.data()) != 0) return false;
+                descs.resize(count);
+            }
+            auto findHcommDesc = [&](const EidBytes& eid, EndpointDesc& out) {
+                if (meshByEid) {
+                    out.protocol = COMM_PROTOCOL_UBC_CTP;
+                    out.commAddr.type = COMM_ADDR_TYPE_EID;
+                    std::memcpy(out.commAddr.eid, eid.bytes, COMM_ADDR_EID_LEN);
+                    out.loc = loc;
+                    return true;
+                }
+                for (const auto& desc : descs) {
+                    if (desc.protocol == COMM_PROTOCOL_UBC_CTP && desc.commAddr.type == COMM_ADDR_TYPE_EID &&
+                        std::memcmp(desc.commAddr.eid, eid.bytes, COMM_ADDR_EID_LEN) == 0) {
+                        out = desc;
+                        return true;
+                    }
+                }
+                return false;
+            };
 
             auto rootTuple = machine.attr("read_json")("/etc/hccl_rootinfo.json");
             auto root = rootTuple.cast<pybind11::tuple>()[0];
@@ -413,8 +435,7 @@ struct DirectUrmaContext {
             for (uint32_t idx = 0U; idx < static_cast<uint32_t>(endpoints.size()); ++idx) {
                 auto& ep = endpoints[idx];
                 CheckHcomm(static_cast<int>(HcommEndpointCreate(&ep.descriptor, &ep.handle)), "HcommEndpointCreate");
-                const std::string memTag = "mm_du_w" + std::to_string(idx);
-                CheckHcomm(static_cast<int>(HcommMemReg(ep.handle, memTag.c_str(), &region, &ep.memory)),
+                CheckHcomm(static_cast<int>(HcommMemReg(ep.handle, "mm_du_w", &region, &ep.memory)),
                            "HcommMemReg");
                 CheckHcomm(static_cast<int>(HcommEndpointGetListenPort(ep.handle, &ep.port)),
                            "HcommEndpointGetListenPort");
@@ -524,37 +545,19 @@ struct DirectUrmaContext {
             bool allChannelsReady = false;
             for (uint32_t poll = 0U; poll < kMaxReadyPolls; ++poll) {
                 bool ready = true;
-                if (endpoints.size() == 1U) {
-                    const auto rc = HcommChannelGetStatus(channels.data(), totalChannels, statuses.data());
-                    if (rc == 0) {
-                        for (int32_t s : statuses) {
-                            if (s >= HCOMM_CHANNEL_STATUS_FAILED_INTERNAL) {
-                                throw std::runtime_error("DirectUrma HcommChannelGetStatus failed: status=" +
-                                                         std::to_string(s));
-                            }
-                            ready &= (s == HCOMM_CHANNEL_STATUS_READY);
+                const auto rc = HcommChannelGetStatus(channels.data(), totalChannels, statuses.data());
+                if (rc == 0) {
+                    for (int32_t s : statuses) {
+                        if (s >= HCOMM_CHANNEL_STATUS_FAILED_INTERNAL) {
+                            throw std::runtime_error("DirectUrma HcommChannelGetStatus failed: status=" +
+                                                     std::to_string(s));
                         }
-                    } else if (rc == HCCL_E_AGAIN) {
-                        ready = false;
-                    } else {
-                        CheckHcomm(static_cast<int>(rc), "HcommChannelGetStatus");
+                        ready &= (s == HCOMM_CHANNEL_STATUS_READY);
                     }
+                } else if (rc == HCCL_E_AGAIN) {
+                    ready = false;
                 } else {
-                    for (uint32_t chIdx = 0U; chIdx < totalChannels; ++chIdx) {
-                        if (statuses[chIdx] == HCOMM_CHANNEL_STATUS_READY) continue;
-                        const auto rc = HcommChannelGetStatus(&channels[chIdx], 1U, &statuses[chIdx]);
-                        if (rc == 0) {
-                            if (statuses[chIdx] >= HCOMM_CHANNEL_STATUS_FAILED_INTERNAL) {
-                                throw std::runtime_error("DirectUrma HcommChannelGetStatus failed: status=" +
-                                                         std::to_string(statuses[chIdx]));
-                            }
-                            ready &= (statuses[chIdx] == HCOMM_CHANNEL_STATUS_READY);
-                        } else if (rc == HCCL_E_AGAIN) {
-                            ready = false;
-                        } else {
-                            CheckHcomm(static_cast<int>(rc), "HcommChannelGetStatus");
-                        }
-                    }
+                    CheckHcomm(static_cast<int>(rc), "HcommChannelGetStatus");
                 }
                 if (ready) {
                     allChannelsReady = true;
@@ -620,7 +623,7 @@ inline bool UseClosDirectUrma()
 inline uint64_t GetOrCreateDirectUrmaChannels(uint32_t rank, uint32_t world, uint64_t symmetric_address,
                                               uint64_t symmetric_bytes)
 {
-    // Default (DEEPEP_MEGAMOE_URMA_CLOS=0/unset): build POD HCOMM channels over intra-node FullMesh
+    // Default (DEEPEP_MEGAMOE_URMA_CLOS=0/unset): build POD HCOMM channels over same-domain FullMesh
     // (1DMESH P2P ports) so cross-node CLOS ports remain untouched while preserving Direct-WQE +
     // batched doorbell + 16-CV gmm2Output ring reuse.
     // Set DEEPEP_MEGAMOE_URMA_CLOS=1 to build POD HCOMM channels over the 6-port CLOS plane.

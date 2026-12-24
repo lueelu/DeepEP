@@ -351,17 +351,68 @@ protected:
     }
 };
 
+// Native MX tiles do not require the AIV0 weight conversion or its cross-core credits.
+// CATLASS owns the local pipeline for the duration of each projection.
+template <class Config>
+class A4W4MatmulPipeline {
+    using C = typename Config::KernelConfig;
+    uint32_t m_, n_, k_;
+    GM_ADDR a_;
+    GM_ADDR b_;
+    GM_ADDR sa_;
+    GM_ADDR sb_;
+    GM_ADDR output_;
+
+public:
+    __aicore__ inline A4W4MatmulPipeline() = default;
+    __aicore__ inline A4W4MatmulPipeline(const Config& config, const GMMAddrInfo& addr, GM_ADDR output)
+    {
+        UpdateProblem(config, addr, output);
+    }
+
+    __aicore__ inline void UpdateProblem(const Config& config, const GMMAddrInfo& addr, GM_ADDR output)
+    {
+        m_ = config.m;
+        n_ = config.n;
+        k_ = config.k;
+        a_ = addr.aGlobal;
+        b_ = addr.bGlobal;
+        sa_ = addr.aScaleGlobal;
+        sb_ = addr.bScaleGlobal;
+        output_ = output;
+    }
+    __aicore__ inline void ComputeProjection(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols, uint32_t,
+                                            Catlass::EmptyClass = {})
+    {
+        if constexpr (g_coreType == AscendC::AIC) {
+            MegaMoeImpl::GmmKernel::CatlassMxMatmul<C> mx;
+            mx.ComputeTile(a_, b_, sa_, sb_, output_, m_, n_, k_, m, n, rows, cols);
+        }
+    }
+
+    __aicore__ inline void Begin() {}
+    __aicore__ inline void End(bool = false) {}
+    __aicore__ inline void DrainOutput() {}
+    template <class Next>
+    __aicore__ inline void HandoffTo(Next&) {}
+    __aicore__ inline void DequantizeWeight(uint32_t, uint32_t, uint32_t) {}
+};
+
+template <class Config, bool Gmm2 = false, bool AivWriteback = false>
+using MatmulPipeline = std::conditional_t<std::is_same_v<typename Config::KernelConfig::ElementAType, __fp4e2m1x2>,
+                                          A4W4MatmulPipeline<Config>, A8W4MatmulPipeline<Config, Gmm2, AivWriteback>>;
+
 }  // namespace detail
 
 // Routed GMM1 consumes offline-packed [gate128, up128] in one N256 projection.
 // Shared GMM1 retains planar weights and its independently scheduled N192 tiles.
 // The object may remain alive across expert slices; Begin/End delimit scratch ownership.
 template <class Config>
-class CatlassGmm1 : private detail::A8W4MatmulPipeline<Config> {
+class CatlassGmm1 : private detail::MatmulPipeline<Config> {
     bool fused_ = false;
     bool planarSingle_ = false;
     uint32_t halfN_ = 0;
-    using Pipeline = detail::A8W4MatmulPipeline<Config>;
+    using Pipeline = detail::MatmulPipeline<Config>;
 
 public:
     __aicore__ inline CatlassGmm1() = default;
@@ -412,8 +463,8 @@ public:
 
 // GMM2 writes row-major down-projection output to GM or to the paired AIV1 buffer.
 template <class Config, bool AivWriteback = false>
-class CatlassGmm2 : private detail::A8W4MatmulPipeline<Config, true, AivWriteback> {
-    using Pipeline = detail::A8W4MatmulPipeline<Config, true, AivWriteback>;
+class CatlassGmm2 : private detail::MatmulPipeline<Config, true, AivWriteback> {
+    using Pipeline = detail::MatmulPipeline<Config, true, AivWriteback>;
 
 public:
     __aicore__ inline CatlassGmm2() = default;

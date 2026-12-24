@@ -65,7 +65,7 @@ def benchmark_command(plan, run_dir, rank, bs):
         "--nnodes",
         str(len(plan["hosts"])),
         "--nproc-per-node",
-        "8",
+        str(plan.get("ranks_per_host", 8)),
         "--node-rank",
         str(rank),
         "--master-addr",
@@ -107,9 +107,9 @@ def golden_command(plan, run_dir, rank, bs):
         "--bs-values",
         str(bs),
         "--ep-size",
-        str(len(plan["hosts"]) * 8),
+        str(len(plan["hosts"]) * plan.get("ranks_per_host", 8)),
         "--ranks",
-        f"{rank * 8}-{rank * 8 + 7}",
+        f"{rank * plan.get('ranks_per_host', 8)}-{(rank+1) * plan.get('ranks_per_host', 8)-1}",
         "--input",
         plan["input"],
         "--routing",
@@ -166,7 +166,7 @@ with open(sys.argv[1], "w") as f:
     os.environ.update(
         OMP_NUM_THREADS="1",
         PYTHONUNBUFFERED="1",
-        ASCEND_RT_VISIBLE_DEVICES="0,1,2,3,4,5,6,7",
+        ASCEND_RT_VISIBLE_DEVICES=",".join(map(str, range(plan.get("ranks_per_host", 8)))),
         DEEPEP_SHMEM_ENDPOINT=f"tcp://{plan['hosts'][0]}:{plan['shmem_port']}",
     )
     if args.stage == "preflight":
@@ -179,7 +179,7 @@ with open(sys.argv[1], "w") as f:
                 "-c",
                 "import numpy, torch, torch_npu; "
                 "print(torch.__version__, torch_npu.__version__); "
-                "assert torch.npu.device_count() >= 8, 'Need eight visible NPU devices'",
+                f"assert torch.npu.device_count() >= {plan.get('ranks_per_host', 8)}, 'Insufficient visible NPUs'",
             ]
         )
         run(["npu-smi", "info"])

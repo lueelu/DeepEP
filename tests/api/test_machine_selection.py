@@ -24,6 +24,27 @@ def topology(kind="clos"):
     return root, {"edge_list": edges}
 
 
+def test_mesh_domain_with_separate_uboe_plane(monkeypatch, tmp_path):
+    root, topo = topology("mesh_clos")
+    clos, mesh = root["rank_list"][0]["level_list"]
+    mesh["net_type"] = "TOPO_FILE_DESC"
+    clos["rank_addr_list"] = [
+        {"addr_type": "IPV4", "addr": "192.0.2.1", "plane_id": "plane_uboe", "ports": ["1/8"]}
+    ]
+    path = tmp_path / "topology.json"
+    path.write_text(json.dumps(topo))
+    root["topo_file_path"] = str(path)
+    info = tmp_path / "root.json"
+    info.write_text(json.dumps(root))
+    monkeypatch.setattr(_machine, "board_id", lambda _: 0x27)
+    assert _machine.classify_root(root, topo, 0) == "mesh_and_clos"
+    with pytest.raises(ValueError, match="not validated"):
+        _machine.detect_physical(0, info)
+    mesh["rank_addr_list"][0]["addr_type"] = "IPV4"
+    with pytest.raises(ValueError, match="128-bit EID"):
+        _machine.classify_root(root, topo, 0)
+
+
 def test_clos_sixteen_does_not_assume_eight_card_servers():
     root, topo = topology()
     assert _machine.classify_root(root, topo, 0) == "global_clos"
@@ -418,3 +439,37 @@ def test_machine_cli_does_not_overwrite_report(monkeypatch, tmp_path):
         script.main(["--physical-devices", "0", "--json", str(output)])
     assert error.value.code == 2
     assert output.read_text() == "previous evidence"
+
+
+@pytest.mark.parametrize("size", [8, 16])
+@pytest.mark.parametrize("with_clos", [True, False])
+def test_ub_mesh_discovery(size, with_clos, monkeypatch, tmp_path):
+    ids = [3 * i + 11 for i in reversed(range(size))]
+    ports = [f"lane-{i}" for i in ids]
+    levels = [{"net_type": "MESH", "rank_addr_list": [
+        {"addr_type": "EID", "addr": f"{i:032x}", "ports": [port]}
+        for i, port in zip(ids, ports)
+    ]}]
+    edges = [
+        {"local_a": a, "local_b": b, "local_a_ports": [f"lane-{b}"], "local_b_ports": [f"lane-{a}"],
+         "topo_type": "1DMESH", "link_type": "PEER2PEER", "protocols": ["UBC_CTP", "UB_MEM"]}
+        for a in ids for b in ids if a < b
+    ]
+    if with_clos:
+        levels.append({"net_type": "CLOS", "rank_addr_list": [
+            {"addr_type": "EID", "addr": "aa" * 16, "ports": ["0/1"]}
+        ]})
+        edges.append({"local_a": ids[2], "local_a_ports": ["0/1"], "topo_type": "CLOS"})
+    topo = tmp_path / "fabric.json"
+    root = tmp_path / "root.json"
+    root.write_text(json.dumps({"topo_file_path": str(topo), "rank_list": [
+        {"device_id": 5, "local_id": ids[2], "level_list": levels}
+    ]}))
+    topo.write_text(json.dumps({"edge_list": edges}))
+    monkeypatch.setattr(_machine, "board_id", lambda _: pytest.fail("unexpected board lookup"))
+    assert _machine.detect_physical(5, root)["ub_mesh"]
+    monkeypatch.setattr(_machine, "board_id", lambda _: 0xff)
+    edges.pop(0)
+    topo.write_text(json.dumps({"edge_list": edges}))
+    with pytest.raises(ValueError):
+        _machine.detect_physical(5, root)

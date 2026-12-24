@@ -52,6 +52,29 @@ def read_json(path):
     return json.loads(raw), hashlib.sha256(raw).hexdigest()
 
 
+def _has_ub_mesh(local_id, levels, edges):
+    ports = {
+        port for level in levels if level["net_type"] in ("MESH", "TOPO_FILE_DESC")
+        for ep in level["rank_addr_list"] if ep.get("addr_type") == "EID"
+        for port in ep["ports"] if port != "d2h"
+    }
+    neighbors = {}
+    for edge in edges:
+        protocols = set(edge.get("protocols", ()))
+        if (edge.get("link_type") != "PEER2PEER" or edge.get("topo_type") == "CLOS"
+                or "UB_MEM" not in protocols or not protocols.intersection(("UB_CTP", "UBC_CTP"))):
+            continue
+        a, b = str(edge["local_a"]), str(edge["local_b"])
+        if a == b:
+            continue
+        for node, peer, side in ((a, b, "a"), (b, a, "b")):
+            if node == local_id and not ports.intersection(edge.get(f"local_{side}_ports", ())):
+                continue
+            neighbors.setdefault(node, set()).add(peer)
+    domain = {local_id} | neighbors.get(local_id, set())
+    return len(domain) > 4 and all(neighbors.get(node) == domain - {node} for node in domain)
+
+
 def classify_root(root, topology, physical):
     matches = [r for r in root.get("rank_list", []) if str(r.get("device_id")) == str(physical)]
     if len(matches) != 1:
@@ -71,6 +94,10 @@ def classify_root(root, topology, physical):
             # It is not evidence of an NPU Clos link or MTE reachability.
             if endpoint.get("ports") == ["d2h"]:
                 continue
+            # A separate UBoE cluster plane does not provide UB mesh EIDs.
+            if (level["net_type"] == "CLOS" and endpoint.get("plane_id") == "plane_uboe"
+                    and endpoint.get("addr_type") == "IPV4"):
+                continue
             addr = endpoint.get("addr", "")
             if endpoint.get("addr_type") != "EID" or len(addr) != 32 or len(bytes.fromhex(addr)) != 16:
                 raise ValueError("rootinfo endpoint must contain a 128-bit EID")
@@ -84,7 +111,9 @@ def classify_root(root, topology, physical):
     edges = topology.get("edge_list", [])
     relevant = [e for e in edges if local_id in (str(e.get("local_a")), str(e.get("local_b")))]
     # Exclude host PCIe declarations. They are not NPU-to-NPU Clos links.
-    relevant = [e for e in relevant if any("/" in p for p in e.get("local_a_ports", []))]
+    ub_mesh = _has_ub_mesh(local_id, device_levels, edges)
+    relevant = [e for e in relevant if (ub_mesh and "UB_MEM" in e.get("protocols", ()))
+                or any("/" in p for p in e.get("local_a_ports", []))]
     if not relevant:
         raise ValueError("topology does not describe current device NPU ports")
     mesh = any("local_b" in e and e.get("topo_type") != "CLOS" for e in relevant)
@@ -100,6 +129,10 @@ def classify_root(root, topology, physical):
         raise ValueError("rootinfo and topology disagree about current-device fabrics")
     if clos and not mesh:
         return "global_clos"
+    # A complete UB domain can be identified without a board ID. The
+    # four-card PCIe product has its own selection rules below.
+    if mesh and ub_mesh:
+        return "ub_mesh"
     # A topology declaration alone is insufficient to identify a supported board.
     if clos and mesh:
         return "mesh_and_clos"
@@ -188,7 +221,10 @@ def detect_physical(physical, rootinfo_path=None):
         topo_path = Path(root["topo_file_path"])
         topo, topo_hash = read_json(topo_path)
         kind = classify_root(root, topo, physical)
-        if kind == "mesh_and_clos":
+        ub_mesh = kind == "ub_mesh"
+        if ub_mesh:
+            kind = "mesh_clos"
+        elif kind == "mesh_and_clos":
             if board_id(physical) not in (3, 7):
                 raise ValueError("Mesh+Clos board is not validated; specify machine_type")
             kind = "mesh_clos"
@@ -197,6 +233,7 @@ def detect_physical(physical, rootinfo_path=None):
                 raise ValueError("four-card Mesh requires MESH_PCIE board 0x6c")
             kind = "mesh_pcie"
         return {
+            **({"ub_mesh": True} if ub_mesh else {}),
             "machine_type": kind,
             "source": "rootinfo",
             "physical_device": physical,

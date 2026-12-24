@@ -126,16 +126,16 @@ public:
     {
         if (count == 0U) return;
         using namespace AscendC;
-        const uint32_t h = S::kHidden;
-        const uint32_t scales = h / 32U;
+        const uint32_t h = S::kInputBytes;
+        const uint32_t scales = S::kHidden / 32U;
         const uint32_t wireScales = S::kDispatchScaleStride;
         GlobalTensor<uint8_t> x, xScale, expandedX, expandedScale, selfX, selfScale;
         GlobalTensor<int32_t> routes;
         GlobalTensor<int64_t> inverse;
         GlobalTensor<float> routeWeights;
         routeWeights.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(args.weights));
-        x.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.x));
-        xScale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.xScale));
+        x.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(S::kPackedFp4 ? args.routedX : args.x));
+        xScale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(S::kPackedFp4 ? args.routedScale : args.xScale));
         expandedX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.expandedX));
         expandedScale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.expandedScale));
         selfX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.symmetric + args.config.receiveXOffset));
@@ -335,7 +335,7 @@ __aicore__ inline void PackOneRound(const Arguments& args, uint32_t round, uint3
                 meta.cv = round;
                 meta.row = chunk.localRow + first - cursor;
                 meta.rows = last - first;
-                meta.bytes = meta.rows * (S::kHidden + S::kHidden / 32U);
+                meta.bytes = meta.rows * (S::kInputBytes + S::kHidden / 32U);
                 timer.Begin(Phase::Pack);
                 const uint64_t start = timer.TraceBegin();
                 ExpandRows<S>(args, meta.row, meta.rows);
@@ -378,7 +378,7 @@ public:
         meta_.cv = cv;
         meta_.row = row;
         meta_.rows = rows;
-        meta_.bytes = rows * (S::kHidden + S::kHidden / 32U);
+        meta_.bytes = rows * (S::kInputBytes + S::kHidden / 32U);
         pending_ = true;
         // Non-nested trace: this bar contains submission and the previous
         // quota's retirement. Its own ready may be published in a later bar.

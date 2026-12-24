@@ -298,7 +298,7 @@ __aicore__ inline void RunGmm1A8W4(
     const BlockJobContext& blockJob, uint32_t expertBeforeCnt, uint32_t expertIdx = 0,
     PersistentKernel* persistentKernel = nullptr)
 {
-    static_assert(std::is_same_v<ElementA, __fp8e4m3>, "Activation must be __fp8e4m3");
+    static_assert(std::is_same_v<ElementA, __fp8e4m3> || std::is_same_v<ElementA, __fp4e2m1x2>, "Expected MX activation");
     static_assert(std::is_same_v<ElementB, __fp4e2m1x2> || (IsShared && std::is_same_v<ElementB, __fp8e4m3>),
                   "Routed weights must be FP4; shared weights may be FP8");
 
@@ -324,7 +324,7 @@ __aicore__ inline void RunGmm1A8W4(
     }
 
     // 配置/分核后直接按角色执行，不再经过通用 Exec 包装和重复的 AIC/AIV0 分派。
-    if (g_coreType == AIC || GetSubBlockIdx() == 0U) {
+    if (g_coreType == AIC || (GetSubBlockIdx() == 0U && !std::is_same_v<ElementA, __fp4e2m1x2>)) {
         OptimizedAscendTimerSpanScope sharedPrologueTimer(g_coreType == AIV && IsShared ? gmmAddrInfo.timer : nullptr,
                                                           OptimizedAscendTimer::AIV_SHARED_GMM1_PROLOGUE);
         using Kernel = GmmKernel::CatlassGmm1<decltype(config)>;
@@ -405,7 +405,7 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     if constexpr (g_coreType == AIV) {
         bool runsActivation = true;
         if constexpr (EnableA8W4) {
-            runsActivation = GetSubBlockIdx() == 1;
+            runsActivation = GetSubBlockIdx() == (ActivationElementsPerByte == 2U ? 0U : 1U);
         }
         if (runsActivation) {
             int64_t scaleN = Ops::Base::CeilDiv(n / ACTIVATION_N_HALF, static_cast<int64_t>(MXFP_DIVISOR_SIZE)) *

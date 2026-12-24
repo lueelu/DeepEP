@@ -26,8 +26,8 @@ def select_hosts(config, ep, master=None):
     hosts = config["hosts"]
     if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
         raise ValueError("hosts must be a list of IPv4 addresses")
-    if len(hosts) != ep // 8 or len(set(hosts)) != len(hosts):
-        raise ValueError(f"EP{ep} requires exactly {ep // 8} distinct hosts")
+    if not 2 <= ep <= 128 or not hosts or ep % len(hosts) or ep // len(hosts) > config.get("devices_per_host", 8) or len(set(hosts)) != len(hosts):
+        raise ValueError(f"EP{ep} requires distinct hosts with an equal number of ranks per host")
     for host in hosts:
         ipaddress.IPv4Address(host)
     master = master or config.get("master") or hosts[0]
@@ -38,7 +38,7 @@ def select_hosts(config, ep, master=None):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ep-size", type=int, choices=(32, 64, 128), default=64)
+    parser.add_argument("--ep-size", type=int, default=64)
     parser.add_argument("--hosts-file", type=Path, required=True, help="User-owned JSON with hosts and optional master")
     parser.add_argument("--master-ip")
     parser.add_argument("--shared-code", type=Path, default=Path(os.environ.get("SHARED_CODE", ROOT)))
@@ -89,8 +89,10 @@ def make_plan(args):
         or any(type(b) is not int or not 0 < b <= 65536 for b in batches)
     ):
         raise ValueError("BS values must be distinct integers in [1,65536]")
+    if not 2 <= args.ep_size <= 128:
+        raise ValueError("EP size must be in [2,128]")
     if config["model"]["num_experts"] % args.ep_size:
-        raise ValueError("Global experts must divide EP size")
+        raise ValueError("Global expert count must be divisible by EP size")
     if (
         not all(1024 <= port <= 65535 for port in (args.master_port, args.shmem_port))
         or args.master_port == args.shmem_port
@@ -116,6 +118,7 @@ def make_plan(args):
     return dict(
         root=str(root),
         hosts=hosts,
+        ranks_per_host=args.ep_size // len(hosts),
         config=config,
         input=args.input,
         routing=args.routing,
@@ -415,7 +418,7 @@ def main(argv=None):
     # 共享 checkout 只允许本入口的一项部署/测试，避免并行安装和编译互相覆盖。
     with (runs / ".batch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        tag = f"ep{len(plan['hosts']) * 8}_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
+        tag = f"ep{len(plan['hosts']) * plan.get('ranks_per_host', 8)}_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
         run_dir = runs / tag
         (run_dir / "logs").mkdir(parents=True)
         plan["run_id"] = tag
@@ -447,12 +450,12 @@ def main(argv=None):
                     call("run", bs=bs)
                 except (Exception, KeyboardInterrupt):
                     if plan["mode"] == "accuracy":
-                        summarize_accuracy(run_dir, completed + [bs], len(plan["hosts"]) * 8, launch_ok=False)
+                        summarize_accuracy(run_dir, completed + [bs], len(plan["hosts"]) * plan.get("ranks_per_host", 8), launch_ok=False)
                     raise
                 completed.append(bs)
                 if plan["mode"] == "perf":
-                    summarize(run_dir, completed, len(plan["hosts"]) * 8)
-                elif not summarize_accuracy(run_dir, completed, len(plan["hosts"]) * 8):
+                    summarize(run_dir, completed, len(plan["hosts"]) * plan.get("ranks_per_host", 8))
+                elif not summarize_accuracy(run_dir, completed, len(plan["hosts"]) * plan.get("ranks_per_host", 8)):
                     raise RuntimeError("Accuracy checks incomplete/failed; see summary.txt")
             if plan["parse_timer"]:
                 print("[TIMER] Parsing master ranks 0-7 automatically; per-rank JSON only, no global merge", flush=True)

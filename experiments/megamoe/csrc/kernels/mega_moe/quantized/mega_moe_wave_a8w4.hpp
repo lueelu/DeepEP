@@ -42,7 +42,9 @@ private:
     static constexpr uint32_t EPILOGUE_TILE_M = MegaMoeBase::EPILOGUE_TILE_M;
     // 一个逻辑任务对应一对 gate/up；生产、SwiGLU 和 GMM2 ready 必须使用同一粒度。
     static constexpr uint32_t GMM1_TASK_N = FuseGateUp ? GMM1_FUSED_TILE_N : L1_TILE_N;
-    static constexpr bool ASYNC_GMM1 = true;
+    // Native FP4 needs no AIV0 weight conversion. The same wave cursor
+    // consumes routed SwiGLU there, leaving AIV1 free for dispatch and combine.
+    static constexpr bool ASYNC_GMM1 = !MegaMoeBase::PACKED_FP4;
     // 两层同向分核；执行、空任务判断与完成通知必须共用这个方向。
     static constexpr bool GMM2_REVERSE_BLOCKS = false;
 
@@ -425,7 +427,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     int32_t& readySequence)
 {
     AivTaskCursor activation{}, combine{};
-    bool hasActivation = NextAivSlice(activation, AivTaskKind::Activation);
+    bool hasActivation = ASYNC_GMM1 && NextAivSlice(activation, AivTaskKind::Activation);
     bool hasCombine = !computeReplay_ && NextAivSlice(combine, AivTaskKind::Combine);
     SharedActivationCursor shared{};
     shared.done = sharedExpertNum_ == 0U;
@@ -670,9 +672,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         RunGmm2CombineForWaveRange(pendingWave, gmm2ExpertContext, gmm2AddrInfo, gmm2StartBlockIdx);
         UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM2, ++gmm2Count);
     }
+    if constexpr (g_coreType == AIC) Gmm2AivCompletion::DrainProducer();
     if constexpr (ASYNC_GMM1) {
-        // AIV1 已消费最后的 GMM2 完成事件后，才回收流水的物理资源。
-        if constexpr (g_coreType == AIC) Gmm2AivCompletion::DrainProducer();
         gmm1CatlassContext_.End();
         if constexpr (g_coreType == AIC) Gmm1AsyncCompletion::DrainProducer();
     }
