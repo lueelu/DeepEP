@@ -85,6 +85,29 @@ constexpr TilingProfile kEp4K6144N3584Tiling{
 constexpr TilingProfile kEp64K3072N3584Tiling{KernelVariant::kM0_128, 128, 256, 256, 1, 2, 64, 1, 16, 256, 3, 1, 1};
 constexpr TilingProfile kEp64K6144N3584Tiling{KernelVariant::kM0_128, 128, 256, 256, 1, 32, 64, 1, 16, 256, 3, 16, 1};
 
+// G63 ordinary reverse winners for balanced EP64/896, M=65536. The
+// workspace depth is part of the measured profile, so selection is guarded by
+// the attached symmetric-data capacity.
+constexpr TilingProfile kG63Ep64K3072N3584Tiling{
+    KernelVariant::kM0_256N0_256, 256, 256, 256, 1, 8, 64, 1, 16, 256, 4, 8, 1};
+constexpr TilingProfile kG63Ep64K6144N3584Tiling{
+    KernelVariant::kM0_256N0_256, 256, 256, 256, 1, 4, 64, 1, 16, 256, 3, 4, 1};
+
+// Provisional EP128 reverse winners from the 2026-12-14 search. This PR keeps
+// the runtime contract at 512 MiB, so K=6144 uses the best historical profile
+// that fits that capacity instead of the 896-MiB 1GiB-only winner.
+constexpr TilingProfile kEp128HistoricalK3072N3584Tiling{
+    KernelVariant::kM0_128, 128, 256, 256, 1, 4, 64, 1, 16, 256, 2, 4, 1};
+constexpr TilingProfile kEp128HistoricalK6144N3584FiveTwelveMiBTiling{
+    KernelVariant::kM0_256N0_256, 256, 256, 256, 1, 4, 64, 1, 16, 256, 2, 4, 1};
+
+inline bool FitsWorkspace(const TilingProfile& tiling, uint32_t n, uint32_t worldSize, uint64_t dataBytes)
+{
+    const uint64_t required = static_cast<uint64_t>(tiling.workspaceStages) * tiling.stageRows * worldSize * n *
+                              sizeof(uint16_t);
+    return required <= dataBytes;
+}
+
 TilingProfile SelectTiling(uint32_t k, uint32_t n, uint32_t worldSize, uint32_t expertNum,
                            bool aggregate, uint64_t dataBytes)
 {
@@ -92,6 +115,20 @@ TilingProfile SelectTiling(uint32_t k, uint32_t n, uint32_t worldSize, uint32_t 
     // ranks under imbalanced routing. UDMA peers must nevertheless use the same
     // M0 and communication schedule, so selection may only depend on topology
     // and K/N, which are rank-invariant for one collective launch.
+    if (aggregate && expertNum == 896 && n == 3584 && (worldSize == 64 || worldSize == 128)) {
+        const TilingProfile* candidate = nullptr;
+        if (worldSize == 64) {
+            candidate = k == 3072 ? &kG63Ep64K3072N3584Tiling
+                                  : (k == 6144 ? &kG63Ep64K6144N3584Tiling : nullptr);
+        } else if (k == 3072) {
+            candidate = &kEp128HistoricalK3072N3584Tiling;
+        } else if (k == 6144) {
+            candidate = &kEp128HistoricalK6144N3584FiveTwelveMiBTiling;
+        }
+        if (candidate != nullptr && FitsWorkspace(*candidate, n, worldSize, dataBytes)) {
+            return *candidate;
+        }
+    }
     if (aggregate) {
         const bool fitsM256 = 2ULL * kAggregateTiling.m0 * worldSize * n * sizeof(uint16_t) <= dataBytes;
         return fitsM256 ? kAggregateTiling : kAggregateSmallTiling;

@@ -264,8 +264,35 @@ def default_tiling(case, *, aic_cores=None):
     business = case["world_size"] == 8 and case["expert_num"] == 256
     export = case.get("output_all_to_allv", False)
     if _uses_aggregate_path(case):
-        values = ([256, 256, 256, 64, 256, 2, 4, 1, 0, 1] if operator == ALL_TO_ALLV
-                  else [256, 256, 256, 1, 4, 256, 2, 1])
+        if (case["expert_num"] == 896 and case["world_size"] in (64, 128)
+                and m == 65536 and k == 3584 and not export and operator == ALL_TO_ALLV):
+            if case["world_size"] == 64 and n == 3072:
+                values = [128, 256, 256, 128, 128, 4, 16, 1, 0, 1]
+            elif case["world_size"] == 64 and n == 6144:
+                values = [256, 256, 256, 64, 256, 4, 4, 1, 0, 1]
+            elif case["world_size"] == 128 and n == 3072:
+                values = [128, 256, 256, 128, 128, 2, 2, 1, 0, 1]
+            elif case["world_size"] == 128 and n == 6144:
+                values = [256, 256, 256, 32, 256, 2, 4, 1, 0, 1]
+            else:
+                values = [256, 256, 256, 64, 256, 2, 4, 1, 0, 1]
+        elif (case["expert_num"] == 896 and case["world_size"] in (64, 128)
+              and n == 3584 and operator == GROUPED_MATMUL):
+            if case["world_size"] == 64 and k == 3072:
+                values = [256, 256, 256, 1, 8, 256, 4, 1]
+            elif case["world_size"] == 64 and k == 6144:
+                values = [256, 256, 256, 1, 4, 256, 3, 1]
+            elif case["world_size"] == 128 and k == 3072:
+                values = [128, 256, 256, 1, 4, 256, 2, 1]
+            elif case["world_size"] == 128 and k == 6144:
+                # Keep the default contract at 512 MiB. The older 1 GiB
+                # winner used 512 stage rows and is intentionally not selected.
+                values = [256, 256, 256, 1, 4, 256, 2, 1]
+            else:
+                values = [256, 256, 256, 64, 256, 2, 4, 1, 0, 1]
+        else:
+            values = ([256, 256, 256, 64, 256, 2, 4, 1, 0, 1] if operator == ALL_TO_ALLV
+                      else [256, 256, 256, 1, 4, 256, 2, 1])
         if (operator == ALL_TO_ALLV and case["world_size"] == 16 and case["expert_num"] == 288
                 and m == 65536 and k == 4096 and n in (2048, 4096)):
             # Geometry measured with export; only export workers depend on the mode.

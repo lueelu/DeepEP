@@ -75,6 +75,34 @@ struct TilingProfile {
 constexpr TilingProfile kDefaultTiling{KernelVariant::kM0_128, 128, 256, 256, 10, 64, 64, 1, 16, 1280, 2, 32, 1, 0, 1};
 constexpr TilingProfile kLargeEpAggregateTiling{
     KernelVariant::kM0_256N0_256, 256, 256, 256, 1, 64, 64, 1, 16, 256, 2, 4, 1, 0, 1};
+
+// G63 ordinary (non-export) winners for the balanced EP64/896, M=65536,
+// K=3584 cases. These were selected from the 2026-12-23 Event search and are
+// kept as native defaults so a caller that omits ``tiling`` gets the same
+// geometry as the recorded run. The profile is only selected when the
+// multi-node aggregate path is available and the workspace can hold it.
+constexpr TilingProfile kG63Ep64N3072Tiling{
+    KernelVariant::kM0_128, 128, 256, 256, 1, 64, 128, 1, 16, 128, 4, 16, 1, 0, 1};
+constexpr TilingProfile kG63Ep64N6144Tiling{
+    KernelVariant::kM0_256N0_256, 256, 256, 256, 1, 64, 64, 1, 16, 256, 4, 4, 1, 0, 1};
+
+// EP128 has not been re-measured on the current G63 build yet. Keep the
+// previous 2026-12-14 winners that fit the 512-MiB runtime contract as
+// provisional defaults. They are capacity-checked at selection time and can
+// be replaced by the next EP128 search without changing the selector's
+// shape/topology contract.
+constexpr TilingProfile kEp128HistoricalN3072Tiling{
+    KernelVariant::kM0_128, 128, 256, 256, 1, 64, 128, 1, 16, 128, 2, 2, 1, 0, 1};
+constexpr TilingProfile kEp128HistoricalN6144Tiling{
+    KernelVariant::kM0_256N0_256, 256, 256, 256, 1, 64, 32, 1, 16, 256, 2, 4, 1, 0, 1};
+
+inline bool FitsWorkspace(const TilingProfile& tiling, uint32_t k, uint32_t worldSize, uint64_t dataBytes)
+{
+    const uint64_t alignedK = TilingValidation::CeilDiv(k, 256) * 256;
+    const uint64_t required = static_cast<uint64_t>(tiling.workspaceStages) * tiling.stageRows * worldSize * alignedK *
+                              sizeof(uint16_t);
+    return required <= dataBytes;
+}
 // EP16 / 288 experts, M65536 K4096 N2048/4096, 2026-12-02 Event winners.
 // Measured with export; reuse the geometry without export, disabling only its
 // copy workers. Non-export performance and full BF16 validation are pending.
@@ -142,6 +170,19 @@ TilingProfile SelectTiling(uint32_t m, uint32_t k, uint32_t n, uint32_t worldSiz
     }
     if (isEightRank256ExpertCase && m == 131072 && k == 2048 && n == 512) {
         return outputAllToAllV ? kM131072K2048N512ExportTiling : kM131072K2048N512NonExportTiling;
+    }
+    if (!outputAllToAllV && ranksPerNode != 0 && m == 65536 && k == 3584 && expertNum == 896 &&
+        (worldSize == 64 || worldSize == 128)) {
+        const TilingProfile* candidate = nullptr;
+        if (worldSize == 64) {
+            candidate = n == 3072 ? &kG63Ep64N3072Tiling : (n == 6144 ? &kG63Ep64N6144Tiling : nullptr);
+        } else {
+            candidate = n == 3072 ? &kEp128HistoricalN3072Tiling
+                                  : (n == 6144 ? &kEp128HistoricalN6144Tiling : nullptr);
+        }
+        if (candidate != nullptr && FitsWorkspace(*candidate, k, worldSize, dataBytes)) {
+            return *candidate;
+        }
     }
     TilingProfile result = kDefaultTiling;
     if (worldSize > 8 && ranksPerNode != 0) {
